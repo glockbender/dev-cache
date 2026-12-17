@@ -59,7 +59,7 @@ Not in scope: a global `CARGO_TARGET_DIR` (it would mix all projects' builds).
 
 ## Planned eject
 
-`dev-cache eject`: flip to local, wait (bounded) until `lsof /Volumes/devcache` shows no open files, clear the dirty flag, `diskutil eject`. If files stay open, name the processes and do not eject. Ejecting from Finder stays possible: macOS refuses while files are open.
+`dev-cache eject`: flip to local, wait (bounded) until `lsof /Volumes/devcache` shows no open files, clear the dirty flag, `diskutil unmount` of the `devcache` volume only. Unmounting rather than ejecting the whole disk leaves the disk's other partitions (the exFAT one) alone; eject the disk from Finder afterwards. If files stay open, name the processes and do not eject. Ejecting from Finder stays possible: macOS refuses while files are open.
 
 ## Pulled out mid-write: recovery
 
@@ -67,12 +67,12 @@ Writes cannot be paused: the volume disappears without warning and pending write
 
 - On use the tool sets a dirty flag on the volume; a clean `eject` clears it.
 - Volume disappeared → flip to local at once; builds that were writing fail and are simply re-run.
-- Volume reattached with the dirty flag set → before flipping back: `diskutil verifyVolume`; delete cache files written in the last minutes before the disconnect; remove half-downloaded Go modules and stale `.lock` files; then flip.
+- Volume reattached with the dirty flag set → before flipping back: `diskutil verifyVolume`; delete cache files written in the last minutes before the disconnect; remove half-downloaded Go modules and stale `.lock` files; then flip. `diskutil verifyVolume` unmounts the volume while it checks and does not always remount it at a custom mount point, so the tool remounts it at the same path itself.
 - A tart VM running from the volume dies like on power loss; its guest filesystem recovers on next boot.
 
 ## LaunchAgent
 
-`~/Library/LaunchAgents/<label>.plist` with `WatchPaths` on `/Volumes` and `RunAtLoad`, running `dev-cache switch`; at login it also re-applies `launchctl setenv` for the env-var tools. Not verified yet: that `WatchPaths` on `/Volumes` fires on both mount and unmount.
+`~/Library/LaunchAgents/<label>.plist` with `WatchPaths` on `/Volumes` and `RunAtLoad`, running `dev-cache agent`: re-apply `launchctl setenv` for the env-var tools, then switch. `StartInterval` 60 retries a switch that was deferred while a build ran. Not verified yet: that `WatchPaths` on `/Volumes` fires on both mount and unmount.
 
 ## Quality gates
 

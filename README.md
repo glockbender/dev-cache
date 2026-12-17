@@ -9,18 +9,51 @@ Every tool is configured once to `~/dev-cache/<tool>`; `~/dev-cache` is a
 symlink that points at `/Volumes/devcache/dev-cache` when the marked volume is
 attached and at `~/.dev-cache-local` otherwise. See [DESIGN.md](DESIGN.md).
 
-Status: under development, not ready for use.
+Status: implemented, not yet rolled out. The VM scenarios have not run yet.
+
+## Install and use
+
+```sh
+cargo install --locked --path .   # the LaunchAgent runs this binary, so keep it at a stable path
+dev-cache init                    # checklist of tools; asks before adopting the volume
+dev-cache status                  # where ~/dev-cache points and why
+dev-cache eject                   # before unplugging: flip to local, wait for open files, unmount
+dev-cache doctor --fix            # check and repair the whole setup
+dev-cache uninstall               # restore every previous setting; the data stays
+```
+
+Every command takes `--json`. `init --enable go-build,go-mod --yes` runs
+without questions. Roll out in the order from DESIGN.md: the switcher and the
+LaunchAgent first, then `go-build`, then `go-mod`, then the rest. Enabling a Go
+tool runs `go env -w`, which changes every running shell at once.
 
 ## Development
 
 ```sh
-make hooks   # once: run `make check` before every push
-make check   # every quality gate: fmt, clippy, docs, deny, audit, machete, typos, shellcheck, tests + coverage floor
+make hooks     # once: run `make check` before every push
+make check     # every quality gate: fmt, clippy, docs, deny, audit, machete, typos, shellcheck, tests + coverage floor
+make mutants   # mutation testing; slow, run before a release
+make vm-test   # full-path scenarios in a throwaway tart VM; see below
 ```
 
 Tools: the pinned toolchain from `rust-toolchain.toml`, plus
 `cargo install --locked cargo-nextest cargo-llvm-cov cargo-machete cargo-mutants cargo-deny cargo-audit typos-cli`
 and `brew install shellcheck`.
+
+### Tests
+
+- Unit tests inject a failure at every changing step (`FailFs`, `FakeSys`) and
+  check that a re-run ends in the exact expected state.
+- `tests/host.rs` runs the real binary against APFS sparse images made with
+  `hdiutil`, inside a temporary `HOME`. `DEV_CACHE_VOLUMES_DIR` moves
+  `/Volumes` and `DEV_CACHE_SANDBOX` keeps `launchctl` and process lookups in
+  a folder, so these tests never touch the real account. They are part of
+  `make check`.
+- `make vm-test` (`scripts/vm-test.sh`) clones a tart VM, runs
+  `tests/vm/guest.sh` in the real user session there (LaunchAgent, WatchPaths,
+  `launchctl setenv`, forced detach mid-build) and deletes the clone. Set
+  `DEV_CACHE_VM_BASE` to choose the base VM. It needs a VM with the tart guest
+  agent and is not part of `make check`.
 
 ## License
 

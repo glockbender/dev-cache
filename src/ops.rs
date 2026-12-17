@@ -1,0 +1,458 @@
+//! `init`, `enable`, `disable` and `uninstall`.
+//!
+//! Every step is idempotent and logged. The previous value is recorded and
+//! saved before anything changes, and the record is dropped only after the
+//! previous value is back, so an interrupted run can simply be repeated.
+
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::agent;
+use crate::app::Ctx;
+use crate::error::{Error, Result};
+use crate::json::Json;
+use crate::lock;
+use crate::paths::MARKER_NAME;
+use crate::state::{Previous, State, Status, ToolRecord};
+use crate::switch::{self, Switch};
+use crate::tools::{Mechanism, TOOLS, Tool};
+use crate::volume::{self, Volume, marker_text};
+use crate::zshenv;
+
+/// What happened to one tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// Now points at `~/dev-cache/<tool>`.
+    Enabled,
+    /// Already did; settings re-applied where they had drifted.
+    AlreadyEnabled,
+    /// Previous value restored.
+    Disabled,
+    /// Was not managed; nothing to do.
+    NotEnabled,
+}
+
+impl Change {
+    /// Short machine name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Enabled => "enabled",
+            Self::AlreadyEnabled => "already-enabled",
+            Self::Disabled => "disabled",
+            Self::NotEnabled => "not-enabled",
+        }
+    }
+}
+
+/// One tool's current setting, for the checklist and `status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolView {
+    /// The registry entry.
+    pub tool: &'static Tool,
+    /// Record status, when managed.
+    pub status: Option<Status>,
+    /// The current setting in words.
+    pub current: String,
+}
+
+impl ToolView {
+    /// The JSON form.
+    #[must_use]
+    pub fn to_json(&self) -> Json {
+        Json::obj([
+            ("id", Json::str(self.tool.id)),
+            ("var", Json::str(self.tool.mechanism.var())),
+            ("managed", Json::Bool(self.status.is_some())),
+            ("status", Json::opt_str(self.status.map(Status::as_str))),
+            ("current", Json::str(self.current.clone())),
+        ])
+    }
+}
+
+/// Describes the current setting of every tool.
+#[must_use]
+pub fn tool_views(ctx: &Ctx<'_>, state: Option<&State>) -> Vec<ToolView> {
+    TOOLS
+        .iter()
+        .map(|tool| {
+            let var = tool.mechanism.var();
+            let current = match tool.mechanism {
+                Mechanism::GoEnv(_) => match ctx.sys.go_env_file_value(var) {
+                    Ok(Some(v)) => format!("{var}={v} in Go's env file"),
+                    Ok(None) => format!("{var} unset (default {})", tool.default_location),
+                    Err(e) => format!("cannot ask go: {e}"),
+                },
+                Mechanism::EnvVar(_) => match ctx.sys.launchctl_getenv(var) {
+                    Ok(Some(v)) => format!("{var}={v} for apps"),
+                    Ok(None) => format!("{var} unset (default {})", tool.default_location),
+                    Err(e) => format!("cannot ask launchctl: {e}"),
+                },
+            };
+            let status = state.and_then(|s| s.tools.get(tool.id)).map(|r| r.status);
+            ToolView {
+                tool,
+                status,
+                current,
+            }
+        })
+        .collect()
+}
+
+/// The real `~/.zshenv` to edit (following a dotfiles symlink), its text, and
+/// whether it exists.
+fn zshenv_file(ctx: &Ctx<'_>) -> Result<(PathBuf, String, bool)> {
+    let link = ctx.paths.zshenv();
+    let path = match ctx.fs.symlink_metadata(&link) {
+        Ok(m) if m.file_type().is_symlink() => {
+            std::fs::canonicalize(&link).map_err(|e| Error::io("resolve", &link, &e))?
+        }
+        _ => link,
+    };
+    match ctx.fs.read_to_string(&path) {
+        Ok(text) => Ok((path, text, true)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok((path, String::new(), false)),
+        Err(e) => Err(Error::io("read", &path, &e)),
+    }
+}
+
+fn write_zshenv(ctx: &Ctx<'_>, path: &std::path::Path, text: &str) -> Result<()> {
+    ctx.fs
+        .write_atomic(path, text.as_bytes())
+        .map_err(|e| Error::io("write", path, &e))?;
+    ctx.log(&format!("updated {}", path.display()));
+    Ok(())
+}
+
+fn tool_dir_value(ctx: &Ctx<'_>, tool: &Tool) -> String {
+    ctx.paths.tool_path(tool.id).display().to_string()
+}
+
+/// Points `tool` at `~/dev-cache/<tool>`.
+///
+/// # Errors
+/// When `init` has not created the link yet or a step fails; re-running
+/// finishes the job.
+pub fn enable(ctx: &Ctx<'_>, state: &mut State, tool: &'static Tool) -> Result<Change> {
+    if switch::current_link(ctx)?.is_none() {
+        return Err(Error::new(
+            "~/dev-cache does not exist yet; run `dev-cache init` first",
+        ));
+    }
+    let var = tool.mechanism.var();
+    let value = tool_dir_value(ctx, tool);
+    let was_enabled = state
+        .tools
+        .get(tool.id)
+        .is_some_and(|r| r.status == Status::Enabled);
+
+    if !state.tools.contains_key(tool.id) {
+        let previous = match tool.mechanism {
+            Mechanism::GoEnv(_) => Previous::GoEnv {
+                value: ctx.sys.go_env_file_value(var)?,
+            },
+            Mechanism::EnvVar(_) => {
+                let (_, _, exists) = zshenv_file(ctx)?;
+                if !exists {
+                    state.zshenv_created = true;
+                }
+                Previous::EnvVar {
+                    launchctl: ctx.sys.launchctl_getenv(var)?,
+                    zshenv_line: zshenv::export_line(var, &value),
+                }
+            }
+        };
+        state.tools.insert(
+            tool.id.to_owned(),
+            ToolRecord {
+                status: Status::Applying,
+                var: var.to_owned(),
+                previous,
+            },
+        );
+        ctx.save(state)?;
+        ctx.log(&format!("{}: recorded previous setting of {var}", tool.id));
+    }
+
+    // The folder first, so the tool never sees a missing directory.
+    ctx.mkdir(&ctx.paths.local_target().join(tool.id))?;
+    if let Some(target) = switch::current_link(ctx)?.filter(|t| t.is_dir()) {
+        ctx.mkdir(&target.join(tool.id))?;
+    }
+
+    match tool.mechanism {
+        Mechanism::GoEnv(_) => {
+            if ctx.sys.go_env_file_value(var)?.as_deref() != Some(value.as_str()) {
+                ctx.sys.go_env_set(var, &value)?;
+                ctx.log(&format!("{}: go env -w {var}={value}", tool.id));
+            }
+        }
+        Mechanism::EnvVar(_) => {
+            let (path, text, _) = zshenv_file(ctx)?;
+            let line = zshenv::export_line(var, &value);
+            let updated = zshenv::set_var(&text, var, &line).map_err(Error::new)?;
+            if updated != text {
+                write_zshenv(ctx, &path, &updated)?;
+            }
+            if ctx.sys.launchctl_getenv(var)?.as_deref() != Some(value.as_str()) {
+                ctx.sys.launchctl_setenv(var, &value)?;
+                ctx.log(&format!("{}: launchctl setenv {var}", tool.id));
+            }
+        }
+    }
+
+    if let Some(record) = state.tools.get_mut(tool.id)
+        && record.status != Status::Enabled
+    {
+        record.status = Status::Enabled;
+        ctx.save(state)?;
+    }
+    ctx.log(&format!("{}: enabled", tool.id));
+    Ok(if was_enabled {
+        Change::AlreadyEnabled
+    } else {
+        Change::Enabled
+    })
+}
+
+/// Restores `tool`'s previous setting. Data on either target stays.
+///
+/// # Errors
+/// When a step fails; re-running finishes the job.
+pub fn disable(ctx: &Ctx<'_>, state: &mut State, id: &str) -> Result<Change> {
+    let Some(record) = state.tools.get_mut(id) else {
+        return Ok(Change::NotEnabled);
+    };
+    if record.status != Status::Restoring {
+        record.status = Status::Restoring;
+        ctx.save(state)?;
+    }
+    let Some(record) = state.tools.get(id).cloned() else {
+        return Ok(Change::NotEnabled);
+    };
+    let var = record.var.as_str();
+
+    match &record.previous {
+        Previous::GoEnv { value } => {
+            let now = ctx.sys.go_env_file_value(var)?;
+            match value {
+                Some(v) if now.as_ref() != Some(v) => ctx.sys.go_env_set(var, v)?,
+                None if now.is_some() => ctx.sys.go_env_unset(var)?,
+                _ => {}
+            }
+        }
+        Previous::EnvVar { launchctl, .. } => {
+            let (path, text, exists) = zshenv_file(ctx)?;
+            let updated = zshenv::remove_var(&text, var).map_err(Error::new)?;
+            let other_env_tools = state
+                .tools
+                .iter()
+                .any(|(other, r)| other != id && matches!(r.previous, Previous::EnvVar { .. }));
+            if exists && updated.is_empty() && state.zshenv_created && !other_env_tools {
+                ctx.fs
+                    .remove_file(&path)
+                    .map_err(|e| Error::io("remove", &path, &e))?;
+                ctx.log(&format!(
+                    "removed {} (dev-cache created it)",
+                    path.display()
+                ));
+            } else if updated != text {
+                write_zshenv(ctx, &path, &updated)?;
+            }
+            let now = ctx.sys.launchctl_getenv(var)?;
+            match launchctl {
+                Some(v) if now.as_ref() != Some(v) => ctx.sys.launchctl_setenv(var, v)?,
+                None if now.is_some() => ctx.sys.launchctl_unsetenv(var)?,
+                _ => {}
+            }
+        }
+    }
+
+    state.tools.remove(id);
+    if !state
+        .tools
+        .values()
+        .any(|r| matches!(r.previous, Previous::EnvVar { .. }))
+    {
+        state.zshenv_created = false;
+    }
+    ctx.save(state)?;
+    ctx.log(&format!(
+        "{id}: disabled, previous setting of {var} restored"
+    ));
+    Ok(Change::Disabled)
+}
+
+/// Choices for `init`.
+#[derive(Debug, Clone, Default)]
+pub struct InitOptions {
+    /// Tools to enable.
+    pub enable: Vec<&'static Tool>,
+    /// Tools to disable.
+    pub disable: Vec<&'static Tool>,
+    /// Write the marker on an attached, unmarked volume.
+    pub adopt_volume: bool,
+}
+
+/// What `init` did.
+#[derive(Debug, Clone)]
+pub struct InitReport {
+    /// The volume after marking.
+    pub volume: Volume,
+    /// Whether the marker was written now.
+    pub marked: bool,
+    /// The link.
+    pub switch: Switch,
+    /// Per-tool changes.
+    pub changes: Vec<(&'static str, Change)>,
+    /// Whether the LaunchAgent was written or loaded now.
+    pub agent_changed: bool,
+}
+
+impl InitReport {
+    /// The JSON form.
+    #[must_use]
+    pub fn to_json(&self) -> Json {
+        Json::obj([
+            ("volume", self.volume.to_json()),
+            ("marked", Json::Bool(self.marked)),
+            ("switch", self.switch.to_json()),
+            ("tools", changes_json(&self.changes)),
+            ("agent_changed", Json::Bool(self.agent_changed)),
+        ])
+    }
+
+    /// Lines for people.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.marked {
+            lines.push(format!("marked the volume: {}", self.volume.describe()));
+        }
+        lines.extend(self.switch.lines());
+        lines.extend(change_lines(&self.changes));
+        lines.push(if self.agent_changed {
+            "LaunchAgent installed and loaded".to_owned()
+        } else {
+            "LaunchAgent already installed".to_owned()
+        });
+        lines
+    }
+}
+
+/// Changes as JSON.
+#[must_use]
+pub fn changes_json(changes: &[(&str, Change)]) -> Json {
+    Json::Obj(
+        changes
+            .iter()
+            .map(|(id, c)| ((*id).to_owned(), Json::str(c.as_str())))
+            .collect(),
+    )
+}
+
+/// Changes for people.
+#[must_use]
+pub fn change_lines(changes: &[(&str, Change)]) -> Vec<String> {
+    changes
+        .iter()
+        .map(|(id, c)| {
+            let note = match (c, crate::tools::find(id).map(|t| t.mechanism)) {
+                (Change::Enabled, Some(Mechanism::EnvVar(_))) => "; open a new shell, restart apps",
+                (Change::Enabled | Change::Disabled, Some(Mechanism::GoEnv(_))) => {
+                    "; every go command picks it up now"
+                }
+                _ => "",
+            };
+            let extra = if *id == "tart" && *c == Change::Enabled {
+                "; existing VMs stay in ~/.tart until moved by hand"
+            } else {
+                ""
+            };
+            format!("{id}: {}{note}{extra}", c.as_str())
+        })
+        .collect()
+}
+
+/// First setup: targets, marker, link, tools, LaunchAgent. Safe to re-run.
+///
+/// # Errors
+/// When `~/dev-cache` is real data, or any step fails (re-run to finish).
+pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
+    switch::current_link(ctx)?;
+    let mut state = State::load(ctx.fs, &ctx.paths)?
+        .unwrap_or_else(|| State::new(ctx.paths.volume_name().to_owned()));
+    ctx.paths.volume_name().clone_into(&mut state.volume_name);
+    ctx.save(&state)?;
+    ctx.mkdir(&ctx.paths.local_target())?;
+
+    let lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
+    let mut volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
+    let mut marked = false;
+    if let Volume::Unmarked { mount } = &volume
+        && options.adopt_volume
+    {
+        let uuid = ctx.sys.volume_uuid(mount)?;
+        let marker_file = mount.join(MARKER_NAME);
+        ctx.fs
+            .write_atomic(&marker_file, marker_text(&uuid).as_bytes())
+            .map_err(|e| Error::io("write", &marker_file, &e))?;
+        ctx.log(&format!("marked {} (UUID {uuid})", mount.display()));
+        marked = true;
+        volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, Some(&uuid));
+    }
+    if let Volume::Ready { uuid, .. } = &volume
+        && state.volume_uuid.is_none()
+    {
+        state.volume_uuid = Some(uuid.clone());
+        ctx.save(&state)?;
+    }
+    let switched = switch::run_locked(ctx, &state, Duration::ZERO)?;
+    drop(lock);
+
+    let mut changes = Vec::new();
+    for tool in &options.enable {
+        changes.push((tool.id, enable(ctx, &mut state, tool)?));
+    }
+    for tool in &options.disable {
+        changes.push((tool.id, disable(ctx, &mut state, tool.id)?));
+    }
+    let agent_changed = agent::install(ctx)?;
+    Ok(InitReport {
+        volume,
+        marked,
+        switch: switched,
+        changes,
+        agent_changed,
+    })
+}
+
+/// Restores every tool, removes the LaunchAgent and the link; data stays.
+///
+/// # Errors
+/// When a step fails; re-running finishes the job.
+pub fn uninstall(ctx: &Ctx<'_>) -> Result<Vec<(&'static str, Change)>> {
+    let mut changes = Vec::new();
+    if let Some(mut state) = State::load(ctx.fs, &ctx.paths)? {
+        let ids: Vec<String> = state.tools.keys().cloned().collect();
+        for id in ids {
+            let change = disable(ctx, &mut state, &id)?;
+            let id = crate::tools::find(&id).map_or("unknown", |t| t.id);
+            changes.push((id, change));
+        }
+    }
+    agent::remove(ctx)?;
+    if switch::current_link(ctx)?.is_some() {
+        let link = ctx.paths.link();
+        ctx.fs
+            .remove_file(&link)
+            .map_err(|e| Error::io("remove", &link, &e))?;
+    }
+    State::remove(ctx.fs, &ctx.paths)?;
+    ctx.log("uninstalled; data left in place");
+    Ok(changes)
+}
+
+#[cfg(test)]
+mod tests;

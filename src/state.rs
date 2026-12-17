@@ -27,7 +27,9 @@ pub enum Status {
 }
 
 impl Status {
-    const fn as_str(self) -> &'static str {
+    /// Short machine name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Applying => "applying",
             Self::Enabled => "enabled",

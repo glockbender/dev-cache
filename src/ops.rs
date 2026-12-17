@@ -381,13 +381,15 @@ pub fn change_lines(changes: &[(&str, Change)]) -> Vec<String> {
 /// When `~/dev-cache` is real data, or any step fails (re-run to finish).
 pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
     switch::current_link(ctx)?;
+    // Held to the end: a second init or enable running at the same time would
+    // record this run's settings as the "previous" ones.
+    let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
     let mut state = State::load(ctx.fs, &ctx.paths)?
         .unwrap_or_else(|| State::new(ctx.paths.volume_name().to_owned()));
     ctx.paths.volume_name().clone_into(&mut state.volume_name);
     ctx.save(&state)?;
     ctx.mkdir(&ctx.paths.local_target())?;
 
-    let lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
     let mut volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
     let mut marked = false;
     if let Volume::Unmarked { mount } = &volume
@@ -409,7 +411,6 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
         ctx.save(&state)?;
     }
     let switched = switch::run_locked(ctx, &state, Duration::ZERO)?;
-    drop(lock);
 
     let mut changes = Vec::new();
     for tool in &options.enable {
@@ -433,6 +434,7 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
 /// # Errors
 /// When a step fails; re-running finishes the job.
 pub fn uninstall(ctx: &Ctx<'_>) -> Result<Vec<(&'static str, Change)>> {
+    let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
     let mut changes = Vec::new();
     if let Some(mut state) = State::load(ctx.fs, &ctx.paths)? {
         let ids: Vec<String> = state.tools.keys().cloned().collect();

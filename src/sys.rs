@@ -339,11 +339,15 @@ impl Sys for RealSys {
             }
             return fs::write(&file, path_arg(plist)?).map_err(sandbox_io("write", &file));
         }
-        run_ok(
+        match run_ok(
             "/bin/launchctl",
             &["bootstrap", &format!("gui/{}", uid()?), path_arg(plist)?],
-        )
-        .map(drop)
+        ) {
+            // bootstrap fails with "5: Input/output error" when the job is
+            // already loaded; that is the state we want.
+            Err(_) if self.agent_loaded()? => Ok(()),
+            other => other.map(drop),
+        }
     }
 
     fn agent_unload(&self) -> Result<()> {
@@ -362,8 +366,16 @@ impl Sys for RealSys {
         run_ok(
             "/bin/launchctl",
             &["bootout", &format!("gui/{}/{AGENT_LABEL}", uid()?)],
-        )
-        .map(drop)
+        )?;
+        // launchd finishes a bootout after the command returns; a bootstrap
+        // issued before that fails, so wait (bounded) until the job is gone.
+        for _ in 0..50 {
+            if !self.agent_loaded()? {
+                break;
+            }
+            self.sleep(Duration::from_millis(100));
+        }
+        Ok(())
     }
 
     fn agent_loaded(&self) -> Result<bool> {

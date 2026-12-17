@@ -10,6 +10,7 @@ use crate::doctor;
 use crate::eject;
 use crate::error::{Error, Result};
 use crate::json::Json;
+use crate::lock;
 use crate::ops::{self, InitOptions};
 use crate::output::{Prompt, Report};
 use crate::state::State;
@@ -456,6 +457,9 @@ fn init_cmd(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<Rep
 }
 
 fn toggle_cmd(ctx: &Ctx<'_>, list: &[&'static Tool], on: bool) -> Result<Report> {
+    // The state is read under the lock so a concurrent command cannot change
+    // it between reading and saving.
+    let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
     let mut state = ctx.require_state()?;
     let mut changes = Vec::new();
     for tool in list {
@@ -498,6 +502,9 @@ fn uninstall_cmd(ctx: &Ctx<'_>, confirmed: bool, prompt: &dyn Prompt) -> Result<
 }
 
 fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
+    // Under the lock, so it never re-applies a variable that uninstall or
+    // disable is restoring at the same moment.
+    let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
     let Some(state) = State::load(ctx.fs, &ctx.paths)? else {
         return Ok(Report::ok(
             vec!["not set up".to_owned()],
@@ -505,7 +512,7 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
         ));
     };
     let set = agent::reapply_env(ctx, &state)?;
-    let s = switch::run(ctx, Duration::ZERO)?;
+    let s = switch::run_locked(ctx, &state, Duration::ZERO)?;
     ctx.log(&format!("agent: {}", s.lines().join("; ")));
     let mut lines = s.lines();
     if !set.is_empty() {

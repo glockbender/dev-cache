@@ -9,6 +9,7 @@ use crate::agent;
 use crate::app::Ctx;
 use crate::error::Result;
 use crate::json::Json;
+use crate::lock;
 use crate::ops;
 use crate::state::{State, Status};
 use crate::switch;
@@ -129,8 +130,9 @@ pub fn run(ctx: &Ctx<'_>, fix: bool) -> Result<Doctor> {
 
 fn repair(ctx: &Ctx<'_>) -> Result<Vec<String>> {
     let mut fixed = Vec::new();
+    let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
     // The link first: re-applying a tool needs it.
-    let s = switch::run(ctx, Duration::ZERO)?;
+    let s = switch::run_locked(ctx, &ctx.require_state()?, Duration::ZERO)?;
     if s.outcome == switch::Outcome::Flipped {
         fixed.push(format!("~/dev-cache now points to {}", s.to.display()));
     }

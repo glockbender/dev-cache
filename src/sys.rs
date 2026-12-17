@@ -454,7 +454,7 @@ mod tests {
 
     #[test]
     fn parses_ps_output() {
-        let out = "  1 /sbin/launchd\n 42 /opt/homebrew/bin/go\n 43 go\n 44 gopls\n bad line\n 45 /x/tart\n";
+        let out = "  1 /sbin/launchd\n 42 /opt/homebrew/bin/go\n 43 go\n 44 gopls\n bad line\n 45 /x/tart\n 46 /Volumes/My Shared Files/go/bin/go\n";
         let procs = parse_ps(out, &["go", "tart"]);
         assert_eq!(
             procs,
@@ -470,6 +470,10 @@ mod tests {
                 Proc {
                     pid: 45,
                     name: "tart".into()
+                },
+                Proc {
+                    pid: 46,
+                    name: "go".into()
                 },
             ]
         );

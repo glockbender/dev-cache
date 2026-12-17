@@ -1,0 +1,99 @@
+# dev-cache — design
+
+`dev-cache` keeps heavy, rebuildable developer data (Go build cache, Go modules, tart VMs, model caches) on an external encrypted APFS volume, falls back to a local folder when that volume is absent, and survives the volume being pulled out mid-write.
+
+Status: design agreed 2026-12-17, not implemented.
+
+## Environment
+
+- macOS, Apple Silicon. The internal disk is regularly filled by coding-agent data (tens of GB written per day).
+- An external SSD with two partitions: an exFAT partition shared with Windows, never touched by this tool, and an APFS volume (default name `devcache`, configurable) encrypted with a passphrase, owners ignored, case-insensitive. The passphrase is the user's; the tool never asks for it, stores it or passes it.
+- exFAT is unsuitable for this data: no sparse files (tart disks take full size, clones become copies), no encryption, `._*` sidecar files for extended attributes.
+
+## Core model
+
+- One stable path: `~/dev-cache` is a symlink. Every tool is configured once to `~/dev-cache/<tool>` and never learns which disk is behind it.
+- Targets: external `/Volumes/devcache/dev-cache` or local `~/.dev-cache-local`.
+- The external target counts only when the volume is mounted, writable and holds the marker `.dev-cache-volume` (with the volume UUID), so another disk with the same name is never picked up.
+- Mixing data between targets is safe: the Go build cache is content-addressed, modules are checked against `go.sum`. The worst case is a rebuild or re-download.
+
+## Commands
+
+Every command has human output by default and `--json` for machines. Non-interactive use never prompts.
+
+- `dev-cache init` — first setup: create both targets and the marker, install the LaunchAgent, configure the chosen tools. Interactive in a terminal (checklist of tools with their current state); non-interactive with `--enable go-build,go-mod --disable tart --yes`.
+- `dev-cache enable <tool>...` / `dev-cache disable <tool>...` — switch single tools on or off after init. `disable` restores the saved previous value.
+- `dev-cache switch` — choose the target and flip the symlink (see "Switching"). Run by the LaunchAgent; safe to run by hand; idempotent.
+- `dev-cache eject` — planned disconnect (see "Planned eject").
+- `dev-cache status` — where the link points and why, volume state, dirty flag, enabled tools.
+- `dev-cache doctor` — check that every enabled tool really resolves to `~/dev-cache/<tool>` (for Go: `go env GOCACHE`), that the link, LaunchAgent and marker are sane; report and, with `--fix`, repair.
+- `dev-cache uninstall` — restore every tool's previous value, remove the LaunchAgent, leave the data in place.
+
+## Tool registry
+
+Built in, one entry per tool: id, mechanism, default location, how doctor verifies it. First set:
+
+- `go-build` — `go env -w GOCACHE=…` (Go reads its own env file on every run, from any shell, app or launchd). Verify with `go env GOCACHE`.
+- `go-mod` — `go env -w GOMODCACHE=…`.
+- `tart` — env var `TART_HOME`: written to `~/.zshenv` and set for apps with `launchctl setenv` at login by the LaunchAgent. Moving existing VMs is a separate, manual step (they are APFS clones; a plain copy inflates them).
+- `huggingface` — env var `HF_HOME`.
+- `uv` — env var `UV_CACHE_DIR`.
+- Tools without a setting: replace their default folder with a symlink to `~/dev-cache/<tool>`.
+
+Not in scope: a global `CARGO_TARGET_DIR` (it would mix all projects' builds).
+
+## Previous values and rollback
+
+- State file `~/Library/Application Support/dev-cache/state.json`, written atomically (temp file + rename).
+- Before changing anything, record per tool the exact previous state, distinguishing "unset" from "set to the default path". Example: when `GOCACHE` is unset in Go's env file (`go env GOENV`), `go env GOCACHE` still prints the default path; rollback must be `go env -u GOCACHE`, not `go env -w GOCACHE=<default>`, or the setting stops following Go's default. For `~/.zshenv`, record the exact line added (inside a marked block) or replaced. For symlinked folders, record the original path and where its old contents went.
+- `disable` and `uninstall` restore from this record. Data written to the external target stays there; it is rebuildable.
+- Each step is idempotent and logged, so an interrupted `init` or `disable` can be re-run to completion.
+
+## Switching
+
+- Lock: `~/.dev-cache.lock` taken with `flock`. `switch`, `eject` and recovery take it, and external cleanup scripts can take it too, so cleanup never runs mid-switch.
+- The flip itself is atomic: create the new symlink beside the old one, then `rename` over it.
+- A path is resolved on every file operation, so a tool that creates a temp file and renames it can fail if the link flips in between. Hence:
+  - Volume appeared → do not flip at once. Wait until no `go`, `cargo`, `tart` process runs and nothing is open under the local target, then flip. Work continues locally while waiting.
+  - Volume disappeared → flip to local at once; there is nothing left to protect.
+
+## Planned eject
+
+`dev-cache eject`: flip to local, wait (bounded) until `lsof /Volumes/devcache` shows no open files, clear the dirty flag, `diskutil eject`. If files stay open, name the processes and do not eject. Ejecting from Finder stays possible: macOS refuses while files are open.
+
+## Pulled out mid-write: recovery
+
+Writes cannot be paused: the volume disappears without warning and pending writes fail. Protection comes from APFS copy-on-write (the filesystem stays consistent; the last seconds of writes may be lost or files left partial) and from keeping only rebuildable data there.
+
+- On use the tool sets a dirty flag on the volume; a clean `eject` clears it.
+- Volume disappeared → flip to local at once; builds that were writing fail and are simply re-run.
+- Volume reattached with the dirty flag set → before flipping back: `diskutil verifyVolume`; delete cache files written in the last minutes before the disconnect; remove half-downloaded Go modules and stale `.lock` files; then flip.
+- A tart VM running from the volume dies like on power loss; its guest filesystem recovers on next boot.
+
+## LaunchAgent
+
+`~/Library/LaunchAgents/<label>.plist` with `WatchPaths` on `/Volumes` and `RunAtLoad`, running `dev-cache switch`; at login it also re-applies `launchctl setenv` for the env-var tools. Not verified yet: that `WatchPaths` on `/Volumes` fires on both mount and unmount.
+
+## Quality gates
+
+A required part of the project, set up before the first feature; one command (`make check` or `cargo xtask check`) runs all of it, and a `pre-commit`/`pre-push` hook runs it too.
+
+- Formatting: `rustfmt` with a checked-in `rustfmt.toml`; `cargo fmt --check`.
+- Lints: `clippy` with `-D warnings` and the `pedantic`, `nursery` and `cargo` groups on, plus selected `restriction` lints (`unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, `print_stdout` outside the output module, `undocumented_unsafe_blocks`); `#![forbid(unsafe_code)]` unless a syscall truly needs it; `[lints]` table in `Cargo.toml`. Exceptions only inline with a reason.
+- Dependencies: `cargo-deny` (licenses, advisories, bans, duplicate versions, allowed sources), `cargo-audit`, `cargo-machete` for unused crates; `Cargo.lock` committed; pinned toolchain in `rust-toolchain.toml` with a declared MSRV.
+- Docs: `cargo doc` with `-D warnings` (`missing_docs` on public items, broken intra-doc links).
+- Tests: `cargo nextest`; coverage with `cargo llvm-cov`, with a floor that only goes up; property tests (`proptest`) for the path, state and rollback logic; mutation testing (`cargo-mutants`) on the core modules, run before a release rather than on every check.
+- Spelling and shell: `typos`; `shellcheck` for any script.
+
+## Tests
+
+- Unit tests: pure logic (target choice, registry, state transitions, rollback records) against temporary folders, with the filesystem, `go`, `launchctl` and `diskutil` behind small traits so failures can be injected.
+- Integration tests on the host, real but contained: a disposable `HOME` per test, a real `go` binary with its env file inside that `HOME`, and real volumes made with `hdiutil` (APFS disk images). Attach = connect, `hdiutil detach` = clean eject, `hdiutil detach -force` while a writer is running = the closest safe stand-in for pulling the disk out. They never touch the real `~/dev-cache`, Go env file, `~/.zshenv` or LaunchAgents.
+- Full-path tests in a disposable macOS VM (tart): what cannot be contained on the host — installing the LaunchAgent, `WatchPaths` firing on mount and unmount, `launchctl setenv`, `~/.zshenv`, `go env -w` for the real user, `init` → `switch` → forced detach → recovery → `uninstall` leaving the machine as it was. The VM is cloned from a base image for each run and deleted after; its files live on the external `devcache` volume. Scenarios: clean first run, interrupted `init` resumed, volume appears while a build runs (switch waits), forced detach during a Go build and during module download (recovery cleans and the next build succeeds), reattach with the dirty flag, another disk named `devcache` without the marker (ignored), `eject` with an open file (refused, process named), full rollback restores `unset` as `unset`.
+- A hardware check by hand before trusting it: one real unplug of the SSD during a build, then recovery.
+
+## Implementation
+
+- Rust, single static binary; standard library except a small crate for the interactive checklist and test-only crates. Unit tests on temporary folders; tests never touch the real `~/dev-cache`, Go env file or LaunchAgents.
+- Verify by unmounting and remounting `devcache` with `diskutil` (no physical unplug needed), then a Go build in both modes.
+- Rollout order: switcher and LaunchAgent → `go-build` (then offer to remove the old `~/Library/Caches/go-build`) → `go-mod` → the rest. `go env -w` changes every running session at once, so ask the user right before it.

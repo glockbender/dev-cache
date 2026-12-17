@@ -72,7 +72,7 @@ Writes cannot be paused: the volume disappears without warning and pending write
 
 ## LaunchAgent
 
-`~/Library/LaunchAgents/<label>.plist` with `WatchPaths` on `/Volumes` and `RunAtLoad`, running `dev-cache agent`: re-apply `launchctl setenv` for the env-var tools, then switch. `StartInterval` 60 retries a switch that was deferred while a build ran. Not verified yet: that `WatchPaths` on `/Volumes` fires on both mount and unmount.
+`~/Library/LaunchAgents/<label>.plist` with `WatchPaths` on `/Volumes` and `RunAtLoad`, running `dev-cache agent`: re-apply `launchctl setenv` for the env-var tools, then switch. `StartInterval` 60 retries a switch that was deferred while a build ran. `WatchPaths` on `/Volumes` fires on both mount and unmount (measured in the VM: under 10 s). Every command that changes settings holds the lock, so two overlapping runs cannot record each other's settings as the previous values.
 
 ## Quality gates
 

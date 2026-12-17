@@ -1,0 +1,216 @@
+//! `status`: where the link points and why, volume, dirty flag, tools.
+
+use std::path::PathBuf;
+
+use crate::app::Ctx;
+use crate::error::Result;
+use crate::json::Json;
+use crate::ops::{self, ToolView};
+use crate::state::State;
+use crate::switch;
+use crate::volume::{self, Volume};
+
+/// Everything `status` shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    /// Whether `init` has run.
+    pub set_up: bool,
+    /// Where `~/dev-cache` points (`None`: missing).
+    pub link: Option<PathBuf>,
+    /// Where it should point now.
+    pub desired: PathBuf,
+    /// The volume.
+    pub volume: Volume,
+    /// Dirty flag, when the volume is ready.
+    pub dirty: Option<bool>,
+    /// Tools and their settings.
+    pub tools: Vec<ToolView>,
+    /// Whether the LaunchAgent is loaded (`None`: cannot tell).
+    pub agent_loaded: Option<bool>,
+}
+
+impl Status {
+    /// The JSON form.
+    #[must_use]
+    pub fn to_json(&self) -> Json {
+        Json::obj([
+            ("set_up", Json::Bool(self.set_up)),
+            (
+                "link",
+                Json::opt_str(self.link.as_ref().map(|p| p.display().to_string())),
+            ),
+            ("desired", Json::str(self.desired.display().to_string())),
+            (
+                "switch_pending",
+                Json::Bool(self.link.as_ref() != Some(&self.desired)),
+            ),
+            ("volume", self.volume.to_json()),
+            ("dirty", self.dirty.map_or(Json::Null, Json::Bool)),
+            (
+                "agent_loaded",
+                self.agent_loaded.map_or(Json::Null, Json::Bool),
+            ),
+            (
+                "tools",
+                Json::Arr(self.tools.iter().map(ToolView::to_json).collect()),
+            ),
+        ])
+    }
+
+    /// Lines for people.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if !self.set_up {
+            lines.push("not set up; run `dev-cache init`".to_owned());
+        }
+        lines.push(self.link.as_ref().map_or_else(
+            || "~/dev-cache is missing".to_owned(),
+            |p| format!("~/dev-cache -> {}", p.display()),
+        ));
+        if self.link.as_ref() != Some(&self.desired) {
+            lines.push(format!(
+                "switch pending: should point to {}",
+                self.desired.display()
+            ));
+        }
+        lines.push(format!("volume: {}", self.volume.describe()));
+        if let Some(dirty) = self.dirty {
+            lines.push(format!(
+                "dirty flag: {}",
+                if dirty {
+                    "set (in use, not ejected yet)"
+                } else {
+                    "clear"
+                }
+            ));
+        }
+        lines.push(format!(
+            "LaunchAgent: {}",
+            match self.agent_loaded {
+                Some(true) => "loaded",
+                Some(false) => "not loaded",
+                None => "unknown",
+            }
+        ));
+        lines.push("tools:".to_owned());
+        for v in &self.tools {
+            let mark = v.status.map_or("-", crate::state::Status::as_str);
+            lines.push(format!("  {:<12} {:<9} {}", v.tool.id, mark, v.current));
+        }
+        lines
+    }
+}
+
+/// Collects the status; never changes anything.
+///
+/// # Errors
+/// When the state file is broken or `~/dev-cache` is not a symlink.
+pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
+    let state = State::load(ctx.fs, &ctx.paths)?;
+    let volume = volume::probe(
+        ctx.fs,
+        ctx.sys,
+        &ctx.paths,
+        state.as_ref().and_then(|s| s.volume_uuid.as_deref()),
+    );
+    let dirty = match &volume {
+        Volume::Ready { mount, .. } => {
+            Some(ctx.fs.symlink_metadata(&switch::dirty_flag(mount)).is_ok())
+        }
+        _ => None,
+    };
+    Ok(Status {
+        set_up: state.is_some(),
+        link: switch::current_link(ctx)?,
+        desired: switch::desired_target(&ctx.paths, &volume),
+        tools: ops::tool_views(ctx, state.as_ref()),
+        agent_loaded: ctx.sys.agent_loaded().ok(),
+        dirty,
+        volume,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::RealFs;
+    use crate::ops::{InitOptions, init};
+    use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
+
+    #[test]
+    fn before_and_after_init() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let s = run(&ctx).unwrap();
+        assert!(!s.set_up);
+        assert!(s.lines()[0].contains("not set up"));
+        assert!(s.lines().iter().any(|l| l.contains("switch pending")));
+        assert_eq!(
+            s.to_json().get("switch_pending").unwrap().as_bool(),
+            Some(true)
+        );
+
+        let options = InitOptions {
+            enable: vec![crate::tools::find("go-build").unwrap()],
+            ..InitOptions::default()
+        };
+        init(&ctx, &options).unwrap();
+        let s = run(&ctx).unwrap();
+        assert!(s.set_up);
+        assert_eq!(s.link, Some(paths.local_target()));
+        assert_eq!(s.dirty, None);
+        assert_eq!(s.agent_loaded, Some(true));
+        let lines = s.lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("go-build") && l.contains("enabled"))
+        );
+        assert!(lines.iter().any(|l| l.contains("LaunchAgent: loaded")));
+        assert!(!lines.iter().any(|l| l.contains("switch pending")));
+        assert_eq!(
+            s.to_json().get("tools").unwrap().as_array().unwrap().len(),
+            5
+        );
+    }
+
+    #[test]
+    fn dirty_flag_shows_for_a_ready_volume() {
+        let s = Status {
+            set_up: true,
+            link: None,
+            desired: PathBuf::from("/v/dev-cache"),
+            volume: Volume::Ready {
+                mount: PathBuf::from("/v"),
+                uuid: "U".into(),
+            },
+            dirty: Some(true),
+            tools: Vec::new(),
+            agent_loaded: None,
+        };
+        let lines = s.lines();
+        assert!(lines.iter().any(|l| l.contains("dirty flag: set")));
+        assert!(lines.iter().any(|l| l.contains("~/dev-cache is missing")));
+        assert!(lines.iter().any(|l| l.contains("LaunchAgent: unknown")));
+        let clean = Status {
+            dirty: Some(false),
+            agent_loaded: Some(false),
+            ..s
+        };
+        assert!(
+            clean
+                .lines()
+                .iter()
+                .any(|l| l.contains("dirty flag: clear"))
+        );
+        assert!(clean.lines().iter().any(|l| l.contains("not loaded")));
+    }
+}

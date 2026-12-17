@@ -1,0 +1,594 @@
+//! Argument parsing and command dispatch.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::agent;
+use crate::app::Ctx;
+use crate::doctor;
+use crate::eject;
+use crate::error::{Error, Result};
+use crate::json::Json;
+use crate::ops::{self, InitOptions};
+use crate::output::{Prompt, Report};
+use crate::state::State;
+use crate::status;
+use crate::switch;
+use crate::tools::{self, TOOLS, Tool};
+use crate::volume::{self, Volume};
+
+/// Usage text.
+pub const USAGE: &str = "\
+dev-cache — keep rebuildable developer caches on an external APFS volume
+
+Usage: dev-cache [--json] <command> [options]
+
+Commands:
+  init [--enable T,..] [--disable T,..] [--volume NAME] [--yes]
+                     first setup; interactive checklist in a terminal
+  enable <tool>...   point tools at ~/dev-cache/<tool>
+  disable <tool>...  restore the tools' previous settings
+  switch [--wait S]  point ~/dev-cache at the right target (run by the LaunchAgent)
+  eject [--timeout S]
+                     flip to local, wait for open files, unmount the volume
+  status             where ~/dev-cache points and why
+  doctor [--fix]     check (and repair) the whole setup
+  uninstall [--yes]  restore every tool, remove the LaunchAgent and link; keep data
+  tools              list supported tools
+  agent              what the LaunchAgent runs: re-apply app variables, then switch
+
+Tools: go-build, go-mod, tart, huggingface, uv
+";
+
+/// A parsed command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// `init`.
+    Init {
+        /// `--enable`.
+        enable: Vec<&'static Tool>,
+        /// `--disable`.
+        disable: Vec<&'static Tool>,
+        /// `--volume`.
+        volume: Option<String>,
+        /// `--yes`.
+        yes: bool,
+    },
+    /// `enable`.
+    Enable(Vec<&'static Tool>),
+    /// `disable`.
+    Disable(Vec<&'static Tool>),
+    /// `switch`.
+    Switch(Duration),
+    /// `eject`.
+    Eject(Duration),
+    /// `status`.
+    Status,
+    /// `doctor`.
+    Doctor(bool),
+    /// `uninstall`.
+    Uninstall(bool),
+    /// `tools`.
+    Tools,
+    /// `agent`.
+    Agent,
+    /// `help`.
+    Help,
+    /// `--version`.
+    Version,
+}
+
+/// Parsed arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cli {
+    /// `--json`.
+    pub json: bool,
+    /// The command.
+    pub command: Command,
+}
+
+fn tool_list(text: &str) -> Result<Vec<&'static Tool>> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|id| {
+            tools::find(id).ok_or_else(|| {
+                Error::usage(format!("unknown tool `{id}`; known: {}", tools::ids()))
+            })
+        })
+        .collect()
+}
+
+fn seconds(text: &str) -> Result<Duration> {
+    text.parse::<u64>()
+        .map(Duration::from_secs)
+        .map_err(|_| Error::usage(format!("not a number of seconds: {text}")))
+}
+
+/// Arguments of one command, split into words and `--options`.
+struct Args<'a> {
+    name: &'a str,
+    words: Vec<&'a str>,
+    opts: Vec<(&'a str, Option<String>)>,
+}
+
+impl<'a> Args<'a> {
+    fn split(name: &'a str, rest: impl Iterator<Item = &'a str>) -> Result<Self> {
+        let mut words = Vec::new();
+        let mut opts = Vec::new();
+        let mut rest = rest;
+        while let Some(arg) = rest.next() {
+            let Some(flag) = arg.strip_prefix("--") else {
+                words.push(arg);
+                continue;
+            };
+            let (key, inline) = flag
+                .split_once('=')
+                .map_or((flag, None), |(k, v)| (k, Some(v.to_owned())));
+            let takes_value = matches!(key, "enable" | "disable" | "volume" | "wait" | "timeout");
+            let value = match (takes_value, inline) {
+                (true, Some(v)) => Some(v),
+                (true, None) => Some(
+                    rest.next()
+                        .ok_or_else(|| Error::usage(format!("--{key} needs a value")))?
+                        .to_owned(),
+                ),
+                (false, Some(_)) => return Err(Error::usage(format!("--{key} takes no value"))),
+                (false, None) => None,
+            };
+            opts.push((key, value));
+        }
+        Ok(Self { name, words, opts })
+    }
+
+    fn only(&self, options: &[&str], words_allowed: bool) -> Result<()> {
+        if let Some((bad, _)) = self.opts.iter().find(|(k, _)| !options.contains(k)) {
+            return Err(Error::usage(format!(
+                "`{}` does not take --{bad}",
+                self.name
+            )));
+        }
+        match self.words.first() {
+            Some(w) if !words_allowed => Err(Error::usage(format!(
+                "`{}` takes no argument `{w}`",
+                self.name
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    fn value(&self, key: &str) -> Option<String> {
+        self.opts
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| v.clone())
+    }
+
+    fn flag(&self, key: &str) -> bool {
+        self.opts.iter().any(|(k, _)| *k == key)
+    }
+
+    fn tools(&self, key: &str) -> Result<Vec<&'static Tool>> {
+        self.value(key).map_or(Ok(Vec::new()), |v| tool_list(&v))
+    }
+
+    fn secs(&self, key: &str, default: Duration) -> Result<Duration> {
+        self.value(key).map_or(Ok(default), |v| seconds(&v))
+    }
+}
+
+fn command(a: &Args<'_>) -> Result<Command> {
+    Ok(match a.name {
+        "init" => {
+            a.only(&["enable", "disable", "volume", "yes"], false)?;
+            let (enable, disable) = (a.tools("enable")?, a.tools("disable")?);
+            if let Some(both) = enable.iter().find(|t| disable.contains(t)) {
+                return Err(Error::usage(format!(
+                    "{} is both enabled and disabled",
+                    both.id
+                )));
+            }
+            Command::Init {
+                enable,
+                disable,
+                volume: a.value("volume"),
+                yes: a.flag("yes"),
+            }
+        }
+        "enable" | "disable" => {
+            a.only(&[], true)?;
+            if a.words.is_empty() {
+                return Err(Error::usage(format!(
+                    "`{}` needs at least one tool: {}",
+                    a.name,
+                    tools::ids()
+                )));
+            }
+            let list = tool_list(&a.words.join(","))?;
+            if a.name == "enable" {
+                Command::Enable(list)
+            } else {
+                Command::Disable(list)
+            }
+        }
+        "switch" => {
+            a.only(&["wait"], false)?;
+            Command::Switch(a.secs("wait", Duration::ZERO)?)
+        }
+        "eject" => {
+            a.only(&["timeout"], false)?;
+            Command::Eject(a.secs("timeout", Duration::from_secs(30))?)
+        }
+        "doctor" => {
+            a.only(&["fix"], false)?;
+            Command::Doctor(a.flag("fix"))
+        }
+        "uninstall" => {
+            a.only(&["yes"], false)?;
+            Command::Uninstall(a.flag("yes"))
+        }
+        name => {
+            let simple = match name {
+                "status" => Command::Status,
+                "tools" => Command::Tools,
+                "agent" => Command::Agent,
+                "--version" | "-V" => Command::Version,
+                "help" | "--help" | "-h" => Command::Help,
+                other => {
+                    return Err(Error::usage(format!(
+                        "unknown command `{other}`; see `dev-cache help`"
+                    )));
+                }
+            };
+            a.only(&[], false)?;
+            simple
+        }
+    })
+}
+
+/// Parses the arguments after the program name.
+///
+/// # Errors
+/// A usage error for unknown commands, options or tools.
+pub fn parse(args: &[String]) -> Result<Cli> {
+    let json = args.iter().any(|a| a == "--json");
+    let mut rest = args.iter().filter(|a| *a != "--json").map(String::as_str);
+    let command = match rest.next() {
+        None => Command::Help,
+        Some(name) => command(&Args::split(name, rest)?)?,
+    };
+    Ok(Cli { json, command })
+}
+
+/// Applies one checklist answer: empty accepts, numbers toggle items.
+/// Returns whether the list is accepted.
+///
+/// # Errors
+/// When the answer names an item that does not exist.
+pub fn toggle(selected: &mut [bool], answer: &str) -> std::result::Result<bool, String> {
+    let picks: Vec<&str> = answer.split([' ', ',']).filter(|s| !s.is_empty()).collect();
+    if picks.is_empty() {
+        return Ok(true);
+    }
+    let mut indexes = Vec::new();
+    for pick in picks {
+        let n: usize = pick
+            .parse()
+            .map_err(|_| format!("`{pick}` is not an item number"))?;
+        if n == 0 || n > selected.len() {
+            return Err(format!("there is no item {n}"));
+        }
+        indexes.push(n - 1);
+    }
+    for i in indexes {
+        if let Some(s) = selected.get_mut(i) {
+            *s = !*s;
+        }
+    }
+    Ok(false)
+}
+
+fn yes(answer: &str) -> bool {
+    matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn ask(prompt: &dyn Prompt, text: &str) -> Result<String> {
+    prompt
+        .ask(text)
+        .map_err(|e| Error::new(format!("cannot read the answer: {e}")))
+}
+
+/// Interactive `init`: checklist of tools, then the volume question.
+fn init_choices(
+    ctx: &Ctx<'_>,
+    prompt: &dyn Prompt,
+    state: Option<&State>,
+    given: &Command,
+) -> Result<Option<InitOptions>> {
+    let Command::Init {
+        enable, disable, ..
+    } = given
+    else {
+        return Ok(None);
+    };
+    let views = ops::tool_views(ctx, state);
+    let mut selected: Vec<bool> = views
+        .iter()
+        .map(|v| {
+            let default = state.map_or(matches!(v.tool.id, "go-build" | "go-mod"), |_| {
+                v.status.is_some()
+            });
+            (default || enable.contains(&v.tool)) && !disable.contains(&v.tool)
+        })
+        .collect();
+    loop {
+        let mut text = String::from("Tools to keep under ~/dev-cache:\n");
+        for (i, (v, on)) in views.iter().zip(&selected).enumerate() {
+            let _ = writeln!(
+                text,
+                "  {}. [{}] {:<12} {} — now: {}",
+                i + 1,
+                if *on { 'x' } else { ' ' },
+                v.tool.id,
+                v.tool.what,
+                v.current
+            );
+        }
+        text.push_str("Numbers toggle (e.g. `3 5`), Enter accepts: ");
+        match toggle(&mut selected, &ask(prompt, &text)?) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(e) => {
+                ask(prompt, &format!("{e}; press Enter to continue "))?;
+            }
+        }
+    }
+    let mut options = InitOptions::default();
+    for (v, on) in views.iter().zip(selected) {
+        if on {
+            options.enable.push(v.tool);
+        } else if v.status.is_some() {
+            options.disable.push(v.tool);
+        }
+    }
+    let volume = volume::probe(
+        ctx.fs,
+        ctx.sys,
+        &ctx.paths,
+        state.and_then(|s| s.volume_uuid.as_deref()),
+    );
+    if let Volume::Unmarked { mount } = &volume {
+        let uuid = ctx
+            .sys
+            .volume_uuid(mount)
+            .unwrap_or_else(|_| "unknown".to_owned());
+        options.adopt_volume = yes(&ask(
+            prompt,
+            &format!(
+                "Use {} (UUID {uuid}) as the dev-cache volume and mark it? [y/N] ",
+                mount.display()
+            ),
+        )?);
+    }
+    let plan = format!(
+        "Enable: {}. Disable: {}. Go settings change for every running session at once. Apply? [y/N] ",
+        names(&options.enable),
+        names(&options.disable)
+    );
+    Ok(yes(&ask(prompt, &plan)?).then_some(options))
+}
+
+fn names(list: &[&Tool]) -> String {
+    if list.is_empty() {
+        "none".to_owned()
+    } else {
+        list.iter().map(|t| t.id).collect::<Vec<_>>().join(", ")
+    }
+}
+
+fn tools_report() -> Report {
+    let lines = TOOLS
+        .iter()
+        .map(|t| {
+            format!(
+                "{:<12} {:<12} {} (default {})",
+                t.id,
+                t.mechanism.var(),
+                t.what,
+                t.default_location
+            )
+        })
+        .collect();
+    let json = Json::Arr(
+        TOOLS
+            .iter()
+            .map(|t| {
+                Json::obj([
+                    ("id", Json::str(t.id)),
+                    ("var", Json::str(t.mechanism.var())),
+                    ("what", Json::str(t.what)),
+                    ("default", Json::str(t.default_location)),
+                ])
+            })
+            .collect(),
+    );
+    Report::ok(lines, json)
+}
+
+fn nothing_changed() -> Report {
+    Report::ok(
+        vec!["nothing changed".to_owned()],
+        Json::obj([("applied", Json::Bool(false))]),
+    )
+}
+
+fn init_cmd(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<Report> {
+    let Command::Init {
+        enable,
+        disable,
+        yes: confirmed,
+        ..
+    } = command
+    else {
+        return Err(Error::new("not an init command"));
+    };
+    let state = State::load(ctx.fs, &ctx.paths)?;
+    let options = if *confirmed {
+        InitOptions {
+            enable: enable.clone(),
+            disable: disable.clone(),
+            adopt_volume: true,
+        }
+    } else if prompt.interactive() {
+        match init_choices(ctx, prompt, state.as_ref(), command)? {
+            Some(o) => o,
+            None => return Ok(nothing_changed()),
+        }
+    } else {
+        return Err(Error::usage(
+            "not a terminal: pass --yes, with --enable/--disable to choose tools",
+        ));
+    };
+    let report = ops::init(ctx, &options)?;
+    Ok(Report::ok(report.lines(), report.to_json()))
+}
+
+fn toggle_cmd(ctx: &Ctx<'_>, list: &[&'static Tool], on: bool) -> Result<Report> {
+    let mut state = ctx.require_state()?;
+    let mut changes = Vec::new();
+    for tool in list {
+        let change = if on {
+            ops::enable(ctx, &mut state, tool)?
+        } else {
+            ops::disable(ctx, &mut state, tool.id)?
+        };
+        changes.push((tool.id, change));
+    }
+    Ok(Report::ok(
+        ops::change_lines(&changes),
+        ops::changes_json(&changes),
+    ))
+}
+
+fn uninstall_cmd(ctx: &Ctx<'_>, confirmed: bool, prompt: &dyn Prompt) -> Result<Report> {
+    if !confirmed {
+        if !prompt.interactive() {
+            return Err(Error::usage("not a terminal: pass --yes to uninstall"));
+        }
+        let question = "Restore every tool's previous setting, remove the LaunchAgent and ~/dev-cache (data stays)? [y/N] ";
+        if !yes(&ask(prompt, question)?) {
+            return Ok(nothing_changed());
+        }
+    }
+    let changes = ops::uninstall(ctx)?;
+    let mut lines = ops::change_lines(&changes);
+    lines.push(format!(
+        "uninstalled; data stays in {} and on the volume",
+        ctx.paths.local_target().display()
+    ));
+    Ok(Report::ok(
+        lines,
+        Json::obj([
+            ("tools", ops::changes_json(&changes)),
+            ("applied", Json::Bool(true)),
+        ]),
+    ))
+}
+
+fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
+    let Some(state) = State::load(ctx.fs, &ctx.paths)? else {
+        return Ok(Report::ok(
+            vec!["not set up".to_owned()],
+            Json::obj([("set_up", Json::Bool(false))]),
+        ));
+    };
+    let set = agent::reapply_env(ctx, &state)?;
+    let s = switch::run(ctx, Duration::ZERO)?;
+    ctx.log(&format!("agent: {}", s.lines().join("; ")));
+    let mut lines = s.lines();
+    if !set.is_empty() {
+        lines.insert(0, format!("re-applied for apps: {}", set.join(", ")));
+    }
+    let json = Json::obj([
+        (
+            "reapplied",
+            Json::Arr(set.into_iter().map(Json::Str).collect()),
+        ),
+        ("switch", s.to_json()),
+    ]);
+    Ok(Report::ok(lines, json))
+}
+
+/// Runs a parsed command.
+///
+/// # Errors
+/// Whatever the command reports.
+pub fn execute(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<Report> {
+    match command {
+        Command::Help => Ok(Report::ok(
+            USAGE.lines().map(str::to_owned).collect(),
+            Json::obj([("usage", Json::str(USAGE))]),
+        )),
+        Command::Version => {
+            let v = env!("CARGO_PKG_VERSION");
+            Ok(Report::ok(
+                vec![format!("dev-cache {v}")],
+                Json::obj([("version", Json::str(v))]),
+            ))
+        }
+        Command::Tools => Ok(tools_report()),
+        Command::Init { .. } => init_cmd(ctx, command, prompt),
+        Command::Enable(list) => toggle_cmd(ctx, list, true),
+        Command::Disable(list) => toggle_cmd(ctx, list, false),
+        Command::Switch(wait) => {
+            let s = switch::run(ctx, *wait)?;
+            Ok(Report::ok(s.lines(), s.to_json()))
+        }
+        Command::Eject(timeout) => {
+            let e = eject::run(ctx, *timeout)?;
+            Ok(Report {
+                lines: e.lines(),
+                json: e.to_json(),
+                exit_code: u8::from(!e.succeeded()),
+            })
+        }
+        Command::Status => {
+            let s = status::run(ctx)?;
+            Ok(Report::ok(s.lines(), s.to_json()))
+        }
+        Command::Doctor(fix) => {
+            let d = doctor::run(ctx, *fix)?;
+            Ok(Report {
+                lines: d.lines(),
+                json: d.to_json(),
+                exit_code: u8::from(!d.healthy()),
+            })
+        }
+        Command::Uninstall(confirmed) => uninstall_cmd(ctx, *confirmed, prompt),
+        Command::Agent => agent_cmd(ctx),
+    }
+}
+
+/// The volume name to use: `init --volume`, else the state file's, else the default.
+#[must_use]
+pub fn volume_name(command: &Command, state: Option<&State>) -> Option<String> {
+    match command {
+        Command::Init {
+            volume: Some(v), ..
+        } => Some(v.clone()),
+        _ => state.map(|s| s.volume_name.clone()),
+    }
+}
+
+/// The binary's own absolute path for the LaunchAgent.
+#[must_use]
+pub fn own_exe() -> PathBuf {
+    std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/dev-cache"))
+}
+
+#[cfg(test)]
+mod tests;

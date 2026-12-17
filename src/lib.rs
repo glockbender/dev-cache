@@ -6,6 +6,8 @@ use std::process::ExitCode;
 
 pub mod agent;
 pub mod app;
+pub mod cli;
+pub mod doctor;
 pub mod eject;
 pub mod error;
 pub mod fs;
@@ -13,9 +15,11 @@ pub mod goenv;
 pub mod json;
 pub mod lock;
 pub mod ops;
+pub mod output;
 pub mod paths;
 pub mod recovery;
 pub mod state;
+pub mod status;
 pub mod switch;
 pub mod sys;
 pub mod tools;
@@ -28,9 +32,51 @@ mod testutil;
 /// Runs the command line and returns the process exit code.
 #[must_use]
 pub fn run_main() -> ExitCode {
-    if std::env::args().nth(1).is_none() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let json = args.iter().any(|a| a == "--json");
+    match run(&args, &output::Terminal) {
+        Ok(report) => {
+            output::emit(&report, json);
+            ExitCode::from(report.exit_code)
+        }
+        Err(err) => {
+            output::emit_error(&err, json);
+            ExitCode::from(err.exit_code())
+        }
     }
+}
+
+/// Parses `args`, builds the real context from the environment and runs.
+///
+/// # Errors
+/// Usage errors and whatever the command reports.
+pub fn run(args: &[String], prompt: &dyn output::Prompt) -> error::Result<output::Report> {
+    let cli = cli::parse(args)?;
+    if matches!(
+        cli.command,
+        cli::Command::Help | cli::Command::Version | cli::Command::Tools
+    ) {
+        let paths = paths::Paths::new("/".into(), "/Volumes".into(), String::new());
+        let ctx = app::Ctx {
+            paths,
+            fs: &fs::RealFs,
+            sys: &sys::RealSys::default(),
+            exe: cli::own_exe(),
+        };
+        return cli::execute(&ctx, &cli.command, prompt);
+    }
+    let base = paths::Paths::from_env(|k| std::env::var(k).ok())?;
+    let state = state::State::load(&fs::RealFs, &base)?;
+    let paths = match cli::volume_name(&cli.command, state.as_ref()) {
+        Some(name) => base.with_volume_name(&name),
+        None => base,
+    };
+    let sys = sys::RealSys::new(std::env::var_os(sys::SANDBOX_ENV).map(std::path::PathBuf::from));
+    let ctx = app::Ctx {
+        paths,
+        fs: &fs::RealFs,
+        sys: &sys,
+        exe: cli::own_exe(),
+    };
+    cli::execute(&ctx, &cli.command, prompt)
 }

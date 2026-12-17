@@ -1,0 +1,295 @@
+use super::*;
+use crate::fs::RealFs;
+use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::io;
+
+fn args(text: &str) -> Vec<String> {
+    text.split_whitespace().map(str::to_owned).collect()
+}
+
+fn parsed(text: &str) -> Command {
+    parse(&args(text)).unwrap().command
+}
+
+fn tool(id: &str) -> &'static Tool {
+    tools::find(id).unwrap()
+}
+
+/// Answers from a script; records the questions.
+struct Script {
+    interactive: bool,
+    answers: RefCell<VecDeque<&'static str>>,
+    asked: RefCell<Vec<String>>,
+}
+
+impl Script {
+    fn new(interactive: bool, answers: &[&'static str]) -> Self {
+        Self {
+            interactive,
+            answers: RefCell::new(answers.iter().copied().collect()),
+            asked: RefCell::default(),
+        }
+    }
+}
+
+impl Prompt for Script {
+    fn interactive(&self) -> bool {
+        self.interactive
+    }
+    fn ask(&self, text: &str) -> io::Result<String> {
+        self.asked.borrow_mut().push(text.to_owned());
+        self.answers
+            .borrow_mut()
+            .pop_front()
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "script ended"))
+    }
+}
+
+#[test]
+fn parses_every_command() {
+    assert_eq!(parse(&[]).unwrap().command, Command::Help);
+    assert_eq!(
+        parsed("init --enable go-build,go-mod --disable=tart --volume ext --yes"),
+        Command::Init {
+            enable: vec![tool("go-build"), tool("go-mod")],
+            disable: vec![tool("tart")],
+            volume: Some("ext".into()),
+            yes: true
+        }
+    );
+    assert_eq!(
+        parsed("enable go-build uv"),
+        Command::Enable(vec![tool("go-build"), tool("uv")])
+    );
+    assert_eq!(parsed("disable tart"), Command::Disable(vec![tool("tart")]));
+    assert_eq!(parsed("switch"), Command::Switch(Duration::ZERO));
+    assert_eq!(
+        parsed("switch --wait 9"),
+        Command::Switch(Duration::from_secs(9))
+    );
+    assert_eq!(parsed("eject"), Command::Eject(Duration::from_secs(30)));
+    assert_eq!(
+        parsed("eject --timeout=2"),
+        Command::Eject(Duration::from_secs(2))
+    );
+    assert_eq!(parsed("status"), Command::Status);
+    assert_eq!(parsed("doctor --fix"), Command::Doctor(true));
+    assert_eq!(parsed("uninstall"), Command::Uninstall(false));
+    assert_eq!(parsed("tools"), Command::Tools);
+    assert_eq!(parsed("agent"), Command::Agent);
+    assert_eq!(parsed("--version"), Command::Version);
+    assert_eq!(parsed("-h"), Command::Help);
+    let cli = parse(&args("--json status")).unwrap();
+    assert!(cli.json);
+    assert!(parse(&args("status --json")).unwrap().json);
+}
+
+#[test]
+fn rejects_bad_arguments() {
+    for bad in [
+        "frobnicate",
+        "init --enable cargo",
+        "init --enable go-build --disable go-build",
+        "init --enable",
+        "init extra",
+        "enable",
+        "status --fix",
+        "switch --wait soon",
+        "doctor --fix=1",
+        "eject now",
+    ] {
+        let err = parse(&args(bad)).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{bad}");
+    }
+}
+
+#[test]
+fn checklist_toggles_and_accepts() {
+    let mut s = [true, false, false];
+    assert_eq!(toggle(&mut s, "2 3"), Ok(false));
+    assert_eq!(s, [true, true, true]);
+    assert_eq!(toggle(&mut s, "1,3"), Ok(false));
+    assert_eq!(s, [false, true, false]);
+    assert!(toggle(&mut s, "4").is_err());
+    assert!(toggle(&mut s, "0").is_err());
+    assert!(toggle(&mut s, "x").is_err());
+    assert_eq!(s, [false, true, false]);
+    assert_eq!(toggle(&mut s, "  "), Ok(true));
+}
+
+struct World {
+    _dir: TempDir,
+    paths: crate::paths::Paths,
+    sys: FakeSys,
+}
+
+impl World {
+    fn new() -> Self {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        Self {
+            _dir: dir,
+            paths,
+            sys,
+        }
+    }
+    fn ctx(&self) -> Ctx<'_> {
+        Ctx {
+            paths: self.paths.clone(),
+            fs: &RealFs,
+            sys: &self.sys,
+            exe: PathBuf::from("/opt/dev-cache"),
+        }
+    }
+    fn run(&self, text: &str, prompt: &dyn Prompt) -> Result<Report> {
+        execute(&self.ctx(), &parsed(text), prompt)
+    }
+}
+
+#[test]
+fn non_interactive_init_needs_yes() {
+    let w = World::new();
+    let err = w
+        .run("init --enable go-build", &Script::new(false, &[]))
+        .unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    let r = w
+        .run("init --enable go-build --yes", &Script::new(false, &[]))
+        .unwrap();
+    assert_eq!(
+        r.json
+            .get("tools")
+            .unwrap()
+            .get("go-build")
+            .unwrap()
+            .as_str(),
+        Some("enabled")
+    );
+}
+
+#[test]
+fn interactive_init_uses_the_checklist() {
+    let w = World::new();
+    // Defaults: go-build and go-mod. Toggle go-mod off and uv on, a bad
+    // answer in between, accept, confirm.
+    let script = Script::new(true, &["2 5", "9", "", "", "y"]);
+    let r = w.run("init", &script).unwrap();
+    let tools_json = r.json.get("tools").unwrap();
+    assert_eq!(
+        tools_json.get("go-build").unwrap().as_str(),
+        Some("enabled")
+    );
+    assert_eq!(tools_json.get("uv").unwrap().as_str(), Some("enabled"));
+    assert!(tools_json.get("go-mod").is_none());
+    let asked = script.asked.borrow();
+    assert!(asked[0].contains("1. [x] go-build"));
+    assert!(asked[2].contains("there is no item 9"));
+    assert!(
+        asked
+            .last()
+            .unwrap()
+            .contains("Enable: go-build, uv. Disable: none.")
+    );
+
+    // Second run: current tools are preselected; declining changes nothing.
+    let script = Script::new(true, &["1", "", "n"]);
+    let r = w.run("init", &script).unwrap();
+    assert_eq!(r.lines, vec!["nothing changed".to_owned()]);
+    assert!(
+        script
+            .asked
+            .borrow()
+            .last()
+            .unwrap()
+            .contains("Disable: go-build")
+    );
+}
+
+#[test]
+fn uninstall_confirms_unless_yes() {
+    let w = World::new();
+    w.run("init --enable go-build --yes", &Script::new(false, &[]))
+        .unwrap();
+    assert_eq!(
+        w.run("uninstall", &Script::new(false, &[]))
+            .unwrap_err()
+            .exit_code(),
+        2
+    );
+    let r = w.run("uninstall", &Script::new(true, &["no"])).unwrap();
+    assert_eq!(r.json.get("applied").unwrap().as_bool(), Some(false));
+    let r = w.run("uninstall", &Script::new(true, &["yes"])).unwrap();
+    assert!(r.lines.last().unwrap().contains("data stays"));
+    assert!(!w.paths.link().exists());
+}
+
+#[test]
+fn commands_report_lines_and_json() {
+    let w = World::new();
+    let quiet = Script::new(false, &[]);
+    assert!(w.run("help", &quiet).unwrap().lines[0].starts_with("dev-cache"));
+    assert!(
+        w.run("--version", &quiet)
+            .unwrap()
+            .json
+            .get("version")
+            .is_some()
+    );
+    assert_eq!(w.run("tools", &quiet).unwrap().lines.len(), 5);
+    assert_eq!(
+        w.run("agent", &quiet)
+            .unwrap()
+            .json
+            .get("set_up")
+            .unwrap()
+            .as_bool(),
+        Some(false)
+    );
+    assert!(w.run("enable go-build", &quiet).is_err());
+
+    w.run("init --yes", &quiet).unwrap();
+    let r = w.run("enable tart go-build", &quiet).unwrap();
+    assert_eq!(r.json.get("tart").unwrap().as_str(), Some("enabled"));
+    assert!(w.run("status", &quiet).unwrap().lines[0].contains("~/dev-cache ->"));
+    assert_eq!(
+        w.run("switch", &quiet)
+            .unwrap()
+            .json
+            .get("outcome")
+            .unwrap()
+            .as_str(),
+        Some("unchanged")
+    );
+    assert_eq!(w.run("doctor", &quiet).unwrap().exit_code, 0);
+    assert_eq!(
+        w.run("eject", &quiet).unwrap_err().message(),
+        "nothing to eject: volume is not attached"
+    );
+
+    w.sys.launchctl.borrow_mut().clear();
+    let r = w.run("agent", &quiet).unwrap();
+    assert!(r.lines[0].contains("re-applied for apps: TART_HOME"));
+    w.sys.loaded.set(false);
+    assert_eq!(w.run("doctor", &quiet).unwrap().exit_code, 1);
+    let r = w.run("disable tart", &quiet).unwrap();
+    assert_eq!(r.json.get("tart").unwrap().as_str(), Some("disabled"));
+}
+
+#[test]
+fn volume_name_comes_from_init_or_state() {
+    let state = State::new("ext".into());
+    assert_eq!(
+        volume_name(&parsed("init --volume x --yes"), Some(&state)),
+        Some("x".into())
+    );
+    assert_eq!(
+        volume_name(&parsed("status"), Some(&state)),
+        Some("ext".into())
+    );
+    assert_eq!(volume_name(&parsed("status"), None), None);
+    assert!(own_exe().is_absolute());
+}

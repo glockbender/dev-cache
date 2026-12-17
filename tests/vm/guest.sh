@@ -254,5 +254,6 @@ rollback "at the end"
 
 echo
 echo "${#passed[@]} passed, ${#failed[@]} failed"
-for f in "${failed[@]}"; do echo "  FAIL $f"; done
+# macOS bash 3.2 treats an empty array as unset under set -u.
+for f in ${failed[@]+"${failed[@]}"}; do echo "  FAIL $f"; done
 ((${#failed[@]} == 0))

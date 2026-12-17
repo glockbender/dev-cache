@@ -9,7 +9,7 @@ Every tool is configured once to `~/dev-cache/<tool>`; `~/dev-cache` is a
 symlink that points at `/Volumes/devcache/dev-cache` when the marked volume is
 attached and at `~/.dev-cache-local` otherwise. See [DESIGN.md](DESIGN.md).
 
-Status: implemented, not yet rolled out. The VM scenarios have not run yet.
+Status: implemented and tested (unit, host and VM scenarios), not yet rolled out.
 
 ## Install and use
 

@@ -156,13 +156,15 @@ builder=$!
 sleep 5
 detach -force
 wait "$builder"
+build_exit=$?
 if wait_for 90 link_is "$local_target" >/dev/null && (cd "$work/hello" && go build -o /dev/null .); then
     attach "$work/main"
     seen=$(recoveries)
     if wait_for 150 link_is "$external" >/dev/null &&
         (($(recoveries) > seen)) &&
         (cd "$work/hello" && go build -a -o /dev/null std); then
-        pass "forced detach during a build recovers"
+        # Non-zero means the detach hit the build; 0 means it had finished.
+        pass "forced detach during a build recovers (build exit $build_exit)"
     else
         fail "recovery after forced detach during a build" "$(tail -5 "$log_file")"
     fi
@@ -240,8 +242,9 @@ for delay in 0.02 0.05 0.1 0.2 0.4; do
     sleep "$delay"
     kill -9 "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
+    killed=$? # 137: the kill landed mid-run; 0: init had already finished
     if out=$(dc init --enable go-build,go-mod,tart,uv --yes 2>&1) && dc doctor >/dev/null 2>&1; then
-        pass "init killed after ${delay}s resumes"
+        pass "init killed after ${delay}s resumes (exit $killed)"
     else
         fail "init killed after ${delay}s" "$out
 $(dc doctor 2>&1 | tail -5)"

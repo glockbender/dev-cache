@@ -4,12 +4,15 @@
 
 use std::process::ExitCode;
 
+pub mod agent;
 pub mod app;
+pub mod eject;
 pub mod error;
 pub mod fs;
 pub mod goenv;
 pub mod json;
 pub mod lock;
+pub mod ops;
 pub mod paths;
 pub mod recovery;
 pub mod state;

@@ -1,0 +1,226 @@
+//! Every path the tool reads or writes, derived from one injected value.
+//!
+//! Tests build `Paths` on a temporary home and a temporary volumes folder, so
+//! nothing below can reach the real account by accident.
+
+use std::path::{Path, PathBuf};
+
+use crate::error::{Error, Result};
+
+/// Default name of the external APFS volume.
+pub const DEFAULT_VOLUME_NAME: &str = "devcache";
+/// Label of the LaunchAgent.
+pub const AGENT_LABEL: &str = "io.github.glockbender.dev-cache";
+/// Name of the marker file at the root of the external volume.
+pub const MARKER_NAME: &str = ".dev-cache-volume";
+/// Name of the dirty flag at the root of the external volume.
+pub const DIRTY_NAME: &str = ".dev-cache-dirty";
+/// Environment variable that moves the volumes folder (tests only).
+pub const VOLUMES_DIR_ENV: &str = "DEV_CACHE_VOLUMES_DIR";
+
+/// Roots and the derived locations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paths {
+    home: PathBuf,
+    volumes_dir: PathBuf,
+    volume_name: String,
+}
+
+impl Paths {
+    /// Paths for `home`, looking for volumes in `volumes_dir`.
+    #[must_use]
+    pub const fn new(home: PathBuf, volumes_dir: PathBuf, volume_name: String) -> Self {
+        Self {
+            home,
+            volumes_dir,
+            volume_name,
+        }
+    }
+
+    /// Paths from `HOME` and the optional `DEV_CACHE_VOLUMES_DIR`.
+    ///
+    /// # Errors
+    /// Fails when `HOME` is unset, empty or relative.
+    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let home = get("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+        let home = home
+            .filter(|h| h.is_absolute())
+            .ok_or_else(|| Error::new("HOME is not set to an absolute path"))?;
+        let volumes = get(VOLUMES_DIR_ENV)
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| PathBuf::from("/Volumes"), PathBuf::from);
+        Ok(Self::new(home, volumes, DEFAULT_VOLUME_NAME.to_owned()))
+    }
+
+    /// The same paths with another volume name.
+    #[must_use]
+    pub fn with_volume_name(mut self, name: &str) -> Self {
+        name.clone_into(&mut self.volume_name);
+        self
+    }
+
+    /// The user's home folder.
+    #[must_use]
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// Where volumes are mounted (`/Volumes`).
+    #[must_use]
+    pub fn volumes_dir(&self) -> &Path {
+        &self.volumes_dir
+    }
+
+    /// The volume name the tool looks for.
+    #[must_use]
+    pub fn volume_name(&self) -> &str {
+        &self.volume_name
+    }
+
+    /// The stable symlink, `~/dev-cache`.
+    #[must_use]
+    pub fn link(&self) -> PathBuf {
+        self.home.join("dev-cache")
+    }
+
+    /// The local fallback target, `~/.dev-cache-local`.
+    #[must_use]
+    pub fn local_target(&self) -> PathBuf {
+        self.home.join(".dev-cache-local")
+    }
+
+    /// The external target on a mounted volume.
+    #[must_use]
+    pub fn external_target(mount: &Path) -> PathBuf {
+        mount.join("dev-cache")
+    }
+
+    /// The lock taken by `switch`, `eject` and recovery.
+    #[must_use]
+    pub fn lock_file(&self) -> PathBuf {
+        self.home.join(".dev-cache.lock")
+    }
+
+    /// The folder holding the state file.
+    #[must_use]
+    pub fn state_dir(&self) -> PathBuf {
+        self.home.join("Library/Application Support/dev-cache")
+    }
+
+    /// The state file with previous values.
+    #[must_use]
+    pub fn state_file(&self) -> PathBuf {
+        self.state_dir().join("state.json")
+    }
+
+    /// The step log.
+    #[must_use]
+    pub fn log_file(&self) -> PathBuf {
+        self.home.join("Library/Logs/dev-cache.log")
+    }
+
+    /// The LaunchAgents folder.
+    #[must_use]
+    pub fn launch_agents_dir(&self) -> PathBuf {
+        self.home.join("Library/LaunchAgents")
+    }
+
+    /// The LaunchAgent property list.
+    #[must_use]
+    pub fn agent_plist(&self) -> PathBuf {
+        self.launch_agents_dir()
+            .join(format!("{AGENT_LABEL}.plist"))
+    }
+
+    /// The `zsh` startup file that every `zsh` reads.
+    #[must_use]
+    pub fn zshenv(&self) -> PathBuf {
+        self.home.join(".zshenv")
+    }
+
+    /// Where a tool's data lives through the link, `~/dev-cache/<id>`.
+    #[must_use]
+    pub fn tool_path(&self, id: &str) -> PathBuf {
+        self.link().join(id)
+    }
+
+    /// Mount points that may hold the volume: `<name>` and the `<name> N`
+    /// names macOS gives to later volumes with the same name.
+    #[must_use]
+    pub fn is_candidate_mount_name(&self, file_name: &str) -> bool {
+        file_name == self.volume_name
+            || file_name
+                .strip_prefix(&self.volume_name)
+                .and_then(|rest| rest.strip_prefix(' '))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let owned: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |key| owned.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    #[test]
+    fn derives_locations_from_home() {
+        let p = Paths::from_env(env(&[("HOME", "/h")])).unwrap();
+        assert_eq!(p.link(), PathBuf::from("/h/dev-cache"));
+        assert_eq!(p.local_target(), PathBuf::from("/h/.dev-cache-local"));
+        assert_eq!(p.lock_file(), PathBuf::from("/h/.dev-cache.lock"));
+        assert_eq!(
+            p.state_file(),
+            PathBuf::from("/h/Library/Application Support/dev-cache/state.json")
+        );
+        assert_eq!(p.log_file(), PathBuf::from("/h/Library/Logs/dev-cache.log"));
+        assert_eq!(
+            p.agent_plist(),
+            PathBuf::from("/h/Library/LaunchAgents/io.github.glockbender.dev-cache.plist")
+        );
+        assert_eq!(p.zshenv(), PathBuf::from("/h/.zshenv"));
+        assert_eq!(
+            p.tool_path("go-build"),
+            PathBuf::from("/h/dev-cache/go-build")
+        );
+        assert_eq!(p.volumes_dir(), Path::new("/Volumes"));
+        assert_eq!(p.home(), Path::new("/h"));
+        assert_eq!(
+            Paths::external_target(Path::new("/Volumes/devcache")),
+            PathBuf::from("/Volumes/devcache/dev-cache")
+        );
+    }
+
+    #[test]
+    fn honours_volumes_dir_override_and_name() {
+        let p = Paths::from_env(env(&[("HOME", "/h"), (VOLUMES_DIR_ENV, "/tmp/v")]))
+            .unwrap()
+            .with_volume_name("other");
+        assert_eq!(p.volumes_dir(), Path::new("/tmp/v"));
+        assert_eq!(p.volume_name(), "other");
+    }
+
+    #[test]
+    fn rejects_missing_or_relative_home() {
+        assert!(Paths::from_env(env(&[])).is_err());
+        assert!(Paths::from_env(env(&[("HOME", "")])).is_err());
+        assert!(Paths::from_env(env(&[("HOME", "rel")])).is_err());
+    }
+
+    #[test]
+    fn candidate_mount_names() {
+        let p = Paths::from_env(env(&[("HOME", "/h")])).unwrap();
+        assert!(p.is_candidate_mount_name("devcache"));
+        assert!(p.is_candidate_mount_name("devcache 1"));
+        assert!(p.is_candidate_mount_name("devcache 12"));
+        assert!(!p.is_candidate_mount_name("devcache "));
+        assert!(!p.is_candidate_mount_name("devcache x"));
+        assert!(!p.is_candidate_mount_name("devcache2"));
+        assert!(!p.is_candidate_mount_name("prvz"));
+    }
+}

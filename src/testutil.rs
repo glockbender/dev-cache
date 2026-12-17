@@ -1,0 +1,295 @@
+//! Test helpers: temporary folders and doubles for `Fs` and `Sys` that share
+//! one step counter, so a test can fail "the N-th change" across both.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+use crate::error::{Error, Result};
+use crate::fs::{Fs, RealFs};
+use crate::paths::Paths;
+use crate::sys::{Proc, Sys};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A folder removed on drop.
+#[derive(Debug)]
+pub struct TempDir(PathBuf);
+
+impl TempDir {
+    /// A fresh folder under the system temporary folder (real path, no
+    /// `/var` → `/private/var` symlink in it).
+    pub fn new() -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let path = base.join(format!("dev-cache-test-{}-{n}", std::process::id()));
+        let _ = RealFs.remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    /// The folder.
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = RealFs.remove_dir_all(&self.0);
+    }
+}
+
+/// Paths on `<dir>/home` with volumes in `<dir>/volumes`, both created.
+pub fn test_paths(dir: &TempDir) -> Paths {
+    let home = dir.path().join("home");
+    let volumes = dir.path().join("volumes");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&volumes).unwrap();
+    Paths::new(home, volumes, "devcache".to_owned())
+}
+
+/// A shared counter of changing steps that can fail one of them.
+#[derive(Debug, Default)]
+pub struct Steps {
+    fail_at: Option<usize>,
+    count: Cell<usize>,
+}
+
+impl Steps {
+    /// Never fails.
+    pub fn none() -> Rc<Self> {
+        Rc::new(Self::default())
+    }
+
+    /// Fails the step with zero-based index `n`.
+    pub fn failing_at(n: usize) -> Rc<Self> {
+        Rc::new(Self {
+            fail_at: Some(n),
+            count: Cell::new(0),
+        })
+    }
+
+    /// Steps taken so far (failed one included).
+    pub fn count(&self) -> usize {
+        self.count.get()
+    }
+
+    fn step(&self, what: &str) -> std::result::Result<(), String> {
+        let n = self.count.get();
+        self.count.set(n + 1);
+        if self.fail_at == Some(n) {
+            Err(format!("injected failure at step {n}: {what}"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// The real file system with failure injection.
+#[derive(Debug)]
+pub struct FailFs(pub Rc<Steps>);
+
+impl FailFs {
+    fn step(&self, what: &str, path: &Path) -> io::Result<()> {
+        self.0
+            .step(&format!("{what} {}", path.display()))
+            .map_err(io::Error::other)
+    }
+}
+
+impl Fs for FailFs {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.step("mkdir", path)?;
+        RealFs.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        self.step("write", path)?;
+        RealFs.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        self.step("symlink", link)?;
+        RealFs.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.step("rm", path)?;
+        RealFs.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.step("rmdir", path)?;
+        RealFs.remove_dir_all(path)
+    }
+}
+
+/// A scripted operating system.
+#[derive(Debug)]
+pub struct FakeSys {
+    steps: Rc<Steps>,
+    /// Volume UUID per mount point.
+    pub uuids: RefCell<BTreeMap<PathBuf, String>>,
+    /// Go's env file.
+    pub go_file: RefCell<BTreeMap<String, String>>,
+    /// Values `go env` prints when the env file has none.
+    pub go_defaults: BTreeMap<String, String>,
+    /// `launchctl` environment.
+    pub launchctl: RefCell<BTreeMap<String, String>>,
+    /// Whether the agent is loaded.
+    pub loaded: Cell<bool>,
+    /// Processes reported as running.
+    pub procs: RefCell<Vec<Proc>>,
+    /// Open files: (path, process).
+    pub open: RefCell<Vec<(PathBuf, Proc)>>,
+    /// How many more `open_files_under` calls still see the open files.
+    pub open_for_calls: Cell<usize>,
+    /// Result of `verify_volume`.
+    pub verify_error: RefCell<Option<String>>,
+    /// Result of `unmount_volume`.
+    pub unmount_error: RefCell<Option<String>>,
+    /// Mount points unmounted.
+    pub unmounted: RefCell<Vec<PathBuf>>,
+    /// The clock; `sleep` advances it.
+    pub now: Cell<SystemTime>,
+}
+
+impl FakeSys {
+    /// A fake with Go defaults under `home`.
+    pub fn new(home: &Path, steps: Rc<Steps>) -> Self {
+        let mut go_defaults = BTreeMap::new();
+        go_defaults.insert(
+            "GOCACHE".to_owned(),
+            home.join("Library/Caches/go-build").display().to_string(),
+        );
+        go_defaults.insert(
+            "GOMODCACHE".to_owned(),
+            home.join("go/pkg/mod").display().to_string(),
+        );
+        Self {
+            steps,
+            uuids: RefCell::default(),
+            go_file: RefCell::default(),
+            go_defaults,
+            launchctl: RefCell::default(),
+            loaded: Cell::new(false),
+            procs: RefCell::default(),
+            open: RefCell::default(),
+            open_for_calls: Cell::new(usize::MAX),
+            verify_error: RefCell::default(),
+            unmount_error: RefCell::default(),
+            unmounted: RefCell::default(),
+            now: Cell::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007)),
+        }
+    }
+
+    fn step(&self, what: &str) -> Result<()> {
+        self.steps.step(what).map_err(Error::new)
+    }
+}
+
+impl Sys for FakeSys {
+    fn volume_uuid(&self, mount: &Path) -> Result<String> {
+        self.uuids
+            .borrow()
+            .get(mount)
+            .cloned()
+            .ok_or_else(|| Error::new("no uuid"))
+    }
+    fn go_env(&self, var: &str) -> Result<String> {
+        Ok(self
+            .go_file
+            .borrow()
+            .get(var)
+            .or_else(|| self.go_defaults.get(var))
+            .cloned()
+            .unwrap_or_default())
+    }
+    fn go_env_file_value(&self, var: &str) -> Result<Option<String>> {
+        Ok(self.go_file.borrow().get(var).cloned())
+    }
+    fn go_env_set(&self, var: &str, value: &str) -> Result<()> {
+        self.step(&format!("go env -w {var}"))?;
+        self.go_file
+            .borrow_mut()
+            .insert(var.to_owned(), value.to_owned());
+        Ok(())
+    }
+    fn go_env_unset(&self, var: &str) -> Result<()> {
+        self.step(&format!("go env -u {var}"))?;
+        self.go_file.borrow_mut().remove(var);
+        Ok(())
+    }
+    fn launchctl_getenv(&self, var: &str) -> Result<Option<String>> {
+        Ok(self.launchctl.borrow().get(var).cloned())
+    }
+    fn launchctl_setenv(&self, var: &str, value: &str) -> Result<()> {
+        self.step(&format!("launchctl setenv {var}"))?;
+        self.launchctl
+            .borrow_mut()
+            .insert(var.to_owned(), value.to_owned());
+        Ok(())
+    }
+    fn launchctl_unsetenv(&self, var: &str) -> Result<()> {
+        self.step(&format!("launchctl unsetenv {var}"))?;
+        self.launchctl.borrow_mut().remove(var);
+        Ok(())
+    }
+    fn agent_load(&self, _plist: &Path) -> Result<()> {
+        self.step("agent load")?;
+        self.loaded.set(true);
+        Ok(())
+    }
+    fn agent_unload(&self) -> Result<()> {
+        self.step("agent unload")?;
+        self.loaded.set(false);
+        Ok(())
+    }
+    fn agent_loaded(&self) -> Result<bool> {
+        Ok(self.loaded.get())
+    }
+    fn processes_named(&self, names: &[&str]) -> Result<Vec<Proc>> {
+        Ok(self
+            .procs
+            .borrow()
+            .iter()
+            .filter(|p| names.contains(&p.name.as_str()))
+            .cloned()
+            .collect())
+    }
+    fn open_files_under(&self, dir: &Path) -> Result<Vec<Proc>> {
+        let left = self.open_for_calls.get();
+        if left == 0 {
+            return Ok(Vec::new());
+        }
+        self.open_for_calls.set(left.saturating_sub(1));
+        Ok(self
+            .open
+            .borrow()
+            .iter()
+            .filter(|(p, _)| p.starts_with(dir))
+            .map(|(_, p)| p.clone())
+            .collect())
+    }
+    fn verify_volume(&self, _mount: &Path) -> Result<()> {
+        self.verify_error
+            .borrow()
+            .clone()
+            .map_or(Ok(()), |e| Err(Error::new(e)))
+    }
+    fn unmount_volume(&self, mount: &Path) -> Result<()> {
+        self.step("unmount")?;
+        if let Some(e) = self.unmount_error.borrow().clone() {
+            return Err(Error::new(e));
+        }
+        self.unmounted.borrow_mut().push(mount.to_path_buf());
+        Ok(())
+    }
+    fn now(&self) -> SystemTime {
+        self.now.get()
+    }
+    fn sleep(&self, d: Duration) {
+        self.now.set(self.now.get() + d);
+    }
+}

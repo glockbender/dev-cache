@@ -19,7 +19,6 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
-unreachable_pub = "warn"
 unused_qualifications = "warn"
 
 [lints.rustdoc]

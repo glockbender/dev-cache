@@ -4,6 +4,22 @@
 
 use std::process::ExitCode;
 
+pub mod app;
+pub mod error;
+pub mod fs;
+pub mod goenv;
+pub mod json;
+pub mod lock;
+pub mod paths;
+pub mod state;
+pub mod sys;
+pub mod tools;
+pub mod volume;
+pub mod zshenv;
+
+#[cfg(test)]
+mod testutil;
+
 /// Runs the command line and returns the process exit code.
 #[must_use]
 pub fn run_main() -> ExitCode {
@@ -11,13 +27,5 @@ pub fn run_main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn skeleton_builds() {
-        assert_eq!(1 + 1, 2);
     }
 }

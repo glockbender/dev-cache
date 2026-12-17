@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# Full-path scenarios from DESIGN.md, run inside a disposable macOS VM by
+# scripts/vm-test.sh. Uses the real user session: LaunchAgent, WatchPaths on
+# /Volumes, launchctl setenv, ~/.zshenv, go env -w. Never run it on a host.
+set -uo pipefail
+
+shared="/Volumes/My Shared Files"
+label=io.github.glockbender.dev-cache
+
+# tart exec may run as root; the scenarios need the logged-in user's session.
+if [[ $(id -u) == 0 ]]; then
+    user=$(stat -f %Su /dev/console)
+    exec launchctl asuser "$(id -u "$user")" sudo -u "$user" -H /bin/bash "$0" "$@"
+fi
+if [[ ! -d "$shared/dc" ]] || [[ $(sysctl -n kern.hv_vmm_present 2>/dev/null) != 1 ]]; then
+    echo "refusing to run outside the test VM" >&2
+    exit 2
+fi
+
+work="$HOME/vmtest"
+mkdir -p "$work/bin"
+cp "$shared/dc/dev-cache" "$work/bin/dev-cache"
+export PATH="$work/bin:$shared/go/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export GOTOOLCHAIN=local GOFLAGS=-modcacherw
+dc() { dev-cache "$@"; }
+
+passed=() failed=()
+pass() { passed+=("$1"); echo "PASS $1"; }
+fail() { failed+=("$1: $2"); echo "FAIL $1: $2"; }
+link() { readlink "$HOME/dev-cache" 2>/dev/null || echo "(none)"; }
+local_target="$HOME/.dev-cache-local"
+external=/Volumes/devcache/dev-cache
+
+# wait_for <seconds> <command...>: polls once a second; prints elapsed seconds.
+wait_for() {
+    local limit=$1 start=$SECONDS
+    shift
+    while ((SECONDS - start < limit)); do
+        if "$@"; then
+            echo $((SECONDS - start))
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+link_is() { [[ $(link) == "$1" ]]; }
+
+image() { # image <file> : a fresh 4 GB APFS image named devcache
+    rm -f "$1.sparseimage"
+    hdiutil create -quiet -size 4g -fs APFS -type SPARSE -volname devcache "$1" >/dev/null
+}
+attach() { hdiutil attach -nobrowse "$1.sparseimage" >/dev/null; }
+detach() { hdiutil detach "$@" /Volumes/devcache >/dev/null 2>&1; }
+
+snapshot() {
+    local f
+    f=$(go env GOENV)
+    echo "go env file:"; cat "$f" 2>/dev/null || echo "(none)"
+    echo "zshenv:"; if [[ -e $HOME/.zshenv ]]; then shasum "$HOME/.zshenv"; else echo "(none)"; fi
+    for v in TART_HOME HF_HOME UV_CACHE_DIR; do echo "$v=$(launchctl getenv "$v")"; done
+    echo "agents:"; ls "$HOME/Library/LaunchAgents" 2>/dev/null
+    launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 && echo loaded || echo not-loaded
+    echo "link: $(link)"
+}
+
+reset() {
+    dc uninstall --yes >/dev/null 2>&1
+    detach -force
+    image "$work/main"
+    attach "$work/main"
+}
+
+mkdir -p "$work/hello" "$work/sleeper"
+printf 'module example.com/hello\n\ngo 1.21\n' >"$work/hello/go.mod"
+printf 'package main\n\nfunc main() {}\n' >"$work/hello/main.go"
+printf 'module example.com/sleeper\n\ngo 1.21\n' >"$work/sleeper/go.mod"
+printf 'package main\n\nimport "time"\n\nfunc main() { time.Sleep(40 * time.Second) }\n' >"$work/sleeper/main.go"
+
+before=$(snapshot)
+
+# 1. Clean first run: init on an attached volume, real session effects.
+reset
+if dc init --enable go-build,go-mod,tart --yes >"$work/init.log" 2>&1 &&
+    link_is "$external" &&
+    [[ $(go env GOCACHE) == "$HOME/dev-cache/go-build" ]] &&
+    [[ $(launchctl getenv TART_HOME) == "$HOME/dev-cache/tart" ]] &&
+    [[ $(zsh -c 'echo $TART_HOME') == "$HOME/dev-cache/tart" ]] &&
+    launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 &&
+    (cd "$work/hello" && go build -o /dev/null .); then
+    pass "clean first run"
+else
+    fail "clean first run" "$(cat "$work/init.log"; snapshot)"
+fi
+
+# 2. WatchPaths fires on unmount and on mount (StartInterval is 60 s, so a
+#    flip within 15 s can only come from WatchPaths).
+detach
+if t=$(wait_for 90 link_is "$local_target"); then
+    if ((t <= 15)); then pass "agent flips on unmount (${t}s)"; else fail "WatchPaths on unmount" "only after ${t}s (StartInterval)"; fi
+else
+    fail "agent flips on unmount" "link still $(link)"
+fi
+attach "$work/main"
+if t=$(wait_for 90 link_is "$external"); then
+    if ((t <= 15)); then pass "agent flips on mount (${t}s)"; else fail "WatchPaths on mount" "only after ${t}s (StartInterval)"; fi
+else
+    fail "agent flips on mount" "link still $(link)"
+fi
+
+# 3. Volume appears while a build runs: the switch waits for go to finish.
+detach
+wait_for 90 link_is "$local_target" >/dev/null
+(cd "$work/sleeper" && go run . >/dev/null 2>&1) &
+sleeper=$!
+sleep 3
+attach "$work/main"
+sleep 20
+if link_is "$local_target"; then
+    wait "$sleeper"
+    if t=$(wait_for 90 link_is "$external"); then pass "switch waits for a running build (${t}s after it ended)"; else fail "switch after build" "link still $(link)"; fi
+else
+    fail "switch waits for a running build" "flipped while go ran: $(link)"
+    wait "$sleeper"
+fi
+
+# 4. Forced detach during a Go build, then recovery on reattach.
+(cd "$work/hello" && go build -a -o /dev/null std >/dev/null 2>&1) &
+builder=$!
+sleep 5
+detach -force
+wait "$builder"
+if wait_for 90 link_is "$local_target" >/dev/null && (cd "$work/hello" && go build -o /dev/null .); then
+    attach "$work/main"
+    if wait_for 120 link_is "$external" >/dev/null &&
+        grep -q "recovery:" "$HOME/Library/Logs/dev-cache.log" &&
+        (cd "$work/hello" && go build -a -o /dev/null std); then
+        pass "forced detach during a build recovers"
+    else
+        fail "recovery after forced detach during a build" "$(tail -5 "$HOME/Library/Logs/dev-cache.log")"
+    fi
+else
+    fail "forced detach during a build" "link $(link)"
+fi
+
+# 5. Forced detach during module download, then recovery and go mod verify.
+mkdir -p "$work/mods" && printf 'module example.com/mods\n\ngo 1.21\n' >"$work/mods/go.mod"
+(cd "$work/mods" && GOFLAGS=-modcacherw go mod download golang.org/x/tools@v0.30.0 >/dev/null 2>&1) &
+downloader=$!
+sleep 2
+detach -force
+wait "$downloader"
+wait_for 90 link_is "$local_target" >/dev/null
+attach "$work/main"
+if wait_for 120 link_is "$external" >/dev/null &&
+    (cd "$work/mods" && go get golang.org/x/tools@v0.30.0 >/dev/null 2>&1 && go mod verify); then
+    pass "forced detach during module download recovers"
+else
+    fail "forced detach during module download" "link $(link)"
+fi
+
+# 6. Another disk named devcache without the marker is ignored.
+detach
+wait_for 90 link_is "$local_target" >/dev/null
+image "$work/other"
+attach "$work/other"
+sleep 15
+if link_is "$local_target" && dc --json status | grep -q '"unmarked"'; then pass "unmarked volume ignored"; else fail "unmarked volume ignored" "link $(link)"; fi
+detach
+attach "$work/main"
+wait_for 90 link_is "$external" >/dev/null
+
+# 7. Eject with an open file is refused and names the process.
+(exec 3>"$external/go-build/held"; sleep 30) &
+holder=$!
+sleep 1
+out=$(dc eject --timeout 2 2>&1)
+code=$?
+if ((code == 1)) && [[ $out == *"sleep"* || $out == *"bash"* ]] && link_is "$external"; then pass "eject refused with an open file"; else fail "eject refused" "code $code: $out"; fi
+kill "$holder" 2>/dev/null
+wait "$holder" 2>/dev/null
+if dc eject >/dev/null && ! [[ -e /Volumes/devcache ]] && link_is "$local_target"; then pass "eject after close"; else fail "eject after close" "$(link)"; fi
+attach "$work/main"
+
+# 8. Interrupted init, resumed: kill -9 at several points, then re-run.
+for delay in 0.02 0.05 0.1 0.2 0.4; do
+    dc uninstall --yes >/dev/null 2>&1
+    dc init --enable go-build,go-mod,tart,uv --yes >/dev/null 2>&1 &
+    pid=$!
+    sleep "$delay"
+    kill -9 "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    if dc init --enable go-build,go-mod,tart,uv --yes >/dev/null 2>&1 && dc doctor >/dev/null 2>&1; then
+        pass "init killed after ${delay}s resumes"
+    else
+        fail "init killed after ${delay}s" "$(dc doctor 2>&1 | tail -5)"
+    fi
+done
+
+# 9. Full rollback restores unset as unset.
+dc uninstall --yes >/dev/null 2>&1
+detach
+after=$(snapshot)
+if [[ $before == "$after" ]]; then pass "full rollback"; else fail "full rollback" "$(diff <(echo "$before") <(echo "$after"))"; fi
+
+echo
+echo "${#passed[@]} passed, ${#failed[@]} failed"
+for f in "${failed[@]}"; do echo "  FAIL $f"; done
+((${#failed[@]} == 0))

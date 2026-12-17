@@ -1,0 +1,249 @@
+//! File-system operations behind a trait so tests can inject failures.
+//!
+//! Only operations that change something count as steps for failure
+//! injection; reads go straight to the real file system.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write as _};
+use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// File-system access used by every command.
+pub trait Fs {
+    /// Creates a folder and its parents.
+    ///
+    /// # Errors
+    /// Any I/O error.
+    fn create_dir_all(&self, path: &Path) -> io::Result<()>;
+
+    /// Replaces `path` with `data` atomically (temporary file, `fsync`,
+    /// rename). Keeps the permissions of an existing file.
+    ///
+    /// # Errors
+    /// Any I/O error; `path` is then unchanged.
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> io::Result<()>;
+
+    /// Points `link` at `target` atomically: a new symlink beside the old
+    /// one, renamed over it.
+    ///
+    /// # Errors
+    /// Any I/O error; `link` is then unchanged.
+    fn replace_symlink(&self, target: &Path, link: &Path) -> io::Result<()>;
+
+    /// Removes a file or a symlink.
+    ///
+    /// # Errors
+    /// Any I/O error.
+    fn remove_file(&self, path: &Path) -> io::Result<()>;
+
+    /// Removes a folder tree, first making read-only folders writable (Go
+    /// marks extracted modules read-only).
+    ///
+    /// # Errors
+    /// Any I/O error.
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()>;
+
+    /// Reads a whole file as UTF-8.
+    ///
+    /// # Errors
+    /// Any I/O error, including `NotFound`.
+    fn read_to_string(&self, path: &Path) -> io::Result<String> {
+        fs::read_to_string(path)
+    }
+
+    /// Reads where a symlink points.
+    ///
+    /// # Errors
+    /// Any I/O error, including `NotFound` and "not a symlink".
+    fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+        fs::read_link(path)
+    }
+
+    /// Metadata without following a final symlink.
+    ///
+    /// # Errors
+    /// Any I/O error.
+    fn symlink_metadata(&self, path: &Path) -> io::Result<fs::Metadata> {
+        fs::symlink_metadata(path)
+    }
+
+    /// Metadata, following symlinks.
+    ///
+    /// # Errors
+    /// Any I/O error.
+    fn metadata(&self, path: &Path) -> io::Result<fs::Metadata> {
+        fs::metadata(path)
+    }
+
+    /// Entries of a folder, sorted.
+    ///
+    /// # Errors
+    /// Any I/O error.
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+        let mut entries = fs::read_dir(path)?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<Result<Vec<_>, _>>()?;
+        entries.sort();
+        Ok(entries)
+    }
+}
+
+/// The real file system.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealFs;
+
+fn tmp_sibling(path: &Path) -> io::Result<PathBuf> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".tmp-{}-{n}", std::process::id()));
+    Ok(path.with_file_name(tmp_name))
+}
+
+impl Fs for RealFs {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        fs::create_dir_all(path)
+    }
+
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        let tmp = tmp_sibling(path)?;
+        let result = (|| {
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            if let Ok(meta) = fs::metadata(path) {
+                file.set_permissions(meta.permissions())?;
+            }
+            file.write_all(data)?;
+            file.sync_all()?;
+            fs::rename(&tmp, path)?;
+            // Persist the rename itself; a failure here is not worth undoing it.
+            if let Some(dir) = path.parent() {
+                let _ = File::open(dir).and_then(|d| d.sync_all());
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    fn replace_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        let tmp = tmp_sibling(link)?;
+        symlink(target, &tmp)?;
+        fs::rename(&tmp, link).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        fs::remove_file(path)
+    }
+
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        make_tree_writable(path)?;
+        fs::remove_dir_all(path)
+    }
+}
+
+fn make_tree_writable(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    let mut perms = meta.permissions();
+    if perms.mode() & 0o700 != 0o700 {
+        perms.set_mode(perms.mode() | 0o700);
+        fs::set_permissions(path, perms)?;
+    }
+    for entry in fs::read_dir(path)? {
+        make_tree_writable(&entry?.path())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{FailFs, Steps, TempDir};
+
+    #[test]
+    fn write_atomic_replaces_and_keeps_mode() {
+        let dir = TempDir::new();
+        let file = dir.path().join("f");
+        fs::write(&file, "old").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        RealFs.write_atomic(&file, b"new").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(RealFs.read_dir(dir.path()).unwrap(), vec![file]);
+    }
+
+    #[test]
+    fn write_atomic_cleans_up_on_failure() {
+        let dir = TempDir::new();
+        let target = dir.path().join("sub");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("x"), "").unwrap();
+        // Renaming a file over a non-empty folder fails.
+        assert!(RealFs.write_atomic(&target, b"data").is_err());
+        assert_eq!(RealFs.read_dir(dir.path()).unwrap(), vec![target]);
+        assert!(RealFs.write_atomic(Path::new("/"), b"x").is_err());
+    }
+
+    #[test]
+    fn replace_symlink_flips_atomically() {
+        let dir = TempDir::new();
+        let link = dir.path().join("link");
+        RealFs.replace_symlink(Path::new("/a"), &link).unwrap();
+        RealFs.replace_symlink(Path::new("/b"), &link).unwrap();
+        assert_eq!(RealFs.read_link(&link).unwrap(), PathBuf::from("/b"));
+        assert_eq!(RealFs.read_dir(dir.path()).unwrap(), vec![link]);
+    }
+
+    #[test]
+    fn replace_symlink_refuses_a_real_folder() {
+        let dir = TempDir::new();
+        let link = dir.path().join("link");
+        fs::create_dir(&link).unwrap();
+        fs::write(link.join("keep"), "").unwrap();
+        assert!(RealFs.replace_symlink(Path::new("/a"), &link).is_err());
+        assert!(link.join("keep").exists());
+        assert_eq!(RealFs.read_dir(dir.path()).unwrap(), vec![link]);
+    }
+
+    #[test]
+    fn remove_dir_all_handles_read_only_trees() {
+        let dir = TempDir::new();
+        let tree = dir.path().join("mod@v1");
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        fs::write(tree.join("sub/f"), "").unwrap();
+        fs::set_permissions(tree.join("sub"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&tree, fs::Permissions::from_mode(0o555)).unwrap();
+        RealFs.remove_dir_all(&tree).unwrap();
+        assert!(!tree.exists());
+    }
+
+    #[test]
+    fn fail_fs_fails_only_the_chosen_step() {
+        let dir = TempDir::new();
+        let steps = Steps::failing_at(1);
+        let fs_ = FailFs(steps.clone());
+        fs_.create_dir_all(&dir.path().join("a")).unwrap();
+        assert!(fs_.write_atomic(&dir.path().join("a/f"), b"x").is_err());
+        fs_.write_atomic(&dir.path().join("a/f"), b"x").unwrap();
+        fs_.replace_symlink(Path::new("/x"), &dir.path().join("l"))
+            .unwrap();
+        fs_.remove_file(&dir.path().join("l")).unwrap();
+        fs_.remove_dir_all(&dir.path().join("a")).unwrap();
+        assert_eq!(steps.count(), 6);
+    }
+}

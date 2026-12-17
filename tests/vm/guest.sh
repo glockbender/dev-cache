@@ -153,7 +153,7 @@ fi
 # 4. Forced detach during a Go build, then recovery on reattach.
 (cd "$work/hello" && go build -a -o /dev/null std >/dev/null 2>&1) &
 builder=$!
-sleep 5
+sleep 1
 detach -force
 wait "$builder"
 build_exit=$?
@@ -163,8 +163,11 @@ if wait_for 90 link_is "$local_target" >/dev/null && (cd "$work/hello" && go bui
     if wait_for 150 link_is "$external" >/dev/null &&
         (($(recoveries) > seen)) &&
         (cd "$work/hello" && go build -a -o /dev/null std); then
-        # Non-zero means the detach hit the build; 0 means it had finished.
-        pass "forced detach during a build recovers (build exit $build_exit)"
+        if ((build_exit != 0)); then
+            pass "forced detach during a build recovers (build exit $build_exit)"
+        else
+            fail "forced detach during a build" "the build finished before the detach; nothing was interrupted"
+        fi
     else
         fail "recovery after forced detach during a build" "$(tail -5 "$log_file")"
     fi

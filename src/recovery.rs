@@ -1,0 +1,352 @@
+//! Cleanup before flipping back to a volume that was pulled out mid-write.
+//!
+//! APFS keeps the file system consistent, but the last seconds of writes may
+//! be lost or files left partial. Only rebuildable data lives there, so the
+//! cleanup errs towards deleting: files written in the last minutes before
+//! the disconnect, half-extracted Go modules and leftover temporary files.
+
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use crate::app::Ctx;
+use crate::error::{Error, Result};
+use crate::json::Json;
+use crate::paths::Paths;
+use crate::tools::TOOLS;
+
+/// Files written this long before the last write are treated as suspect.
+pub const RECENT_WINDOW: Duration = Duration::from_mins(10);
+
+/// What the cleanup removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Report {
+    /// Files deleted because they were written just before the disconnect.
+    pub recent: usize,
+    /// Leftover lock and temporary files deleted.
+    pub leftovers: usize,
+    /// Half-extracted Go modules removed.
+    pub partial_modules: usize,
+}
+
+impl Report {
+    /// The JSON form.
+    #[must_use]
+    pub fn to_json(&self) -> Json {
+        let n = |v: usize| Json::Int(i64::try_from(v).unwrap_or(i64::MAX));
+        Json::obj([
+            ("recent_files_deleted", n(self.recent)),
+            ("leftovers_deleted", n(self.leftovers)),
+            ("partial_modules_removed", n(self.partial_modules)),
+        ])
+    }
+
+    /// One line for people.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        format!(
+            "recovery: deleted {} recently written files, {} leftover files, {} half-extracted Go modules",
+            self.recent, self.leftovers, self.partial_modules
+        )
+    }
+}
+
+/// Regular files under `dir` (symlinks are not followed or returned).
+fn walk(ctx: &Ctx<'_>, dir: &Path, out: &mut Vec<(PathBuf, SystemTime)>) -> Result<()> {
+    let entries = match ctx.fs.read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io("read", dir, &e)),
+    };
+    for path in entries {
+        let meta = ctx
+            .fs
+            .symlink_metadata(&path)
+            .map_err(|e| Error::io("inspect", &path, &e))?;
+        if meta.is_dir() {
+            walk(ctx, &path, out)?;
+        } else if meta.is_file() {
+            out.push((path, meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
+        }
+    }
+    Ok(())
+}
+
+fn remove(ctx: &Ctx<'_>, path: &Path) -> Result<bool> {
+    match ctx.fs.remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Error::io("remove", path, &e)),
+    }
+}
+
+/// The extracted folder a `.partial` marker guards:
+/// `cache/download/<module>/@v/<version>.partial` → `<module>@<version>`.
+#[must_use]
+pub fn partial_module_dir(modcache: &Path, marker: &Path) -> Option<PathBuf> {
+    let rel = marker
+        .strip_prefix(modcache.join("cache/download"))
+        .ok()?
+        .to_str()?;
+    let rel = rel.strip_suffix(".partial")?;
+    let (module, version) = rel.rsplit_once("/@v/")?;
+    (!module.is_empty() && !version.is_empty() && !version.contains('/'))
+        .then(|| modcache.join(format!("{module}@{version}")))
+}
+
+fn remove_partial_modules(ctx: &Ctx<'_>, modcache: &Path) -> Result<usize> {
+    let mut files = Vec::new();
+    walk(ctx, &modcache.join("cache/download"), &mut files)?;
+    let mut removed = 0;
+    for (marker, _) in files {
+        let Some(dir) = partial_module_dir(modcache, &marker) else {
+            continue;
+        };
+        // Folder first: a marker without its folder is harmless, a folder
+        // without its marker would be trusted by Go.
+        match ctx.fs.remove_dir_all(&dir) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::io("remove", &dir, &e)),
+        }
+        remove(ctx, &marker)?;
+    }
+    Ok(removed)
+}
+
+/// Verifies the volume and cleans every tool folder on it.
+///
+/// # Errors
+/// When `diskutil verifyVolume` reports a problem (nothing is deleted then)
+/// or a file cannot be removed.
+pub fn run(ctx: &Ctx<'_>, mount: &Path) -> Result<Report> {
+    ctx.sys.verify_volume(mount).map_err(|e| {
+        Error::new(format!(
+            "{} failed verification, so dev-cache stays on the local folder; \
+             repair it with Disk Utility First Aid, then run `dev-cache switch`: {e}",
+            mount.display()
+        ))
+    })?;
+    let root = Paths::external_target(mount);
+    let mut report = Report::default();
+
+    for tool in TOOLS.iter().filter(|t| t.recovery.go_partial) {
+        report.partial_modules += remove_partial_modules(ctx, &root.join(tool.id))?;
+    }
+
+    let mut recent = Vec::new();
+    for tool in TOOLS {
+        for sub in tool.recovery.recent {
+            walk(ctx, &root.join(tool.id).join(sub), &mut recent)?;
+        }
+    }
+    if let Some(newest) = recent.iter().map(|(_, t)| *t).max() {
+        let cutoff = newest
+            .checked_sub(RECENT_WINDOW)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        for (path, modified) in &recent {
+            if *modified >= cutoff && remove(ctx, path)? {
+                report.recent += 1;
+            }
+        }
+    }
+
+    for tool in TOOLS {
+        for (sub, suffix) in tool.recovery.leftovers {
+            let mut files = Vec::new();
+            walk(ctx, &root.join(tool.id).join(sub), &mut files)?;
+            for (path, _) in files {
+                let matches = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(suffix));
+                if matches && remove(ctx, &path)? {
+                    report.leftovers += 1;
+                }
+            }
+        }
+    }
+    ctx.log(&report.describe());
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::RealFs;
+    use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
+    use std::fs::{self, File, FileTimes};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn touch(path: &Path, age: Duration, now: SystemTime) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "x").unwrap();
+        let t = now - age;
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(t))
+            .unwrap();
+    }
+
+    #[test]
+    fn maps_partial_markers_to_module_folders() {
+        let m = Path::new("/c/go-mod");
+        assert_eq!(
+            partial_module_dir(
+                m,
+                Path::new("/c/go-mod/cache/download/github.com/!foo/bar/@v/v1.2.3.partial")
+            ),
+            Some(PathBuf::from("/c/go-mod/github.com/!foo/bar@v1.2.3"))
+        );
+        assert_eq!(
+            partial_module_dir(m, Path::new("/c/go-mod/cache/download/x/@v/v1.zip")),
+            None
+        );
+        assert_eq!(
+            partial_module_dir(m, Path::new("/c/go-mod/cache/download/@v/v1.partial")),
+            None
+        );
+        assert_eq!(
+            partial_module_dir(m, Path::new("/other/x/@v/v1.partial")),
+            None
+        );
+    }
+
+    #[test]
+    fn cleans_recent_files_partial_modules_and_leftovers() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let now = SystemTime::now();
+        let mount = dir.path().join("vol");
+        let root = Paths::external_target(&mount);
+        let gb = root.join("go-build");
+        let gm = root.join("go-mod");
+        let min = |m: u64| Duration::from_secs(m * 60);
+
+        touch(&gb.join("00/old-a"), min(60), now);
+        touch(&gb.join("01/new-a"), min(5), now);
+        touch(&gb.join("02/newest-d"), min(1), now);
+        // Half-extracted module: marker plus a read-only folder.
+        let marker = gm.join("cache/download/example.com/m/@v/v1.0.0.partial");
+        touch(&marker, min(120), now);
+        let module = gm.join("example.com/m@v1.0.0");
+        touch(&module.join("go.mod"), min(120), now);
+        touch(&module.join("Cargo.lock"), min(120), now);
+        fs::set_permissions(&module, fs::Permissions::from_mode(0o555)).unwrap();
+        // A complete module keeps its own lock file.
+        touch(&gm.join("example.com/ok@v1.0.0/Cargo.lock"), min(120), now);
+        touch(
+            &gm.join("cache/download/example.com/ok/@v/v1.0.0.lock"),
+            min(120),
+            now,
+        );
+        touch(
+            &gm.join("cache/download/example.com/ok/@v/v1.0.0.zip123.tmp"),
+            min(120),
+            now,
+        );
+        touch(
+            &gm.join("cache/download/example.com/ok/@v/v1.0.0.zip"),
+            min(120),
+            now,
+        );
+        // Hugging Face: incomplete blob, stale lock, snapshot symlink named *.lock.
+        let hf = root.join("huggingface/hub");
+        touch(&hf.join("models--a/blobs/abc.incomplete"), min(120), now);
+        touch(&hf.join(".locks/models--a/abc.lock"), min(120), now);
+        touch(&hf.join("models--a/blobs/def"), min(120), now);
+        fs::create_dir_all(hf.join("models--a/snapshots/s")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../blobs/def",
+            hf.join("models--a/snapshots/s/poetry.lock"),
+        )
+        .unwrap();
+        // tart is never cleaned.
+        touch(&root.join("tart/vms/a/disk.img"), min(0), now);
+
+        let ctx = Ctx {
+            paths,
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/bin/dev-cache"),
+        };
+        let report = run(&ctx, &mount).unwrap();
+        assert_eq!(
+            report,
+            Report {
+                recent: 2,
+                leftovers: 4,
+                partial_modules: 1
+            }
+        );
+        assert!(gb.join("00/old-a").exists());
+        assert!(!gb.join("01/new-a").exists());
+        assert!(!gb.join("02/newest-d").exists());
+        assert!(!module.exists());
+        assert!(!marker.exists());
+        assert!(gm.join("example.com/ok@v1.0.0/Cargo.lock").exists());
+        assert!(
+            gm.join("cache/download/example.com/ok/@v/v1.0.0.zip")
+                .exists()
+        );
+        assert!(
+            !gm.join("cache/download/example.com/ok/@v/v1.0.0.lock")
+                .exists()
+        );
+        assert!(
+            hf.join("models--a/snapshots/s/poetry.lock")
+                .symlink_metadata()
+                .is_ok()
+        );
+        assert!(hf.join("models--a/blobs/def").exists());
+        assert!(root.join("tart/vms/a/disk.img").exists());
+        assert!(report.describe().contains("2 recently written"));
+        assert_eq!(
+            report.to_json().get("leftovers_deleted").unwrap().as_i64(),
+            Some(4)
+        );
+
+        // A second run finds nothing left to do.
+        assert_eq!(run(&ctx, &mount).unwrap().partial_modules, 0);
+    }
+
+    #[test]
+    fn failed_verification_deletes_nothing() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        *sys.verify_error.borrow_mut() = Some("invalid b-tree".into());
+        let mount = dir.path().join("vol");
+        let file = Paths::external_target(&mount).join("go-build/00/x");
+        touch(&file, Duration::ZERO, SystemTime::now());
+        let ctx = Ctx {
+            paths,
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/bin/dev-cache"),
+        };
+        let err = run(&ctx, &mount).unwrap_err();
+        assert!(err.message().contains("First Aid"), "{err}");
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn empty_volume_is_fine() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let ctx = Ctx {
+            paths,
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/bin/dev-cache"),
+        };
+        assert_eq!(
+            run(&ctx, &dir.path().join("vol")).unwrap(),
+            Report::default()
+        );
+    }
+}

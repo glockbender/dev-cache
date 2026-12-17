@@ -212,26 +212,45 @@ if dc eject >/dev/null && ! [[ -e /Volumes/devcache ]] && link_is "$local_target
 detach
 attach "$work/main"
 
+# rollback <label>: uninstall, then compare with the state before any test.
+# A leftover here is recorded as "previous" by the next init, so check every
+# uninstall, not only the last one.
+rollback() {
+    local out code after
+    out=$(dc uninstall --yes 2>&1)
+    code=$?
+    after=$(snapshot)
+    if ((code == 0)) && [[ $before == "$after" ]]; then
+        pass "rollback $1"
+    else
+        fail "rollback $1" "uninstall exit $code: $out
+$(diff <(echo "$before") <(echo "$after"))
+log:
+$(tail -15 "$log_file")"
+    fi
+}
+
 # 8. Interrupted init, resumed: kill -9 at several points, then re-run.
 for delay in 0.02 0.05 0.1 0.2 0.4; do
-    dc uninstall --yes >/dev/null 2>&1
-    dc init --enable go-build,go-mod,tart,uv --yes >/dev/null 2>&1 &
+    rollback "before init killed after ${delay}s"
+    # The binary itself, not the dc function: killing a function's subshell
+    # would leave the real process running.
+    dev-cache init --enable go-build,go-mod,tart,uv --yes >/dev/null 2>&1 &
     pid=$!
     sleep "$delay"
     kill -9 "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
-    if dc init --enable go-build,go-mod,tart,uv --yes >/dev/null 2>&1 && dc doctor >/dev/null 2>&1; then
+    if out=$(dc init --enable go-build,go-mod,tart,uv --yes 2>&1) && dc doctor >/dev/null 2>&1; then
         pass "init killed after ${delay}s resumes"
     else
-        fail "init killed after ${delay}s" "$(dc doctor 2>&1 | tail -5)"
+        fail "init killed after ${delay}s" "$out
+$(dc doctor 2>&1 | tail -5)"
     fi
 done
 
 # 9. Full rollback restores unset as unset.
-dc uninstall --yes >/dev/null 2>&1
 detach
-after=$(snapshot)
-if [[ $before == "$after" ]]; then pass "full rollback"; else fail "full rollback" "$(diff <(echo "$before") <(echo "$after"))"; fi
+rollback "at the end"
 
 echo
 echo "${#passed[@]} passed, ${#failed[@]} failed"

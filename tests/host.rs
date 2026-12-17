@@ -546,3 +546,32 @@ fn errors_are_json_and_usage_has_its_own_exit_code() {
         .unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains("not set up"));
 }
+
+#[test]
+fn concurrent_inits_keep_the_original_previous_values() {
+    // Two inits at once must not record each other's settings as the
+    // "previous" ones; otherwise uninstall restores dev-cache's own paths.
+    let w = World::new();
+    let init = || {
+        w.command(env!("CARGO_BIN_EXE_dev-cache"))
+            .args(["init", "--enable", "go-build,go-mod,tart,uv", "--yes"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    // The second run starts at different points of the first one.
+    for (round, delay_ms) in [5, 20, 40, 60, 90, 130].into_iter().enumerate() {
+        let first = init();
+        sleep(Duration::from_millis(delay_ms));
+        let runs = [first, init()];
+        for mut run in runs {
+            assert!(run.wait().unwrap().success(), "round {round}");
+        }
+        w.ok(&["uninstall", "--yes"]);
+        assert_eq!(w.go_env_file().trim(), "", "round {round}");
+        assert!(!w.home.join(".zshenv").exists(), "round {round}");
+        assert!(!w.sandbox.join("launchctl/env/TART_HOME").exists());
+        assert!(!w.sandbox.join("launchctl/env/UV_CACHE_DIR").exists());
+    }
+}

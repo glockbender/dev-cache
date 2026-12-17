@@ -1,0 +1,48 @@
+[package]
+name = "dev-cache"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+description = "Keep rebuildable developer caches on an external APFS volume behind one stable symlink, with a local fallback"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/glockbender/dev-cache"
+readme = "README.md"
+keywords = ["cache", "macos", "golang", "symlink", "apfs"]
+categories = ["command-line-utilities", "development-tools"]
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+
+[lints.rustdoc]
+broken_intra_doc_links = "warn"
+private_intra_doc_links = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+indexing_slicing = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+undocumented_unsafe_blocks = "warn"
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

@@ -21,26 +21,6 @@ impl Mechanism {
     }
 }
 
-/// A file-name rule for leftovers that recovery removes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Leftover {
-    /// Names ending with the text.
-    Suffix(&'static str),
-    /// Names containing the text.
-    Contains(&'static str),
-}
-
-impl Leftover {
-    /// Whether `name` matches.
-    #[must_use]
-    pub fn matches(self, name: &str) -> bool {
-        match self {
-            Self::Suffix(s) => name.ends_with(s),
-            Self::Contains(s) => name.contains(s),
-        }
-    }
-}
-
 /// What recovery cleans after the volume was pulled out mid-write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Recovery {
@@ -48,10 +28,13 @@ pub struct Recovery {
     /// files written in the last minutes before the disconnect are deleted.
     /// Only for content that is cheap to fetch or rebuild again.
     pub recent: &'static [&'static str],
-    /// Leftover files removed anywhere in the tool folder.
-    pub leftovers: &'static [Leftover],
-    /// Go's `<module>@<version>.partial` markers: remove the half-extracted
-    /// module folder together with its marker.
+    /// Leftover regular files removed: (sub-folder, file-name suffix). Scoped
+    /// to sub-folders so a module's own `Cargo.lock` is never touched.
+    pub leftovers: &'static [(&'static str, &'static str)],
+    /// Go's `cache/download/<module>/@v/<version>.partial` markers: remove the
+    /// half-extracted `<module>@<version>` folder, then the marker. Go itself
+    /// trusts an extracted folder once the marker is gone, so the marker must
+    /// never be deleted alone.
     pub go_partial: bool,
 }
 
@@ -90,7 +73,7 @@ pub const TOOLS: &[Tool] = &[
         default_location: "~/go/pkg/mod",
         recovery: Recovery {
             recent: &["cache/download"],
-            leftovers: &[Leftover::Suffix(".lock"), Leftover::Contains(".tmp")],
+            leftovers: &[("cache/download", ".lock"), ("cache/download", ".tmp")],
             go_partial: true,
         },
     },
@@ -113,7 +96,7 @@ pub const TOOLS: &[Tool] = &[
         default_location: "~/.cache/huggingface",
         recovery: Recovery {
             recent: &[],
-            leftovers: &[Leftover::Suffix(".incomplete"), Leftover::Suffix(".lock")],
+            leftovers: &[("hub", ".incomplete"), ("hub/.locks", ".lock")],
             go_partial: false,
         },
     },
@@ -122,9 +105,10 @@ pub const TOOLS: &[Tool] = &[
         what: "uv package cache",
         mechanism: Mechanism::EnvVar("UV_CACHE_DIR"),
         default_location: "~/.cache/uv",
+        // uv writes through temporary folders and renames; nothing to clean.
         recovery: Recovery {
             recent: &[],
-            leftovers: &[Leftover::Contains(".tmp")],
+            leftovers: &[],
             go_partial: false,
         },
     },
@@ -162,13 +146,5 @@ mod tests {
         );
         assert!(find("cargo").is_none());
         assert_eq!(ids(), "go-build, go-mod, tart, huggingface, uv");
-    }
-
-    #[test]
-    fn leftover_rules_match_names() {
-        assert!(Leftover::Suffix(".lock").matches("v1.2.3.lock"));
-        assert!(!Leftover::Suffix(".lock").matches("v1.lock.zip"));
-        assert!(Leftover::Contains(".tmp").matches("v1.zip.tmp12345"));
-        assert!(!Leftover::Contains(".tmp").matches("v1.zip"));
     }
 }

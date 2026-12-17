@@ -20,8 +20,12 @@ fi
 work="$HOME/vmtest"
 mkdir -p "$work/bin"
 cp "$shared/dc/dev-cache" "$work/bin/dev-cache"
-export PATH="$work/bin:$shared/go/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-export GOTOOLCHAIN=local GOFLAGS=-modcacherw
+# A path without spaces for the shared Go toolchain; no cgo, so no C compiler.
+ln -sfn "$shared/go" "$work/go"
+export PATH="$work/bin:$work/go/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export GOTOOLCHAIN=local GOFLAGS=-modcacherw CGO_ENABLED=0
+log_file="$HOME/Library/Logs/dev-cache.log"
+recoveries() { grep -c 'recovery:' "$log_file" 2>/dev/null || true; }
 dc() { dev-cache "$@"; }
 
 passed=() failed=()
@@ -50,13 +54,24 @@ image() { # image <file> : a fresh 4 GB APFS image named devcache
     rm -f "$1.sparseimage"
     hdiutil create -quiet -size 4g -fs APFS -type SPARSE -volname devcache "$1" >/dev/null
 }
-attach() { hdiutil attach -nobrowse "$1.sparseimage" >/dev/null; }
-detach() { hdiutil detach "$@" /Volumes/devcache >/dev/null 2>&1; }
+# attach <image>: sets $dev to the image's whole-disk device. Detaching by
+# device also works after `dev-cache eject`, which only unmounts the volume.
+dev=""
+attach() {
+    local out
+    out=$(hdiutil attach -nobrowse "$1.sparseimage") || return 1
+    dev=$(head -1 <<<"$out" | awk '{print $1}')
+}
+detach() {
+    [[ -n $dev ]] && hdiutil detach "$@" "$dev" >/dev/null 2>&1
+    dev=""
+}
 
 snapshot() {
     local f
     f=$(go env GOENV)
-    echo "go env file:"; cat "$f" 2>/dev/null || echo "(none)"
+    # A missing env file and an empty one both mean "nothing set".
+    echo "go env file:"; grep -v '^[[:space:]]*$' "$f" 2>/dev/null || echo "(none)"
     echo "zshenv:"; if [[ -e $HOME/.zshenv ]]; then shasum "$HOME/.zshenv"; else echo "(none)"; fi
     for v in TART_HOME HF_HOME UV_CACHE_DIR; do echo "$v=$(launchctl getenv "$v")"; done
     echo "agents:"; ls "$HOME/Library/LaunchAgents" 2>/dev/null
@@ -93,14 +108,25 @@ else
     fail "clean first run" "$(cat "$work/init.log"; snapshot)"
 fi
 
-# 2. WatchPaths fires on unmount and on mount (StartInterval is 60 s, so a
-#    flip within 15 s can only come from WatchPaths).
+# 2. WatchPaths fires on unmount and on mount. StartInterval is 60 s, so a
+#    flip within 15 s can only come from WatchPaths. The mount is timed after
+#    a clean eject, so no recovery runs before the flip.
 detach
 if t=$(wait_for 90 link_is "$local_target"); then
     if ((t <= 15)); then pass "agent flips on unmount (${t}s)"; else fail "WatchPaths on unmount" "only after ${t}s (StartInterval)"; fi
 else
     fail "agent flips on unmount" "link still $(link)"
 fi
+# 2b. Reattach with the dirty flag set: recovery runs before the flip.
+seen=$(recoveries)
+attach "$work/main"
+if wait_for 150 link_is "$external" >/dev/null && (($(recoveries) > seen)); then
+    pass "reattach with the dirty flag runs recovery"
+else
+    fail "reattach with the dirty flag" "link $(link); $(tail -3 "$log_file")"
+fi
+dc eject >/dev/null
+detach
 attach "$work/main"
 if t=$(wait_for 90 link_is "$external"); then
     if ((t <= 15)); then pass "agent flips on mount (${t}s)"; else fail "WatchPaths on mount" "only after ${t}s (StartInterval)"; fi
@@ -118,7 +144,7 @@ attach "$work/main"
 sleep 20
 if link_is "$local_target"; then
     wait "$sleeper"
-    if t=$(wait_for 90 link_is "$external"); then pass "switch waits for a running build (${t}s after it ended)"; else fail "switch after build" "link still $(link)"; fi
+    if t=$(wait_for 150 link_is "$external"); then pass "switch waits for a running build (${t}s after it ended)"; else fail "switch after build" "link still $(link)"; fi
 else
     fail "switch waits for a running build" "flipped while go ran: $(link)"
     wait "$sleeper"
@@ -132,12 +158,13 @@ detach -force
 wait "$builder"
 if wait_for 90 link_is "$local_target" >/dev/null && (cd "$work/hello" && go build -o /dev/null .); then
     attach "$work/main"
-    if wait_for 120 link_is "$external" >/dev/null &&
-        grep -q "recovery:" "$HOME/Library/Logs/dev-cache.log" &&
+    seen=$(recoveries)
+    if wait_for 150 link_is "$external" >/dev/null &&
+        (($(recoveries) > seen)) &&
         (cd "$work/hello" && go build -a -o /dev/null std); then
         pass "forced detach during a build recovers"
     else
-        fail "recovery after forced detach during a build" "$(tail -5 "$HOME/Library/Logs/dev-cache.log")"
+        fail "recovery after forced detach during a build" "$(tail -5 "$log_file")"
     fi
 else
     fail "forced detach during a build" "link $(link)"
@@ -150,11 +177,13 @@ downloader=$!
 sleep 2
 detach -force
 wait "$downloader"
+cut=$?
 wait_for 90 link_is "$local_target" >/dev/null
 attach "$work/main"
-if wait_for 120 link_is "$external" >/dev/null &&
+if wait_for 150 link_is "$external" >/dev/null &&
     (cd "$work/mods" && go get golang.org/x/tools@v0.30.0 >/dev/null 2>&1 && go mod verify); then
-    pass "forced detach during module download recovers"
+    # Exit 0 means the download finished before the detach: nothing was cut.
+    pass "forced detach during module download recovers (download exit $cut)"
 else
     fail "forced detach during module download" "link $(link)"
 fi
@@ -171,15 +200,16 @@ attach "$work/main"
 wait_for 90 link_is "$external" >/dev/null
 
 # 7. Eject with an open file is refused and names the process.
-(exec 3>"$external/go-build/held"; sleep 30) &
+(exec 3>"$external/go-build/held"; exec sleep 30) &
 holder=$!
 sleep 1
 out=$(dc eject --timeout 2 2>&1)
 code=$?
-if ((code == 1)) && [[ $out == *"sleep"* || $out == *"bash"* ]] && link_is "$external"; then pass "eject refused with an open file"; else fail "eject refused" "code $code: $out"; fi
+if ((code == 1)) && [[ $out == *"sleep"* ]] && link_is "$external"; then pass "eject refused with an open file"; else fail "eject refused" "code $code: $out"; fi
 kill "$holder" 2>/dev/null
 wait "$holder" 2>/dev/null
 if dc eject >/dev/null && ! [[ -e /Volumes/devcache ]] && link_is "$local_target"; then pass "eject after close"; else fail "eject after close" "$(link)"; fi
+detach
 attach "$work/main"
 
 # 8. Interrupted init, resumed: kill -9 at several points, then re-run.

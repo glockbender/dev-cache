@@ -1,0 +1,548 @@
+//! Host integration tests: the real binary, real APFS disk images made with
+//! `hdiutil`, a real `go` — all contained. Each test has its own `HOME`,
+//! volumes folder (images mount there, never in `/Volumes`) and sandbox for
+//! `launchctl` and the process probe. Nothing reaches the real `~/dev-cache`,
+//! Go env file, `~/.zshenv` or LaunchAgents.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    missing_docs,
+    reason = "test code"
+)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::sleep;
+use std::time::Duration;
+
+use dev_cache::json::Json;
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A disposable world: home, volumes folder, sandbox, a Go module.
+struct World {
+    root: PathBuf,
+    home: PathBuf,
+    volumes: PathBuf,
+    sandbox: PathBuf,
+    module: PathBuf,
+    go_dir: PathBuf,
+    images: Vec<Image>,
+}
+
+/// An APFS sparse image, detached on drop.
+struct Image {
+    file: PathBuf,
+    device: Option<String>,
+}
+
+fn run(cmd: &mut Command) -> Output {
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{cmd:?} failed: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+impl Image {
+    fn create(dir: &Path, name: &str) -> Self {
+        let base = dir.join(format!(
+            "{name}-{}",
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        run(Command::new("/usr/bin/hdiutil")
+            .args([
+                "create", "-quiet", "-size", "300m", "-fs", "APFS", "-type", "SPARSE", "-volname",
+                name,
+            ])
+            .arg(&base));
+        Self {
+            file: base.with_extension("sparseimage"),
+            device: None,
+        }
+    }
+
+    /// Attaches under `mountroot`; returns the mount point.
+    fn attach(&mut self, mountroot: &Path) -> PathBuf {
+        let out = run(Command::new("/usr/bin/hdiutil")
+            .args(["attach", "-nobrowse", "-mountroot"])
+            .arg(mountroot)
+            .arg(&self.file));
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let device = text.split_whitespace().next().unwrap().to_owned();
+        let mount = text
+            .lines()
+            .filter_map(|l| l.rsplit('\t').next().map(str::trim))
+            .find(|f| f.starts_with('/') && Path::new(f).starts_with(mountroot))
+            .unwrap()
+            .to_owned();
+        self.device = Some(device);
+        PathBuf::from(mount)
+    }
+
+    fn detach(&mut self, force: bool) {
+        if let Some(device) = self.device.take() {
+            let mut cmd = Command::new("/usr/bin/hdiutil");
+            cmd.arg("detach");
+            if force {
+                cmd.arg("-force");
+            }
+            run(cmd.arg(&device));
+        }
+    }
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        if let Some(device) = self.device.take() {
+            let _ = Command::new("/usr/bin/hdiutil")
+                .args(["detach", "-force", &device])
+                .output();
+        }
+        let _ = fs::remove_file(&self.file);
+    }
+}
+
+impl World {
+    fn new() -> Self {
+        let base = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let root = base.join(format!(
+            "dev-cache-host-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (home, volumes, sandbox, module) = (
+            root.join("home"),
+            root.join("volumes"),
+            root.join("sandbox"),
+            root.join("module"),
+        );
+        for d in [
+            &home,
+            &volumes,
+            &sandbox,
+            &module,
+            &root.join("tmp"),
+            &root.join("images"),
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(
+            module.join("go.mod"),
+            "module example.com/hello\n\ngo 1.21\n",
+        )
+        .unwrap();
+        fs::write(
+            module.join("main.go"),
+            "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"hello\") }\n",
+        )
+        .unwrap();
+        let go = run(Command::new("/bin/sh").args(["-c", "command -v go"]));
+        let go_dir = PathBuf::from(String::from_utf8_lossy(&go.stdout).trim())
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let world = Self {
+            root,
+            home,
+            volumes,
+            sandbox,
+            module,
+            go_dir,
+            images: Vec::new(),
+        };
+        // Containment check before anything can write a Go setting.
+        let goenv = world.go(&["env", "GOENV"]);
+        assert!(
+            goenv.trim().starts_with(world.home.to_str().unwrap()),
+            "GOENV escapes the test home: {goenv}"
+        );
+        world
+    }
+
+    fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.env_clear()
+            .env("HOME", &self.home)
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.go_dir.display()),
+            )
+            .env("TMPDIR", self.root.join("tmp"))
+            .env("DEV_CACHE_VOLUMES_DIR", &self.volumes)
+            .env("DEV_CACHE_SANDBOX", &self.sandbox)
+            .env("GOTOOLCHAIN", "local")
+            .env("GOPROXY", "off")
+            .env("GOFLAGS", "");
+        // Keep coverage of the binary when run under cargo-llvm-cov.
+        for (k, v) in std::env::vars() {
+            if k.starts_with("LLVM_PROFILE") || k.starts_with("CARGO_LLVM_COV") {
+                cmd.env(k, v);
+            }
+        }
+        cmd
+    }
+
+    fn go(&self, args: &[&str]) -> String {
+        let out = run(self.command("go").args(args).current_dir(&self.module));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn build(&self) {
+        run(self
+            .command("go")
+            .args(["build", "-o", "/dev/null", "."])
+            .current_dir(&self.module));
+    }
+
+    /// Runs `dev-cache --json <args>`; returns the exit code and JSON.
+    fn dc(&self, args: &[&str]) -> (i32, Json) {
+        let out = self
+            .command(env!("CARGO_BIN_EXE_dev-cache"))
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let json = Json::parse(&text).unwrap_or_else(|e| {
+            panic!(
+                "{args:?}: {e}: {text} {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out.status.code().unwrap(), json)
+    }
+
+    fn ok(&self, args: &[&str]) -> Json {
+        let (code, json) = self.dc(args);
+        assert_eq!(code, 0, "{args:?}: {}", json.to_pretty());
+        json
+    }
+
+    fn image(&mut self, name: &str) -> usize {
+        self.images
+            .push(Image::create(&self.root.join("images"), name));
+        self.images.len() - 1
+    }
+
+    fn attach(&mut self, i: usize) -> PathBuf {
+        let mountroot = self.volumes.clone();
+        self.images[i].attach(&mountroot)
+    }
+
+    fn link(&self) -> PathBuf {
+        fs::read_link(self.home.join("dev-cache")).unwrap()
+    }
+
+    fn local(&self) -> PathBuf {
+        self.home.join(".dev-cache-local")
+    }
+
+    fn go_env_file(&self) -> String {
+        fs::read_to_string(self.home.join("Library/Application Support/go/env")).unwrap_or_default()
+    }
+
+    fn set_busy(&self, procs: &str) {
+        fs::write(self.sandbox.join("processes"), procs).unwrap();
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        self.images.clear();
+        // Go marks module files read-only.
+        let _ = Command::new("/bin/chmod")
+            .args(["-R", "u+w"])
+            .arg(&self.root)
+            .output();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn s<'a>(j: &'a Json, path: &[&str]) -> &'a str {
+    path.iter()
+        .fold(j, |j, k| j.get(k).unwrap())
+        .as_str()
+        .unwrap()
+}
+
+fn files_under(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .map(|e| {
+            let p = e.unwrap().path();
+            if p.is_dir() { files_under(&p) } else { 1 }
+        })
+        .sum()
+}
+
+/// A writer that keeps creating files through `~/dev-cache` until killed.
+fn writer(world: &World) -> Child {
+    world
+        .command("/bin/sh")
+        .args(["-c", "i=0; while :; do i=$((i+1)); echo $i > \"$HOME/dev-cache/go-build/w-$i\" 2>/dev/null; done"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn full_cycle_on_a_real_image() {
+    let mut w = World::new();
+    let before_zshenv = w.home.join(".zshenv").exists();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    let external = mount.join("dev-cache");
+
+    // First setup adopts the volume and points everything at it.
+    let init = w.ok(&["init", "--enable", "go-build,go-mod,tart", "--yes"]);
+    assert_eq!(init.get("marked").unwrap().as_bool(), Some(true));
+    assert_eq!(s(&init, &["switch", "to"]), external.to_str().unwrap());
+    assert!(mount.join(".dev-cache-volume").exists());
+    assert!(mount.join(".dev-cache-dirty").exists());
+    assert_eq!(w.link(), external);
+    assert_eq!(
+        w.go(&["env", "GOCACHE"]).trim(),
+        w.home.join("dev-cache/go-build").to_str().unwrap()
+    );
+    assert!(
+        fs::read_to_string(w.home.join(".zshenv"))
+            .unwrap()
+            .contains("TART_HOME")
+    );
+    assert_eq!(
+        fs::read_to_string(w.sandbox.join("launchctl/env/TART_HOME")).unwrap(),
+        w.home.join("dev-cache/tart").to_str().unwrap()
+    );
+    assert!(w.sandbox.join("launchctl/loaded").exists());
+    assert!(
+        fs::read_to_string(
+            w.home
+                .join("Library/LaunchAgents/io.github.glockbender.dev-cache.plist")
+        )
+        .unwrap()
+        .contains("<string>agent</string>")
+    );
+
+    // A Go build fills the cache on the volume.
+    w.build();
+    assert!(files_under(&external.join("go-build")) > 10);
+    assert_eq!(files_under(&w.local().join("go-build")), 0);
+    let doctor = w.ok(&["doctor"]);
+    assert_eq!(
+        doctor.get("healthy").unwrap().as_bool(),
+        Some(true),
+        "{}",
+        doctor.to_pretty()
+    );
+    assert_eq!(s(&w.ok(&["status"]), &["volume", "state"]), "ready");
+
+    eject_and_reattach(&mut w, img);
+    let mount = pulled_out_and_recovered(&mut w, img);
+    rolled_back(&w, &mount, before_zshenv);
+}
+
+fn eject_and_reattach(w: &mut World, img: usize) {
+    // Planned eject: link local, flag cleared, volume unmounted.
+    let eject = w.ok(&["eject", "--timeout", "10"]);
+    assert_eq!(s(&eject, &["outcome"]), "ejected");
+    assert_eq!(w.link(), w.local());
+    w.images[img].detach(false);
+    assert_eq!(s(&w.ok(&["switch"]), &["outcome"]), "unchanged");
+    w.build(); // works locally
+    assert!(files_under(&w.local().join("go-build")) > 10);
+
+    // Reattach after a clean eject: no recovery needed.
+    let mount = w.attach(img);
+    assert!(!mount.join(".dev-cache-dirty").exists());
+    let back = w.ok(&["switch"]);
+    assert_eq!(s(&back, &["outcome"]), "flipped");
+    assert_eq!(back.get("recovery"), Some(&Json::Null));
+    assert_eq!(w.link(), mount.join("dev-cache"));
+}
+
+fn pulled_out_and_recovered(w: &mut World, img: usize) -> PathBuf {
+    // Pulled out mid-write: a writer runs while the image is force-detached.
+    let mut child = writer(w);
+    sleep(Duration::from_millis(500));
+    w.images[img].detach(true);
+    sleep(Duration::from_millis(200));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let gone = w.ok(&["switch"]);
+    assert_eq!(s(&gone, &["outcome"]), "flipped");
+    assert_eq!(w.link(), w.local());
+    w.build();
+
+    // Reattached dirty: verified, recent files cleaned, then flipped back.
+    let mount = w.attach(img);
+    assert!(mount.join(".dev-cache-dirty").exists());
+    let recovered = w.ok(&["switch"]);
+    assert_eq!(
+        s(&recovered, &["outcome"]),
+        "flipped",
+        "{}",
+        recovered.to_pretty()
+    );
+    let deleted = recovered
+        .get("recovery")
+        .unwrap()
+        .get("recent_files_deleted")
+        .unwrap()
+        .as_i64()
+        .unwrap();
+    assert!(deleted > 0, "{}", recovered.to_pretty());
+    assert_eq!(w.link(), mount.join("dev-cache"));
+    w.build(); // the next build succeeds on the cleaned cache
+    mount
+}
+
+fn rolled_back(w: &World, mount: &Path, before_zshenv: bool) {
+    // Full rollback: unset stays unset, created files go, data stays.
+    let un = w.ok(&["uninstall", "--yes"]);
+    assert_eq!(un.get("applied").unwrap().as_bool(), Some(true));
+    assert!(!w.go_env_file().contains("GOCACHE"), "{}", w.go_env_file());
+    assert!(!w.go_env_file().contains("GOMODCACHE"));
+    assert_eq!(w.home.join(".zshenv").exists(), before_zshenv);
+    assert!(!w.sandbox.join("launchctl/env/TART_HOME").exists());
+    assert!(!w.sandbox.join("launchctl/loaded").exists());
+    assert!(
+        !w.home
+            .join("Library/LaunchAgents/io.github.glockbender.dev-cache.plist")
+            .exists()
+    );
+    assert!(fs::symlink_metadata(w.home.join("dev-cache")).is_err());
+    assert!(files_under(&mount.join("dev-cache/go-build")) > 0);
+    assert_eq!(
+        w.go(&["env", "GOCACHE"]).trim(),
+        w.home.join("Library/Caches/go-build").to_str().unwrap()
+    );
+}
+
+#[test]
+fn busy_processes_defer_the_switch_back() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    w.images[img].detach(true);
+    w.ok(&["switch"]);
+    assert_eq!(w.link(), w.local());
+
+    w.set_busy("4242 /usr/local/go/bin/go\n");
+    let mount = {
+        let m = w.attach(img);
+        assert_eq!(m, mount);
+        m
+    };
+    let deferred = w.ok(&["switch"]);
+    assert_eq!(s(&deferred, &["outcome"]), "deferred");
+    assert_eq!(
+        s(
+            &deferred.get("busy").unwrap().as_array().unwrap()[0],
+            &["name"]
+        ),
+        "go"
+    );
+    assert_eq!(w.link(), w.local());
+    let status = w.ok(&["status"]);
+    assert_eq!(status.get("switch_pending").unwrap().as_bool(), Some(true));
+
+    w.set_busy("");
+    let flipped = w.ok(&["agent"]);
+    assert_eq!(s(&flipped, &["switch", "outcome"]), "flipped");
+    assert_eq!(w.link(), mount.join("dev-cache"));
+}
+
+#[test]
+fn unmarked_and_foreign_volumes_are_ignored() {
+    let mut w = World::new();
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    assert_eq!(w.link(), w.local());
+
+    // Another disk with the same name and no marker.
+    let other = w.image("devcache");
+    let mount = w.attach(other);
+    let st = w.ok(&["switch"]);
+    assert_eq!(s(&st, &["outcome"]), "unchanged");
+    assert_eq!(s(&st, &["volume", "state"]), "unmarked");
+    assert_eq!(w.link(), w.local());
+
+    // A marker copied from another volume does not count either.
+    fs::write(
+        mount.join(".dev-cache-volume"),
+        "uuid=00000000-0000-0000-0000-000000000000\n",
+    )
+    .unwrap();
+    let st = w.ok(&["switch"]);
+    assert_eq!(s(&st, &["volume", "state"]), "foreign");
+    assert_eq!(w.link(), w.local());
+    let doctor = w.ok(&["doctor"]);
+    let volume_check = doctor
+        .get("checks")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| s(c, &["name"]) == "volume")
+        .unwrap()
+        .clone();
+    assert_eq!(s(&volume_check, &["level"]), "warn");
+}
+
+#[test]
+fn eject_is_refused_while_a_file_is_open() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    let held = fs::File::create(mount.join("dev-cache/go-build/held")).unwrap();
+    let (code, refused) = w.dc(&["eject", "--timeout", "1"]);
+    assert_eq!(code, 1);
+    assert_eq!(s(&refused, &["outcome"]), "refused");
+    let me = i64::from(std::process::id());
+    let open_by = refused.get("open_by").unwrap().as_array().unwrap();
+    assert!(
+        open_by
+            .iter()
+            .any(|p| p.get("pid").unwrap().as_i64() == Some(me)),
+        "{}",
+        refused.to_pretty()
+    );
+    assert_eq!(w.link(), mount.join("dev-cache"));
+    assert!(mount.join(".dev-cache-dirty").exists());
+    drop(held);
+    assert_eq!(s(&w.ok(&["eject"]), &["outcome"]), "ejected");
+}
+
+#[test]
+fn errors_are_json_and_usage_has_its_own_exit_code() {
+    let w = World::new();
+    let (code, j) = w.dc(&["status", "--fix"]);
+    assert_eq!(code, 2);
+    assert!(s(&j, &["error"]).contains("--fix"));
+    let (code, j) = w.dc(&["enable", "go-build"]);
+    assert_eq!(code, 1);
+    assert!(s(&j, &["error"]).contains("init"));
+    let (code, _) = w.dc(&["init", "--enable", "go-build"]);
+    assert_eq!(
+        code, 2,
+        "non-interactive init without --yes must not prompt"
+    );
+    let out = w
+        .command(env!("CARGO_BIN_EXE_dev-cache"))
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("not set up"));
+}

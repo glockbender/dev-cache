@@ -185,15 +185,30 @@ fn sandbox_io(action: &str, path: &Path) -> impl FnOnce(std::io::Error) -> Error
     move |e| Error::io(&action, &path, &e)
 }
 
-/// Parses `diskutil info` output for the volume UUID.
+/// A field of `diskutil info` output, such as `Volume UUID`.
 #[must_use]
-pub fn parse_volume_uuid(info: &str) -> Option<String> {
+pub fn parse_info_field(info: &str, field: &str) -> Option<String> {
     info.lines().find_map(|line| {
         let (key, value) = line.split_once(':')?;
-        (key.trim() == "Volume UUID")
+        (key.trim() == field)
             .then(|| value.trim().to_owned())
             .filter(|v| !v.is_empty())
     })
+}
+
+/// Parses `diskutil info` output for the volume UUID.
+#[must_use]
+pub fn parse_volume_uuid(info: &str) -> Option<String> {
+    parse_info_field(info, "Volume UUID")
+}
+
+fn is_mount_point(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let parent = path.parent().unwrap_or(path);
+    match (fs::metadata(path), fs::metadata(parent)) {
+        (Ok(m), Ok(p)) => m.dev() != p.dev(),
+        _ => false,
+    }
 }
 
 /// Parses `ps -axo pid=,comm=` output, keeping processes named in `names`.
@@ -385,7 +400,32 @@ impl Sys for RealSys {
     }
 
     fn verify_volume(&self, mount: &Path) -> Result<()> {
-        run_ok("/usr/sbin/diskutil", &["verifyVolume", path_arg(mount)?]).map(drop)
+        // verifyVolume unmounts the volume to check it and does not always
+        // mount it back where it was (seen with custom mount points), so
+        // remember the device and put it back ourselves.
+        let info = run_ok("/usr/sbin/diskutil", &["info", path_arg(mount)?])?;
+        let device = parse_info_field(&info, "Device Identifier")
+            .ok_or_else(|| Error::new(format!("no device for {}", mount.display())))?;
+        let verified = run_ok("/usr/sbin/diskutil", &["verifyVolume", &device]);
+        if !is_mount_point(mount) {
+            let _ = fs::create_dir_all(mount);
+            let at_place = ["mount", "-mountPoint", path_arg(mount)?, &device];
+            run_ok("/usr/sbin/diskutil", &at_place)
+                .or_else(|_| run_ok("/usr/sbin/diskutil", &["mount", &device]))
+                .map_err(|e| {
+                    Error::new(format!(
+                        "{} was not mounted back after verification: {e}",
+                        mount.display()
+                    ))
+                })?;
+            if !is_mount_point(mount) {
+                return Err(Error::new(format!(
+                    "the volume came back at another place than {}; run `dev-cache switch` again",
+                    mount.display()
+                )));
+            }
+        }
+        verified.map(drop)
     }
 
     fn unmount_volume(&self, mount: &Path) -> Result<()> {
@@ -404,6 +444,12 @@ mod tests {
         assert_eq!(parse_volume_uuid(info).as_deref(), Some("ABC-123"));
         assert_eq!(parse_volume_uuid("   Volume UUID:   \n"), None);
         assert_eq!(parse_volume_uuid("nothing"), None);
+        let info = "   Device Identifier:         disk8s1\n";
+        assert_eq!(
+            parse_info_field(info, "Device Identifier").as_deref(),
+            Some("disk8s1")
+        );
+        assert!(!is_mount_point(Path::new("/nonexistent/x")));
     }
 
     #[test]

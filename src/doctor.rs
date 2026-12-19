@@ -3,7 +3,8 @@
 //! Each enabled tool must really resolve to `~/dev-cache/<tool>`. With
 //! `--fix`, it repairs what it can by re-running the idempotent steps.
 
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::agent;
 use crate::app::Ctx;
@@ -11,10 +12,11 @@ use crate::error::Result;
 use crate::json::Json;
 use crate::lock;
 use crate::ops;
-use crate::state::{State, Status};
+use crate::prune;
+use crate::state::{State, Status, ToolRecord};
 use crate::switch;
 use crate::sys;
-use crate::tools::{self, Mechanism, Needs};
+use crate::tools::{self, Mechanism, Needs, OldDefault, Tool, Under};
 use crate::volume::{self, Volume};
 use crate::zshenv;
 
@@ -255,20 +257,20 @@ fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
         Err(e) => check("LaunchAgent", Level::Warn, e.message()),
     });
     for (id, record) in &state.tools {
-        out.extend(tool_checks(ctx, id, record.status));
+        out.extend(tool_checks(ctx, id, record));
     }
     out
 }
 
-fn tool_checks(ctx: &Ctx<'_>, id: &str, status: Status) -> Vec<Check> {
+fn tool_checks(ctx: &Ctx<'_>, id: &str, record: &ToolRecord) -> Vec<Check> {
     let Some(tool) = tools::find(id) else {
         return vec![check(id, Level::Warn, "unknown tool in the state file")];
     };
-    if status != Status::Enabled {
+    if record.status != Status::Enabled {
         return vec![check(
             id,
             Level::Fail,
-            format!("interrupted while {}", status.as_str()),
+            format!("interrupted while {}", record.status.as_str()),
         )];
     }
     let var = tool.mechanism.var();
@@ -283,7 +285,172 @@ fn tool_checks(ctx: &Ctx<'_>, id: &str, status: Status) -> Vec<Check> {
             out.extend(toolchain_check(ctx, id, needs));
         }
     }
+    if let Some(old) = tool.old_default {
+        out.extend(old_default_checks(ctx, tool, old, record.enabled_at));
+    }
     out
+}
+
+/// How far back writes to an old default folder count when the state file
+/// does not say when the tool was enabled (a record from an older dev-cache).
+const UNDATED_WINDOW: Duration = Duration::from_hours(7 * 24);
+
+/// At most this many entries are counted for a folder's size, so a huge
+/// module cache costs a moment, not minutes.
+const SIZE_LIMIT: usize = 200_000;
+
+/// Whether the tool's old default folder was written after the tool was
+/// enabled. Then some process bypasses the setting, and its data piles up on
+/// the internal disk again.
+fn old_default_checks(
+    ctx: &Ctx<'_>,
+    tool: &Tool,
+    old: OldDefault,
+    enabled_at: Option<u64>,
+) -> Vec<Check> {
+    let now = ctx.sys.now();
+    let (since, when) = enabled_at.map_or_else(
+        || {
+            (
+                now.checked_sub(UNDATED_WINDOW).unwrap_or(UNIX_EPOCH),
+                format!(
+                    "in the last 7 days (the state file does not say when {} was enabled)",
+                    tool.id
+                ),
+            )
+        },
+        |secs| {
+            let at = UNIX_EPOCH + Duration::from_secs(secs);
+            (
+                at,
+                format!("since {} was enabled {}", tool.id, ago(now, at)),
+            )
+        },
+    );
+    old_default_folders(ctx, old)
+        .into_iter()
+        .filter_map(|folder| {
+            // A symlink in its place (or none) routes the writes elsewhere.
+            if !std::fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) {
+                return None;
+            }
+            let probe = if old.probe.is_empty() {
+                folder.clone()
+            } else {
+                folder.join(old.probe)
+            };
+            let last = newest_write(&probe, since)?;
+            let (bytes, complete) = tree_size(&folder, SIZE_LIMIT);
+            Some(check(
+                tool.id,
+                Level::Warn,
+                format!(
+                    "{} ({}{}, last written {}) was written {when}, so something bypasses \
+                     the setting: {}; once it is found, move the folder to the Trash so that \
+                     the next such write shows here",
+                    folder.display(),
+                    if complete { "" } else { "over " },
+                    prune::size(bytes),
+                    ago(now, last),
+                    old.bypass,
+                ),
+            ))
+        })
+        .collect()
+}
+
+/// Where the old default folder can be.
+fn old_default_folders(ctx: &Ctx<'_>, old: OldDefault) -> Vec<PathBuf> {
+    let home = ctx.paths.home();
+    match old.under {
+        Under::Home => vec![home.join(old.path)],
+        Under::GoPath => {
+            // Go's default GOPATH, and the one set here: a process with
+            // GOENV=off still reads a GOPATH environment variable.
+            let mut out = vec![home.join("go").join(old.path)];
+            if let Ok(gopath) = ctx.sys.go_env("GOPATH")
+                && let Some(first) = gopath.split(':').next().filter(|p| !p.is_empty())
+            {
+                let folder = Path::new(first).join(old.path);
+                if !out.contains(&folder) {
+                    out.push(folder);
+                }
+            }
+            out
+        }
+    }
+}
+
+/// The newest file written after `since` under `root`, if any, without
+/// reading every file: adding a file changes its folder's modification time,
+/// so only the files of folders changed since then are looked at. A file
+/// rewritten in place in an older folder is missed; Go writes new files.
+/// Entry kinds come from the folder listing, so files cost nothing until
+/// then. What cannot be read is skipped, and a symlink is never followed.
+fn newest_write(root: &Path, since: SystemTime) -> Option<SystemTime> {
+    let mut newest = None;
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(dir) = folders.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let changed = meta.modified().is_ok_and(|t| t > since);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                folders.push(entry.path());
+            } else if changed
+                && let Ok(t) = entry.metadata().and_then(|m| m.modified())
+                && t > since
+            {
+                newest = newest.max(Some(t));
+            }
+        }
+    }
+    newest
+}
+
+/// Bytes of the files under `root`, and whether all were counted: the walk
+/// stops after `limit` entries.
+fn tree_size(root: &Path, limit: usize) -> (u64, bool) {
+    let mut bytes = 0u64;
+    let mut seen = 0usize;
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(dir) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > limit {
+                return (bytes, false);
+            }
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => folders.push(entry.path()),
+                Ok(_) => bytes += entry.metadata().map_or(0, |m| m.len()),
+                Err(_) => {}
+            }
+        }
+    }
+    (bytes, true)
+}
+
+/// How long before `now` a moment was, in words.
+fn ago(now: SystemTime, then: SystemTime) -> String {
+    match now.duration_since(then).map_or(0, |d| d.as_secs()) {
+        s if s < 60 => "just now".to_owned(),
+        s if s < 2 * 3600 => format!("{} min ago", s / 60),
+        s if s < 48 * 3600 => format!("{} h ago", s / 3600),
+        s => format!("{} days ago", s / 86_400),
+    }
 }
 
 /// Whether the installed program is new enough to read the setting. Run in
@@ -759,5 +926,183 @@ mod tests {
                 .filter(|c| c.name == "go-build")
                 .all(|c| !c.detail.contains("--version"))
         );
+    }
+
+    /// Sets the modification time of a file or folder.
+    fn stamp(path: &Path, t: SystemTime) {
+        use std::fs::{File, FileTimes};
+        File::open(path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(t))
+            .unwrap();
+    }
+
+    /// The warnings about writes to `id`'s old default folder.
+    fn bypasses(d: &Doctor, id: &str) -> Vec<String> {
+        d.checks
+            .iter()
+            .filter(|c| c.name == id && c.detail.contains("bypasses"))
+            .inspect(|c| assert_eq!(c.level, Level::Warn))
+            .map(|c| c.detail.clone())
+            .collect()
+    }
+
+    #[test]
+    fn warns_when_an_old_default_folder_is_written_after_enable() {
+        let (_d, paths, sys) = setup();
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        // Enabled a day ago by the fake clock; files written below carry
+        // the real time.
+        let real = SystemTime::now();
+        sys.now.set(real - Duration::from_hours(24));
+        let options = InitOptions {
+            enable: vec![
+                tools::find("go-build").unwrap(),
+                tools::find("go-mod").unwrap(),
+            ],
+            ..InitOptions::default()
+        };
+        init(&ctx, &options).unwrap();
+        sys.now.set(real + Duration::from_secs(30));
+        let doctor = || run(&ctx, false).unwrap();
+        assert!(bypasses(&doctor(), "go-build").is_empty());
+
+        // A cache kept from before the enable is fine.
+        let cache = paths.home().join("Library/Caches/go-build");
+        let before = real - Duration::from_hours(48);
+        for name in ["README", "00/a-d", "00/b-d", "ff/c-a"] {
+            let file = cache.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "x").unwrap();
+            stamp(&file, before);
+        }
+        for dir in ["00", "ff", ""] {
+            stamp(&cache.join(dir), before);
+        }
+        assert!(bypasses(&doctor(), "go-build").is_empty());
+        // Removing an entry changes its folder, but writes nothing.
+        fs::remove_file(cache.join("00/b-d")).unwrap();
+        assert!(bypasses(&doctor(), "go-build").is_empty());
+
+        // Go run with GOENV=off writes a new entry.
+        fs::write(cache.join("ff/d-d"), vec![0u8; 3000]).unwrap();
+        let d = doctor();
+        let found = bypasses(&d, "go-build");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(
+            found[0],
+            format!(
+                "{} (2.9 KB, last written just now) was written since go-build was enabled \
+                 24 h ago, so something bypasses the setting: a process that runs Go with \
+                 GOENV=off (Go then skips its env file) or with GOCACHE in its own \
+                 environment, or a program started before go-build was enabled that kept the \
+                 old location; once it is found, move the folder to the Trash so that the next \
+                 such write shows here",
+                cache.display()
+            )
+        );
+        assert!(d.healthy(), "{:#?}", d.checks);
+        assert!(bypasses(&d, "go-mod").is_empty());
+
+        // A symlink in its place leads elsewhere and is not followed.
+        let moved = paths.home().join("moved-go-build");
+        fs::rename(&cache, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &cache).unwrap();
+        assert!(bypasses(&doctor(), "go-build").is_empty());
+
+        // go-mod: Go's default GOPATH and the one set here are both watched,
+        // and only the download cache is searched.
+        let extracted = paths.home().join("go/pkg/mod/example.com/m@v1.0.0/m.go");
+        fs::create_dir_all(extracted.parent().unwrap()).unwrap();
+        fs::write(&extracted, "package m").unwrap();
+        assert!(bypasses(&doctor(), "go-mod").is_empty());
+        let gopath = paths.home().join("work");
+        sys.go_file
+            .borrow_mut()
+            .insert("GOPATH".into(), format!("{}:/elsewhere", gopath.display()));
+        let info = gopath.join("pkg/mod/cache/download/example.com/m/@v/v1.0.0.info");
+        fs::create_dir_all(info.parent().unwrap()).unwrap();
+        fs::write(&info, "{}").unwrap();
+        let found = bypasses(&doctor(), "go-mod");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with(&format!(
+                "{} (2 B, last written just now) was written since go-mod was enabled",
+                gopath.join("pkg/mod").display()
+            )) && found[0].contains("GOMODCACHE in its own environment"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn without_an_enable_time_the_last_seven_days_count() {
+        let (_d, paths, sys) = setup();
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let options = InitOptions {
+            enable: vec![tools::find("go-build").unwrap()],
+            ..InitOptions::default()
+        };
+        init(&ctx, &options).unwrap();
+        let mut state = State::load(&RealFs, &paths).unwrap().unwrap();
+        state.tools.get_mut("go-build").unwrap().enabled_at = None;
+        state.save(&RealFs, &paths).unwrap();
+        let real = SystemTime::now();
+        sys.now.set(real);
+
+        let cache = paths.home().join("Library/Caches/go-build");
+        let entry = cache.join("0a/e-d");
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(&entry, "x").unwrap();
+        let age = |days: u64| {
+            let t = real - Duration::from_hours(days * 24);
+            for p in [&entry, &cache.join("0a"), &cache] {
+                stamp(p, t);
+            }
+        };
+        age(8);
+        assert!(bypasses(&run(&ctx, false).unwrap(), "go-build").is_empty());
+        age(6);
+        let found = bypasses(&run(&ctx, false).unwrap(), "go-build");
+        assert!(
+            found[0].contains(
+                "(1 B, last written 6 days ago) was written in the last 7 days (the state \
+                 file does not say when go-build was enabled)"
+            ),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn sizes_stop_counting_at_the_limit() {
+        let dir = TempDir::new();
+        for (name, len) in [("a", 10), ("b/c", 20), ("b/d", 30)] {
+            let file = dir.path().join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, vec![0u8; len]).unwrap();
+        }
+        assert_eq!(tree_size(dir.path(), 10), (60, true));
+        assert!(!tree_size(dir.path(), 2).1);
+        assert_eq!(tree_size(&dir.path().join("none"), 10), (0, true));
+    }
+
+    #[test]
+    fn ages_read_well() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_hours(1000);
+        let ago_by = |secs: u64| ago(now, now - Duration::from_secs(secs));
+        assert_eq!(ago_by(59), "just now");
+        assert_eq!(ago_by(60 * 61), "61 min ago");
+        assert_eq!(ago_by(3600 * 47), "47 h ago");
+        assert_eq!(ago_by(3600 * 49), "2 days ago");
+        assert_eq!(ago(now, now + Duration::from_secs(5)), "just now");
     }
 }

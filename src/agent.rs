@@ -229,6 +229,7 @@ mod tests {
                     status,
                     var: var.into(),
                     previous: Previous::GoEnv { value: None },
+                    enabled_at: None,
                 },
             );
         }

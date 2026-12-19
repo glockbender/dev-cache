@@ -188,6 +188,7 @@ impl FakeSys {
             "GOMODCACHE".to_owned(),
             home.join("go/pkg/mod").display().to_string(),
         );
+        go_defaults.insert("GOPATH".to_owned(), home.join("go").display().to_string());
         Self {
             steps,
             uuids: RefCell::default(),

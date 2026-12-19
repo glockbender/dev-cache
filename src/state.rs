@@ -193,14 +193,12 @@ impl State {
                 },
                 other => return Err(format!("unknown previous kind {other}")),
             };
-            let enabled_at = match r.get("enabled_at") {
-                None | Some(Json::Null) => None,
-                Some(j) => Some(
-                    j.as_i64()
-                        .and_then(|t| u64::try_from(t).ok())
-                        .ok_or("bad enabled_at")?,
-                ),
-            };
+            // Only doctor reads it, so a bad value counts as missing rather
+            // than blocking `disable` and `uninstall`.
+            let enabled_at = r
+                .get("enabled_at")
+                .and_then(Json::as_i64)
+                .and_then(|t| u64::try_from(t).ok());
             tools.insert(
                 id.clone(),
                 ToolRecord {
@@ -324,8 +322,6 @@ mod tests {
             r#"{"version": 1, "volume_name": "d", "tools": {"a": {"status": "x", "var": "V", "previous": {"kind": "go-env", "value": null}}}}"#,
             r#"{"version": 1, "volume_name": "d", "tools": {"a": {"status": "enabled", "var": "V", "previous": {"kind": "zzz"}}}}"#,
             r#"{"version": 1, "volume_name": "d", "volume_uuid": 3, "tools": {}}"#,
-            r#"{"version": 1, "volume_name": "d", "tools": {"a": {"status": "enabled", "var": "V", "previous": {"kind": "go-env", "value": null}, "enabled_at": -1}}}"#,
-            r#"{"version": 1, "volume_name": "d", "tools": {"a": {"status": "enabled", "var": "V", "previous": {"kind": "go-env", "value": null}, "enabled_at": "today"}}}"#,
         ] {
             std::fs::write(paths.state_file(), bad).unwrap();
             assert!(State::load(&RealFs, &paths).is_err(), "accepted {bad}");
@@ -340,6 +336,17 @@ mod tests {
         .unwrap();
         let s = State::from_json(&json).unwrap();
         assert_eq!(s.tools["go-mod"].enabled_at, None);
+        // A bad value counts as missing.
+        for bad in ["-1", r#""today""#] {
+            let json = Json::parse(&format!(
+                r#"{{"version": 1, "volume_name": "d", "volume_uuid": null, "tools": {{"go-mod": {{"status": "enabled", "var": "GOMODCACHE", "previous": {{"kind": "go-env", "value": null}}, "enabled_at": {bad}}}}}}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                State::from_json(&json).unwrap().tools["go-mod"].enabled_at,
+                None
+            );
+        }
     }
 
     #[test]

@@ -301,11 +301,18 @@ fn unmount_when_closed(
     // and its recovery is owed too. An attachment that cannot be read keeps
     // it as well; that costs at most a needless recovery.
     if on_volume {
-        let owed = switch::recorded_attachment(ctx, mount).is_some()
-            && switch::reattached_since_flag(ctx, mount, switch::attachment(ctx, mount).as_ref())
-                != Some(false);
+        let current = switch::recorded_attachment(ctx, mount)
+            .is_some()
+            .then(|| switch::attachment(ctx, mount));
+        let owed = current
+            .as_ref()
+            .is_some_and(|c| switch::reattached_since_flag(ctx, mount, c.as_ref()) != Some(false));
         let flag = switch::dirty_flag(mount);
         if owed {
+            // Eject may be the first to see the other attachment (a long
+            // prune held the lock meanwhile): what it was found as must
+            // bound the recovery, or writes made since end its window.
+            switch::record_reattached(ctx, mount, current.flatten().as_ref());
             ctx.log(&format!(
                 "eject keeps the dirty flag on {}: the disk was attached again since it was \
                  last seen in use, and it is recovered on the next attach",
@@ -497,15 +504,33 @@ mod tests {
         assert_eq!(w.link(), Some(w.paths.local_target()));
         let flag = std::fs::read_to_string(switch::dirty_flag(&w.mount())).unwrap();
         assert!(flag.contains(&first.id()), "{flag}");
+        // Eject was the first to see the other attachment, so it records
+        // when that was made: a later attach must not bound the recovery.
+        let reattached = format!("reattached {}", first.since + 60);
+        assert!(flag.contains(&reattached), "{flag}");
         let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
         assert!(log.contains("eject keeps the dirty flag"), "{log}");
-        // So does one whose attachment cannot be read.
+        // Attached once more and ejected again: the first time stays.
+        w.attach();
+        std::fs::write(switch::dirty_flag(&w.mount()), &flag).unwrap();
+        *w.sys.attachment.borrow_mut() = Some(crate::sys::Attachment {
+            since: first.since + 600,
+            ..first
+        });
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap();
+        assert!(e.succeeded());
+        assert_eq!(
+            std::fs::read_to_string(switch::dirty_flag(&w.mount())).unwrap(),
+            flag
+        );
+        // So does one whose attachment cannot be read, with nothing to add.
         let w = World::new();
         w.attach();
         *w.sys.attachment.borrow_mut() = None;
         let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap();
         assert!(e.succeeded());
-        assert!(switch::dirty_flag(&w.mount()).exists());
+        let kept = std::fs::read_to_string(switch::dirty_flag(&w.mount())).unwrap();
+        assert!(!kept.contains("reattached"), "{kept}");
         // A flag from an older version, without an attachment, is cleared.
         let w = World::new();
         w.attach();

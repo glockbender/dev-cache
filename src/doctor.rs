@@ -277,7 +277,12 @@ fn tool_checks(ctx: &Ctx<'_>, id: &str, status: Status) -> Vec<Check> {
         Mechanism::GoEnv(_) => vec![go_check(ctx, id, var, &expected)],
         Mechanism::EnvVar(_) => env_checks(ctx, id, var, &expected),
     };
-    out.extend(tool.needs.map(|n| version_check(ctx, id, n)));
+    if let Some(needs) = tool.needs {
+        out.push(version_check(ctx, id, needs));
+        if needs.per_toolchain {
+            out.extend(toolchain_check(ctx, id, needs));
+        }
+    }
     out
 }
 
@@ -289,7 +294,9 @@ fn version_check(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Check {
     let (major, minor) = needs.min;
     match ctx.sys.program_version(program, ctx.paths.home()) {
         Ok(line) => match sys::parse_version(&line) {
-            Some(v) if v >= needs.min => check(id, Level::Ok, format!("{line} ({})", needs.scope)),
+            Some(v) if v.meets(needs.min) => {
+                check(id, Level::Ok, format!("{line} ({})", needs.scope))
+            }
             Some(_) => check(
                 id,
                 Level::Fail,
@@ -313,6 +320,72 @@ fn version_check(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Check {
             ),
         ),
     }
+}
+
+/// Whether every toolchain rustup has installed, besides the default, has a
+/// new enough program. doctor cannot know which workspace pins which, so an
+/// old one is only a warning; one that is pinned but not installed yet is
+/// not seen. Without rustup a toolchain file means nothing, so nothing is
+/// said.
+fn toolchain_check(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Option<Check> {
+    let program = needs.program;
+    let (major, minor) = needs.min;
+    let toolchains = match ctx.sys.rustup_toolchains() {
+        Ok(Some(list)) => list,
+        Ok(None) => return None,
+        Err(e) => {
+            return Some(check(
+                id,
+                Level::Warn,
+                format!("cannot list the rustup toolchains: {}", e.message()),
+            ));
+        }
+    };
+    let mut old = Vec::new();
+    let mut unread = Vec::new();
+    for t in toolchains.iter().filter(|t| !t.default) {
+        // A toolchain without the program (a linked one, say) borrows it
+        // from another.
+        let path = t.dir.join("bin").join(program);
+        if ctx.fs.metadata(&path).is_err() {
+            continue;
+        }
+        match ctx
+            .sys
+            .program_version(&path.to_string_lossy(), ctx.paths.home())
+        {
+            Ok(line) => match sys::parse_version(&line) {
+                Some(v) if v.meets(needs.min) => {}
+                Some(_) => old.push(format!("{} ({line})", t.name)),
+                None => unread.push(format!("{}: {line}", t.name)),
+            },
+            Err(e) => unread.push(format!("{}: {}", t.name, e.message())),
+        }
+    }
+    if !old.is_empty() {
+        return Some(check(
+            id,
+            Level::Warn,
+            format!(
+                "rustup toolchains older than {program} {major}.{minor}: {}; in a workspace whose \
+                 rust-toolchain.toml pins one, {}; move the pin to a newer release, or remove a \
+                 toolchain nothing uses with `rustup toolchain uninstall <name>`",
+                old.join(", "),
+                needs.otherwise
+            ),
+        ));
+    }
+    if !unread.is_empty() {
+        return Some(check(
+            id,
+            Level::Warn,
+            format!(
+                "cannot read the {program} version of rustup toolchains: {}",
+                unread.join("; ")
+            ),
+        ));
+    }
+    None
 }
 
 fn go_check(ctx: &Ctx<'_>, id: &str, var: &str, expected: &str) -> Check {
@@ -495,6 +568,106 @@ mod tests {
     }
 
     #[test]
+    fn warns_about_installed_toolchains_older_than_cargo_1_91() {
+        use crate::sys::Toolchain;
+        let (d, paths, sys) = setup();
+        let ctx = Ctx {
+            paths,
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let options = InitOptions {
+            enable: vec![tools::find("cargo-build").unwrap()],
+            ..InitOptions::default()
+        };
+        init(&ctx, &options).unwrap();
+        // A toolchain folder; `version` is what its cargo prints, `None`
+        // for a toolchain without cargo (a linked one).
+        let toolchain = |name: &str, default: bool, version: Option<&str>| {
+            let dir = d.path().join("rustup").join(name);
+            fs::create_dir_all(dir.join("bin")).unwrap();
+            if let Some(v) = version {
+                let cargo = dir.join("bin/cargo");
+                fs::write(&cargo, "").unwrap();
+                sys.versions
+                    .borrow_mut()
+                    .insert(cargo.display().to_string(), v.to_owned());
+            }
+            Toolchain {
+                name: name.to_owned(),
+                dir,
+                default,
+            }
+        };
+        let old = "cargo 1.90.0 (840b83a10 2025-07-30)";
+        sys.versions
+            .borrow_mut()
+            .insert("cargo".to_owned(), "cargo 1.98.1 (x 2026-08-05)".to_owned());
+        let lines = |d: &Doctor| -> Vec<(Level, String)> {
+            d.checks
+                .iter()
+                .filter(|c| c.name == "cargo-build" && c.detail.contains("toolchains"))
+                .map(|c| (c.level, c.detail.clone()))
+                .collect()
+        };
+
+        *sys.toolchains.borrow_mut() = Some(vec![
+            // The default is checked on its own; an old one fails there.
+            toolchain("stable", true, Some(old)),
+            toolchain("1.90.0", false, Some(old)),
+            toolchain(
+                "nightly-2025-08-01",
+                false,
+                Some("cargo 1.91.0-nightly (a 2025-08-01)"),
+            ),
+            toolchain("1.98.1", false, Some("cargo 1.98.1 (x 2026-08-05)")),
+            toolchain("linked", false, None),
+        ]);
+        let d = run(&ctx, false).unwrap();
+        let found = lines(&d);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let (level, detail) = &found[0];
+        assert_eq!(*level, Level::Warn);
+        assert!(detail.starts_with(
+            "rustup toolchains older than cargo 1.91: 1.90.0 (cargo 1.90.0 (840b83a10 2025-07-30)), \
+             nightly-2025-08-01 (cargo 1.91.0-nightly (a 2025-08-01)); in a workspace whose \
+             rust-toolchain.toml pins one, older Cargo ignores CARGO_BUILD_BUILD_DIR"
+        ), "{detail}");
+        assert!(d.healthy(), "{:#?}", d.checks);
+
+        // All new enough: nothing to say.
+        *sys.toolchains.borrow_mut() =
+            Some(vec![toolchain("1.98.1", false, Some("cargo 1.98.1 (x)"))]);
+        assert!(lines(&run(&ctx, false).unwrap()).is_empty());
+
+        // A cargo that cannot be read, and rustup failing, are warnings.
+        let broken = toolchain("broken", false, Some("cargo ?"));
+        *sys.toolchains.borrow_mut() = Some(vec![broken]);
+        let found = lines(&run(&ctx, false).unwrap());
+        assert!(
+            found[0]
+                .1
+                .starts_with("cannot read the cargo version of rustup toolchains: broken: cargo ?"),
+            "{found:?}"
+        );
+        sys.versions
+            .borrow_mut()
+            .retain(|k, _| !k.ends_with("broken/bin/cargo"));
+        let found = lines(&run(&ctx, false).unwrap());
+        assert!(found[0].1.contains("broken: cannot run"), "{found:?}");
+        *sys.toolchains_error.borrow_mut() = Some("rustup: broken".into());
+        let found = lines(&run(&ctx, false).unwrap());
+        assert_eq!(
+            found[0],
+            (
+                Level::Warn,
+                "cannot list the rustup toolchains: rustup: broken".to_owned()
+            )
+        );
+    }
+
+    #[test]
     fn checks_the_cargo_version_only_for_cargo_build() {
         let (_d, paths, sys) = setup();
         let ctx = Ctx {
@@ -536,7 +709,7 @@ mod tests {
         assert_eq!(last.0, Level::Ok);
         assert!(
             last.1
-                .starts_with("cargo 1.91.0 (ea2d97820 2025-10-10) (default toolchain;")
+                .starts_with("cargo 1.91.0 (ea2d97820 2025-10-10) (default toolchain)")
         );
         assert!(d.healthy(), "{:#?}", d.checks);
 
@@ -557,10 +730,24 @@ mod tests {
         assert!(!d.healthy());
         assert!(d.lines().last().unwrap().contains("cannot repair"));
 
+        // A nightly from before build.build-dir was stable.
+        set("cargo 1.91.0-nightly (abc 2025-08-01)");
+        assert_eq!(
+            cargo(&run(&ctx, false).unwrap()).pop().unwrap().0,
+            Level::Fail
+        );
+
         set("cargo unknown");
         assert_eq!(
             cargo(&run(&ctx, false).unwrap()).pop().unwrap().0,
             Level::Warn
+        );
+
+        // Without rustup there is no toolchain line.
+        assert!(
+            cargo(&run(&ctx, false).unwrap())
+                .iter()
+                .all(|(_, d)| !d.contains("toolchains"))
         );
 
         // Only cargo-build asks: Go tools get no version line.

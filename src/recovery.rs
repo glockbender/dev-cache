@@ -378,23 +378,15 @@ mod tests {
             min(120),
             now,
         );
-        // Hugging Face: incomplete blob, stale lock, snapshot symlink named
-        // *.lock, and a blob written just before the disconnect: it goes, its
-        // snapshot link stays and dangles, so the hub downloads it again.
+        // Hugging Face: incomplete blob, stale lock, snapshot symlink named *.lock.
         let hf = root.join("huggingface/hub");
         touch(&hf.join("models--a/blobs/abc.incomplete"), min(120), now);
         touch(&hf.join(".locks/models--a/abc.lock"), min(120), now);
         touch(&hf.join("models--a/blobs/def"), min(120), now);
-        touch(&hf.join("blobs/12/1234"), min(3), now);
         fs::create_dir_all(hf.join("models--a/snapshots/s")).unwrap();
         std::os::unix::fs::symlink(
             "../../blobs/def",
             hf.join("models--a/snapshots/s/poetry.lock"),
-        )
-        .unwrap();
-        std::os::unix::fs::symlink(
-            "../../../blobs/12/1234",
-            hf.join("models--a/snapshots/s/model.safetensors"),
         )
         .unwrap();
         // Cargo: old units stay, recent ones go. A build script stamped one
@@ -420,7 +412,7 @@ mod tests {
         assert_eq!(
             report,
             Report {
-                recent: 5,
+                recent: 4,
                 leftovers: 4,
                 partial_modules: 1
             }
@@ -448,14 +440,8 @@ mod tests {
                 .is_ok()
         );
         assert!(hf.join("models--a/blobs/def").exists());
-        assert!(!hf.join("blobs/12/1234").exists());
-        assert!(
-            hf.join("models--a/snapshots/s/model.safetensors")
-                .symlink_metadata()
-                .is_ok()
-        );
         assert!(root.join("tart/vms/a/disk.img").exists());
-        assert!(report.describe().contains("5 recently written"));
+        assert!(report.describe().contains("4 recently written"));
         assert_eq!(
             report.to_json().get("leftovers_deleted").unwrap().as_i64(),
             Some(4)
@@ -463,6 +449,45 @@ mod tests {
 
         // A second run finds nothing left to do.
         assert_eq!(run(&ctx, &mount).unwrap().partial_modules, 0);
+    }
+
+    #[test]
+    fn hugging_face_files_written_just_before_go_and_links_stay() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let now = SystemTime::now();
+        sys.now.set(now + Duration::from_hours(1));
+        let mount = dir.path().join("vol");
+        let hf = Paths::external_target(&mount).join("huggingface/hub");
+        let min = |m: u64| Duration::from_secs(m * 60);
+        // A model fetched long ago, and one whose blob (in the shared blob
+        // store of huggingface_hub 2.8) and ref were written just before the
+        // disconnect.
+        touch(&hf.join("models--a/blobs/old"), min(120), now);
+        touch(&hf.join("blobs/12/1234"), min(3), now);
+        touch(&hf.join("models--b/refs/main"), min(3), now);
+        let snapshot = hf.join("models--b/snapshots/s");
+        fs::create_dir_all(&snapshot).unwrap();
+        std::os::unix::fs::symlink("../../../blobs/12/1234", snapshot.join("model.safetensors"))
+            .unwrap();
+        let ctx = Ctx {
+            paths,
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/bin/dev-cache"),
+        };
+        assert_eq!(run(&ctx, &mount).unwrap().recent, 2);
+        assert!(hf.join("models--a/blobs/old").exists());
+        assert!(!hf.join("blobs/12/1234").exists());
+        assert!(!hf.join("models--b/refs/main").exists());
+        // The link stays and dangles, so the hub downloads the file again.
+        assert!(
+            snapshot
+                .join("model.safetensors")
+                .symlink_metadata()
+                .is_ok()
+        );
     }
 
     #[test]

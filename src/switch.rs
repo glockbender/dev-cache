@@ -20,8 +20,17 @@ use crate::state::State;
 use crate::sys::Proc;
 use crate::volume::{self, Volume};
 
-/// Processes that may write through the link.
-pub const BUSY_NAMES: &[&str] = &["go", "cargo", "tart"];
+/// Processes that may write through the link. `cargo nextest` and
+/// `cargo llvm-cov` replace the `cargo` process while tests run, and their
+/// test binaries live in Cargo's build folder.
+pub const BUSY_NAMES: &[&str] = &[
+    "go",
+    "cargo",
+    "rustc",
+    "cargo-nextest",
+    "cargo-llvm-cov",
+    "tart",
+];
 /// How long `switch` waits for the lock.
 pub const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_secs(2);

@@ -613,6 +613,8 @@ fn cargo_builds_into_the_volume_through_zshenv() {
     assert!(out.status.success());
     let on_volume = mount.join("dev-cache/cargo-build");
     assert!(files_under(&on_volume) > 3, "nothing under {on_volume:?}");
+    // Cargo expanded the template: no folder carries its literal name.
+    assert!(!on_volume.join("{workspace-path-hash}").exists());
     assert!(krate.join("target/debug/libkrate.rlib").exists());
     assert!(!krate.join("target/debug/deps").exists());
     let doctor = w.ok(&["doctor"]);

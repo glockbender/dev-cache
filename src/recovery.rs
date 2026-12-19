@@ -141,7 +141,10 @@ pub fn run(ctx: &Ctx<'_>, mount: &Path) -> Result<Report> {
         }
     }
     if let Some(newest) = recent.iter().map(|(_, t)| *t).max() {
+        // A build script can stamp a file with a future time; that must not
+        // push the window past the files written before the disconnect.
         let cutoff = newest
+            .min(ctx.sys.now())
             .checked_sub(RECENT_WINDOW)
             .unwrap_or(SystemTime::UNIX_EPOCH);
         for (path, modified) in &recent {
@@ -219,7 +222,9 @@ mod tests {
         let dir = TempDir::new();
         let paths = test_paths(&dir);
         let sys = FakeSys::new(paths.home(), Steps::none());
+        // File times are real, so the clock must be too.
         let now = SystemTime::now();
+        sys.now.set(now);
         let mount = dir.path().join("vol");
         let root = Paths::external_target(&mount);
         let gb = root.join("go-build");
@@ -264,6 +269,16 @@ mod tests {
             hf.join("models--a/snapshots/s/poetry.lock"),
         )
         .unwrap();
+        // Cargo: old units stay, recent ones go. A build script stamped one
+        // file a day ahead; the window still ends at the current time.
+        let cb = root.join("cargo-build/ab/cdef/debug");
+        touch(&cb.join("deps/libold.rlib"), min(60), now);
+        touch(&cb.join("deps/libnew.rlib"), min(2), now);
+        touch(
+            &cb.join("build/x/out/stamped"),
+            Duration::ZERO,
+            now + Duration::from_hours(24),
+        );
         // tart is never cleaned.
         touch(&root.join("tart/vms/a/disk.img"), min(0), now);
 
@@ -277,7 +292,7 @@ mod tests {
         assert_eq!(
             report,
             Report {
-                recent: 2,
+                recent: 4,
                 leftovers: 4,
                 partial_modules: 1
             }
@@ -285,6 +300,9 @@ mod tests {
         assert!(gb.join("00/old-a").exists());
         assert!(!gb.join("01/new-a").exists());
         assert!(!gb.join("02/newest-d").exists());
+        assert!(cb.join("deps/libold.rlib").exists());
+        assert!(!cb.join("deps/libnew.rlib").exists());
+        assert!(!cb.join("build/x/out/stamped").exists());
         assert!(!module.exists());
         assert!(!marker.exists());
         assert!(gm.join("example.com/ok@v1.0.0/Cargo.lock").exists());
@@ -303,7 +321,7 @@ mod tests {
         );
         assert!(hf.join("models--a/blobs/def").exists());
         assert!(root.join("tart/vms/a/disk.img").exists());
-        assert!(report.describe().contains("2 recently written"));
+        assert!(report.describe().contains("4 recently written"));
         assert_eq!(
             report.to_json().get("leftovers_deleted").unwrap().as_i64(),
             Some(4)

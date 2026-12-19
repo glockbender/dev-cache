@@ -87,13 +87,21 @@ reset() {
     attach "$work/main"
 }
 
-mkdir -p "$work/hello" "$work/sleeper" "$work/rs/src"
-# A library crate (no linker needed) that takes several seconds to build.
-printf '[package]\nname = "slow"\nversion = "0.1.0"\nedition = "2021"\n' >"$work/rs/Cargo.toml"
+mkdir -p "$work/hello" "$work/sleeper" "$work/rs/a/src" "$work/rs/b/src"
+# A Cargo workspace of two library crates (no linker needed). Crate a takes
+# several seconds to build; crate b checks a's VALUE at compile time, so b
+# fails to build against a stale a.
+printf '[workspace]\nmembers = ["a", "b"]\nresolver = "2"\n' >"$work/rs/Cargo.toml"
+printf '[package]\nname = "a"\nversion = "0.1.0"\nedition = "2021"\n' >"$work/rs/a/Cargo.toml"
+printf '[package]\nname = "b"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\na = { path = "../a" }\n' >"$work/rs/b/Cargo.toml"
 for i in $(seq 1 3000); do
     echo "pub fn f$i(x: u64) -> u64 { let v: Vec<u64> = (0..x).map(|j| j.wrapping_mul($i)).collect(); v.iter().fold(0, |a, b| a ^ b) }"
-done >"$work/rs/src/lib.rs"
-# Cargo started from zsh, so it reads the dev-cache block in ~/.zshenv.
+done >"$work/rs/a/src/gen.rs"
+rs_value() {
+    printf 'mod gen;\npub use gen::*;\npub const VALUE: u32 = %s;\n' "$1" >"$work/rs/a/src/lib.rs"
+    printf 'const _: () = assert!(a::VALUE == %s);\n' "$1" >"$work/rs/b/src/lib.rs"
+}
+rs_value 1
 zcargo() { (cd "$work/rs" && zsh -c 'cargo build -q'); }
 printf 'module example.com/hello\n\ngo 1.21\n' >"$work/hello/go.mod"
 printf 'package main\n\nfunc main() {}\n' >"$work/hello/main.go"
@@ -201,7 +209,14 @@ else
     fail "forced detach during module download" "link $(link)"
 fi
 
-# 5b. Forced detach during a cargo build, then recovery and a clean rebuild.
+# 5b. Forced detach during a cargo rebuild over an older build. Recovery
+#     must keep the old units and delete the recent ones, and Cargo must then
+#     rebuild b against the new a, not link the stale one.
+if ! out=$(zcargo 2>&1); then
+    fail "cargo build before the detach" "$out"
+fi
+find "$external/cargo-build" -exec touch -h -t 202001010000 {} +
+rs_value 2
 zcargo >/dev/null 2>&1 &
 cargo_job=$!
 sleep 2
@@ -214,11 +229,11 @@ attach "$work/main"
 if ((cargo_exit == 0)); then
     fail "forced detach during a cargo build" "the build finished before the detach; nothing was interrupted"
 elif wait_for 150 link_is "$external" >/dev/null && (($(recoveries) > seen)) &&
-    out=$(zcargo 2>&1) && (($(find "$external/cargo-build" -type f | wc -l) > 10)) &&
-    ! [[ -d $work/rs/target/debug/deps ]]; then
-    pass "forced detach during a cargo build recovers (build exit $cargo_exit)"
+    kept=$(find "$external/cargo-build" -type f ! -newermt 2021-01-01 | wc -l) && ((kept > 0)) &&
+    out=$(zcargo 2>&1) && ! [[ -d $work/rs/target/debug/deps ]]; then
+    pass "forced detach during a cargo rebuild recovers (build exit $cargo_exit, $((kept)) old files kept)"
 else
-    fail "recovery after forced detach during a cargo build" "link $(link); ${out:-}; $(tail -3 "$log_file")"
+    fail "recovery after forced detach during a cargo build" "link $(link); kept ${kept:-?}; ${out:-}; $(tail -3 "$log_file")"
 fi
 
 # 6. Another disk named devcache without the marker is ignored.

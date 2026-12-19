@@ -5,7 +5,10 @@
 //! - volume gone → flip to local at once (nothing left to protect);
 //! - volume back → flip only when no writer of a set-up tool runs (see
 //!   [`writers`]) and nothing is open under the local target; until then work
-//!   continues locally.
+//!   continues locally;
+//! - volume back before any run saw it gone (the dirty flag names another
+//!   attachment of the disk) → once no Cargo build runs, flip to local and
+//!   go on as above.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};

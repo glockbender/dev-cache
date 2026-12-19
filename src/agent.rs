@@ -219,7 +219,7 @@ mod tests {
             ("tart", "TART_HOME", Status::Enabled),
             ("uv", "UV_CACHE_DIR", Status::Enabled),
             ("cargo-build", "CARGO_BUILD_BUILD_DIR", Status::Applying),
-            ("huggingface", "HF_HOME", Status::Restoring),
+            ("huggingface", "HF_HUB_CACHE", Status::Restoring),
             ("go-build", "GOCACHE", Status::Enabled),
             ("gone", "X", Status::Enabled),
         ] {
@@ -248,7 +248,7 @@ mod tests {
                 paths.tool_path("cargo-build").display()
             ))
         );
-        assert!(!sys.launchctl.borrow().contains_key("HF_HOME"));
+        assert!(!sys.launchctl.borrow().contains_key("HF_HUB_CACHE"));
         assert!(reapply_env(&ctx, &state).unwrap().is_empty());
     }
 }

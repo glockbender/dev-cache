@@ -94,10 +94,12 @@ mkdir -p "$work/hello" "$work/sleeper" "$work/rs/a/src" "$work/rs/b/src"
 printf '[workspace]\nmembers = ["a", "b"]\nresolver = "2"\n' >"$work/rs/Cargo.toml"
 printf '[package]\nname = "a"\nversion = "0.1.0"\nedition = "2021"\n' >"$work/rs/a/Cargo.toml"
 printf '[package]\nname = "b"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\na = { path = "../a" }\n' >"$work/rs/b/Cargo.toml"
-for i in $(seq 1 3000); do
-    echo "pub fn f$i(x: u64) -> u64 { let v: Vec<u64> = (0..x).map(|j| j.wrapping_mul($i)).collect(); v.iter().fold(0, |a, b| a ^ b) }"
-done >"$work/rs/a/src/gen.rs"
+# Every function depends on the value, so a new value recompiles all of a,
+# even with rustc's incremental cache.
 rs_value() {
+    for i in $(seq 1 3000); do
+        echo "pub fn f$i(x: u64) -> u64 { let v: Vec<u64> = (0..x).map(|j| j.wrapping_mul($i + $1)).collect(); v.iter().fold(0, |a, b| a ^ b) }"
+    done >"$work/rs/a/src/gen.rs"
     printf 'mod gen;\npub use gen::*;\npub const VALUE: u32 = %s;\n' "$1" >"$work/rs/a/src/lib.rs"
     printf 'const _: () = assert!(a::VALUE == %s);\n' "$1" >"$work/rs/b/src/lib.rs"
 }
@@ -219,7 +221,12 @@ find "$external/cargo-build" -exec touch -h -t 202001010000 {} +
 rs_value 2
 zcargo >/dev/null 2>&1 &
 cargo_job=$!
-sleep 2
+# Detach while rustc compiles crate a; a fixed delay misses a fast rebuild.
+for _ in $(seq 1 600); do
+    pgrep -f 'rustc.*--crate-name a ' >/dev/null && break
+    sleep 0.1
+done
+sleep 0.5
 detach -force
 wait "$cargo_job"
 cargo_exit=$?

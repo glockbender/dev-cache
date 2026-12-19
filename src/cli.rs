@@ -13,6 +13,7 @@ use crate::json::Json;
 use crate::lock;
 use crate::ops::{self, InitOptions};
 use crate::output::{Prompt, Report};
+use crate::prune;
 use crate::state::State;
 use crate::status;
 use crate::switch;
@@ -36,6 +37,8 @@ Commands:
                      files, unmount the volume
   status             where ~/dev-cache points and why
   doctor [--fix]     check (and repair) the whole setup
+  prune [--older-than DAYS] [--dry-run]
+                     remove Cargo build folders with no build for DAYS (30)
   uninstall [--yes]  restore every tool, remove the LaunchAgent and link; keep data
   tools              list supported tools
   agent              what the LaunchAgent runs: re-apply app variables, then switch
@@ -69,6 +72,13 @@ pub enum Command {
     Status,
     /// `doctor`.
     Doctor(bool),
+    /// `prune`.
+    Prune {
+        /// `--older-than`, in days.
+        older_than_days: u64,
+        /// `--dry-run`.
+        dry_run: bool,
+    },
     /// `uninstall`.
     Uninstall(bool),
     /// `tools`.
@@ -128,7 +138,10 @@ impl<'a> Args<'a> {
             let (key, inline) = flag
                 .split_once('=')
                 .map_or((flag, None), |(k, v)| (k, Some(v.to_owned())));
-            let takes_value = matches!(key, "enable" | "disable" | "volume" | "wait" | "timeout");
+            let takes_value = matches!(
+                key,
+                "enable" | "disable" | "volume" | "wait" | "timeout" | "older-than"
+            );
             let value = match (takes_value, inline) {
                 (true, Some(v)) => Some(v),
                 (true, None) => Some(
@@ -218,6 +231,17 @@ fn command(a: &Args<'_>) -> Result<Command> {
         "switch" => {
             a.only(&["wait"], false)?;
             Command::Switch(a.secs("wait", Duration::ZERO)?)
+        }
+        "prune" => {
+            a.only(&["older-than", "dry-run"], false)?;
+            let days = a.value("older-than").map_or(Ok(30), |v| {
+                v.parse::<u64>()
+                    .map_err(|_| Error::usage(format!("not a number of days: {v}")))
+            })?;
+            Command::Prune {
+                older_than_days: days,
+                dry_run: a.flag("dry-run"),
+            }
         }
         "eject" => {
             a.only(&["timeout"], false)?;
@@ -572,6 +596,17 @@ pub fn execute(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<
                 lines: d.lines(),
                 json: d.to_json(),
                 exit_code: u8::from(!d.healthy()),
+            })
+        }
+        Command::Prune {
+            older_than_days,
+            dry_run,
+        } => {
+            let p = prune::run(ctx, *older_than_days, *dry_run)?;
+            Ok(Report {
+                lines: p.lines(),
+                json: p.to_json(),
+                exit_code: u8::from(!p.complete()),
             })
         }
         Command::Uninstall(confirmed) => uninstall_cmd(ctx, *confirmed, prompt),

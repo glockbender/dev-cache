@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 use crate::error::{Error, Result};
 use crate::fs::{Fs, RealFs};
 use crate::paths::Paths;
-use crate::sys::{Proc, Sys, Toolchain};
+use crate::sys::{AgentRun, Proc, Signature, Sys, Toolchain};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -174,6 +174,10 @@ pub struct FakeSys {
     pub toolchains: RefCell<Option<Vec<Toolchain>>>,
     /// Result of `rustup_toolchains` (rustup failing).
     pub toolchains_error: RefCell<Option<String>>,
+    /// Result of `agent_run`.
+    pub agent_run: RefCell<std::result::Result<Option<AgentRun>, String>>,
+    /// Result of `signature`.
+    pub signature: RefCell<std::result::Result<Signature, String>>,
 }
 
 impl FakeSys {
@@ -210,6 +214,11 @@ impl FakeSys {
             versions: RefCell::default(),
             toolchains: RefCell::default(),
             toolchains_error: RefCell::default(),
+            agent_run: RefCell::new(Ok(None)),
+            signature: RefCell::new(Ok(Signature::Signed {
+                identifier: "io.github.glockbender.dev-cache".to_owned(),
+                authority: "dev-cache local signing".to_owned(),
+            })),
         }
     }
 
@@ -290,6 +299,12 @@ impl Sys for FakeSys {
     }
     fn agent_loaded(&self) -> Result<bool> {
         Ok(self.loaded.get())
+    }
+    fn agent_run(&self) -> Result<Option<AgentRun>> {
+        self.agent_run.borrow().clone().map_err(Error::new)
+    }
+    fn signature(&self, _program: &Path) -> Result<Signature> {
+        self.signature.borrow().clone().map_err(Error::new)
     }
     fn processes_named(&self, names: &[&str]) -> Result<Vec<Proc>> {
         if let Some((calls, e)) = self.procs_error.borrow_mut().as_mut() {

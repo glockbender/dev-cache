@@ -9,7 +9,7 @@ Every tool is configured once to `~/dev-cache/<tool>`; `~/dev-cache` is a
 symlink that points at `/Volumes/devcache/dev-cache` when the marked volume is
 attached and at `~/.dev-cache-local` otherwise. See [DESIGN.md](DESIGN.md).
 
-Status: implemented and tested (unit, host and VM scenarios), not yet rolled out.
+Status: implemented and tested (unit, host and VM scenarios); in use by the author since 2026-12-19.
 
 ## Install and use
 
@@ -27,6 +27,14 @@ Every command takes `--json`. `init --enable go-build,go-mod --yes` runs
 without questions. Roll out in the order from DESIGN.md: the switcher and the
 LaunchAgent first, then `go-build`, then `go-mod`, then the rest. Enabling a Go
 tool runs `go env -w`, which changes every running shell at once.
+
+Install or reinstall only while you are at the Mac. The LaunchAgent runs the
+binary on its own, so macOS asks whether `dev-cache` may access files on a
+removable volume. It asks again after every reinstall: an ad-hoc signed build
+is a new program to macOS. Until someone answers, the agent waits. Other
+programs' first access to removable volumes may wait behind the same
+question: on 2026-12-19, `go` and Cargo builds using the volume hung for about
+two hours. The same holds for any script launchd runs against the volume.
 
 ### Moving tart VMs
 

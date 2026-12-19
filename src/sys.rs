@@ -37,25 +37,45 @@ pub struct Toolchain {
     pub default: bool,
 }
 
-/// A program's version: major, minor and whether it is a pre-release.
+/// What kind of build a version is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pre {
+    /// A release.
+    Release,
+    /// A beta, such as `1.91.0-beta.3`.
+    Beta,
+    /// A nightly or any other pre-release, such as `1.91.0-nightly` or
+    /// `1.91.0-dev`.
+    Other,
+}
+
+/// A program's version: major, minor and what kind of build it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Version {
     /// Major version.
     pub major: u32,
     /// Minor version.
     pub minor: u32,
-    /// A pre-release such as `1.91.0-nightly` or `1.91.0-beta.3`.
-    pub pre: bool,
+    /// Whether, and how, it is a pre-release.
+    pub pre: Pre,
 }
 
 impl Version {
-    /// Whether this is release `min` (major, minor) or later. A pre-release
-    /// of `min` itself is not: it can predate what `min` brought, as
-    /// `build.build-dir` became stable during the 1.91 nightlies.
+    /// Whether this is release `min` (major, minor) or later; `None` when
+    /// that cannot be told. A beta of `min` is: a release's beta branches
+    /// once what the release brings is in. A nightly or other build of `min`
+    /// itself may predate it, as `build.build-dir` became stable during the
+    /// 1.91 nightlies, and its version does not say.
     #[must_use]
-    pub fn meets(self, min: (u32, u32)) -> bool {
+    pub fn meets(self, min: (u32, u32)) -> Option<bool> {
         let v = (self.major, self.minor);
-        v > min || (v == min && !self.pre)
+        if v != min {
+            return Some(v > min);
+        }
+        match self.pre {
+            Pre::Release | Pre::Beta => Some(true),
+            Pre::Other => None,
+        }
     }
 }
 
@@ -251,7 +271,10 @@ pub fn parse_volume_uuid(info: &str) -> Option<String> {
 
 /// The version in a `--version` line such as
 /// `cargo 1.98.1 (abc123 2026-10-01)`: the first word that starts with a
-/// digit. A `-` in it marks a pre-release (`1.91.0-nightly`).
+/// digit.
+///
+/// A `-` in it marks a pre-release: `-beta` a beta, anything else
+/// (`-nightly`, `-dev`) another kind.
 #[must_use]
 pub fn parse_version(line: &str) -> Option<Version> {
     let word = line
@@ -265,11 +288,12 @@ pub fn parse_version(line: &str) -> Option<Version> {
         .next()?
         .parse()
         .ok()?;
-    Some(Version {
-        major,
-        minor,
-        pre: word.contains('-'),
-    })
+    let pre = match word.split_once('-') {
+        None => Pre::Release,
+        Some((_, tag)) if tag.starts_with("beta") => Pre::Beta,
+        Some(_) => Pre::Other,
+    };
+    Some(Version { major, minor, pre })
 }
 
 /// Parses `rustup toolchain list -v`: lines of a name, optional tags in
@@ -710,27 +734,35 @@ mod tests {
         let v = |major, minor, pre| Some(Version { major, minor, pre });
         assert_eq!(
             parse_version("cargo 1.98.1 (abc123 2026-10-01)"),
-            v(1, 98, false)
+            v(1, 98, Pre::Release)
         );
         assert_eq!(
             parse_version("cargo 1.91.0-nightly (abc 2025-08-01)"),
-            v(1, 91, true)
+            v(1, 91, Pre::Other)
         );
-        assert_eq!(parse_version("tool 2.7"), v(2, 7, false));
+        assert_eq!(
+            parse_version("cargo 1.91.0-beta.3 (abc 2025-09-20)"),
+            v(1, 91, Pre::Beta)
+        );
+        assert_eq!(parse_version("rustc 1.91.0-dev"), v(1, 91, Pre::Other));
+        assert_eq!(parse_version("tool 2.7"), v(2, 7, Pre::Release));
         assert_eq!(parse_version("cargo 1"), None);
         assert_eq!(parse_version("cargo"), None);
         assert_eq!(parse_version(""), None);
     }
 
     #[test]
-    fn a_pre_release_of_the_minimum_is_too_old() {
+    fn a_beta_of_the_minimum_meets_it_and_a_nightly_cannot_tell() {
         let meets = |line: &str| parse_version(line).unwrap().meets((1, 91));
-        assert!(meets("cargo 1.91.0 (ea2d97820 2025-10-10)"));
-        assert!(meets("cargo 1.100.0-nightly (abc 2027-03-01)"));
-        assert!(meets("cargo 1.92.0-beta.2 (abc 2025-11-01)"));
-        assert!(!meets("cargo 1.91.0-nightly (abc 2025-08-01)"));
-        assert!(!meets("cargo 1.91.0-beta.3 (abc 2025-09-20)"));
-        assert!(!meets("cargo 1.90.0 (840b83a10 2025-07-30)"));
+        assert_eq!(meets("cargo 1.91.0 (ea2d97820 2025-10-10)"), Some(true));
+        assert_eq!(meets("cargo 1.100.0-nightly (abc 2027-03-01)"), Some(true));
+        assert_eq!(meets("cargo 1.92.0-nightly (abc 2025-10-01)"), Some(true));
+        assert_eq!(meets("cargo 1.92.0-beta.2 (abc 2025-11-01)"), Some(true));
+        // A 1.91 beta branched after `build.build-dir` was stable.
+        assert_eq!(meets("cargo 1.91.0-beta.3 (abc 2025-09-20)"), Some(true));
+        assert_eq!(meets("cargo 1.91.0-nightly (abc 2025-08-01)"), None);
+        assert_eq!(meets("cargo 1.90.0 (840b83a10 2025-07-30)"), Some(false));
+        assert_eq!(meets("cargo 1.90.0-beta.1 (abc 2025-07-01)"), Some(false));
     }
 
     #[test]
@@ -804,7 +836,7 @@ mod tests {
         let line = sys.program_version(env!("CARGO"), dir.path()).unwrap();
         assert!(line.starts_with("cargo "), "{line}");
         assert!(!line.contains('\n'));
-        assert!(parse_version(&line).is_some_and(|v| v.meets((1, 91))));
+        assert!(parse_version(&line).is_some_and(|v| v.meets((1, 91)) == Some(true)));
         // ls has no --version on macOS: the failure names the program.
         assert!(
             sys.program_version("/bin/ls", dir.path())

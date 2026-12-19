@@ -24,7 +24,9 @@ dev-cache uninstall               # restore every previous setting; the data sta
 ```
 
 Every command takes `--json`. `init --enable go-build,go-mod --yes` runs
-without questions. Roll out in the order from DESIGN.md: the switcher and the
+without questions. A disk pulled without `dev-cache eject` is checked on its
+return, and what the caches got in the minutes before the pull is deleted, so
+builds redo it; a restart with the disk attached counts as such a pull once. Roll out in the order from DESIGN.md: the switcher and the
 LaunchAgent first, then `go-build`, then `go-mod`, then the rest. Enabling a Go
 tool runs `go env -w`, which changes every running shell at once.
 

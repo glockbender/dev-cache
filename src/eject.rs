@@ -24,6 +24,10 @@ pub enum Eject {
     Ejected(PathBuf),
     /// Files stayed open; nothing was unmounted and the link is back.
     Refused(PathBuf, Vec<Proc>),
+    /// Builds were running, so the link was left alone: Cargo's build folder
+    /// is not content-addressed, and a build that changes folders halfway
+    /// can link outputs from both.
+    Busy(PathBuf, Vec<Proc>),
 }
 
 impl Eject {
@@ -36,14 +40,16 @@ impl Eject {
     /// The JSON form.
     #[must_use]
     pub fn to_json(&self) -> Json {
-        let (outcome, mount, open) = match self {
-            Self::Ejected(m) => ("ejected", m, Vec::new()),
-            Self::Refused(m, open) => ("refused", m, open.clone()),
+        let (outcome, mount, open, busy) = match self {
+            Self::Ejected(m) => ("ejected", m, Vec::new(), Vec::new()),
+            Self::Refused(m, open) => ("refused", m, open.clone(), Vec::new()),
+            Self::Busy(m, busy) => ("busy", m, Vec::new(), busy.clone()),
         };
         Json::obj([
             ("outcome", Json::str(outcome)),
             ("mount", Json::str(mount.display().to_string())),
             ("open_by", procs_json(&open)),
+            ("busy", procs_json(&busy)),
         ])
     }
 
@@ -62,6 +68,11 @@ impl Eject {
                 "not ejected: {} still has open files ({}); close them and try again",
                 m.display(),
                 describe_procs(open)
+            )],
+            Self::Busy(m, busy) => vec![format!(
+                "not ejected: builds are running ({}); let them finish and try again; {} stays in use",
+                describe_procs(busy),
+                m.display()
             )],
         }
     }
@@ -91,19 +102,39 @@ pub fn eject_mount(ctx: &Ctx<'_>, state: &State, mount: &Path, timeout: Duration
     let from = switch::current_link(ctx)?;
     let external = Paths::external_target(mount);
     let local = ctx.paths.local_target();
+    let on_volume = from.as_deref() == Some(external.as_path());
+    // One deadline for both waits, so the lock is held at most `timeout`.
+    let deadline = ctx.sys.now() + timeout;
+
+    // Only a flip can mix outputs, and there is none when the link is
+    // already elsewhere (a switch still waiting for builds, say).
+    let names = switch::unmixable_writers(state);
+    if on_volume && !names.is_empty() {
+        loop {
+            let busy = ctx.sys.processes_named(&names)?;
+            if busy.is_empty() {
+                break;
+            }
+            if ctx.sys.now() >= deadline {
+                ctx.log(&format!("eject refused: busy {}", describe_procs(&busy)));
+                return Ok(Eject::Busy(mount.to_path_buf(), busy));
+            }
+            ctx.sys.sleep(POLL);
+        }
+    }
+
     switch::ensure_target(ctx, &local, state)?;
     if from.as_deref() != Some(local.as_path()) {
         switch::flip(ctx, &local)?;
     }
     let restore = |ctx: &Ctx<'_>| -> Result<()> {
-        if from.as_deref() == Some(external.as_path()) {
+        if on_volume {
             switch::mark_dirty(ctx, mount)?;
             switch::flip(ctx, &external)?;
         }
         Ok(())
     };
 
-    let deadline = ctx.sys.now() + timeout;
     let open = loop {
         let open = ctx.sys.open_files_under(mount)?;
         if open.is_empty() || ctx.sys.now() >= deadline {
@@ -120,10 +151,16 @@ pub fn eject_mount(ctx: &Ctx<'_>, state: &State, mount: &Path, timeout: Duration
         return Ok(Eject::Refused(mount.to_path_buf(), open));
     }
 
-    let flag = switch::dirty_flag(mount);
-    match ctx.fs.remove_file(&flag) {
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(Error::io("remove", &flag, &e)),
-        _ => {}
+    // A flag found while the link points elsewhere is from an unclean
+    // disconnect whose recovery has not run yet; it must survive.
+    if on_volume {
+        let flag = switch::dirty_flag(mount);
+        match ctx.fs.remove_file(&flag) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                return Err(Error::io("remove", &flag, &e));
+            }
+            _ => {}
+        }
     }
     if let Err(e) = ctx.sys.unmount_volume(mount) {
         restore(ctx)?;
@@ -137,6 +174,7 @@ pub fn eject_mount(ctx: &Ctx<'_>, state: &State, mount: &Path, timeout: Duration
 mod tests {
     use super::*;
     use crate::fs::RealFs;
+    use crate::state::{Previous, Status, ToolRecord};
     use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
 
     struct World {
@@ -148,14 +186,28 @@ mod tests {
 
     impl World {
         fn new() -> Self {
+            Self::with_tools(&[])
+        }
+        fn with_tools(ids: &[&str]) -> Self {
             let dir = TempDir::new();
             let paths = test_paths(&dir);
             let sys = FakeSys::new(paths.home(), Steps::none());
+            let mut state = State::new("devcache".into());
+            for id in ids {
+                state.tools.insert(
+                    (*id).into(),
+                    ToolRecord {
+                        status: Status::Enabled,
+                        var: String::new(),
+                        previous: Previous::GoEnv { value: None },
+                    },
+                );
+            }
             Self {
                 dir,
                 sys,
                 paths,
-                state: State::new("devcache".into()),
+                state,
             }
         }
         fn ctx(&self) -> Ctx<'_> {
@@ -197,6 +249,80 @@ mod tests {
             Some("ejected")
         );
         assert_eq!(e.lines().len(), 2);
+    }
+
+    fn proc(pid: u32, name: &str) -> Proc {
+        Proc {
+            pid,
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn refuses_after_the_timeout_while_cargo_builds_and_leaves_the_link() {
+        let w = World::with_tools(&["cargo-build"]);
+        w.attach();
+        let external = w.link();
+        w.sys.procs.borrow_mut().push(proc(7, "cargo-nextest"));
+        let start = w.sys.now.get();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::from_secs(3)).unwrap();
+        assert!(matches!(e, Eject::Busy(..)));
+        assert!(w.sys.now.get() >= start + Duration::from_secs(3));
+        assert!(!e.succeeded());
+        assert_eq!(w.link(), external);
+        assert!(switch::dirty_flag(&w.mount()).exists());
+        assert!(w.sys.unmounted.borrow().is_empty());
+        assert!(e.lines()[0].contains("cargo-nextest (7)"));
+        assert_eq!(e.to_json().get("outcome").unwrap().as_str(), Some("busy"));
+    }
+
+    #[test]
+    fn a_tool_being_disabled_still_holds_eject() {
+        let mut w = World::with_tools(&["cargo-build"]);
+        w.state.tools.get_mut("cargo-build").unwrap().status = Status::Restoring;
+        w.attach();
+        w.sys.procs.borrow_mut().push(proc(7, "cargo"));
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap();
+        assert!(matches!(e, Eject::Busy(..)));
+    }
+
+    #[test]
+    fn waits_for_a_cargo_build_that_ends() {
+        let w = World::with_tools(&["cargo-build"]);
+        w.attach();
+        w.sys.procs.borrow_mut().push(proc(7, "rustc"));
+        w.sys.procs_for_calls.set(2);
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::from_secs(10)).unwrap();
+        assert!(e.succeeded());
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+    }
+
+    #[test]
+    fn go_builds_and_tools_not_set_up_do_not_hold_eject() {
+        // Go's caches are content-addressed; cargo-build is not set up.
+        let w = World::with_tools(&["go-build", "go-mod"]);
+        w.attach();
+        w.sys
+            .procs
+            .borrow_mut()
+            .extend([proc(1, "go"), proc(2, "cargo")]);
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap();
+        assert!(e.succeeded());
+    }
+
+    #[test]
+    fn eject_with_the_link_already_local_ignores_builds_and_keeps_an_owed_flag() {
+        // A switch waits for a build after an unclean disconnect: the link is
+        // local and the volume still carries the flag recovery needs.
+        let w = World::with_tools(&["cargo-build"]);
+        w.attach();
+        switch::apply(&w.ctx(), &w.state, Volume::Absent, Duration::ZERO).unwrap();
+        assert!(switch::dirty_flag(&w.mount()).exists());
+        w.sys.procs.borrow_mut().push(proc(7, "cargo"));
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap();
+        assert!(e.succeeded());
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert!(switch::dirty_flag(&w.mount()).exists());
     }
 
     #[test]

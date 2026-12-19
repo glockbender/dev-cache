@@ -7,7 +7,7 @@ use std::path::Path;
 use crate::app::Ctx;
 use crate::error::{Error, Result};
 use crate::paths::{AGENT_LABEL, Paths, VOLUMES_DIR_ENV};
-use crate::state::State;
+use crate::state::{State, Status};
 use crate::tools::{self, Mechanism};
 
 /// Seconds between periodic runs.
@@ -124,14 +124,18 @@ pub fn remove(ctx: &Ctx<'_>) -> Result<()> {
 /// When `launchctl` fails.
 pub fn reapply_env(ctx: &Ctx<'_>, state: &State) -> Result<Vec<String>> {
     let mut set = Vec::new();
-    for id in state.tools.keys() {
+    for (id, record) in &state.tools {
+        // An interrupted disable is heading back to the previous value.
+        if record.status == Status::Restoring {
+            continue;
+        }
         let Some(tool) = tools::find(id) else {
             continue;
         };
         let Mechanism::EnvVar(var) = tool.mechanism else {
             continue;
         };
-        let value = ctx.paths.tool_path(id).display().to_string();
+        let value = ctx.paths.tool_value(tool);
         if ctx.sys.launchctl_getenv(var)?.as_deref() != Some(value.as_str()) {
             ctx.sys.launchctl_setenv(var, &value)?;
             set.push(var.to_owned());
@@ -144,7 +148,7 @@ pub fn reapply_env(ctx: &Ctx<'_>, state: &State) -> Result<Vec<String>> {
 mod tests {
     use super::*;
     use crate::fs::RealFs;
-    use crate::state::{Previous, Status, ToolRecord};
+    use crate::state::{Previous, ToolRecord};
     use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
     use std::path::PathBuf;
 
@@ -211,16 +215,18 @@ mod tests {
             exe: PathBuf::from("/x"),
         };
         let mut state = State::new("devcache".into());
-        for (id, var) in [
-            ("tart", "TART_HOME"),
-            ("uv", "UV_CACHE_DIR"),
-            ("go-build", "GOCACHE"),
-            ("gone", "X"),
+        for (id, var, status) in [
+            ("tart", "TART_HOME", Status::Enabled),
+            ("uv", "UV_CACHE_DIR", Status::Enabled),
+            ("cargo-build", "CARGO_BUILD_BUILD_DIR", Status::Applying),
+            ("huggingface", "HF_HOME", Status::Restoring),
+            ("go-build", "GOCACHE", Status::Enabled),
+            ("gone", "X", Status::Enabled),
         ] {
             state.tools.insert(
                 id.into(),
                 ToolRecord {
-                    status: Status::Enabled,
+                    status,
                     var: var.into(),
                     previous: Previous::GoEnv { value: None },
                 },
@@ -232,8 +238,17 @@ mod tests {
         );
         assert_eq!(
             reapply_env(&ctx, &state).unwrap(),
-            vec!["TART_HOME".to_owned()]
+            vec!["CARGO_BUILD_BUILD_DIR".to_owned(), "TART_HOME".to_owned()]
         );
+        // The template reaches apps literally, so Cargo can expand it.
+        assert_eq!(
+            sys.launchctl.borrow().get("CARGO_BUILD_BUILD_DIR"),
+            Some(&format!(
+                "{}/{{workspace-path-hash}}",
+                paths.tool_path("cargo-build").display()
+            ))
+        );
+        assert!(!sys.launchctl.borrow().contains_key("HF_HOME"));
         assert!(reapply_env(&ctx, &state).unwrap().is_empty());
     }
 }

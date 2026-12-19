@@ -282,7 +282,7 @@ fn tool_checks(ctx: &Ctx<'_>, id: &str, record: &ToolRecord) -> Vec<Check> {
     if let Some(needs) = tool.needs {
         out.push(version_check(ctx, id, needs));
         if needs.per_toolchain {
-            out.extend(toolchain_check(ctx, id, needs));
+            out.extend(toolchain_checks(ctx, id, needs));
         }
     }
     if let Some(old) = tool.old_default {
@@ -494,18 +494,18 @@ fn version_check(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Check {
 /// old one is only a warning; one that is pinned but not installed yet is
 /// not seen. Without rustup a toolchain file means nothing, so nothing is
 /// said.
-fn toolchain_check(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Option<Check> {
+fn toolchain_checks(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Vec<Check> {
     let program = needs.program;
     let (major, minor) = needs.min;
     let toolchains = match ctx.sys.rustup_toolchains() {
         Ok(Some(list)) => list,
-        Ok(None) => return None,
+        Ok(None) => return Vec::new(),
         Err(e) => {
-            return Some(check(
+            return vec![check(
                 id,
                 Level::Warn,
                 format!("cannot list the rustup toolchains: {}", e.message()),
-            ));
+            )];
         }
     };
     let mut old = Vec::new();
@@ -529,8 +529,9 @@ fn toolchain_check(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Option<Check> {
             Err(e) => unread.push(format!("{}: {}", t.name, e.message())),
         }
     }
+    let mut out = Vec::new();
     if !old.is_empty() {
-        return Some(check(
+        out.push(check(
             id,
             Level::Warn,
             format!(
@@ -543,7 +544,7 @@ fn toolchain_check(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Option<Check> {
         ));
     }
     if !unread.is_empty() {
-        return Some(check(
+        out.push(check(
             id,
             Level::Warn,
             format!(
@@ -552,7 +553,7 @@ fn toolchain_check(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Option<Check> {
             ),
         ));
     }
-    None
+    out
 }
 
 fn go_check(ctx: &Ctx<'_>, id: &str, var: &str, expected: &str) -> Check {
@@ -808,16 +809,25 @@ mod tests {
             Some(vec![toolchain("1.98.1", false, Some("cargo 1.98.1 (x)"))]);
         assert!(lines(&run(&ctx, false).unwrap()).is_empty());
 
-        // A cargo that cannot be read, and rustup failing, are warnings.
+        // A cargo that cannot be read, and rustup failing, are warnings; an
+        // old toolchain does not hide one that cannot be read.
         let broken = toolchain("broken", false, Some("cargo ?"));
-        *sys.toolchains.borrow_mut() = Some(vec![broken]);
+        *sys.toolchains.borrow_mut() =
+            Some(vec![broken.clone(), toolchain("1.90.0", false, Some(old))]);
         let found = lines(&run(&ctx, false).unwrap());
+        assert_eq!(found.len(), 2, "{found:?}");
         assert!(
             found[0]
+                .1
+                .starts_with("rustup toolchains older than cargo 1.91: 1.90.0")
+        );
+        assert!(
+            found[1]
                 .1
                 .starts_with("cannot read the cargo version of rustup toolchains: broken: cargo ?"),
             "{found:?}"
         );
+        *sys.toolchains.borrow_mut() = Some(vec![broken]);
         sys.versions
             .borrow_mut()
             .retain(|k, _| !k.ends_with("broken/bin/cargo"));

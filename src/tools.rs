@@ -224,9 +224,8 @@ pub const TOOLS: &[Tool] = &[
         // blobs intact, until the next online use (both measured with
         // huggingface_hub 2.8). Only `dev-cache eject` clears the dirty flag,
         // so after a Finder eject or a pulled cable a model fetched in the
-        // last minutes before the last write is downloaded again; each
-        // further unclean disconnect with no newer write to any tool's
-        // recent folders takes the next-newest minutes.
+        // last minutes before the volume was last seen in use is downloaded
+        // again; an older one stays (see `recovery::cut_short`).
         recovery: Recovery {
             recent: &["hub"],
             leftovers: &[("hub", ".incomplete"), ("hub/.locks", ".lock")],

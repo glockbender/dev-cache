@@ -129,14 +129,25 @@ impl Doctor {
     }
 }
 
+/// How long a LaunchAgent run lasts before doctor says it may be stuck. A
+/// run takes seconds; a recovery's disk check can take minutes.
+pub const STUCK_AFTER: Duration = Duration::from_secs(180);
+
 /// Runs the checks, repairing first when `fix` is set.
 ///
 /// # Errors
 /// Only when a repair step fails.
 pub fn run(ctx: &Ctx<'_>, fix: bool) -> Result<Doctor> {
-    let fixed = if fix { repair(ctx)? } else { Vec::new() };
+    let agent_run = ctx.sys.agent_run();
+    let stuck = matches!(&agent_run, Ok(Some(r)) if r.elapsed > STUCK_AFTER);
+    // Repairs take the lock that run holds: they would only time out.
+    let fixed = if fix && !stuck {
+        repair(ctx)?
+    } else {
+        Vec::new()
+    };
     Ok(Doctor {
-        checks: checks(ctx),
+        checks: checks(ctx, &agent_run),
         fixed,
         repaired: fix,
     })
@@ -171,7 +182,7 @@ fn repair(ctx: &Ctx<'_>) -> Result<Vec<String>> {
     Ok(fixed)
 }
 
-fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
+fn checks(ctx: &Ctx<'_>, agent_run: &Result<Option<sys::AgentRun>>) -> Vec<Check> {
     let state = match State::load(ctx.fs, &ctx.paths) {
         Ok(Some(s)) => s,
         Ok(None) => {
@@ -188,7 +199,53 @@ fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
         Level::Ok,
         ctx.paths.state_file().display().to_string(),
     )];
+    match agent_run {
+        Ok(Some(r)) if r.elapsed > STUCK_AFTER => {
+            out.push(check("LaunchAgent run", Level::Warn, stuck_text(*r)));
+            out.push(check(
+                "volume",
+                Level::Warn,
+                "not checked, nor the link: reading the volume may hang while that run lasts",
+            ));
+        }
+        other => {
+            if let Err(e) = other {
+                out.push(check("LaunchAgent run", Level::Warn, e.message()));
+            }
+            out.extend(volume_checks(ctx, &state));
+        }
+    }
+    let local = ctx.paths.local_target();
+    out.push(if local.is_dir() {
+        check("local folder", Level::Ok, local.display().to_string())
+    } else {
+        check(
+            "local folder",
+            Level::Fail,
+            format!("{} is missing", local.display()),
+        )
+    });
+    out.extend(agent_checks(ctx));
+    for (id, record) in &state.tools {
+        out.extend(tool_checks(ctx, id, record));
+    }
+    out
+}
 
+fn stuck_text(run: sys::AgentRun) -> String {
+    format!(
+        "the run with pid {} has lasted {} min. macOS may be waiting for someone at the Mac \
+         to allow dev-cache to access removable volumes; until then other programs' access \
+         to the volume may hang too. A recovery that checks the disk can also take minutes. \
+         While it lasts, doctor reads nothing on the volume and `--fix` repairs nothing",
+        run.pid,
+        run.elapsed.as_secs() / 60
+    )
+}
+
+/// The link and the volume: both read the volume.
+fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
+    let mut out = Vec::new();
     let volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
     let local = ctx.paths.local_target();
     let desired = switch::desired_target(&ctx.paths, &volume);
@@ -205,7 +262,7 @@ fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
                 "the volume is attached but ~/dev-cache still points to the local folder; \
                  the switch waits for {}files open under it to close \
                  (the LaunchAgent retries every minute)",
-                match switch::writers(&state).join(", ") {
+                match switch::writers(state).join(", ") {
                     w if w.is_empty() => String::new(),
                     w => format!("{w} to finish and for "),
                 }
@@ -221,20 +278,18 @@ fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
             ),
         ),
     });
-    out.push(if local.is_dir() {
-        check("local folder", Level::Ok, local.display().to_string())
-    } else {
-        check(
-            "local folder",
-            Level::Fail,
-            format!("{} is missing", local.display()),
-        )
-    });
     out.push(match &volume {
         Volume::Ready { .. } => check("volume", Level::Ok, volume.describe()),
         Volume::Absent => check("volume", Level::Ok, "not attached; using the local folder"),
         _ => check("volume", Level::Warn, volume.describe()),
     });
+    out
+}
+
+/// The LaunchAgent's file, whether it is loaded and how the program it runs
+/// is signed.
+fn agent_checks(ctx: &Ctx<'_>) -> Vec<Check> {
+    let mut out = Vec::new();
     out.push(if agent::plist_current(ctx) {
         check(
             "LaunchAgent file",
@@ -257,10 +312,37 @@ fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
         Ok(false) => check("LaunchAgent", Level::Fail, "not loaded"),
         Err(e) => check("LaunchAgent", Level::Warn, e.message()),
     });
-    for (id, record) in &state.tools {
-        out.extend(tool_checks(ctx, id, record));
-    }
+    out.push(signature_check(ctx));
     out
+}
+
+fn signature_check(ctx: &Ctx<'_>) -> Check {
+    let exe = ctx.exe.display();
+    let unstable = |how: &str| {
+        check(
+            "signature",
+            Level::Warn,
+            format!(
+                "{exe} is {how}, so macOS takes each build for a new program and asks again \
+                 whether it may access removable volumes; until someone answers, the \
+                 LaunchAgent waits and other programs' access to the volume may hang. \
+                 Reinstall with `make install` (see README)"
+            ),
+        )
+    };
+    match ctx.sys.signature(&ctx.exe) {
+        Ok(sys::Signature::Signed {
+            identifier,
+            authority,
+        }) => check(
+            "signature",
+            Level::Ok,
+            format!("{exe} is signed by {authority} as {identifier}"),
+        ),
+        Ok(sys::Signature::AdHoc) => unstable("signed ad hoc"),
+        Ok(sys::Signature::Unsigned) => unstable("not signed"),
+        Err(e) => check("signature", Level::Warn, e.message()),
+    }
 }
 
 fn tool_checks(ctx: &Ctx<'_>, id: &str, record: &ToolRecord) -> Vec<Check> {
@@ -742,6 +824,186 @@ mod tests {
         assert!(!d.healthy());
         assert!(d.lines().iter().any(|l| l.contains("not set up")));
         assert!(run(&ctx, true).is_err());
+    }
+
+    /// The real file system, except that any path at or under `.0` panics:
+    /// the volume behind it would hang.
+    struct OffVolume(PathBuf);
+
+    impl OffVolume {
+        fn guard(&self, path: &Path) {
+            assert!(
+                !path.starts_with(&self.0),
+                "doctor touched {}",
+                path.display()
+            );
+        }
+    }
+
+    impl crate::fs::Fs for OffVolume {
+        fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            self.guard(path);
+            RealFs.create_dir_all(path)
+        }
+        fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+            self.guard(path);
+            RealFs.write_atomic(path, data)
+        }
+        fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+            self.guard(link);
+            RealFs.replace_symlink(target, link)
+        }
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            self.guard(path);
+            RealFs.remove_file(path)
+        }
+        fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            self.guard(path);
+            RealFs.remove_dir_all(path)
+        }
+        fn remove_dir(&self, path: &Path) -> std::io::Result<()> {
+            self.guard(path);
+            RealFs.remove_dir(path)
+        }
+        fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+            self.guard(path);
+            RealFs.read_to_string(path)
+        }
+        fn read_link(&self, path: &Path) -> std::io::Result<PathBuf> {
+            self.guard(path);
+            RealFs.read_link(path)
+        }
+        fn symlink_metadata(&self, path: &Path) -> std::io::Result<fs::Metadata> {
+            self.guard(path);
+            RealFs.symlink_metadata(path)
+        }
+        fn metadata(&self, path: &Path) -> std::io::Result<fs::Metadata> {
+            self.guard(path);
+            RealFs.metadata(path)
+        }
+        fn read_dir(&self, path: &Path) -> std::io::Result<Vec<PathBuf>> {
+            self.guard(path);
+            RealFs.read_dir(path)
+        }
+    }
+
+    #[test]
+    fn a_long_agent_run_warns_and_keeps_doctor_off_the_volume() {
+        let (_d, paths, sys) = setup();
+        let real = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let options = InitOptions {
+            enable: vec![tools::find("go-build").unwrap()],
+            ..InitOptions::default()
+        };
+        init(&real, &options).unwrap();
+        let off = OffVolume(paths.volumes_dir().to_path_buf());
+        let ctx = Ctx {
+            paths,
+            fs: &off,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let long = sys::AgentRun {
+            pid: 4242,
+            elapsed: STUCK_AFTER + Duration::from_secs(60),
+        };
+        *sys.agent_run.borrow_mut() = Ok(Some(long));
+        for fix in [false, true] {
+            let d = run(&ctx, fix).unwrap();
+            let find = |name: &str| d.checks.iter().find(|c| c.name == name).unwrap();
+            let agent = find("LaunchAgent run");
+            assert_eq!(agent.level, Level::Warn);
+            assert!(
+                agent.detail.contains("pid 4242 has lasted 4 min"),
+                "{}",
+                agent.detail
+            );
+            assert!(
+                agent.detail.contains("removable volumes"),
+                "{}",
+                agent.detail
+            );
+            assert!(find("volume").detail.starts_with("not checked"));
+            assert!(d.checks.iter().all(|c| c.name != "link"));
+            assert!(d.fixed.is_empty(), "{:?}", d.fixed);
+            assert!(d.healthy(), "{:#?}", d.checks);
+        }
+
+        // A run of a few minutes or less is not news, and the volume is read.
+        *sys.agent_run.borrow_mut() = Ok(Some(sys::AgentRun {
+            pid: 4242,
+            elapsed: STUCK_AFTER,
+        }));
+        let d = run(&real, false).unwrap();
+        assert!(d.checks.iter().all(|c| c.name != "LaunchAgent run"));
+        assert!(d.checks.iter().any(|c| c.name == "link"));
+
+        // launchctl or ps failing is a warning, and the volume is read.
+        *sys.agent_run.borrow_mut() = Err("launchctl print failed".to_owned());
+        let d = run(&real, false).unwrap();
+        let agent = d
+            .checks
+            .iter()
+            .find(|c| c.name == "LaunchAgent run")
+            .unwrap();
+        assert_eq!(
+            (agent.level, agent.detail.as_str()),
+            (Level::Warn, "launchctl print failed")
+        );
+        assert!(d.checks.iter().any(|c| c.name == "link"));
+    }
+
+    #[test]
+    fn warns_when_the_program_the_agent_runs_is_not_signed_by_a_certificate() {
+        let (_d, paths, sys) = setup();
+        let ctx = Ctx {
+            paths,
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/bin/dev-cache"),
+        };
+        init(&ctx, &InitOptions::default()).unwrap();
+        let signature = || {
+            let d = run(&ctx, false).unwrap();
+            let c = d.checks.iter().find(|c| c.name == "signature").unwrap();
+            (c.level, c.detail.clone())
+        };
+        let (level, detail) = signature();
+        assert_eq!(level, Level::Ok);
+        assert_eq!(
+            detail,
+            "/bin/dev-cache is signed by dev-cache local signing as io.github.glockbender.dev-cache"
+        );
+        for (how, text) in [
+            (
+                sys::Signature::AdHoc,
+                "/bin/dev-cache is signed ad hoc, so macOS",
+            ),
+            (
+                sys::Signature::Unsigned,
+                "/bin/dev-cache is not signed, so macOS",
+            ),
+        ] {
+            *sys.signature.borrow_mut() = Ok(how);
+            let (level, detail) = signature();
+            assert_eq!(level, Level::Warn);
+            assert!(detail.starts_with(text), "{detail}");
+            assert!(detail.contains("`make install`"), "{detail}");
+        }
+        *sys.signature.borrow_mut() =
+            Err("cannot read the signature of /bin/dev-cache: x".to_owned());
+        assert_eq!(
+            signature(),
+            (
+                Level::Warn,
+                "cannot read the signature of /bin/dev-cache: x".to_owned()
+            )
+        );
     }
 
     #[test]

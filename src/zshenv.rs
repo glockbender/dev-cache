@@ -160,21 +160,21 @@ mod tests {
             one,
             format!("{original}{BEGIN}\nexport TART_HOME='/a'\n{END}\n")
         );
-        let two = set_var(&one, "HF_HOME", "export HF_HOME='/b'").unwrap();
+        let two = set_var(&one, "HF_HUB_CACHE", "export HF_HUB_CACHE='/b'").unwrap();
         let replaced = set_var(&two, "TART_HOME", "export TART_HOME='/c'").unwrap();
         assert_eq!(
             block_line(&replaced, "TART_HOME").unwrap().as_deref(),
             Some("export TART_HOME='/c'")
         );
         assert_eq!(
-            block_line(&replaced, "HF_HOME").unwrap().as_deref(),
-            Some("export HF_HOME='/b'")
+            block_line(&replaced, "HF_HUB_CACHE").unwrap().as_deref(),
+            Some("export HF_HUB_CACHE='/b'")
         );
         assert_eq!(block_line(&replaced, "UV_CACHE_DIR").unwrap(), None);
         let less = remove_var(&replaced, "TART_HOME").unwrap();
         assert_eq!(block_line(&less, "TART_HOME").unwrap(), None);
-        assert_eq!(remove_var(&less, "HF_HOME").unwrap(), original);
-        assert_eq!(remove_var(original, "HF_HOME").unwrap(), original);
+        assert_eq!(remove_var(&less, "HF_HUB_CACHE").unwrap(), original);
+        assert_eq!(remove_var(original, "HF_HUB_CACHE").unwrap(), original);
     }
 
     #[test]
@@ -217,7 +217,7 @@ mod tests {
         #[test]
         fn add_then_remove_restores_the_file(
             body in prop::collection::vec("[ -~]{0,30}", 0..8),
-            vars in prop::collection::vec(prop::sample::select(vec!["TART_HOME", "HF_HOME", "UV_CACHE_DIR"]), 1..4),
+            vars in prop::collection::vec(prop::sample::select(vec!["TART_HOME", "HF_HUB_CACHE", "UV_CACHE_DIR"]), 1..4),
             value in "[ -~]{0,20}",
         ) {
             let original: String = body.iter().fold(String::new(), |acc, l| acc + l + "\n");

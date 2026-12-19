@@ -51,7 +51,8 @@ pub struct Tool {
     pub default_location: &'static str,
     /// Appended to `~/dev-cache/<id>` to form the setting's value; empty for
     /// most tools. Cargo's `{workspace-path-hash}` gives each workspace its
-    /// own folder.
+    /// own folder; Hugging Face's `/hub` keeps the hub cache in the same
+    /// sub-folder it has under `HF_HOME`.
     pub value_suffix: &'static str,
     /// Processes that may write through the link while the tool works.
     pub writers: &'static [&'static str],
@@ -156,14 +157,26 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         id: "huggingface",
-        what: "Hugging Face models and datasets",
-        mechanism: Mechanism::EnvVar("HF_HOME"),
-        default_location: "~/.cache/huggingface",
-        value_suffix: "",
+        what: "Hugging Face Hub downloads (models, dataset files)",
+        // Only the hub cache: the login token and the Xet cache stay under
+        // HF_HOME on the internal disk.
+        mechanism: Mechanism::EnvVar("HF_HUB_CACHE"),
+        default_location: "~/.cache/huggingface/hub",
+        value_suffix: "/hub",
         writers: &[],
         unsafe_to_mix: false,
+        // A blob written just before the disconnect may be cut short, so
+        // every hub file written then goes: blobs and refs, not the snapshot
+        // links. A dangling link makes the hub download that file again; a
+        // missing ref makes the model unresolvable offline, even with its
+        // blobs intact, until the next online use (both measured with
+        // huggingface_hub 2.8). Only `dev-cache eject` clears the dirty flag,
+        // so after a Finder eject or a pulled cable a model fetched in the
+        // last minutes before the last write is downloaded again; each
+        // further unclean disconnect with no newer write to any tool's
+        // recent folders takes the next-newest minutes.
         recovery: Recovery {
-            recent: &[],
+            recent: &["hub"],
             leftovers: &[("hub", ".incomplete"), ("hub/.locks", ".lock")],
             go_partial: false,
         },
@@ -222,5 +235,27 @@ mod tests {
             ids(),
             "go-build, go-mod, cargo-build, tart, huggingface, uv"
         );
+    }
+
+    #[test]
+    fn recovery_stays_inside_the_folder_the_setting_names() {
+        for tool in TOOLS.iter().filter(|t| !t.value_suffix.contains('{')) {
+            let dir = tool.value_suffix.trim_start_matches('/');
+            let subs = tool
+                .recovery
+                .recent
+                .iter()
+                .chain(tool.recovery.leftovers.iter().map(|(sub, _)| sub));
+            for sub in subs {
+                assert!(
+                    dir.is_empty() || *sub == dir || sub.starts_with(&format!("{dir}/")),
+                    "{}: recovery folder {sub:?} is outside {dir:?}",
+                    tool.id
+                );
+            }
+        }
+        let hf = find("huggingface").unwrap();
+        assert_eq!(hf.mechanism, Mechanism::EnvVar("HF_HUB_CACHE"));
+        assert_eq!(hf.value_suffix, "/hub");
     }
 }

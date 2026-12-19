@@ -181,8 +181,10 @@ pub struct FakeSys {
     pub procs_start_after: Cell<usize>,
     /// `ps` fails with this message after the given number of calls.
     pub procs_error: RefCell<Option<(usize, String)>>,
-    /// Open files: (path, process).
+    /// Files open for writing: (path, process).
     pub open: RefCell<Vec<(PathBuf, Proc)>>,
+    /// Files open with no writing (read, mapped, a working folder).
+    pub open_reading: RefCell<Vec<(PathBuf, Proc)>>,
     /// How many more `open_files_under` calls still see the open files.
     pub open_for_calls: Cell<usize>,
     /// Result of `open_files_under` (`lsof` failing to run).
@@ -233,6 +235,7 @@ impl FakeSys {
             loaded: Cell::new(false),
             procs: RefCell::default(),
             open: RefCell::default(),
+            open_reading: RefCell::default(),
             open_for_calls: Cell::new(usize::MAX),
             open_error: RefCell::default(),
             procs_for_calls: Cell::new(usize::MAX),
@@ -367,7 +370,7 @@ impl Sys for FakeSys {
             .cloned()
             .collect())
     }
-    fn open_files_under(&self, dirs: &[&Path]) -> Result<Vec<Proc>> {
+    fn open_files_under(&self, dirs: &[&Path], written: &[&Path]) -> Result<Vec<Proc>> {
         if let Some(e) = self.open_error.borrow().clone() {
             return Err(Error::new(e));
         }
@@ -376,13 +379,17 @@ impl Sys for FakeSys {
             return Ok(Vec::new());
         }
         self.open_for_calls.set(left.saturating_sub(1));
-        Ok(self
-            .open
-            .borrow()
+        let under = |p: &Path, list: &[&Path]| list.iter().any(|d| p.starts_with(d));
+        let writing = self.open.borrow();
+        let reading = self.open_reading.borrow();
+        let mut found: Vec<Proc> = writing
             .iter()
-            .filter(|(p, _)| dirs.iter().any(|d| p.starts_with(d)))
+            .filter(|(p, _)| under(p, dirs) || under(p, written))
+            .chain(reading.iter().filter(|(p, _)| under(p, dirs)))
             .map(|(_, p)| p.clone())
-            .collect())
+            .collect();
+        found.dedup();
+        Ok(found)
     }
     fn verify_volume(&self, _mount: &Path) -> Result<()> {
         self.verify_error

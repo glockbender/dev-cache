@@ -556,9 +556,12 @@ fn leave_volume(
 /// Processes that keep a flip to the volume waiting.
 ///
 /// These are writers of set-up tools, files open under the local target and,
-/// when the volume at `recovering` is about to be recovered, files open on
-/// it, which the recovery could delete while they are written (a disk
-/// attached again before any run noticed may have them).
+/// when the volume at `recovering` is about to be recovered, files open for
+/// writing in its `dev-cache` folder, which the recovery could delete while
+/// they are written (a disk attached again before any run noticed may have
+/// them). A reader there is no harm: it keeps a deleted file it holds. The
+/// dirty flag's temporary files at the volume root are written only by
+/// dev-cache itself, under the lock that this switch holds.
 ///
 /// # Errors
 /// When `ps` or `lsof` fails.
@@ -569,9 +572,9 @@ pub fn busy(
     recovering: Option<&Path>,
 ) -> Result<Vec<Proc>> {
     let mut procs = ctx.sys.processes_named(&writers(state))?;
-    let mut dirs = vec![local];
-    dirs.extend(recovering);
-    for p in ctx.sys.open_files_under(&dirs)? {
+    let written = recovering.map(Paths::external_target);
+    let written: Vec<&Path> = written.iter().map(PathBuf::as_path).collect();
+    for p in ctx.sys.open_files_under(&[local], &written)? {
         if !procs.contains(&p) {
             procs.push(p);
         }
@@ -1183,6 +1186,43 @@ mod tests {
         assert_eq!(s.outcome, Outcome::Flipped);
         assert_eq!(s.recovery.unwrap().recent, 2);
         assert!(!cut.exists() && !held.exists());
+    }
+
+    #[test]
+    fn readers_on_a_volume_attached_again_unnoticed_do_not_hold_its_recovery() {
+        // A proc-macro server with a dylib mapped, a kernel with a model
+        // mapped, a shell in a cache folder: each keeps a deleted file it
+        // holds. A writer outside dev-cache's folder writes nothing the
+        // recovery deletes.
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.switch_at(t0, w.ready()).unwrap();
+        let seen = t0 + DAY;
+        w.switch_at(seen, w.ready()).unwrap();
+        let cut = w.cache_file("cut-d", seen + 20 * SEC);
+        w.attach_at("B-1", seen + 40 * SEC);
+        let proc = |pid, name: &str| Proc {
+            pid,
+            name: name.into(),
+        };
+        w.sys.open_reading.borrow_mut().extend([
+            (
+                w.external().join("cargo-build/m.dylib"),
+                proc(3, "rust-analyzer-proc-macro-srv"),
+            ),
+            (w.external().join("huggingface/model"), proc(4, "python")),
+            (w.external().join("go-build"), proc(5, "zsh")),
+        ]);
+        w.sys
+            .open
+            .borrow_mut()
+            .push((w.mount().join("notes.txt"), proc(6, "vim")));
+        let s = w.switch_at(seen + MIN, w.ready()).unwrap();
+        assert!(s.reattached);
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert_eq!(s.recovery.unwrap().recent, 1);
+        assert!(!cut.exists());
     }
 
     #[test]

@@ -280,7 +280,7 @@ fn unmount_when_closed(
     deadline: SystemTime,
 ) -> Result<Eject> {
     let open = loop {
-        let open = ctx.sys.open_files_under(&[mount])?;
+        let open = ctx.sys.open_files_under(&[mount], &[])?;
         if open.is_empty() || ctx.sys.now() >= deadline {
             break open;
         }

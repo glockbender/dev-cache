@@ -163,6 +163,8 @@ pub struct FakeSys {
     pub unmounted: RefCell<Vec<PathBuf>>,
     /// The clock; `sleep` advances it.
     pub now: Cell<SystemTime>,
+    /// What `program_version` prints per program; a missing one cannot run.
+    pub versions: RefCell<BTreeMap<String, String>>,
 }
 
 impl FakeSys {
@@ -193,6 +195,7 @@ impl FakeSys {
             unmount_error: RefCell::default(),
             unmounted: RefCell::default(),
             now: Cell::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007)),
+            versions: RefCell::default(),
         }
     }
 
@@ -202,6 +205,13 @@ impl FakeSys {
 }
 
 impl Sys for FakeSys {
+    fn program_version(&self, program: &str, _dir: &Path) -> Result<String> {
+        self.versions
+            .borrow()
+            .get(program)
+            .cloned()
+            .ok_or_else(|| Error::new(format!("cannot run {program}: not found")))
+    }
     fn volume_uuid(&self, mount: &Path) -> Result<String> {
         self.uuids
             .borrow()

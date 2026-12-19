@@ -55,12 +55,12 @@ Not in scope: a global `CARGO_TARGET_DIR` (it would mix all projects' builds; `b
 - Lock: `~/.dev-cache.lock` taken with `flock`. `switch`, `eject` and recovery take it, and external cleanup scripts can take it too, so cleanup never runs mid-switch.
 - The flip itself is atomic: create the new symlink beside the old one, then `rename` over it.
 - A path is resolved on every file operation, so a tool that creates a temp file and renames it can fail if the link flips in between. Hence:
-  - Volume appeared → do not flip at once. Wait until no `go`, `cargo`, `tart` process runs and nothing is open under the local target, then flip. Work continues locally while waiting.
+  - Volume appeared → do not flip at once. Wait until no process of a set-up tool that may write through the link runs (`go` for the Go caches; `cargo`, `rustc`, `cargo-nextest`, `cargo-llvm-cov` for `cargo-build`; `tart`) and nothing is open under the local target, then flip. Work continues locally while waiting.
   - Volume disappeared → flip to local at once; there is nothing left to protect.
 
 ## Planned eject
 
-`dev-cache eject`: refuse while a build runs (the same process list the switch waits for: `go`, `cargo`, `rustc`, `cargo-nextest`, `cargo-llvm-cov`, `tart`), because Cargo's build folder is not content-addressed and a build that changes folders halfway can link outputs from both. Otherwise flip to local, wait (bounded) until `lsof /Volumes/devcache` shows no open files, clear the dirty flag, `diskutil unmount` of the `devcache` volume only. Unmounting rather than ejecting the whole disk leaves the disk's other partitions (the exFAT one) alone; eject the disk from Finder afterwards. If files stay open, name the processes and do not eject. Ejecting from Finder stays possible: macOS refuses while files are open.
+`dev-cache eject`: while the link points at the volume and `cargo-build` is set up, wait (bounded by the same timeout as the open files) for Cargo builds to end, and refuse if they do not: Cargo's build folder is not content-addressed, so a build that sees the folder change halfway can link outputs from both. Go's caches are content-addressed, so a Go build does not hold eject. Then flip to local, wait (bounded) until `lsof /Volumes/devcache` shows no open files, clear the dirty flag (only if the link pointed at the volume: a flag found otherwise belongs to an unclean disconnect whose recovery has not run), `diskutil unmount` of the `devcache` volume only. Unmounting rather than ejecting the whole disk leaves the disk's other partitions (the exFAT one) alone; eject the disk from Finder afterwards. If files stay open, name the processes and do not eject. Known gap: a Cargo build that starts during the wait for open files writes locally, and a refused eject then moves the link back under it. Ejecting from Finder stays possible: macOS refuses while files are open.
 
 ## Pulled out mid-write: recovery
 

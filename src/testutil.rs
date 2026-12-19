@@ -147,6 +147,8 @@ pub struct FakeSys {
     pub loaded: Cell<bool>,
     /// Processes reported as running.
     pub procs: RefCell<Vec<Proc>>,
+    /// How many more `processes_named` calls still see the processes.
+    pub procs_for_calls: Cell<usize>,
     /// Open files: (path, process).
     pub open: RefCell<Vec<(PathBuf, Proc)>>,
     /// How many more `open_files_under` calls still see the open files.
@@ -183,6 +185,7 @@ impl FakeSys {
             procs: RefCell::default(),
             open: RefCell::default(),
             open_for_calls: Cell::new(usize::MAX),
+            procs_for_calls: Cell::new(usize::MAX),
             verify_error: RefCell::default(),
             unmount_error: RefCell::default(),
             unmounted: RefCell::default(),
@@ -256,6 +259,11 @@ impl Sys for FakeSys {
         Ok(self.loaded.get())
     }
     fn processes_named(&self, names: &[&str]) -> Result<Vec<Proc>> {
+        let left = self.procs_for_calls.get();
+        if left == 0 {
+            return Ok(Vec::new());
+        }
+        self.procs_for_calls.set(left.saturating_sub(1));
         Ok(self
             .procs
             .borrow()

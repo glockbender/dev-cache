@@ -286,8 +286,10 @@ pub fn prune_roots(
     let now = ctx.sys.now();
     let limit = DAY.saturating_mul(u32::try_from(older_than_days).unwrap_or(u32::MAX));
     let mut prune = Prune::new(older_than_days, dry_run);
-    for root in roots {
-        let meta = ctx.fs.symlink_metadata(root);
+    // Taken before any root is walked: a disk can be pulled while an
+    // earlier root is still being pruned.
+    let found: Vec<_> = roots.iter().map(|r| ctx.fs.symlink_metadata(r)).collect();
+    for (root, meta) in roots.iter().zip(found) {
         if meta.as_ref().is_ok_and(|m| m.file_type().is_symlink()) {
             prune.skipped.push(format!(
                 "{} is a symlink; prune does not follow it",
@@ -696,6 +698,28 @@ mod tests {
         // A root that was never there is no news.
         let p = prune_roots(&w.ctx(), std::slice::from_ref(&w.local), 30, false).unwrap();
         assert!(p.complete());
+    }
+
+    #[test]
+    fn a_disk_pulled_while_an_earlier_root_is_pruned_stops_it() {
+        let w = World::new();
+        let now = w.now();
+        file(&w.local, &format!("{OLD}/x"), days(45), now);
+        file(&w.external, &format!("{GONE}/x"), days(45), now);
+        // Removing the local folder is when the volume goes.
+        let fs = VanishingFs {
+            remove_finds_nothing: false,
+            pull: Some(w.external.clone()),
+        };
+        let roots = [w.local.clone(), w.external.clone()];
+        let p = prune_roots(&w.ctx_with(&fs), &roots, 30, false).unwrap();
+        assert!(!p.complete());
+        assert!(
+            p.stopped
+                .as_deref()
+                .unwrap()
+                .contains(&w.external.display().to_string())
+        );
     }
 
     #[test]

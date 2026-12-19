@@ -15,6 +15,7 @@ use crate::lock;
 use crate::ops;
 use crate::prune;
 use crate::state::{State, Status, ToolRecord};
+use crate::status;
 use crate::switch;
 use crate::sys;
 use crate::tools::{self, Mechanism, Needs, OldDefault, Tool, Under};
@@ -260,13 +261,14 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
     let volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
     let local = ctx.paths.local_target();
     let desired = switch::desired_target(&ctx.paths, &volume);
-    out.push(match switch::current_link(ctx) {
+    let link = switch::current_link(ctx);
+    out.push(match &link {
         Err(e) => check("link", Level::Fail, e.message()),
         Ok(None) => check("link", Level::Fail, "~/dev-cache is missing"),
-        Ok(Some(p)) if p == desired => {
+        Ok(Some(p)) if *p == desired => {
             check("link", Level::Ok, format!("~/dev-cache -> {}", p.display()))
         }
-        Ok(Some(p)) if p == local => check(
+        Ok(Some(p)) if *p == local => check(
             "link",
             Level::Warn,
             format!(
@@ -294,7 +296,31 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
         Volume::Absent => check("volume", Level::Ok, "not attached; using the local folder"),
         _ => check("volume", Level::Warn, volume.describe()),
     });
+    if let (Volume::Ready { mount, .. }, Ok(link)) = (&volume, &link) {
+        out.extend(recovery_check(ctx, state, mount, link.as_deref()));
+    }
     out
+}
+
+/// A warning while a recovery is owed for a disk detached and attached
+/// again before any run noticed, as `status` tells it.
+fn recovery_check(
+    ctx: &Ctx<'_>,
+    state: &State,
+    mount: &Path,
+    link: Option<&Path>,
+) -> Option<Check> {
+    (status::reattached(ctx, mount, link) == Some(true)).then(|| {
+        check(
+            "recovery",
+            Level::Warn,
+            format!(
+                "owed: the disk was detached and attached again before any run noticed; {} \
+                 (the LaunchAgent switches every minute)",
+                status::owed_text(&status::recovery_waits(ctx, Some(state)))
+            ),
+        )
+    })
 }
 
 /// The LaunchAgent's file, whether it is loaded and how the program it runs
@@ -820,6 +846,59 @@ mod tests {
         let paths = test_paths(&dir);
         let sys = FakeSys::new(paths.home(), Steps::none());
         (dir, paths, sys)
+    }
+
+    #[test]
+    fn warns_while_a_recovery_is_owed_for_a_disk_attached_again_unnoticed() {
+        let (dir, paths, sys) = setup();
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let mount = dir.path().join("vol");
+        fs::create_dir_all(&mount).unwrap();
+        let on_volume = crate::paths::Paths::external_target(&mount);
+        let mut state = State::new("devcache".into());
+        state.tools.insert(
+            "cargo-build".into(),
+            ToolRecord {
+                status: Status::Enabled,
+                var: "CARGO_BUILD_BUILD_DIR".into(),
+                previous: crate::state::Previous::GoEnv { value: None },
+                enabled_at: None,
+            },
+        );
+        let current = sys.attachment.borrow().clone().unwrap().id();
+        let flag = switch::dirty_flag(&mount);
+        fs::write(
+            &flag,
+            format!("in use since 1; seen 2; attach {current}; x\n"),
+        )
+        .unwrap();
+        assert!(recovery_check(&ctx, &state, &mount, Some(&on_volume)).is_none());
+        fs::write(
+            &flag,
+            "in use since 1; seen 2; attach boot-0/disk9s1/1; x\n",
+        )
+        .unwrap();
+        let c = recovery_check(&ctx, &state, &mount, Some(&on_volume)).unwrap();
+        assert_eq!(c.level, Level::Warn);
+        assert!(
+            c.detail.contains("the next switch recovers it"),
+            "{}",
+            c.detail
+        );
+        // With the link local, the switch's own warning tells the rest.
+        let local = paths.local_target();
+        assert!(recovery_check(&ctx, &state, &mount, Some(&local)).is_none());
+        sys.procs.borrow_mut().push(sys::Proc {
+            pid: 7,
+            name: "cargo".into(),
+        });
+        let c = recovery_check(&ctx, &state, &mount, Some(&on_volume)).unwrap();
+        assert!(c.detail.contains("after cargo (7) end"), "{}", c.detail);
     }
 
     #[test]

@@ -9,6 +9,7 @@ use crate::ops::{self, ToolView};
 use crate::paths::Paths;
 use crate::state::State;
 use crate::switch;
+use crate::sys::Proc;
 use crate::volume::{self, Volume};
 
 /// Everything `status` shows.
@@ -24,9 +25,12 @@ pub struct Status {
     pub volume: Volume,
     /// Dirty flag, when the volume is ready.
     pub dirty: Option<bool>,
-    /// Whether the flag names another attachment of the disk than the
-    /// current one (`None`: no flag, or cannot tell).
+    /// Whether the disk was detached and attached again while the link
+    /// stayed on its volume, so a recovery is owed (`None`: no flag, or
+    /// cannot tell).
     pub reattached: Option<bool>,
+    /// The Cargo builds that owed recovery waits for.
+    pub recovery_waits: Vec<Proc>,
     /// Tools and their settings.
     pub tools: Vec<ToolView>,
     /// Whether the LaunchAgent is loaded (`None`: cannot tell).
@@ -53,6 +57,10 @@ impl Status {
             (
                 "reattached_unnoticed",
                 self.reattached.map_or(Json::Null, Json::Bool),
+            ),
+            (
+                "recovery_waits_for",
+                switch::procs_json(&self.recovery_waits),
             ),
             (
                 "agent_loaded",
@@ -87,11 +95,13 @@ impl Status {
             lines.push(format!(
                 "dirty flag: {}",
                 match (dirty, self.reattached) {
-                    (true, Some(true)) =>
+                    (true, Some(true)) => format!(
                         "set; the disk was detached and attached again since it was last seen \
-                         in use, so the next switch recovers it",
-                    (true, _) => "set (in use, not ejected yet)",
-                    (false, _) => "clear",
+                         in use; {}",
+                        owed_text(&self.recovery_waits)
+                    ),
+                    (true, _) => "set (in use, not ejected yet)".to_owned(),
+                    (false, _) => "clear".to_owned(),
                 }
             ));
         }
@@ -113,17 +123,38 @@ impl Status {
 }
 
 /// Whether the disk was detached and attached again while `link` stayed on
-/// its volume: the dirty flag on `mount` names another attachment than the
-/// current one. With the link elsewhere the detach was noticed, and the
-/// recovery is owed anyway. Read without a line in the log, since status
-/// changes nothing.
-fn reattached(ctx: &Ctx<'_>, mount: &Path, link: Option<&Path>) -> Option<bool> {
+/// its volume, so a recovery is owed: the dirty flag on `mount` names another
+/// attachment than the current one, or records when a run found one. With
+/// the link elsewhere the detach was noticed, and the recovery is owed
+/// anyway. Read without a line in the log, since status changes nothing.
+pub(crate) fn reattached(ctx: &Ctx<'_>, mount: &Path, link: Option<&Path>) -> Option<bool> {
     if link != Some(Paths::external_target(mount).as_path()) {
         return Some(false);
     }
-    switch::recorded_attachment(ctx, mount)
-        .zip(ctx.sys.attachment(mount).ok())
-        .map(|(recorded, current)| recorded != current.id())
+    switch::reattached_since_flag(ctx, mount, ctx.sys.attachment(mount).ok().as_ref())
+}
+
+/// The Cargo builds an owed recovery of a disk attached again waits for:
+/// the switch never moves the link under them. Empty when `ps` fails.
+pub(crate) fn recovery_waits(ctx: &Ctx<'_>, state: Option<&State>) -> Vec<Proc> {
+    state.map_or_else(Vec::new, |state| {
+        ctx.sys
+            .processes_named(&switch::unmixable_writers(state))
+            .unwrap_or_default()
+    })
+}
+
+/// What happens to an owed recovery while `waits` run.
+pub(crate) fn owed_text(waits: &[Proc]) -> String {
+    if waits.is_empty() {
+        "the next switch recovers it".to_owned()
+    } else {
+        format!(
+            "the next switch after {} end recovers it; until then builds keep writing to the \
+             volume, and the recovery deletes that too",
+            switch::describe_procs(waits)
+        )
+    }
 }
 
 /// Collects the status; never changes anything.
@@ -146,6 +177,11 @@ pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
         ),
         _ => (None, None),
     };
+    let recovery_waits = if reattached == Some(true) {
+        recovery_waits(ctx, state.as_ref())
+    } else {
+        Vec::new()
+    };
     Ok(Status {
         set_up: state.is_some(),
         link,
@@ -154,6 +190,7 @@ pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
         agent_loaded: ctx.sys.agent_loaded().ok(),
         dirty,
         reattached,
+        recovery_waits,
         volume,
     })
 }
@@ -221,6 +258,7 @@ mod tests {
             },
             dirty: Some(true),
             reattached: Some(false),
+            recovery_waits: Vec::new(),
             tools: Vec::new(),
             agent_loaded: None,
         };
@@ -282,6 +320,11 @@ mod tests {
             reads("in use since 1; seen 2; attach boot-0/disk9s1/1; x\n"),
             None
         );
+        // Unless a run recorded when it found the disk attached again.
+        assert_eq!(
+            reads("in use since 1; seen 2; attach boot-0/disk9s1/1; reattached 3; x\n"),
+            Some(true)
+        );
         assert!(!paths.log_file().exists(), "status writes no log");
 
         let s = Status {
@@ -294,13 +337,75 @@ mod tests {
             },
             dirty: Some(true),
             reattached: Some(true),
+            recovery_waits: Vec::new(),
             tools: Vec::new(),
             agent_loaded: Some(true),
         };
-        assert!(s.lines().iter().any(|l| l.contains("next switch recovers")));
+        assert!(
+            s.lines()
+                .iter()
+                .any(|l| l.ends_with("the next switch recovers it"))
+        );
         assert_eq!(
             s.to_json().get("reattached_unnoticed").unwrap().as_bool(),
             Some(true)
         );
+        let cargo = Proc {
+            pid: 7,
+            name: "cargo".into(),
+        };
+        let waiting = Status {
+            recovery_waits: vec![cargo],
+            ..s
+        };
+        assert!(
+            waiting
+                .lines()
+                .iter()
+                .any(|l| l.contains("the next switch after cargo (7) end recovers it"))
+        );
+        let json = waiting.to_json();
+        let waits = json.get("recovery_waits_for").unwrap().as_array().unwrap();
+        assert_eq!(waits[0].get("name").unwrap().as_str(), Some("cargo"));
+    }
+
+    #[test]
+    fn an_owed_recovery_waits_for_cargo_builds_only() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let ctx = Ctx {
+            paths,
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let mut state = State::new("devcache".into());
+        assert!(recovery_waits(&ctx, Some(&state)).is_empty());
+        let cargo = Proc {
+            pid: 7,
+            name: "cargo".into(),
+        };
+        sys.procs.borrow_mut().extend([
+            cargo.clone(),
+            Proc {
+                pid: 8,
+                name: "go".into(),
+            },
+        ]);
+        sys.procs_for_calls.set(9);
+        for id in ["go-build", "cargo-build"] {
+            state.tools.insert(
+                id.into(),
+                crate::state::ToolRecord {
+                    status: crate::state::Status::Enabled,
+                    var: "X".into(),
+                    previous: crate::state::Previous::GoEnv { value: None },
+                    enabled_at: None,
+                },
+            );
+        }
+        assert_eq!(recovery_waits(&ctx, Some(&state)), [cargo]);
+        assert!(recovery_waits(&ctx, None).is_empty());
     }
 }

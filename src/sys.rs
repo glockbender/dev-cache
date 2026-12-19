@@ -273,23 +273,34 @@ pub fn parse_version(line: &str) -> Option<Version> {
 }
 
 /// Parses `rustup toolchain list -v`: lines of a name, optional tags in
-/// parentheses, and the toolchain's folder. Other lines (`no installed
-/// toolchains`) are skipped.
-#[must_use]
-pub fn parse_toolchains(text: &str) -> Vec<Toolchain> {
+/// parentheses, and the toolchain's folder. Blank lines and `no installed
+/// toolchains` are skipped.
+///
+/// # Errors
+/// On any other line: a format this does not know could hide a toolchain.
+pub fn parse_toolchains(text: &str) -> Result<Vec<Toolchain>> {
+    let toolchain = |line: &str| {
+        let (name, rest) = line.split_once(char::is_whitespace)?;
+        let rest = rest.trim_start();
+        let (tags, dir) = match rest.strip_prefix('(') {
+            Some(r) => r.split_once(')')?,
+            None => ("", rest),
+        };
+        let dir = dir.trim();
+        dir.starts_with('/').then(|| Toolchain {
+            name: name.to_owned(),
+            dir: PathBuf::from(dir),
+            default: tags.split(',').any(|t| t.trim() == "default"),
+        })
+    };
     text.lines()
-        .filter_map(|line| {
-            let (name, rest) = line.trim().split_once(char::is_whitespace)?;
-            let rest = rest.trim_start();
-            let (tags, dir) = match rest.strip_prefix('(') {
-                Some(r) => r.split_once(')')?,
-                None => ("", rest),
-            };
-            let dir = dir.trim();
-            dir.starts_with('/').then(|| Toolchain {
-                name: name.to_owned(),
-                dir: PathBuf::from(dir),
-                default: tags.split(',').any(|t| t.trim() == "default"),
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && *line != "no installed toolchains")
+        .map(|line| {
+            toolchain(line).ok_or_else(|| {
+                Error::new(format!(
+                    "cannot read this line of `rustup toolchain list -v`: {line}"
+                ))
             })
         })
         .collect()
@@ -399,9 +410,7 @@ impl Sys for RealSys {
                 String::from_utf8_lossy(&out.stderr).trim()
             )));
         }
-        Ok(Some(parse_toolchains(&String::from_utf8_lossy(
-            &out.stdout,
-        ))))
+        parse_toolchains(&String::from_utf8_lossy(&out.stdout)).map(Some)
     }
 
     fn go_env(&self, var: &str) -> Result<String> {
@@ -729,8 +738,9 @@ mod tests {
         let text = "stable-aarch64-apple-darwin (active, default) /u/.rustup/toolchains/stable-aarch64-apple-darwin\n\
                     1.90.0-aarch64-apple-darwin /u/.rustup/toolchains/1.90.0-aarch64-apple-darwin\n\
                     nightly-2025-08-01-aarch64-apple-darwin (active)\t/My Files/rustup/toolchains/nightly\n\
+                    \n\
                     no installed toolchains\n";
-        let list = parse_toolchains(text);
+        let list = parse_toolchains(text).unwrap();
         let names: Vec<(&str, &str, bool)> = list
             .iter()
             .map(|t| (t.name.as_str(), t.dir.to_str().unwrap(), t.default))
@@ -755,6 +765,18 @@ mod tests {
                 ),
             ]
         );
+        // A line in another format is not dropped: it could be a toolchain.
+        let err =
+            parse_toolchains(&format!("{text}stable (default) ~/rustup/stable\n")).unwrap_err();
+        assert_eq!(
+            err.message(),
+            "cannot read this line of `rustup toolchain list -v`: stable (default) ~/rustup/stable"
+        );
+        assert!(
+            parse_toolchains("no installed toolchains\n")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -764,6 +786,15 @@ mod tests {
             return;
         };
         assert!(list.iter().all(|t| t.dir.is_dir()), "{list:?}");
+        // The toolchain that built this test is among them, if rustup's.
+        let cargo = Path::new(env!("CARGO"));
+        if cargo.components().any(|c| c.as_os_str() == ".rustup") {
+            assert!(
+                list.iter().any(|t| cargo.starts_with(&t.dir)),
+                "{} not in {list:?}",
+                cargo.display()
+            );
+        }
     }
 
     #[test]

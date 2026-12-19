@@ -1076,6 +1076,14 @@ mod tests {
         let path = read.path().join("read");
         fs::write(&path, "x").unwrap();
         let _reader = fs::File::open(&path).unwrap();
+        let locked = TempDir::new();
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(locked.path().join("x.lock"))
+            .unwrap();
         let empty = TempDir::new();
         let sys = RealSys::new(None);
         let holds = |dirs: &[&Path], w: &[&Path]| {
@@ -1087,6 +1095,7 @@ mod tests {
         assert!(!holds(&[empty.path()], &[]));
         assert!(holds(&[], &[written.path()]));
         assert!(!holds(&[], &[read.path()]), "a reader is not a writer");
+        assert!(holds(&[], &[locked.path()]), "a lock open for both is");
     }
 
     #[test]

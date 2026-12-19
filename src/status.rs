@@ -134,41 +134,28 @@ pub(crate) fn reattached(ctx: &Ctx<'_>, mount: &Path, link: Option<&Path>) -> Op
     switch::reattached_since_flag(ctx, mount, ctx.sys.attachment(mount).ok().as_ref())
 }
 
-/// What an owed recovery of the disk mounted at `mount` waits for: Cargo
-/// builds, which the switch never moves the link under, and processes with
-/// a file open for writing in the volume's dev-cache folder, which the
-/// recovery could delete under them. A part is left out when `ps` or `lsof`
+/// What an owed recovery of the disk mounted at `mount` waits for: what
+/// the switch's own wait finds (see [`switch::busy`]), writers of set-up
+/// tools, files open in the local folder and files open for writing in the
+/// volume's dev-cache folder. Empty when not set up, or when `ps` or `lsof`
 /// fails.
 pub(crate) fn recovery_waits(ctx: &Ctx<'_>, state: Option<&State>, mount: &Path) -> Vec<Proc> {
-    let mut waits = state.map_or_else(Vec::new, |state| {
-        ctx.sys
-            .processes_named(&switch::unmixable_writers(state))
-            .unwrap_or_default()
-    });
-    let written = Paths::external_target(mount);
-    for p in ctx
-        .sys
-        .open_files_under(&[], &[&written])
-        .unwrap_or_default()
-    {
-        if !waits.contains(&p) {
-            waits.push(p);
-        }
-    }
-    waits.sort();
-    waits
+    state.map_or_else(Vec::new, |state| {
+        switch::busy(ctx, state, &ctx.paths.local_target(), Some(mount)).unwrap_or_default()
+    })
 }
 
 /// What happens to an owed recovery while `waits` run.
 pub(crate) fn owed_text(waits: &[Proc]) -> String {
     if waits.is_empty() {
-        "the next switch recovers it, unless a Cargo build runs or a file is open for writing \
-         in the volume's dev-cache folder by then"
+        "the next switch recovers it, unless by then a set-up tool writes, a file is open in \
+         the local folder, or one is open for writing in the volume's dev-cache folder"
             .to_owned()
     } else {
         format!(
-            "its recovery waits for {} (Cargo builds, or files open for writing in the volume's \
-             dev-cache folder); what they write there meanwhile goes too",
+            "its recovery waits for {} (set-up tools writing, files open in the local folder, \
+             or files open for writing in the volume's dev-cache folder); what Cargo builds \
+             write on the volume meanwhile goes too",
             switch::describe_procs(waits)
         )
     }
@@ -364,7 +351,7 @@ mod tests {
         assert!(
             s.lines()
                 .iter()
-                .any(|l| l.contains("the next switch recovers it, unless a Cargo build runs"))
+                .any(|l| l.contains("the next switch recovers it, unless by then a set-up tool"))
         );
         assert_eq!(
             s.to_json().get("reattached_unnoticed").unwrap().as_bool(),
@@ -382,7 +369,7 @@ mod tests {
             waiting
                 .lines()
                 .iter()
-                .any(|l| l.contains("its recovery waits for cargo (7) (Cargo builds"))
+                .any(|l| l.contains("its recovery waits for cargo (7) (set-up tools writing"))
         );
         let json = waiting.to_json();
         let waits = json.get("recovery_waits_for").unwrap().as_array().unwrap();
@@ -390,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn an_owed_recovery_waits_for_cargo_builds_and_writers_on_the_volume() {
+    fn an_owed_recovery_waits_for_what_the_switch_waits_for() {
         let dir = TempDir::new();
         let paths = test_paths(&dir);
         let sys = FakeSys::new(paths.home(), Steps::none());
@@ -424,8 +411,9 @@ mod tests {
             );
         }
         let external = Paths::external_target(&mount);
-        // A writer in the volume's dev-cache folder holds it; a reader there,
-        // and a writer in the local folder or elsewhere on the volume, do not.
+        // Writers of set-up tools, anything open in the local folder and a
+        // writer in the volume's dev-cache folder hold it; a reader there and
+        // a writer elsewhere on the volume do not.
         sys.open.borrow_mut().extend([
             (external.join("huggingface/x.incomplete"), proc(9, "hf")),
             (local.join("go-build/x"), proc(10, "go")),
@@ -436,8 +424,13 @@ mod tests {
             .push((external.join("cargo-build/m.dylib"), proc(12, "srv")));
         assert_eq!(
             recovery_waits(&ctx, Some(&state), &mount),
-            [proc(7, "cargo"), proc(9, "hf")]
+            [
+                proc(7, "cargo"),
+                proc(8, "go"),
+                proc(9, "hf"),
+                proc(10, "go")
+            ]
         );
-        assert_eq!(recovery_waits(&ctx, None, &mount), [proc(9, "hf")]);
+        assert!(recovery_waits(&ctx, None, &mount).is_empty());
     }
 }

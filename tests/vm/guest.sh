@@ -237,11 +237,40 @@ if ((cargo_exit == 0)); then
     fail "forced detach during a cargo build" "the build finished before the detach; nothing was interrupted"
 elif wait_for 150 link_is "$external" >/dev/null && (($(recoveries) > seen)) &&
     kept=$(find "$external/cargo-build" -type f ! -newermt 2021-01-01 | wc -l) && ((kept > 0)) &&
+    left=$(find "$external/cargo-build" -type f -newermt 2021-01-01 | wc -l) && ((left == 0)) &&
     out=$(zcargo 2>&1) && ! [[ -d $work/rs/target/debug/deps ]]; then
-    pass "forced detach during a cargo rebuild recovers (build exit $cargo_exit, $((kept)) old files kept)"
+    pass "forced detach during a cargo rebuild recovers (build exit $cargo_exit, $((kept)) old files kept, recent ones deleted)"
 else
-    fail "recovery after forced detach during a cargo build" "link $(link); kept ${kept:-?}; ${out:-}; $(tail -3 "$log_file")"
+    fail "recovery after forced detach during a cargo build" "link $(link); kept ${kept:-?}; recent left ${left:-?}; ${out:-}; $(tail -3 "$log_file")"
 fi
+
+# 5c. Eject waits for a running Cargo build and refuses when it outlasts the
+#     timeout, leaving the link on the volume; after the build it ejects.
+rs_value 3
+zcargo >/dev/null 2>&1 &
+cargo_job=$!
+for _ in $(seq 1 600); do
+    pgrep -f 'rustc.*--crate-name a ' >/dev/null && break
+    sleep 0.1
+done
+out=$(dc --json eject --timeout 0 2>&1)
+code=$?
+wait "$cargo_job"
+cargo_exit=$?
+if ((code == 1)) && [[ $out == *'"outcome": "busy"'* ]] && link_is "$external" &&
+    [[ -e /Volumes/devcache ]] && ((cargo_exit == 0)); then
+    pass "eject refused while a Cargo build runs"
+else
+    fail "eject refused while a Cargo build runs" "code $code, build exit $cargo_exit, link $(link): $out"
+fi
+if dc eject >/dev/null && ! [[ -e /Volumes/devcache ]] && link_is "$local_target"; then
+    pass "eject after the Cargo build"
+else
+    fail "eject after the Cargo build" "link $(link)"
+fi
+detach
+attach "$work/main"
+wait_for 150 link_is "$external" >/dev/null
 
 # 6. Another disk named devcache without the marker is ignored.
 detach

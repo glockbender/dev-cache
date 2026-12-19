@@ -181,17 +181,30 @@ fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
     out.push(match switch::current_link(ctx) {
         Err(e) => check("link", Level::Fail, e.message()),
         Ok(None) => check("link", Level::Fail, "~/dev-cache is missing"),
-        Ok(Some(p)) if p == desired => check("link", Level::Ok, format!("~/dev-cache -> {}", p.display())),
+        Ok(Some(p)) if p == desired => {
+            check("link", Level::Ok, format!("~/dev-cache -> {}", p.display()))
+        }
         Ok(Some(p)) if p == local => check(
             "link",
             Level::Warn,
-            "the volume is attached but ~/dev-cache still points to the local folder; \
-             the switch waits for go, cargo and tart to finish (the LaunchAgent retries every minute)",
+            format!(
+                "the volume is attached but ~/dev-cache still points to the local folder; \
+                 the switch waits for {}files open under it to close \
+                 (the LaunchAgent retries every minute)",
+                match switch::writers(&state).join(", ") {
+                    w if w.is_empty() => String::new(),
+                    w => format!("{w} to finish and for "),
+                }
+            ),
         ),
         Ok(Some(p)) => check(
             "link",
             Level::Fail,
-            format!("~/dev-cache -> {}, expected {}", p.display(), desired.display()),
+            format!(
+                "~/dev-cache -> {}, expected {}",
+                p.display(),
+                desired.display()
+            ),
         ),
     });
     out.push(if local.is_dir() {

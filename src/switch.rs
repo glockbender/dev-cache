@@ -3,8 +3,9 @@
 //! A path is resolved on every file operation, so a tool that writes a
 //! temporary file and renames it can fail if the link flips in between:
 //! - volume gone → flip to local at once (nothing left to protect);
-//! - volume back → flip only when no `go`, `cargo` or `tart` runs and nothing
-//!   is open under the local target; until then work continues locally.
+//! - volume back → flip only when no writer of a set-up tool runs (see
+//!   [`writers`]) and nothing is open under the local target; until then work
+//!   continues locally.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -18,19 +19,9 @@ use crate::paths::{DIRTY_NAME, Paths};
 use crate::recovery;
 use crate::state::State;
 use crate::sys::Proc;
+use crate::tools::{self, Tool};
 use crate::volume::{self, Volume};
 
-/// Processes that may write through the link. `cargo nextest` and
-/// `cargo llvm-cov` replace the `cargo` process while tests run, and their
-/// test binaries live in Cargo's build folder.
-pub const BUSY_NAMES: &[&str] = &[
-    "go",
-    "cargo",
-    "rustc",
-    "cargo-nextest",
-    "cargo-llvm-cov",
-    "tart",
-];
 /// How long `switch` waits for the lock.
 pub const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_secs(2);
@@ -223,12 +214,38 @@ pub fn mark_dirty(ctx: &Ctx<'_>, mount: &Path) -> Result<()> {
         .map_err(|e| Error::io("write", &flag, &e))
 }
 
+/// Process names of the set-up tools that may write through the link, in
+/// any status: a tool being disabled can still be writing.
+#[must_use]
+pub fn writers(state: &State) -> Vec<&'static str> {
+    names(state, |_| true)
+}
+
+/// The writers whose build must not see the folder change halfway.
+#[must_use]
+pub fn unmixable_writers(state: &State) -> Vec<&'static str> {
+    names(state, |t| t.unsafe_to_mix)
+}
+
+fn names(state: &State, keep: impl Fn(&Tool) -> bool) -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = state
+        .tools
+        .keys()
+        .filter_map(|id| tools::find(id))
+        .filter(|t| keep(t))
+        .flat_map(|t| t.writers.iter().copied())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 /// Processes that keep a flip to the volume waiting.
 ///
 /// # Errors
 /// When `ps` or `lsof` fails.
-pub fn busy(ctx: &Ctx<'_>, local: &Path) -> Result<Vec<Proc>> {
-    let mut procs = ctx.sys.processes_named(BUSY_NAMES)?;
+pub fn busy(ctx: &Ctx<'_>, state: &State, local: &Path) -> Result<Vec<Proc>> {
+    let mut procs = ctx.sys.processes_named(&writers(state))?;
     for p in ctx.sys.open_files_under(local)? {
         if !procs.contains(&p) {
             procs.push(p);
@@ -292,7 +309,7 @@ pub fn apply(ctx: &Ctx<'_>, state: &State, volume: Volume, wait: Duration) -> Re
     if from.as_deref() == Some(local.as_path()) {
         let deadline = ctx.sys.now() + wait;
         loop {
-            let procs = busy(ctx, &local)?;
+            let procs = busy(ctx, state, &local)?;
             if procs.is_empty() {
                 break;
             }
@@ -455,6 +472,11 @@ mod tests {
                 name: "vim".into(),
             },
         ));
+        // cargo is not set up here, so its build does not hold the switch.
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 8,
+            name: "cargo".into(),
+        });
         let s = w.switch(w.ready(), Duration::from_secs(5)).unwrap();
         assert_eq!(
             s.outcome,

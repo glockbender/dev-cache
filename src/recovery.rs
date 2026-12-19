@@ -140,11 +140,19 @@ pub fn run(ctx: &Ctx<'_>, mount: &Path) -> Result<Report> {
             walk(ctx, &root.join(tool.id).join(sub), &mut recent)?;
         }
     }
-    if let Some(newest) = recent.iter().map(|(_, t)| *t).max() {
-        // A build script can stamp a file with a future time; that must not
-        // push the window past the files written before the disconnect.
+    // The newest write before the disconnect ends the window. A build script
+    // can stamp a file with a future time: it is left out here (and deleted
+    // below), so it cannot push the window past the real last writes. A
+    // reattach after that stamp's time is not covered; if every file is in
+    // the future (a clock set back), all of them count.
+    let now = ctx.sys.now();
+    let times = || recent.iter().map(|(_, t)| *t);
+    if let Some(newest) = times()
+        .filter(|t| *t <= now)
+        .max()
+        .or_else(|| times().max())
+    {
         let cutoff = newest
-            .min(ctx.sys.now())
             .checked_sub(RECENT_WINDOW)
             .unwrap_or(SystemTime::UNIX_EPOCH);
         for (path, modified) in &recent {
@@ -222,9 +230,10 @@ mod tests {
         let dir = TempDir::new();
         let paths = test_paths(&dir);
         let sys = FakeSys::new(paths.home(), Steps::none());
-        // File times are real, so the clock must be too.
+        // File times are real; the volume comes back an hour after the last
+        // write.
         let now = SystemTime::now();
-        sys.now.set(now);
+        sys.now.set(now + Duration::from_hours(1));
         let mount = dir.path().join("vol");
         let root = Paths::external_target(&mount);
         let gb = root.join("go-build");

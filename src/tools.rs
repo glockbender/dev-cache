@@ -53,6 +53,12 @@ pub struct Tool {
     /// most tools. Cargo's `{workspace-path-hash}` gives each workspace its
     /// own folder.
     pub value_suffix: &'static str,
+    /// Processes that may write through the link while the tool works.
+    pub writers: &'static [&'static str],
+    /// Whether a build that sees the folder change halfway can combine
+    /// outputs from both. Go's caches are content-addressed, so mixing is
+    /// safe; Cargo's build folder is not.
+    pub unsafe_to_mix: bool,
     /// Cleanup after an unclean disconnect.
     pub recovery: Recovery,
 }
@@ -65,6 +71,8 @@ pub const TOOLS: &[Tool] = &[
         mechanism: Mechanism::GoEnv("GOCACHE"),
         default_location: "~/Library/Caches/go-build",
         value_suffix: "",
+        writers: &["go"],
+        unsafe_to_mix: false,
         recovery: Recovery {
             recent: &[""],
             leftovers: &[],
@@ -77,6 +85,8 @@ pub const TOOLS: &[Tool] = &[
         mechanism: Mechanism::GoEnv("GOMODCACHE"),
         default_location: "~/go/pkg/mod",
         value_suffix: "",
+        writers: &["go"],
+        unsafe_to_mix: false,
         recovery: Recovery {
             recent: &["cache/download"],
             leftovers: &[("cache/download", ".lock"), ("cache/download", ".tmp")],
@@ -89,6 +99,8 @@ pub const TOOLS: &[Tool] = &[
         mechanism: Mechanism::EnvVar("CARGO_BUILD_BUILD_DIR"),
         default_location: "<workspace>/target",
         value_suffix: "/{workspace-path-hash}",
+        writers: &["cargo", "rustc", "cargo-nextest", "cargo-llvm-cov"],
+        unsafe_to_mix: true,
         // Final binaries stay in each workspace's target/. Cargo rebuilds a
         // unit whose output or fingerprint is missing, and rustc starts over
         // when its incremental state is incomplete.
@@ -104,6 +116,8 @@ pub const TOOLS: &[Tool] = &[
         mechanism: Mechanism::EnvVar("TART_HOME"),
         default_location: "~/.tart",
         value_suffix: "",
+        writers: &["tart"],
+        unsafe_to_mix: false,
         // VM disks are not cheap to rebuild; a VM recovers like after power loss.
         recovery: Recovery {
             recent: &[],
@@ -117,6 +131,8 @@ pub const TOOLS: &[Tool] = &[
         mechanism: Mechanism::EnvVar("HF_HOME"),
         default_location: "~/.cache/huggingface",
         value_suffix: "",
+        writers: &[],
+        unsafe_to_mix: false,
         recovery: Recovery {
             recent: &[],
             leftovers: &[("hub", ".incomplete"), ("hub/.locks", ".lock")],
@@ -129,6 +145,8 @@ pub const TOOLS: &[Tool] = &[
         mechanism: Mechanism::EnvVar("UV_CACHE_DIR"),
         default_location: "~/.cache/uv",
         value_suffix: "",
+        writers: &[],
+        unsafe_to_mix: false,
         // uv writes through temporary folders and renames; nothing to clean.
         recovery: Recovery {
             recent: &[],

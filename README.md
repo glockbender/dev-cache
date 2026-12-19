@@ -17,7 +17,7 @@ Status: implemented and tested (unit, host and VM scenarios), not yet rolled out
 cargo install --locked --path .   # the LaunchAgent runs this binary, so keep it at a stable path
 dev-cache init                    # checklist of tools; asks before adopting the volume
 dev-cache status                  # where ~/dev-cache points and why
-dev-cache eject                   # before unplugging: flip to local, wait for open files, unmount
+dev-cache eject                   # before unplugging: wait for Cargo builds and open files, unmount
 dev-cache doctor --fix            # check and repair the whole setup
 dev-cache uninstall               # restore every previous setting; the data stays
 ```

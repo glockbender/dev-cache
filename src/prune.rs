@@ -147,7 +147,9 @@ impl Prune {
         );
         lines.extend(self.skipped.iter().map(|s| format!("skipped: {s}")));
         lines.extend(self.stopped.iter().cloned());
-        lines.push(if self.removed.is_empty() {
+        lines.push(if self.removed.is_empty() && !self.complete() {
+            format!("nothing removed; {} younger folders kept", self.kept)
+        } else if self.removed.is_empty() {
             format!(
                 "no Cargo build folder is older than {} days; {} kept",
                 self.older_than_days, self.kept
@@ -322,12 +324,14 @@ pub fn prune_roots(
                         return Ok(prune);
                     }
                     match ctx.fs.remove_dir_all(&folder) {
-                        Err(e) if e.kind() != ErrorKind::NotFound => {
+                        Ok(()) => {}
+                        // Gone already, or its volume is: nothing was freed.
+                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                        Err(e) => {
                             let reason = Error::io("remove", &folder, &e).message().to_owned();
                             prune.failed.push((folder, reason));
                             continue;
                         }
-                        _ => {}
                     }
                 }
                 prune.removed.push(Folder {
@@ -583,7 +587,10 @@ mod tests {
     /// Lists a file that is gone by the time it is inspected, as when a
     /// build deletes a temporary file mid-walk.
     #[derive(Debug)]
-    struct VanishingFs;
+    struct VanishingFs {
+        /// `remove_dir_all` finds the folder gone (its volume pulled out).
+        remove_finds_nothing: bool,
+    }
 
     impl Fs for VanishingFs {
         fn create_dir_all(&self, path: &Path) -> io::Result<()> {
@@ -599,6 +606,9 @@ mod tests {
             RealFs.remove_file(path)
         }
         fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+            if self.remove_finds_nothing {
+                return Err(ErrorKind::NotFound.into());
+            }
             RealFs.remove_dir_all(path)
         }
         fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
@@ -627,10 +637,26 @@ mod tests {
             now,
         );
         let roots = [w.local.clone()];
-        let p = prune_roots(&w.ctx_with(&VanishingFs), &roots, 30, false).unwrap();
+        let fs = VanishingFs {
+            remove_finds_nothing: false,
+        };
+        let p = prune_roots(&w.ctx_with(&fs), &roots, 30, false).unwrap();
         assert!(p.complete(), "{:?}", p.failed);
         assert_eq!(paths_of(&p), vec![w.local.join(OLD)]);
         assert_eq!(p.kept, 1);
+    }
+
+    #[test]
+    fn a_folder_already_gone_at_removal_is_not_counted() {
+        let w = World::new();
+        let now = w.now();
+        file(&w.local, &format!("{OLD}/x"), days(45), now);
+        let fs = VanishingFs {
+            remove_finds_nothing: true,
+        };
+        let p = prune_roots(&w.ctx_with(&fs), std::slice::from_ref(&w.local), 30, false).unwrap();
+        assert!(p.removed.is_empty());
+        assert_eq!(p.freed(), 0);
     }
 
     #[test]
@@ -668,6 +694,10 @@ mod tests {
         assert!(w.local.join(OLD).exists());
         assert!(!p.complete());
         assert!(p.stopped.as_deref().unwrap().contains("cargo (5)"));
+        assert_eq!(
+            p.lines().last().unwrap(),
+            "nothing removed; 0 younger folders kept"
+        );
         // A dry run only reads.
         assert_eq!(w.prune(true).removed.len(), 1);
     }

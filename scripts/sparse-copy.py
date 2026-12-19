@@ -5,13 +5,14 @@
 
 Made for moving tart VMs off the internal disk (see README). A VM disk is a
 sparse 50 GB file holding about 33 GB of data. Measured on macOS 27 from the
-internal disk to an encrypted APFS volume on a USB4 SSD:
+internal disk to an encrypted APFS volume on a USB4 SSD, with such a VM disk:
 
-- `ditto` writes the holes out as zeros: 50 GB;
 - `dd conv=sparse` keeps some holes and fills others: 37 to 48 GB;
-- `cp` keeps the holes, but copied a VM disk at about 5 MB/s;
+- `cp` copied it at about 5 MB/s;
 - this script copies only the data extents that SEEK_DATA and SEEK_HOLE
-  report, at the same offsets: 32.6 GB of 32.6 GB, in 28 s.
+  report, at the same offsets: 32.7 GB of 32.7 GB, in 47 s with the check.
+
+On a small sparse test file, `ditto` wrote the holes out as zeros.
 
 Then it compares every copied file with its original, byte for byte, and
 fails if any differs. APFS clones cannot be shared across volumes, so two VMs

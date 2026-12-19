@@ -46,6 +46,14 @@ pub trait Fs {
     /// Any I/O error.
     fn remove_dir_all(&self, path: &Path) -> io::Result<()>;
 
+    /// Removes an empty folder.
+    ///
+    /// # Errors
+    /// Any I/O error, including `DirectoryNotEmpty`.
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        fs::remove_dir(path)
+    }
+
     /// Reads a whole file as UTF-8.
     ///
     /// # Errors
@@ -151,8 +159,14 @@ impl Fs for RealFs {
     }
 }
 
+/// Entries that vanish meanwhile (a build deleting its temporary files)
+/// are skipped: they need no permission change.
 fn make_tree_writable(path: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    let meta = match fs::symlink_metadata(path) {
+        Err(e) if gone(&e) => return Ok(()),
+        other => other?,
+    };
     if !meta.is_dir() {
         return Ok(());
     }
@@ -161,7 +175,11 @@ fn make_tree_writable(path: &Path) -> io::Result<()> {
         perms.set_mode(perms.mode() | 0o700);
         fs::set_permissions(path, perms)?;
     }
-    for entry in fs::read_dir(path)? {
+    let entries = match fs::read_dir(path) {
+        Err(e) if gone(&e) => return Ok(()),
+        other => other?,
+    };
+    for entry in entries {
         make_tree_writable(&entry?.path())?;
     }
     Ok(())

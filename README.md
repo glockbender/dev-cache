@@ -14,7 +14,7 @@ Status: implemented and tested (unit, host and VM scenarios); in use by the auth
 ## Install and use
 
 ```sh
-cargo install --locked --path .   # the LaunchAgent runs this binary, so keep it at a stable path
+make install                      # build, sign with your local certificate, put it in ~/.cargo/bin
 dev-cache init                    # checklist of tools; asks before adopting the volume
 dev-cache status                  # where ~/dev-cache points and why
 dev-cache eject                   # before unplugging: wait for Cargo builds and open files, unmount
@@ -28,13 +28,62 @@ without questions. Roll out in the order from DESIGN.md: the switcher and the
 LaunchAgent first, then `go-build`, then `go-mod`, then the rest. Enabling a Go
 tool runs `go env -w`, which changes every running shell at once.
 
-Install or reinstall only while you are at the Mac. The LaunchAgent runs the
-binary on its own, so macOS asks whether `dev-cache` may access files on a
-removable volume. It asks again after every reinstall: an ad-hoc signed build
-is a new program to macOS. Until someone answers, the agent waits. Other
-programs' first access to removable volumes may wait behind the same
-question: on 2026-12-19, `go` and Cargo builds using the volume hung for about
-two hours. The same holds for any script launchd runs against the volume.
+Install with `make install`, not `cargo install`. The LaunchAgent runs
+`dev-cache` on its own, so macOS asks whether it may access files on
+removable volumes and remembers the answer for that program. `cargo install`
+signs ad hoc, which makes every rebuild a new program to macOS, so it asks
+again after each one. `make install` signs with a local certificate and a
+fixed identifier, so the answer holds across rebuilds. Create the certificate
+once per Mac (see "Signing identity"); without it `make install` stops and
+changes nothing. `make install SIGN_IDENTITY=-` signs ad hoc instead.
+`INSTALL_DIR=<folder>` installs elsewhere. The LaunchAgent never sees a
+half-installed program: `make install` builds in `target/install-stage`, then
+signs a copy next to the installed one and renames it over it. Cargo's install
+record is not updated, so `cargo uninstall` does not know this copy; delete
+the file instead.
+
+The first run after a signed install still asks once, so install while you
+are at the Mac and answer. Until someone answers, the agent waits, and other
+programs' access to the volume may wait behind the same question: on
+2026-12-19, `go` and Cargo builds using the volume hung for almost two hours.
+The same holds for any script launchd runs against the volume.
+`dev-cache doctor` warns when the program the LaunchAgent runs is signed ad
+hoc, and when an agent run has lasted over three minutes.
+
+### Signing identity
+
+Once per Mac, create a self-signed code-signing certificate in your login
+keychain. In a new, empty folder:
+
+```sh
+cat > cert.cnf <<'EOF'
+[req]
+distinguished_name = dn
+x509_extensions = ext
+prompt = no
+[dn]
+CN = dev-cache local signing
+[ext]
+extendedKeyUsage = critical, codeSigning
+EOF
+/usr/bin/openssl genrsa -out key.pem 2048
+/usr/bin/openssl req -new -x509 -days 3650 -key key.pem -config cert.cnf -out cert.pem
+security import key.pem -t priv -f openssl -T /usr/bin/codesign
+security import cert.pem
+rm key.pem
+security find-identity -p codesigning   # lists "dev-cache local signing"
+```
+
+- Make the key with `genrsa`, which writes a traditional RSA key. `req
+  -newkey` in macOS's LibreSSL writes a PKCS#8 key, which `security import -f
+  openssl` rejects.
+- `-T /usr/bin/codesign` lets `codesign` use the key; the keychain may still
+  ask once.
+- Delete `key.pem` once imported: the keychain keeps the key.
+- `find-identity` marks the certificate `CSSMERR_TP_NOT_TRUSTED`, and with
+  `-v` does not list it at all. That is expected: signing does not need the
+  certificate to be trusted, and `make install` looks it up without `-v`.
+- Another name works too: `make install SIGN_IDENTITY="<name or SHA-1>"`.
 
 ### Moving tart VMs
 

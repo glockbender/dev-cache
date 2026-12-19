@@ -82,6 +82,10 @@ Writes cannot be paused: the volume disappears without warning and pending write
 
 `~/Library/LaunchAgents/<label>.plist` with `WatchPaths` on `/Volumes` and `RunAtLoad`, running `dev-cache agent`: re-apply `launchctl setenv` for the env-var tools, then switch. `StartInterval` 60 retries a switch that was deferred while a build ran. `WatchPaths` on `/Volumes` fires on both mount and unmount (measured in the VM: under 10 s). Every command that changes settings holds the lock, so two overlapping runs cannot record each other's settings as the previous values.
 
+## Signing
+
+The LaunchAgent runs `dev-cache` as a program of its own, so macOS asks whether it may access files on removable volumes, and keeps the answer for the program's designated requirement. An ad-hoc signature, which the linker and `cargo install` leave, makes that requirement the binary's hash: every rebuild is a new program, and macOS asks again. Until someone answers, the agent's run waits with the lock held, and other programs' access to the volume may wait too (seen 2026-12-19 for almost two hours). `make install` (`scripts/install.sh`) therefore signs with a local code-signing certificate and the fixed identifier `io.github.glockbender.dev-cache`, so the requirement names the identifier and the certificate and stays the same across rebuilds; macOS asks once per machine. It finds the certificate before it builds, and stops if it is missing. It builds into `target/install-stage`, signs a copy beside the installed program and renames that over it, so the LaunchAgent, which may start at any moment, never runs an ad-hoc or half-written build. Cargo's install record is not updated. A self-signed certificate is not trusted, which signing does not need; `security find-identity -v` hides it, so the lookup does without `-v`.
+
 ## Quality gates
 
 A required part of the project, set up before the first feature; one command (`make check` or `cargo xtask check`) runs all of it, and a `pre-commit`/`pre-push` hook runs it too.

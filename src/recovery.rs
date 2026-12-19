@@ -26,8 +26,8 @@ pub const RECENT_WINDOW: Duration = Duration::from_mins(10);
 pub struct Bounds {
     /// When the volume was last seen in use, from its dirty flag.
     pub seen: Option<SystemTime>,
-    /// When the disk was attached this time, if it was attached again since
-    /// the flag was written.
+    /// When the disk was first found attached again since the flag was
+    /// written: the earliest attachment known since then.
     pub attached: Option<SystemTime>,
 }
 
@@ -102,7 +102,8 @@ fn written_at(modified: SystemTime, changed: Option<SystemTime>) -> SystemTime {
 /// later than `now`, the newest of them ends it.
 ///
 /// `attached`, when the disk was attached again before any run of the
-/// LaunchAgent noticed it gone, keeps the writes since from ending the
+/// LaunchAgent noticed it gone (the first such attachment, if there were
+/// more), keeps the writes since from ending the
 /// window in the same way: the link still led to the volume, so builds went
 /// on writing there, and a long one would push the end past the disconnect
 /// and keep what it cut short. They count when they fall inside the window,

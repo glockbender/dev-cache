@@ -17,7 +17,7 @@ use crate::error::{Error, Result};
 use crate::json::Json;
 use crate::lock;
 use crate::paths::Paths;
-use crate::recovery::written;
+use crate::recovery::times;
 use crate::switch;
 use crate::tools;
 use crate::volume::{self, Volume};
@@ -368,6 +368,26 @@ pub fn prune_roots(
     Ok(prune)
 }
 
+/// When a compile last wrote the file behind `meta`: its modification time
+/// (mtime), except that an mtime later than the change time (ctime) was
+/// stamped ahead, as a build script can do, and the ctime says when it was
+/// written. Unlike recovery, prune does not judge by the ctime alone: a
+/// change of metadata (a backup tool, `chmod -R`) is not a build and would
+/// keep an abandoned folder young.
+fn compiled(meta: &std::fs::Metadata, now: SystemTime) -> SystemTime {
+    let (modified, changed) = times(meta);
+    compiled_at(modified, changed, now)
+}
+
+/// See [`compiled`]. A ctime later than `now` means a clock set back; the
+/// mtime is kept then.
+fn compiled_at(modified: SystemTime, changed: Option<SystemTime>, now: SystemTime) -> SystemTime {
+    match changed {
+        Some(c) if modified > c && c <= now => c,
+        _ => modified,
+    }
+}
+
 /// The sub-folders of `dir`, symlinks excluded; none when it does not exist.
 fn dirs(ctx: &Ctx<'_>, dir: &Path) -> Result<Vec<PathBuf>> {
     let entries = match ctx.fs.read_dir(dir) {
@@ -391,7 +411,7 @@ fn measure(ctx: &Ctx<'_>, dir: &Path, now: SystemTime) -> Result<Option<(SystemT
         Err(e) if gone(&e) => return Ok(None),
         Err(e) => return Err(Error::io("inspect", dir, &e)),
     };
-    let mut newest = written(&meta, now);
+    let mut newest = compiled(&meta, now);
     let mut bytes = 0u64;
     let entries = match ctx.fs.read_dir(dir) {
         Ok(e) => e,
@@ -410,7 +430,7 @@ fn measure(ctx: &Ctx<'_>, dir: &Path, now: SystemTime) -> Result<Option<(SystemT
                 bytes = bytes.saturating_add(b);
             }
         } else {
-            newest = newest.max(written(&meta, now));
+            newest = newest.max(compiled(&meta, now));
             bytes = bytes.saturating_add(meta.len());
         }
     }
@@ -793,6 +813,21 @@ mod tests {
         // In use through the link: the flag is the normal one.
         std::os::unix::fs::symlink(Paths::external_target(&mount), w.paths.link()).unwrap();
         assert!(!owes_recovery(&w.ctx(), &mount).unwrap());
+    }
+
+    #[test]
+    fn age_follows_the_change_time_only_for_stamped_files() {
+        let t = |h: u64| SystemTime::UNIX_EPOCH + Duration::from_hours(1000 + h);
+        let now = t(48);
+        // Ordinary writes, and copies that kept an older mtime: the mtime.
+        assert_eq!(compiled_at(t(40), Some(t(40)), now), t(40));
+        assert_eq!(compiled_at(t(10), Some(t(40)), now), t(10));
+        assert_eq!(compiled_at(t(10), None, now), t(10));
+        // Stamped a day ahead at hour 0: still ahead, or already passed.
+        assert_eq!(compiled_at(t(24), Some(t(0)), t(12)), t(0));
+        assert_eq!(compiled_at(t(24), Some(t(0)), now), t(0));
+        // A clock set back behind the ctime: keep the mtime.
+        assert_eq!(compiled_at(t(60), Some(t(50)), now), t(60));
     }
 
     #[test]

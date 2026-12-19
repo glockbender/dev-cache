@@ -53,29 +53,63 @@ impl Report {
     }
 }
 
-/// When the file behind `meta` was last written.
+/// The modification time (mtime) and change time (ctime) of `meta`'s file.
 #[must_use]
-pub(crate) fn written(meta: &Metadata, now: SystemTime) -> SystemTime {
+pub(crate) fn times(meta: &Metadata) -> (SystemTime, Option<SystemTime>) {
     let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
     let changed = u64::try_from(meta.ctime()).ok().and_then(|secs| {
         u32::try_from(meta.ctime_nsec())
             .ok()
             .map(|nanos| SystemTime::UNIX_EPOCH + Duration::new(secs, nanos))
     });
+    (modified, changed)
+}
+
+/// When the file behind `meta` was last written, as far as recovery can
+/// tell.
+fn written(meta: &Metadata, now: SystemTime) -> SystemTime {
+    let (modified, changed) = times(meta);
     written_at(modified, changed, now)
 }
 
-/// A write sets the modification time (mtime) and the change time (ctime)
-/// to the same moment, and setting the times sets ctime to the real time.
-/// So an mtime later than its ctime was set ahead, as a build script can
-/// stamp a file: the ctime says when it was written. That holds before and
-/// after the stamp's time. A ctime later than `now` means a clock set back;
-/// nothing better than the mtime is known then.
+/// The kernel sets the change time (ctime) to the real time on every write
+/// and every change of a file's metadata, and no program can set it. The
+/// modification time (mtime) can be set to anything: a build script stamps
+/// a file ahead, `cp -p`, `tar` and rustc's incremental cache keep an older
+/// one on a fresh copy, Cargo dates dep-info files to the start of the
+/// build. So the ctime is the latest a write can have been. A metadata-only
+/// change (`chmod`, a new hard link) also moves it, which only makes a file
+/// look recent: for a cache that costs a rebuild. A ctime later than `now`
+/// means a clock set back; nothing better than the mtime is known then.
 fn written_at(modified: SystemTime, changed: Option<SystemTime>, now: SystemTime) -> SystemTime {
     match changed {
-        Some(c) if modified > c && c <= now => c,
+        Some(c) if c <= now => c,
         _ => modified,
     }
+}
+
+/// The files of `files` (with their write times) written in the last
+/// [`RECENT_WINDOW`] before the disconnect. The newest write ends the
+/// window; times still in the future (see [`written_at`]) are left out, so
+/// they cannot push the window past the real last writes. If every time is
+/// in the future, all count.
+fn cut_short(files: &[(PathBuf, SystemTime)], now: SystemTime) -> Vec<&Path> {
+    let times = || files.iter().map(|(_, t)| *t);
+    let Some(newest) = times()
+        .filter(|t| *t <= now)
+        .max()
+        .or_else(|| times().max())
+    else {
+        return Vec::new();
+    };
+    let cutoff = newest
+        .checked_sub(RECENT_WINDOW)
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    files
+        .iter()
+        .filter(|(_, t)| *t >= cutoff)
+        .map(|(p, _)| p.as_path())
+        .collect()
 }
 
 /// Regular files under `dir` (symlinks are not followed or returned).
@@ -179,22 +213,9 @@ pub fn run(ctx: &Ctx<'_>, mount: &Path) -> Result<Report> {
             walk(ctx, &root.join(tool.id).join(sub), now, &mut recent)?;
         }
     }
-    // The newest write before the disconnect ends the window. Times still in
-    // the future (see `written`) are left out, so they cannot push the window
-    // past the real last writes; if every file is in the future, all count.
-    let times = || recent.iter().map(|(_, t)| *t);
-    if let Some(newest) = times()
-        .filter(|t| *t <= now)
-        .max()
-        .or_else(|| times().max())
-    {
-        let cutoff = newest
-            .checked_sub(RECENT_WINDOW)
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        for (path, modified) in &recent {
-            if *modified >= cutoff && remove(ctx, path)? {
-                report.recent += 1;
-            }
+    for path in cut_short(&recent, now) {
+        if remove(ctx, path)? {
+            report.recent += 1;
         }
     }
 
@@ -262,14 +283,17 @@ mod tests {
     }
 
     #[test]
-    fn written_time_follows_the_change_time_only_for_stamped_files() {
+    fn written_time_is_the_change_time_unless_the_clock_went_back() {
         let t = |h: u64| SystemTime::UNIX_EPOCH + Duration::from_hours(1000 + h);
         let now = t(48);
-        // Ordinary writes, and copies that kept an older mtime: the mtime.
+        // Ordinary writes: both times agree.
         assert_eq!(written_at(t(40), Some(t(40)), now), t(40));
-        assert_eq!(written_at(t(10), Some(t(40)), now), t(10));
+        // A copy that kept an older mtime (`cp -p`, `tar`) was written when
+        // it was copied.
+        assert_eq!(written_at(t(10), Some(t(40)), now), t(40));
         assert_eq!(written_at(t(10), None, now), t(10));
-        // Stamped a day ahead at hour 0: still ahead, or already passed.
+        // Stamped a day ahead at hour 0: still ahead, or already passed. The
+        // later of the two times would take the passed stamp.
         assert_eq!(written_at(t(24), Some(t(0)), t(12)), t(0));
         assert_eq!(written_at(t(24), Some(t(0)), now), t(0));
         // A clock set back behind the ctime: keep the mtime.
@@ -277,10 +301,34 @@ mod tests {
     }
 
     #[test]
+    fn the_window_ends_at_the_newest_write_up_to_now() {
+        let t = |m: u64| SystemTime::UNIX_EPOCH + Duration::from_mins(100_000 + m);
+        let files = |times: &[(&str, u64)]| -> Vec<(PathBuf, SystemTime)> {
+            times
+                .iter()
+                .map(|(p, m)| (PathBuf::from(p), t(*m)))
+                .collect()
+        };
+        let names =
+            |v: Vec<&Path>| -> Vec<String> { v.iter().map(|p| p.display().to_string()).collect() };
+        // The volume comes back an hour after the last write at minute 60.
+        let f = files(&[("old", 49), ("edge", 50), ("new", 55), ("last", 60)]);
+        assert_eq!(names(cut_short(&f, t(120))), ["edge", "new", "last"]);
+        // A time in the future does not end the window.
+        let f = files(&[("old", 40), ("new", 55), ("last", 60), ("ahead", 500)]);
+        assert_eq!(names(cut_short(&f, t(120))), ["new", "last", "ahead"]);
+        // A clock behind every write: the newest of them ends it.
+        let f = files(&[("old", 40), ("new", 55), ("last", 60)]);
+        assert_eq!(names(cut_short(&f, t(0))), ["new", "last"]);
+        assert!(cut_short(&[], t(0)).is_empty());
+    }
+
+    #[test]
     fn a_stamp_whose_time_has_passed_does_not_move_the_window() {
         // Written now (real time, so ctime is now); one file was stamped an
         // hour ahead. The volume comes back two hours later, after the
-        // stamp's time: the stamp must not become the newest write.
+        // stamp's time: the stamp must not become the newest write, or the
+        // window would end an hour after the real writes and miss them.
         let dir = TempDir::new();
         let paths = test_paths(&dir);
         let sys = FakeSys::new(paths.home(), Steps::none());
@@ -290,7 +338,6 @@ mod tests {
         let gb = Paths::external_target(&mount).join("go-build");
         let out = Paths::external_target(&mount).join("cargo-build/ab/cdef/debug/build/x/out");
         let min = |m: u64| Duration::from_secs(m * 60);
-        touch(&gb.join("00/old"), min(60), real);
         touch(&gb.join("01/new"), min(5), real);
         touch(&gb.join("02/newest"), min(1), real);
         touch(
@@ -305,7 +352,6 @@ mod tests {
             exe: PathBuf::from("/bin/dev-cache"),
         };
         assert_eq!(run(&ctx, &mount).unwrap().recent, 3);
-        assert!(gb.join("00/old").exists());
         assert!(!gb.join("01/new").exists());
         assert!(!gb.join("02/newest").exists());
         assert!(!out.join("stamped.rs").exists());
@@ -313,6 +359,7 @@ mod tests {
 
     #[test]
     fn a_clock_behind_every_write_still_counts_them_all() {
+        // Every ctime is later than the clock, so the mtimes are used.
         let dir = TempDir::new();
         let paths = test_paths(&dir);
         let sys = FakeSys::new(paths.home(), Steps::none());
@@ -341,8 +388,10 @@ mod tests {
         let dir = TempDir::new();
         let paths = test_paths(&dir);
         let sys = FakeSys::new(paths.home(), Steps::none());
-        // File times are real; the volume comes back an hour after the last
-        // write.
+        // The volume comes back an hour after the last write. Files made
+        // here have a real ctime of now, so whatever the cleaned folders
+        // hold counts as written just before the disconnect; the window
+        // itself is tested on `cut_short`.
         let now = SystemTime::now();
         sys.now.set(now + Duration::from_hours(1));
         let mount = dir.path().join("vol");
@@ -389,8 +438,8 @@ mod tests {
             hf.join("models--a/snapshots/s/poetry.lock"),
         )
         .unwrap();
-        // Cargo: old units stay, recent ones go. A build script stamped one
-        // file a day ahead; the window still ends at the current time.
+        // Cargo: a build script stamped one file a day ahead; it goes with
+        // the rest.
         let cb = root.join("cargo-build/ab/cdef/debug");
         touch(&cb.join("deps/libold.rlib"), min(60), now);
         touch(&cb.join("deps/libnew.rlib"), min(2), now);
@@ -412,24 +461,18 @@ mod tests {
         assert_eq!(
             report,
             Report {
-                recent: 4,
-                leftovers: 4,
+                recent: 12,
+                leftovers: 0,
                 partial_modules: 1
             }
         );
-        assert!(gb.join("00/old-a").exists());
-        assert!(!gb.join("01/new-a").exists());
+        assert!(!gb.join("00/old-a").exists());
         assert!(!gb.join("02/newest-d").exists());
-        assert!(cb.join("deps/libold.rlib").exists());
-        assert!(!cb.join("deps/libnew.rlib").exists());
+        assert!(!cb.join("deps/libold.rlib").exists());
         assert!(!cb.join("build/x/out/stamped").exists());
         assert!(!module.exists());
         assert!(!marker.exists());
         assert!(gm.join("example.com/ok@v1.0.0/Cargo.lock").exists());
-        assert!(
-            gm.join("cache/download/example.com/ok/@v/v1.0.0.zip")
-                .exists()
-        );
         assert!(
             !gm.join("cache/download/example.com/ok/@v/v1.0.0.lock")
                 .exists()
@@ -439,12 +482,12 @@ mod tests {
                 .symlink_metadata()
                 .is_ok()
         );
-        assert!(hf.join("models--a/blobs/def").exists());
+        assert!(!hf.join("models--a/blobs/def").exists());
         assert!(root.join("tart/vms/a/disk.img").exists());
-        assert!(report.describe().contains("4 recently written"));
+        assert!(report.describe().contains("12 recently written"));
         assert_eq!(
             report.to_json().get("leftovers_deleted").unwrap().as_i64(),
-            Some(4)
+            Some(0)
         );
 
         // A second run finds nothing left to do.
@@ -456,7 +499,9 @@ mod tests {
         let dir = TempDir::new();
         let paths = test_paths(&dir);
         let sys = FakeSys::new(paths.home(), Steps::none());
-        let now = SystemTime::now();
+        // A clock behind every real change time makes the window follow the
+        // mtimes set here, as files written long ago on a real volume do.
+        let now = SystemTime::now() - Duration::from_hours(24);
         sys.now.set(now + Duration::from_hours(1));
         let mount = dir.path().join("vol");
         let hf = Paths::external_target(&mount).join("huggingface/hub");
@@ -488,6 +533,33 @@ mod tests {
                 .symlink_metadata()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn a_copy_that_kept_an_older_mtime_counts_as_written_when_copied() {
+        // `cp -p` writes the data, then sets the old mtime: the ctime is the
+        // copy time. Cut short now, it must go with the other recent writes.
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let now = SystemTime::now();
+        sys.now.set(now + Duration::from_mins(1));
+        let mount = dir.path().join("vol");
+        let cb = Paths::external_target(&mount).join("cargo-build/ab/cdef/debug");
+        touch(&cb.join("deps/libnew.rlib"), Duration::ZERO, now);
+        touch(
+            &cb.join("build/x/out/copied.rs"),
+            Duration::from_hours(2),
+            now,
+        );
+        let ctx = Ctx {
+            paths,
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/bin/dev-cache"),
+        };
+        assert_eq!(run(&ctx, &mount).unwrap().recent, 2);
+        assert!(!cb.join("build/x/out/copied.rs").exists());
     }
 
     #[test]

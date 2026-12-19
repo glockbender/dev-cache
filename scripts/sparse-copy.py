@@ -10,7 +10,8 @@ internal disk to an encrypted APFS volume on a USB4 SSD, with such a VM disk:
 - `dd conv=sparse` keeps some holes and fills others: 37 to 48 GB;
 - `cp` copied it at about 5 MB/s;
 - this script copies only the data extents that SEEK_DATA and SEEK_HOLE
-  report, at the same offsets: 32.7 GB of 32.7 GB, in 47 s with the check.
+  report, at the same offsets: 32.7 GB of 32.7 GB, in 44 s with the
+  check and the flush.
 
 On a small sparse test file, `ditto` wrote the holes out as zeros.
 

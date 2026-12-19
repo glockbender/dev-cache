@@ -624,4 +624,13 @@ fn cargo_builds_into_the_volume_through_zshenv() {
         "{}",
         doctor.to_pretty()
     );
+
+    // prune finds the workspace folder on the volume; a dry run keeps it.
+    let dry = w.ok(&["prune", "--older-than", "0", "--dry-run"]);
+    let listed = dry.get("removed").unwrap().to_pretty();
+    assert!(listed.contains("dev-cache/cargo-build/"), "{listed}");
+    assert!(files_under(&on_volume) > 3);
+    w.ok(&["prune", "--older-than", "0"]);
+    assert_eq!(files_under(&on_volume), 0);
+    assert!(fs::read_dir(&on_volume).unwrap().next().is_none());
 }

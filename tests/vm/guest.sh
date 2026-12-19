@@ -335,7 +335,7 @@ agent_in() { # bootstrap can fail for a moment right after a bootout
 }
 # unnoticed_reattach <scenario> <file>: writes <file> on the volume, then
 # detaches and attaches the disk with the agent booted out; sets $first,
-# $before and $after.
+# $attach_from and $attach_to (not $before: that holds the first snapshot).
 unnoticed_reattach() {
     dc switch >/dev/null
     first=$(attachment)
@@ -344,16 +344,16 @@ unnoticed_reattach() {
     agent_out "$1"
     detach -force
     sleep 2 # the device node's time has whole seconds
-    before=$(date +%s)
+    attach_from=$(date +%s)
     attach "$work/main"
-    after=$(date +%s)
+    attach_to=$(date +%s)
     if ! link_is "$external" || ! [[ -e $2 ]]; then
         fail "$1" "the volume did not come back as it was: link $(link)"
     fi
 }
-made_between() { # made_between <attachment>: its time within [before, after]
+made_between() { # made_between <attachment>: its time within the attach
     local at=${1##*/}
-    [[ $at =~ ^[0-9]+$ ]] && ((before <= at && at <= after))
+    [[ $at =~ ^[0-9]+$ ]] && ((attach_from <= at && at <= attach_to))
 }
 cut=$external/go-build/ff/unnoticed-cut
 since=$external/go-build/fe/unnoticed-since
@@ -374,7 +374,7 @@ if wait_for 90 recovered >/dev/null && wait_for 150 link_is "$external" >/dev/nu
     made_between "$second"; then
     pass "a detach and attach no agent run saw is recovered (old file kept, recent ones deleted)"
 else
-    fail "unnoticed detach and attach" "link $(link); attachment ${first:-?} -> ${second:-?} (attached $before..$after); noticed $(noticed) (was $noticed_before); old file $([[ -e $external/go-build/ff/unnoticed-old ]] && echo kept || echo gone); since file $([[ -e $since ]] && echo kept || echo gone); $(tail -5 "$log_file")"
+    fail "unnoticed detach and attach" "link $(link); attachment ${first:-?} -> ${second:-?} (attached $attach_from..$attach_to); noticed $(noticed) (was $noticed_before); old file $([[ -e $external/go-build/ff/unnoticed-old ]] && echo kept || echo gone); since file $([[ -e $since ]] && echo kept || echo gone); $(tail -5 "$log_file")"
 fi
 
 # 5f. Without a detach a run only records the sighting.

@@ -24,6 +24,10 @@ pub enum Eject {
     Ejected(PathBuf),
     /// Files stayed open; nothing was unmounted and the link is back.
     Refused(PathBuf, Vec<Proc>),
+    /// Builds were running, so the link was left alone: Cargo's build folder
+    /// is not content-addressed, and a build that changes folders halfway
+    /// can link outputs from both.
+    Busy(PathBuf, Vec<Proc>),
 }
 
 impl Eject {
@@ -36,14 +40,16 @@ impl Eject {
     /// The JSON form.
     #[must_use]
     pub fn to_json(&self) -> Json {
-        let (outcome, mount, open) = match self {
-            Self::Ejected(m) => ("ejected", m, Vec::new()),
-            Self::Refused(m, open) => ("refused", m, open.clone()),
+        let (outcome, mount, open, busy) = match self {
+            Self::Ejected(m) => ("ejected", m, Vec::new(), Vec::new()),
+            Self::Refused(m, open) => ("refused", m, open.clone(), Vec::new()),
+            Self::Busy(m, busy) => ("busy", m, Vec::new(), busy.clone()),
         };
         Json::obj([
             ("outcome", Json::str(outcome)),
             ("mount", Json::str(mount.display().to_string())),
             ("open_by", procs_json(&open)),
+            ("busy", procs_json(&busy)),
         ])
     }
 
@@ -62,6 +68,11 @@ impl Eject {
                 "not ejected: {} still has open files ({}); close them and try again",
                 m.display(),
                 describe_procs(open)
+            )],
+            Self::Busy(m, busy) => vec![format!(
+                "not ejected: builds are running ({}); let them finish and try again; {} stays in use",
+                describe_procs(busy),
+                m.display()
             )],
         }
     }
@@ -88,6 +99,11 @@ pub fn run(ctx: &Ctx<'_>, timeout: Duration) -> Result<Eject> {
 /// # Errors
 /// When a step fails; the link is then pointed back where it was.
 pub fn eject_mount(ctx: &Ctx<'_>, state: &State, mount: &Path, timeout: Duration) -> Result<Eject> {
+    let busy = ctx.sys.processes_named(switch::BUSY_NAMES)?;
+    if !busy.is_empty() {
+        ctx.log(&format!("eject refused: busy {}", describe_procs(&busy)));
+        return Ok(Eject::Busy(mount.to_path_buf(), busy));
+    }
     let from = switch::current_link(ctx)?;
     let external = Paths::external_target(mount);
     let local = ctx.paths.local_target();
@@ -197,6 +213,25 @@ mod tests {
             Some("ejected")
         );
         assert_eq!(e.lines().len(), 2);
+    }
+
+    #[test]
+    fn refuses_while_builds_run_and_leaves_the_link() {
+        let w = World::new();
+        w.attach();
+        let external = w.link();
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 7,
+            name: "cargo-nextest".into(),
+        });
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::from_secs(3)).unwrap();
+        assert!(matches!(e, Eject::Busy(..)));
+        assert!(!e.succeeded());
+        assert_eq!(w.link(), external);
+        assert!(switch::dirty_flag(&w.mount()).exists());
+        assert!(w.sys.unmounted.borrow().is_empty());
+        assert!(e.lines()[0].contains("cargo-nextest (7)"));
+        assert_eq!(e.to_json().get("outcome").unwrap().as_str(), Some("busy"));
     }
 
     #[test]

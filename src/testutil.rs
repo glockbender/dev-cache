@@ -131,6 +131,33 @@ impl Fs for FailFs {
     }
 }
 
+/// The real file system without change times, so recovery goes by the
+/// mtimes a test sets, as it goes by the change times of files written long
+/// ago on a real volume.
+#[derive(Debug)]
+pub struct MtimeOnly;
+
+impl Fs for MtimeOnly {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        RealFs.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        RealFs.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        RealFs.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        RealFs.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        RealFs.remove_dir_all(path)
+    }
+    fn changed(&self, _: &std::fs::Metadata) -> Option<SystemTime> {
+        None
+    }
+}
+
 /// A scripted operating system.
 #[derive(Debug)]
 pub struct FakeSys {

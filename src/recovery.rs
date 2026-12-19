@@ -53,28 +53,32 @@ impl Report {
     }
 }
 
-/// Regular files under `dir` (symlinks are not followed or returned).
-/// When the file behind `meta` was last written. A build script can stamp a
-/// file with a future modification time, which says nothing about when it
-/// was written. The kernel sets the change time (ctime) itself on every
-/// write and on every change of the times, so such a file is judged by its
-/// ctime, unless that is in the future too (a clock set back).
+/// When the file behind `meta` was last written.
+#[must_use]
 pub(crate) fn written(meta: &Metadata, now: SystemTime) -> SystemTime {
     let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-    if modified <= now {
-        return modified;
-    }
     let changed = u64::try_from(meta.ctime()).ok().and_then(|secs| {
         u32::try_from(meta.ctime_nsec())
             .ok()
             .map(|nanos| SystemTime::UNIX_EPOCH + Duration::new(secs, nanos))
     });
+    written_at(modified, changed, now)
+}
+
+/// A write sets the modification time (mtime) and the change time (ctime)
+/// to the same moment, and setting the times sets ctime to the real time.
+/// So an mtime later than its ctime was set ahead, as a build script can
+/// stamp a file: the ctime says when it was written. That holds before and
+/// after the stamp's time. A ctime later than `now` means a clock set back;
+/// nothing better than the mtime is known then.
+fn written_at(modified: SystemTime, changed: Option<SystemTime>, now: SystemTime) -> SystemTime {
     match changed {
-        Some(c) if c <= now => c,
+        Some(c) if modified > c && c <= now => c,
         _ => modified,
     }
 }
 
+/// Regular files under `dir` (symlinks are not followed or returned).
 fn walk(
     ctx: &Ctx<'_>,
     dir: &Path,
@@ -258,28 +262,41 @@ mod tests {
     }
 
     #[test]
-    fn a_future_stamp_on_an_old_file_is_judged_by_its_change_time() {
-        // Files are written now (real time); the disconnect comes two hours
-        // later, the reattach three hours later. A build script stamped
-        // `generated.rs` a month ahead when it was written, long before the
-        // disconnect: it is not part of the last minutes and must stay.
+    fn written_time_follows_the_change_time_only_for_stamped_files() {
+        let t = |h: u64| SystemTime::UNIX_EPOCH + Duration::from_hours(1000 + h);
+        let now = t(48);
+        // Ordinary writes, and copies that kept an older mtime: the mtime.
+        assert_eq!(written_at(t(40), Some(t(40)), now), t(40));
+        assert_eq!(written_at(t(10), Some(t(40)), now), t(10));
+        assert_eq!(written_at(t(10), None, now), t(10));
+        // Stamped a day ahead at hour 0: still ahead, or already passed.
+        assert_eq!(written_at(t(24), Some(t(0)), t(12)), t(0));
+        assert_eq!(written_at(t(24), Some(t(0)), now), t(0));
+        // A clock set back behind the ctime: keep the mtime.
+        assert_eq!(written_at(t(60), Some(t(50)), now), t(60));
+    }
+
+    #[test]
+    fn a_stamp_whose_time_has_passed_does_not_move_the_window() {
+        // Written now (real time, so ctime is now); one file was stamped an
+        // hour ahead. The volume comes back two hours later, after the
+        // stamp's time: the stamp must not become the newest write.
         let dir = TempDir::new();
         let paths = test_paths(&dir);
         let sys = FakeSys::new(paths.home(), Steps::none());
         let real = SystemTime::now();
-        let gone = real + Duration::from_hours(2);
-        sys.now.set(real + Duration::from_hours(3));
+        sys.now.set(real + Duration::from_hours(2));
         let mount = dir.path().join("vol");
         let gb = Paths::external_target(&mount).join("go-build");
         let out = Paths::external_target(&mount).join("cargo-build/ab/cdef/debug/build/x/out");
         let min = |m: u64| Duration::from_secs(m * 60);
-        touch(&gb.join("00/old"), min(60), gone);
-        touch(&gb.join("01/new"), min(5), gone);
-        touch(&gb.join("02/newest"), min(1), gone);
+        touch(&gb.join("00/old"), min(60), real);
+        touch(&gb.join("01/new"), min(5), real);
+        touch(&gb.join("02/newest"), min(1), real);
         touch(
-            &out.join("generated.rs"),
+            &out.join("stamped.rs"),
             Duration::ZERO,
-            real + Duration::from_hours(24 * 30),
+            real + Duration::from_hours(1),
         );
         let ctx = Ctx {
             paths,
@@ -287,11 +304,11 @@ mod tests {
             sys: &sys,
             exe: PathBuf::from("/bin/dev-cache"),
         };
-        assert_eq!(run(&ctx, &mount).unwrap().recent, 2);
+        assert_eq!(run(&ctx, &mount).unwrap().recent, 3);
         assert!(gb.join("00/old").exists());
         assert!(!gb.join("01/new").exists());
         assert!(!gb.join("02/newest").exists());
-        assert!(out.join("generated.rs").exists());
+        assert!(!out.join("stamped.rs").exists());
     }
 
     #[test]

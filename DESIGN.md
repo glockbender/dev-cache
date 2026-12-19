@@ -35,12 +35,13 @@ Built in, one entry per tool: id, mechanism, default location, how doctor verifi
 
 - `go-build` — `go env -w GOCACHE=…` (Go reads its own env file on every run, from any shell, app or launchd). Verify with `go env GOCACHE`.
 - `go-mod` — `go env -w GOMODCACHE=…`.
+- `cargo-build` — env var `CARGO_BUILD_BUILD_DIR=~/dev-cache/cargo-build/{workspace-path-hash}` (Cargo's `build.build-dir`, stable since Cargo 1.91). Cargo expands the template, so each workspace gets its own folder of intermediate artifacts; final binaries stay in the workspace's `target/`. The registry and toolchains stay put: they share `~/.cargo` and `~/.rustup` with `~/.cargo/bin`, which must work without the disk. Known costs: Cargo copies final artifacts into `target/` on every build, which is a cheap APFS clone on one disk but a real copy across disks; and the per-workspace folders of deleted workspaces are never removed (a cleanup by age is future work).
 - `tart` — env var `TART_HOME`: written to `~/.zshenv` and set for apps with `launchctl setenv` at login by the LaunchAgent. Moving existing VMs is a separate, manual step (they are APFS clones; a plain copy inflates them).
 - `huggingface` — env var `HF_HOME`.
 - `uv` — env var `UV_CACHE_DIR`.
 - Tools without a setting: replace their default folder with a symlink to `~/dev-cache/<tool>`.
 
-Not in scope: a global `CARGO_TARGET_DIR` (it would mix all projects' builds).
+Not in scope: a global `CARGO_TARGET_DIR` (it would mix all projects' builds; `build.build-dir` with the workspace hash keeps them apart).
 
 ## Previous values and rollback
 
@@ -54,12 +55,12 @@ Not in scope: a global `CARGO_TARGET_DIR` (it would mix all projects' builds).
 - Lock: `~/.dev-cache.lock` taken with `flock`. `switch`, `eject` and recovery take it, and external cleanup scripts can take it too, so cleanup never runs mid-switch.
 - The flip itself is atomic: create the new symlink beside the old one, then `rename` over it.
 - A path is resolved on every file operation, so a tool that creates a temp file and renames it can fail if the link flips in between. Hence:
-  - Volume appeared → do not flip at once. Wait until no `go`, `cargo`, `tart` process runs and nothing is open under the local target, then flip. Work continues locally while waiting.
+  - Volume appeared → do not flip at once. Wait until no process of a set-up tool that may write through the link runs (`go` for the Go caches; `cargo`, `rustc`, `cargo-nextest`, `cargo-llvm-cov` for `cargo-build`; `tart`) and nothing is open under the local target, then flip. Work continues locally while waiting.
   - Volume disappeared → flip to local at once; there is nothing left to protect.
 
 ## Planned eject
 
-`dev-cache eject`: flip to local, wait (bounded) until `lsof /Volumes/devcache` shows no open files, clear the dirty flag, `diskutil unmount` of the `devcache` volume only. Unmounting rather than ejecting the whole disk leaves the disk's other partitions (the exFAT one) alone; eject the disk from Finder afterwards. If files stay open, name the processes and do not eject. Ejecting from Finder stays possible: macOS refuses while files are open.
+`dev-cache eject`: while the link points at the volume and `cargo-build` is set up, wait (bounded by the same timeout as the open files) for Cargo builds to end, and refuse if they do not: Cargo's build folder is not content-addressed, so a build that sees the folder change halfway can link outputs from both. Go's caches are content-addressed, so a Go build does not hold eject. Then flip to local, wait (bounded) until `lsof /Volumes/devcache` shows no open files, clear the dirty flag (only if the link pointed at the volume: a flag found otherwise belongs to an unclean disconnect whose recovery has not run), `diskutil unmount` of the `devcache` volume only. Unmounting rather than ejecting the whole disk leaves the disk's other partitions (the exFAT one) alone; eject the disk from Finder afterwards. If files stay open, name the processes and do not eject. Shells and apps started before `disable cargo-build` keep the old variable, and eject no longer waits for their builds; restart them after disabling. Known gap: a Cargo build that starts during the wait for open files writes locally, and a refused eject then moves the link back under it. Ejecting from Finder stays possible: macOS refuses while files are open.
 
 ## Pulled out mid-write: recovery
 
@@ -68,6 +69,7 @@ Writes cannot be paused: the volume disappears without warning and pending write
 - On use the tool sets a dirty flag on the volume; a clean `eject` clears it.
 - Volume disappeared → flip to local at once; builds that were writing fail and are simply re-run.
 - Volume reattached with the dirty flag set → before flipping back: `diskutil verifyVolume`; delete cache files written in the last minutes before the disconnect; remove half-downloaded Go modules and stale `.lock` files; then flip. `diskutil verifyVolume` unmounts the volume while it checks and does not always remount it at a custom mount point, so the tool remounts it at the same path itself. On the real encrypted volume at `/Volumes/devcache`, `verifyVolume` restores the mount itself and the volume stays unlocked, so recovery never needs the passphrase.
+- "The last minutes" end at the newest file written no later than the current time. A file a build script stamped in the future is deleted too, but it does not move the window; a reattach after that stamp's time is not covered.
 - A tart VM running from the volume dies like on power loss; its guest filesystem recovers on next boot.
 
 ## LaunchAgent

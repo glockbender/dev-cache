@@ -22,7 +22,8 @@ mkdir -p "$work/bin"
 cp "$shared/dc/dev-cache" "$work/bin/dev-cache"
 # A path without spaces for the shared Go toolchain; no cgo, so no C compiler.
 ln -sfn "$shared/go" "$work/go"
-export PATH="$work/bin:$work/go/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+ln -sfn "$shared/rust" "$work/rust"
+export PATH="$work/bin:$work/go/bin:$work/rust/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export GOTOOLCHAIN=local GOFLAGS=-modcacherw CGO_ENABLED=0
 log_file="$HOME/Library/Logs/dev-cache.log"
 recoveries() { grep -c 'recovery:' "$log_file" 2>/dev/null || true; }
@@ -73,7 +74,7 @@ snapshot() {
     # A missing env file and an empty one both mean "nothing set".
     echo "go env file:"; grep -v '^[[:space:]]*$' "$f" 2>/dev/null || echo "(none)"
     echo "zshenv:"; if [[ -e $HOME/.zshenv ]]; then shasum "$HOME/.zshenv"; else echo "(none)"; fi
-    for v in TART_HOME HF_HOME UV_CACHE_DIR; do echo "$v=$(launchctl getenv "$v")"; done
+    for v in TART_HOME HF_HOME UV_CACHE_DIR CARGO_BUILD_BUILD_DIR; do echo "$v=$(launchctl getenv "$v")"; done
     echo "agents:"; ls "$HOME/Library/LaunchAgents" 2>/dev/null
     launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 && echo loaded || echo not-loaded
     echo "link: $(link)"
@@ -86,7 +87,24 @@ reset() {
     attach "$work/main"
 }
 
-mkdir -p "$work/hello" "$work/sleeper"
+mkdir -p "$work/hello" "$work/sleeper" "$work/rs/a/src" "$work/rs/b/src"
+# A Cargo workspace of two library crates (no linker needed). Crate a takes
+# several seconds to build; crate b checks a's VALUE at compile time, so b
+# fails to build against a stale a.
+printf '[workspace]\nmembers = ["a", "b"]\nresolver = "2"\n' >"$work/rs/Cargo.toml"
+printf '[package]\nname = "a"\nversion = "0.1.0"\nedition = "2021"\n' >"$work/rs/a/Cargo.toml"
+printf '[package]\nname = "b"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\na = { path = "../a" }\n' >"$work/rs/b/Cargo.toml"
+# Every function depends on the value, so a new value recompiles all of a,
+# even with rustc's incremental cache.
+rs_value() {
+    for i in $(seq 1 3000); do
+        echo "pub fn f$i(x: u64) -> u64 { let v: Vec<u64> = (0..x).map(|j| j.wrapping_mul($i + $1)).collect(); v.iter().fold(0, |a, b| a ^ b) }"
+    done >"$work/rs/a/src/gen.rs"
+    printf 'mod gen;\npub use gen::*;\npub const VALUE: u32 = %s;\n' "$1" >"$work/rs/a/src/lib.rs"
+    printf 'const _: () = assert!(a::VALUE == %s);\n' "$1" >"$work/rs/b/src/lib.rs"
+}
+rs_value 1
+zcargo() { (cd "$work/rs" && zsh -c 'cargo build -q'); }
 printf 'module example.com/hello\n\ngo 1.21\n' >"$work/hello/go.mod"
 printf 'package main\n\nfunc main() {}\n' >"$work/hello/main.go"
 printf 'module example.com/sleeper\n\ngo 1.21\n' >"$work/sleeper/go.mod"
@@ -96,7 +114,7 @@ before=$(snapshot)
 
 # 1. Clean first run: init on an attached volume, real session effects.
 reset
-if dc init --enable go-build,go-mod,tart --yes >"$work/init.log" 2>&1 &&
+if dc init --enable go-build,go-mod,cargo-build,tart --yes >"$work/init.log" 2>&1 &&
     link_is "$external" &&
     [[ $(go env GOCACHE) == "$HOME/dev-cache/go-build" ]] &&
     [[ $(launchctl getenv TART_HOME) == "$HOME/dev-cache/tart" ]] &&
@@ -192,6 +210,67 @@ if wait_for 150 link_is "$external" >/dev/null &&
 else
     fail "forced detach during module download" "link $(link)"
 fi
+
+# 5b. Forced detach during a cargo rebuild over an older build. Recovery
+#     must keep the old units and delete the recent ones, and Cargo must then
+#     rebuild b against the new a, not link the stale one.
+if ! out=$(zcargo 2>&1); then
+    fail "cargo build before the detach" "$out"
+fi
+find "$external/cargo-build" -exec touch -h -t 202001010000 {} +
+rs_value 2
+zcargo >/dev/null 2>&1 &
+cargo_job=$!
+# Detach while rustc compiles crate a; a fixed delay misses a fast rebuild.
+for _ in $(seq 1 600); do
+    pgrep -f 'rustc.*--crate-name a ' >/dev/null && break
+    sleep 0.1
+done
+sleep 0.5
+detach -force
+wait "$cargo_job"
+cargo_exit=$?
+wait_for 90 link_is "$local_target" >/dev/null
+seen=$(recoveries)
+attach "$work/main"
+if ((cargo_exit == 0)); then
+    fail "forced detach during a cargo build" "the build finished before the detach; nothing was interrupted"
+elif wait_for 150 link_is "$external" >/dev/null && (($(recoveries) > seen)) &&
+    kept=$(find "$external/cargo-build" -type f ! -newermt 2021-01-01 | wc -l) && ((kept > 0)) &&
+    left=$(find "$external/cargo-build" -type f -newermt 2021-01-01 | wc -l) && ((left == 0)) &&
+    out=$(zcargo 2>&1) && ! [[ -d $work/rs/target/debug/deps ]]; then
+    pass "forced detach during a cargo rebuild recovers (build exit $cargo_exit, $((kept)) old files kept, recent ones deleted)"
+else
+    fail "recovery after forced detach during a cargo build" "link $(link); kept ${kept:-?}; recent left ${left:-?}; ${out:-}; $(tail -3 "$log_file")"
+fi
+
+# 5c. Eject waits for a running Cargo build and refuses when it outlasts the
+#     timeout, leaving the link on the volume; after the build it ejects.
+rs_value 3
+zcargo >/dev/null 2>&1 &
+cargo_job=$!
+for _ in $(seq 1 600); do
+    pgrep -f 'rustc.*--crate-name a ' >/dev/null && break
+    sleep 0.1
+done
+out=$(dc --json eject --timeout 0 2>&1)
+code=$?
+wait "$cargo_job"
+cargo_exit=$?
+if ((code == 1)) && [[ $out == *'"outcome": "busy"'* ]] && link_is "$external" &&
+    [[ -e /Volumes/devcache ]] && ((cargo_exit == 0)); then
+    pass "eject refused while a Cargo build runs"
+else
+    fail "eject refused while a Cargo build runs" "code $code, build exit $cargo_exit, link $(link): $out"
+fi
+if dc eject >/dev/null && ! [[ -e /Volumes/devcache ]] && link_is "$local_target"; then
+    pass "eject after the Cargo build"
+else
+    fail "eject after the Cargo build" "link $(link)"
+fi
+detach
+attach "$work/main"
+wait_for 150 link_is "$external" >/dev/null
 
 # 6. Another disk named devcache without the marker is ignored.
 detach

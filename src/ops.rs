@@ -126,7 +126,7 @@ fn write_zshenv(ctx: &Ctx<'_>, path: &std::path::Path, text: &str) -> Result<()>
 }
 
 fn tool_dir_value(ctx: &Ctx<'_>, tool: &Tool) -> String {
-    ctx.paths.tool_path(tool.id).display().to_string()
+    ctx.paths.tool_value(tool)
 }
 
 /// Points `tool` at `~/dev-cache/<tool>`.

@@ -575,3 +575,53 @@ fn concurrent_inits_keep_the_original_previous_values() {
         assert!(!w.sandbox.join("launchctl/env/UV_CACHE_DIR").exists());
     }
 }
+
+#[test]
+fn cargo_builds_into_the_volume_through_zshenv() {
+    // A real cargo, started from zsh so it reads the dev-cache block in
+    // ~/.zshenv, puts intermediate artifacts on the volume and only the final
+    // library in the workspace's target/.
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "cargo-build", "--yes"]);
+    assert_eq!(
+        fs::read_to_string(w.sandbox.join("launchctl/env/CARGO_BUILD_BUILD_DIR")).unwrap(),
+        format!(
+            "{}/{{workspace-path-hash}}",
+            w.home.join("dev-cache/cargo-build").display()
+        )
+    );
+
+    // The toolchain the tests run with, without rustup or the real CARGO_HOME.
+    let cargo = PathBuf::from(std::env::var("CARGO").unwrap());
+    let bin = cargo.parent().unwrap();
+    let krate = w.root.join("krate");
+    fs::create_dir_all(krate.join("src")).unwrap();
+    fs::write(
+        krate.join("Cargo.toml"),
+        "[package]\nname = \"krate\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(krate.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+    let out = run(w
+        .command("/bin/zsh")
+        .args(["-c", "cargo build"])
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("CARGO_HOME", w.root.join("cargo-home"))
+        .current_dir(&krate));
+    assert!(out.status.success());
+    let on_volume = mount.join("dev-cache/cargo-build");
+    assert!(files_under(&on_volume) > 3, "nothing under {on_volume:?}");
+    // Cargo expanded the template: no folder carries its literal name.
+    assert!(!on_volume.join("{workspace-path-hash}").exists());
+    assert!(krate.join("target/debug/libkrate.rlib").exists());
+    assert!(!krate.join("target/debug/deps").exists());
+    let doctor = w.ok(&["doctor"]);
+    assert_eq!(
+        doctor.get("healthy").unwrap().as_bool(),
+        Some(true),
+        "{}",
+        doctor.to_pretty()
+    );
+}

@@ -28,10 +28,11 @@ cd "$root"
 cargo build --release --locked
 cp target/release/dev-cache tests/vm/guest.sh "$stage/"
 goroot=$(go env GOROOT)
+rustroot=$(rustc --print sysroot)
 
 echo "cloning $base -> $name"
 tart clone "$base" "$name"
-tart run --no-graphics --dir="dc:$stage:ro" --dir="go:$goroot:ro" "$name" >"$stage/run.log" 2>&1 &
+tart run --no-graphics --dir="dc:$stage:ro" --dir="go:$goroot:ro" --dir="rust:$rustroot:ro" "$name" >"$stage/run.log" 2>&1 &
 
 echo "waiting for the guest agent"
 for _ in $(seq 1 120); do

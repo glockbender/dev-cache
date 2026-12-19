@@ -165,6 +165,33 @@ fn env_var_tool_edits_zshenv_and_session() {
 }
 
 #[test]
+fn cargo_build_value_keeps_the_workspace_template() {
+    // Cargo expands {workspace-path-hash} itself, so the value must reach
+    // ~/.zshenv and launchctl literally, and the folder must not include it.
+    let w = World::new();
+    let mut state = w.init();
+    let before = w.snapshot();
+    let ctx = w.ctx(&RealFs);
+    enable(&ctx, &mut state, tool("cargo-build")).unwrap();
+    let value = format!("{}/{{workspace-path-hash}}", w.tool_path("cargo-build"));
+    let text = fs::read_to_string(w.paths.zshenv()).unwrap();
+    assert!(text.contains(&format!("export CARGO_BUILD_BUILD_DIR='{value}'")));
+    assert_eq!(
+        w.sys.launchctl.borrow().get("CARGO_BUILD_BUILD_DIR"),
+        Some(&value)
+    );
+    assert!(w.paths.local_target().join("cargo-build").is_dir());
+    assert!(
+        !w.paths
+            .local_target()
+            .join("cargo-build/{workspace-path-hash}")
+            .exists()
+    );
+    disable(&ctx, &mut state, "cargo-build").unwrap();
+    assert_eq!(w.snapshot(), before);
+}
+
+#[test]
 fn zshenv_created_by_us_is_removed_again() {
     let w = World::new();
     let mut state = w.init();

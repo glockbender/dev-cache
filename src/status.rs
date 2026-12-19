@@ -178,7 +178,7 @@ mod tests {
         assert!(!lines.iter().any(|l| l.contains("switch pending")));
         assert_eq!(
             s.to_json().get("tools").unwrap().as_array().unwrap().len(),
-            5
+            crate::tools::TOOLS.len()
         );
     }
 

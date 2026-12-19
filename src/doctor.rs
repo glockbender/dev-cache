@@ -248,7 +248,7 @@ fn tool_checks(ctx: &Ctx<'_>, id: &str, status: Status) -> Vec<Check> {
         )];
     }
     let var = tool.mechanism.var();
-    let expected = ctx.paths.tool_path(id).display().to_string();
+    let expected = ctx.paths.tool_value(tool);
     match tool.mechanism {
         Mechanism::GoEnv(_) => vec![go_check(ctx, id, var, &expected)],
         Mechanism::EnvVar(_) => env_checks(ctx, id, var, &expected),

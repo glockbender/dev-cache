@@ -1,9 +1,9 @@
 # dev-cache
 
-Keeps heavy, rebuildable developer data (Go build cache, Go modules, tart VMs,
-model caches) on an external encrypted APFS volume, falls back to a local
-folder when that volume is absent, and survives the volume being pulled out
-mid-write. macOS only.
+Keeps heavy, rebuildable developer data (Go build cache, Go modules, Cargo
+build artifacts, tart VMs, model caches) on an external encrypted APFS volume,
+falls back to a local folder when that volume is absent, and survives the
+volume being pulled out mid-write. macOS only.
 
 Every tool is configured once to `~/dev-cache/<tool>`; `~/dev-cache` is a
 symlink that points at `/Volumes/devcache/dev-cache` when the marked volume is

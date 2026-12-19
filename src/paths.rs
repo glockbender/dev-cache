@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
+use crate::tools::Tool;
 
 /// Default name of the external APFS volume.
 pub const DEFAULT_VOLUME_NAME: &str = "devcache";
@@ -142,6 +143,13 @@ impl Paths {
     #[must_use]
     pub fn tool_path(&self, id: &str) -> PathBuf {
         self.link().join(id)
+    }
+
+    /// The value a tool's setting gets: `~/dev-cache/<id>` plus the tool's
+    /// suffix.
+    #[must_use]
+    pub fn tool_value(&self, tool: &Tool) -> String {
+        format!("{}{}", self.tool_path(tool.id).display(), tool.value_suffix)
     }
 
     /// Mount points that may hold the volume: `<name>` and the `<name> N`

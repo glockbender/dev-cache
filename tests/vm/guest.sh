@@ -213,11 +213,15 @@ fi
 
 # 5b. Forced detach during a cargo rebuild over an older build. Recovery
 #     must keep the old units and delete the recent ones, and Cargo must then
-#     rebuild b against the new a, not link the stale one.
+#     rebuild b against the new a, not link the stale one. Recovery judges a
+#     file by its change time (ctime), which nothing can set back, so the
+#     older build has to be older than the 10-minute window for real.
 if ! out=$(zcargo 2>&1); then
     fail "cargo build before the detach" "$out"
 fi
-find "$external/cargo-build" -exec touch -h -t 202001010000 {} +
+touch "$work/old-build"
+older=$SECONDS
+while ((SECONDS - older < 11 * 60)); do sleep 10; done
 rs_value 2
 zcargo >/dev/null 2>&1 &
 cargo_job=$!
@@ -236,8 +240,8 @@ attach "$work/main"
 if ((cargo_exit == 0)); then
     fail "forced detach during a cargo build" "the build finished before the detach; nothing was interrupted"
 elif wait_for 150 link_is "$external" >/dev/null && (($(recoveries) > seen)) &&
-    kept=$(find "$external/cargo-build" -type f ! -newermt 2021-01-01 | wc -l) && ((kept > 0)) &&
-    left=$(find "$external/cargo-build" -type f -newermt 2021-01-01 | wc -l) && ((left == 0)) &&
+    kept=$(find "$external/cargo-build" -type f ! -newercc "$work/old-build" | wc -l) && ((kept > 0)) &&
+    left=$(find "$external/cargo-build" -type f -newercc "$work/old-build" | wc -l) && ((left == 0)) &&
     out=$(zcargo 2>&1) && ! [[ -d $work/rs/target/debug/deps ]]; then
     pass "forced detach during a cargo rebuild recovers (build exit $cargo_exit, $((kept)) old files kept, recent ones deleted)"
 else

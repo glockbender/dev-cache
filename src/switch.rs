@@ -8,8 +8,8 @@
 //!   continues locally;
 //! - volume back before any run saw it gone (the dirty flag names another
 //!   attachment of the disk) → once no Cargo build runs, flip to local and
-//!   go on as above, also waiting for files open on the volume, since the
-//!   recovery deletes recent ones.
+//!   go on as above, also waiting for files open for writing in the
+//!   volume's dev-cache folder, since the recovery deletes recent ones.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};

@@ -134,24 +134,41 @@ pub(crate) fn reattached(ctx: &Ctx<'_>, mount: &Path, link: Option<&Path>) -> Op
     switch::reattached_since_flag(ctx, mount, ctx.sys.attachment(mount).ok().as_ref())
 }
 
-/// The Cargo builds an owed recovery of a disk attached again waits for:
-/// the switch never moves the link under them. Empty when `ps` fails.
-pub(crate) fn recovery_waits(ctx: &Ctx<'_>, state: Option<&State>) -> Vec<Proc> {
-    state.map_or_else(Vec::new, |state| {
+/// What an owed recovery of the disk mounted at `mount` waits for: Cargo
+/// builds, which the switch never moves the link under, and processes with
+/// a file open for writing in the volume's dev-cache folder, which the
+/// recovery could delete under them. A part is left out when `ps` or `lsof`
+/// fails.
+pub(crate) fn recovery_waits(ctx: &Ctx<'_>, state: Option<&State>, mount: &Path) -> Vec<Proc> {
+    let mut waits = state.map_or_else(Vec::new, |state| {
         ctx.sys
             .processes_named(&switch::unmixable_writers(state))
             .unwrap_or_default()
-    })
+    });
+    let written = Paths::external_target(mount);
+    for p in ctx
+        .sys
+        .open_files_under(&[], &[&written])
+        .unwrap_or_default()
+    {
+        if !waits.contains(&p) {
+            waits.push(p);
+        }
+    }
+    waits.sort();
+    waits
 }
 
 /// What happens to an owed recovery while `waits` run.
 pub(crate) fn owed_text(waits: &[Proc]) -> String {
     if waits.is_empty() {
-        "the next switch recovers it".to_owned()
+        "the next switch recovers it, unless a Cargo build runs or a file is open for writing \
+         in the volume's dev-cache folder by then"
+            .to_owned()
     } else {
         format!(
-            "the next switch after {} end recovers it; until then builds keep writing to the \
-             volume, and the recovery deletes that too",
+            "its recovery waits for {} (Cargo builds, or files open for writing in the volume's \
+             dev-cache folder); what they write there meanwhile goes too",
             switch::describe_procs(waits)
         )
     }
@@ -178,7 +195,10 @@ pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
         _ => (None, None),
     };
     let recovery_waits = if reattached == Some(true) {
-        recovery_waits(ctx, state.as_ref())
+        match &volume {
+            Volume::Ready { mount, .. } => recovery_waits(ctx, state.as_ref(), mount),
+            _ => Vec::new(),
+        }
     } else {
         Vec::new()
     };
@@ -344,7 +364,7 @@ mod tests {
         assert!(
             s.lines()
                 .iter()
-                .any(|l| l.ends_with("the next switch recovers it"))
+                .any(|l| l.contains("the next switch recovers it, unless a Cargo build runs"))
         );
         assert_eq!(
             s.to_json().get("reattached_unnoticed").unwrap().as_bool(),
@@ -362,7 +382,7 @@ mod tests {
             waiting
                 .lines()
                 .iter()
-                .any(|l| l.contains("the next switch after cargo (7) end recovers it"))
+                .any(|l| l.contains("its recovery waits for cargo (7) (Cargo builds"))
         );
         let json = waiting.to_json();
         let waits = json.get("recovery_waits_for").unwrap().as_array().unwrap();
@@ -370,29 +390,27 @@ mod tests {
     }
 
     #[test]
-    fn an_owed_recovery_waits_for_cargo_builds_only() {
+    fn an_owed_recovery_waits_for_cargo_builds_and_writers_on_the_volume() {
         let dir = TempDir::new();
         let paths = test_paths(&dir);
         let sys = FakeSys::new(paths.home(), Steps::none());
+        let local = paths.local_target();
         let ctx = Ctx {
             paths,
             fs: &RealFs,
             sys: &sys,
             exe: PathBuf::from("/x"),
         };
+        let mount = dir.path().join("vol");
         let mut state = State::new("devcache".into());
-        assert!(recovery_waits(&ctx, Some(&state)).is_empty());
-        let cargo = Proc {
-            pid: 7,
-            name: "cargo".into(),
+        assert!(recovery_waits(&ctx, Some(&state), &mount).is_empty());
+        let proc = |pid, name: &str| Proc {
+            pid,
+            name: name.into(),
         };
-        sys.procs.borrow_mut().extend([
-            cargo.clone(),
-            Proc {
-                pid: 8,
-                name: "go".into(),
-            },
-        ]);
+        sys.procs
+            .borrow_mut()
+            .extend([proc(7, "cargo"), proc(8, "go")]);
         sys.procs_for_calls.set(9);
         for id in ["go-build", "cargo-build"] {
             state.tools.insert(
@@ -405,7 +423,21 @@ mod tests {
                 },
             );
         }
-        assert_eq!(recovery_waits(&ctx, Some(&state)), [cargo]);
-        assert!(recovery_waits(&ctx, None).is_empty());
+        let external = Paths::external_target(&mount);
+        // A writer in the volume's dev-cache folder holds it; a reader there,
+        // and a writer in the local folder or elsewhere on the volume, do not.
+        sys.open.borrow_mut().extend([
+            (external.join("huggingface/x.incomplete"), proc(9, "hf")),
+            (local.join("go-build/x"), proc(10, "go")),
+            (mount.join("notes.txt"), proc(11, "vim")),
+        ]);
+        sys.open_reading
+            .borrow_mut()
+            .push((external.join("cargo-build/m.dylib"), proc(12, "srv")));
+        assert_eq!(
+            recovery_waits(&ctx, Some(&state), &mount),
+            [proc(7, "cargo"), proc(9, "hf")]
+        );
+        assert_eq!(recovery_waits(&ctx, None, &mount), [proc(9, "hf")]);
     }
 }

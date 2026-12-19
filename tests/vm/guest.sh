@@ -314,44 +314,67 @@ fi
 # 5e. A forced detach and attach that no agent run sees: the agent is booted
 #     out meanwhile. Its first run once it is back finds the flag naming
 #     another attachment of the disk and recovers before the link is used
-#     further: a file written just before the detach goes, one written before
-#     scenario 5b's wait stays, and the flag names the new attachment.
+#     further: a file written just before the detach goes, and so does one
+#     written through the link after the attach; one written before scenario
+#     5b's wait stays, and the flag names the new attachment, made between
+#     the moments before and after the attach.
 attachment() { sed -n 's/.*; attach \([^;]*\);.*/\1/p' /Volumes/devcache/.dev-cache-dirty 2>/dev/null; }
 noticed() { grep -c 'was detached and attached again since' "$log_file" 2>/dev/null || true; }
 plist="$HOME/Library/LaunchAgents/$label.plist"
-dc switch >/dev/null
-first=$(attachment)
-printf cut >"$external/go-build/ff/unnoticed-cut"
-sync # so that the forced detach cannot lose it
-launchctl bootout "gui/$(id -u)/$label" 2>/dev/null
-if launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then
-    fail "unnoticed detach and attach" "the LaunchAgent could not be booted out"
-fi
+agent_gone() { ! launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; }
+agent_out() {
+    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null
+    wait_for 15 agent_gone >/dev/null || fail "$1" "the LaunchAgent could not be booted out"
+}
+agent_in() { # bootstrap can fail for a moment right after a bootout
+    for _ in $(seq 1 10); do
+        launchctl bootstrap "gui/$(id -u)" "$plist" 2>/dev/null && return 0
+        sleep 1
+    done
+    fail "$1" "the LaunchAgent could not be loaded again"
+}
+# unnoticed_reattach <scenario> <file>: writes <file> on the volume, then
+# detaches and attaches the disk with the agent booted out; sets $first,
+# $before and $after.
+unnoticed_reattach() {
+    dc switch >/dev/null
+    first=$(attachment)
+    printf cut >"$2"
+    sync # so that the forced detach cannot lose it
+    agent_out "$1"
+    detach -force
+    sleep 2 # the device node's time has whole seconds
+    before=$(date +%s)
+    attach "$work/main"
+    after=$(date +%s)
+    if ! link_is "$external" || ! [[ -e $2 ]]; then
+        fail "$1" "the volume did not come back as it was: link $(link)"
+    fi
+}
+made_between() { # made_between <attachment>: its time within [before, after]
+    local at=${1##*/}
+    [[ $at =~ ^[0-9]+$ ]] && ((before <= at && at <= after))
+}
+cut=$external/go-build/ff/unnoticed-cut
+since=$external/go-build/fe/unnoticed-since
 seen=$(recoveries)
 noticed_before=$(noticed)
-detach -force
-sleep 2 # the device node's time has whole seconds
-attach "$work/main"
-if ! link_is "$external" || ! [[ -e $external/go-build/ff/unnoticed-cut ]]; then
-    fail "unnoticed detach and attach" "the volume did not come back as it was: link $(link)"
-fi
-# bootstrap can fail for a moment right after a bootout.
-for _ in $(seq 1 10); do
-    launchctl bootstrap "gui/$(id -u)" "$plist" 2>/dev/null && break
-    sleep 1
-done
+unnoticed_reattach "unnoticed detach and attach" "$cut"
+mkdir -p "$(dirname "$since")" && printf since >"$since"
+agent_in "unnoticed detach and attach"
 second=""
 # verifyVolume unmounts the volume while it checks, so the file's absence
 # alone proves nothing; wait for the recovery's line and the link instead.
 recovered() { (($(recoveries) > seen)); }
 if wait_for 90 recovered >/dev/null && wait_for 150 link_is "$external" >/dev/null &&
-    ! [[ -e $external/go-build/ff/unnoticed-cut ]] &&
-    (($(noticed) == noticed_before + 1)) &&
+    ! [[ -e $cut || -e $since ]] &&
+    (($(noticed) >= noticed_before + 1)) &&
     [[ -e $external/go-build/ff/unnoticed-old ]] &&
-    second=$(attachment) && [[ -n $first && -n $second && $second != "$first" ]]; then
-    pass "a detach and attach no agent run saw is recovered (old file kept, recent one deleted)"
+    second=$(attachment) && [[ -n $first && -n $second && $second != "$first" ]] &&
+    made_between "$second"; then
+    pass "a detach and attach no agent run saw is recovered (old file kept, recent ones deleted)"
 else
-    fail "unnoticed detach and attach" "link $(link); attachment ${first:-?} -> ${second:-?}; noticed $(noticed) (was $noticed_before); old file $([[ -e $external/go-build/ff/unnoticed-old ]] && echo kept || echo gone); $(tail -5 "$log_file")"
+    fail "unnoticed detach and attach" "link $(link); attachment ${first:-?} -> ${second:-?} (attached $before..$after); noticed $(noticed) (was $noticed_before); old file $([[ -e $external/go-build/ff/unnoticed-old ]] && echo kept || echo gone); since file $([[ -e $since ]] && echo kept || echo gone); $(tail -5 "$log_file")"
 fi
 
 # 5f. Without a detach a run only records the sighting.
@@ -364,6 +387,42 @@ if [[ $out == *'"outcome": "unchanged"'* && $out == *'"recovery": null'* &&
 else
     fail "a run without a detach does not recover" "attachment $(attachment) (was ${second:-?}): $out"
 fi
+
+# 5g. A file held open on the volume during an unnoticed detach and attach
+#     holds its recovery: the recovery could delete it while it is written.
+#     The first switch moves the link local and waits, deleting nothing; the
+#     next one after the holder ends recovers.
+name="an open file on a volume attached again unnoticed holds the recovery"
+cut=$external/go-build/ff/held-cut
+held=$external/go-build/fd/held
+seen=$(recoveries)
+unnoticed_reattach "$name" "$cut"
+mkdir -p "$(dirname "$held")"
+(
+    exec 9>"$held"
+    printf partial >&9
+    sleep 20
+) &
+holder=$!
+sleep 1
+out=$(dc --json switch 2>&1)
+if [[ $out == *'"outcome": "deferred"'* && $out == *'"reattached_unnoticed": true'* &&
+    $out == *'"recovery": null'* ]] && link_is "$local_target" &&
+    [[ -e $cut && -e $held ]] && grep -q 'reattached ' /Volumes/devcache/.dev-cache-dirty; then
+    wait "$holder"
+    out=$(dc --json switch 2>&1)
+    if [[ $out == *'"outcome": "flipped"'* ]] && (($(recoveries) > seen)) &&
+        link_is "$external" && ! [[ -e $cut || -e $held ]] &&
+        [[ -e $external/go-build/ff/unnoticed-old ]]; then
+        pass "$name"
+    else
+        fail "$name" "after the holder ended: link $(link): $out"
+    fi
+else
+    wait "$holder"
+    fail "$name" "with the file open: link $(link): $out"
+fi
+agent_in "$name"
 
 # 6. Another disk named devcache without the marker is ignored.
 detach

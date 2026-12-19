@@ -378,15 +378,23 @@ mod tests {
             min(120),
             now,
         );
-        // Hugging Face: incomplete blob, stale lock, snapshot symlink named *.lock.
+        // Hugging Face: incomplete blob, stale lock, snapshot symlink named
+        // *.lock, and a blob written just before the disconnect: it goes, its
+        // snapshot link stays and dangles, so the hub downloads it again.
         let hf = root.join("huggingface/hub");
         touch(&hf.join("models--a/blobs/abc.incomplete"), min(120), now);
         touch(&hf.join(".locks/models--a/abc.lock"), min(120), now);
         touch(&hf.join("models--a/blobs/def"), min(120), now);
+        touch(&hf.join("blobs/12/1234"), min(3), now);
         fs::create_dir_all(hf.join("models--a/snapshots/s")).unwrap();
         std::os::unix::fs::symlink(
             "../../blobs/def",
             hf.join("models--a/snapshots/s/poetry.lock"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../../blobs/12/1234",
+            hf.join("models--a/snapshots/s/model.safetensors"),
         )
         .unwrap();
         // Cargo: old units stay, recent ones go. A build script stamped one
@@ -412,7 +420,7 @@ mod tests {
         assert_eq!(
             report,
             Report {
-                recent: 4,
+                recent: 5,
                 leftovers: 4,
                 partial_modules: 1
             }
@@ -440,8 +448,14 @@ mod tests {
                 .is_ok()
         );
         assert!(hf.join("models--a/blobs/def").exists());
+        assert!(!hf.join("blobs/12/1234").exists());
+        assert!(
+            hf.join("models--a/snapshots/s/model.safetensors")
+                .symlink_metadata()
+                .is_ok()
+        );
         assert!(root.join("tart/vms/a/disk.img").exists());
-        assert!(report.describe().contains("4 recently written"));
+        assert!(report.describe().contains("5 recently written"));
         assert_eq!(
             report.to_json().get("leftovers_deleted").unwrap().as_i64(),
             Some(4)

@@ -162,8 +162,12 @@ pub const TOOLS: &[Tool] = &[
         value_suffix: "",
         writers: &[],
         unsafe_to_mix: false,
+        // A blob written just before the disconnect may be cut short. Without
+        // it the snapshot link dangles and the hub library downloads the file
+        // again on next use (measured with huggingface_hub 2.8; offline use
+        // fails with a clear error until then). The links themselves stay.
         recovery: Recovery {
-            recent: &[],
+            recent: &["hub"],
             leftovers: &[("hub", ".incomplete"), ("hub/.locks", ".lock")],
             go_partial: false,
         },

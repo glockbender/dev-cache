@@ -406,9 +406,11 @@ mkdir -p "$(dirname "$held")"
 holder=$!
 sleep 1
 out=$(dc --json switch 2>&1)
+doctor=$(dc doctor 2>&1)
 if [[ $out == *'"outcome": "deferred"'* && $out == *'"reattached_unnoticed": true'* &&
     $out == *'"recovery": null'* ]] && link_is "$local_target" &&
-    [[ -e $cut && -e $held ]] && grep -q 'reattached ' /Volumes/devcache/.dev-cache-dirty; then
+    [[ -e $cut && -e $held ]] && grep -q 'reattached ' /Volumes/devcache/.dev-cache-dirty &&
+    [[ $doctor == *'or on the volume, which is recovered first'* ]]; then
     wait "$holder"
     out=$(dc --json switch 2>&1)
     if [[ $out == *'"outcome": "flipped"'* ]] && (($(recoveries) > seen)) &&
@@ -420,7 +422,7 @@ if [[ $out == *'"outcome": "deferred"'* && $out == *'"reattached_unnoticed": tru
     fi
 else
     wait "$holder"
-    fail "$name" "with the file open: link $(link): $out"
+    fail "$name" "with the file open: link $(link): $out; doctor: $doctor"
 fi
 agent_in "$name"
 

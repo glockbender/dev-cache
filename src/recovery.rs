@@ -14,7 +14,7 @@ use crate::app::Ctx;
 use crate::error::{Error, Result};
 use crate::fs::ctime;
 use crate::json::Json;
-use crate::paths::Paths;
+use crate::paths::{DIRTY_NAME, Paths};
 use crate::tools::TOOLS;
 
 /// Files written this long before the end of the window, the newest write or
@@ -186,6 +186,29 @@ fn remove_partial_modules(ctx: &Ctx<'_>, modcache: &Path) -> Result<usize> {
     Ok(removed)
 }
 
+/// Removes the temporary files of the dirty flag at the volume root: the
+/// agent rewrites the flag every minute, and a pull in the middle of that
+/// leaves one behind.
+fn remove_flag_temporaries(ctx: &Ctx<'_>, mount: &Path) -> Result<usize> {
+    let prefix = format!(".{DIRTY_NAME}.tmp-");
+    let entries = match ctx.fs.read_dir(mount) {
+        Ok(e) => e,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(Error::io("read", mount, &e)),
+    };
+    let mut removed = 0;
+    for path in entries {
+        let ours = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(&prefix));
+        if ours && remove(ctx, &path)? {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// Verifies the volume and cleans every tool folder on it.
 ///
 /// `seen` is when the volume was last seen in use, from its dirty flag:
@@ -209,6 +232,8 @@ pub fn run(ctx: &Ctx<'_>, mount: &Path, seen: Option<SystemTime>) -> Result<Repo
     for tool in TOOLS.iter().filter(|t| t.recovery.go_partial) {
         report.partial_modules += remove_partial_modules(ctx, &root.join(tool.id))?;
     }
+
+    report.leftovers += remove_flag_temporaries(ctx, mount)?;
 
     let now = ctx.sys.now();
     if seen.is_some_and(|s| s > now) {
@@ -697,6 +722,35 @@ mod tests {
         let err = run(&ctx, &mount, None).unwrap_err();
         assert!(err.message().contains("First Aid"), "{err}");
         assert!(file.exists());
+    }
+
+    #[test]
+    fn removes_temporary_flag_files_a_pull_left_at_the_root() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let mount = dir.path().join("vol");
+        fs::create_dir_all(&mount).unwrap();
+        let tmp = mount.join("..dev-cache-dirty.tmp-123-0");
+        let keep = [
+            mount.join(".dev-cache-dirty"),
+            mount.join(".other.tmp-123-0"),
+            mount.join("..dev-cache-dirty"),
+        ];
+        for f in keep.iter().chain([&tmp]) {
+            fs::write(f, "x").unwrap();
+        }
+        let ctx = Ctx {
+            paths,
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/bin/dev-cache"),
+        };
+        assert_eq!(run(&ctx, &mount, None).unwrap().leftovers, 1);
+        assert!(!tmp.exists());
+        for f in &keep {
+            assert!(f.exists(), "{}", f.display());
+        }
     }
 
     #[test]

@@ -204,7 +204,7 @@ fn flag_text(since: u64, seen: u64) -> String {
 
 /// The time the dirty flag records under `key` (`in use since` or `seen`);
 /// `None` when it records none or it cannot be read: older versions wrote
-/// no `seen`, and a pulled disk can cut the flag short.
+/// no `seen`, and a damaged or hand-edited flag may hold anything.
 fn flag_time(text: &str, key: &str) -> Option<u64> {
     text.lines()
         .next()?
@@ -238,7 +238,10 @@ pub fn mark_dirty(ctx: &Ctx<'_>, mount: &Path) -> Result<()> {
 /// so the last sighting before an unclean disconnect is at most about a
 /// minute before it; recovery's window then reaches back from there (see
 /// `recovery::run`). Anywhere else the flag may await a recovery, and a
-/// newer sighting would hide the disconnect.
+/// newer sighting would hide the disconnect. A disconnect no run noticed
+/// (the disk back at the same path within launchd's ten seconds between
+/// runs) got no recovery before either; this sighting now also ends later
+/// windows after it (see DESIGN.md, recovery).
 ///
 /// # Errors
 /// When there was no flag and it cannot be written. Rewriting an existing
@@ -263,18 +266,21 @@ fn mark_seen(ctx: &Ctx<'_>, mount: &Path) -> Result<()> {
 /// When the dirty flag says the volume was last seen in use; `None`, with
 /// a log line, when it does not say.
 fn last_seen(ctx: &Ctx<'_>, mount: &Path) -> Option<SystemTime> {
+    // A time past what SystemTime holds is no sighting: adding it would panic
+    // on every run while the recovery is owed.
     let seen = ctx
         .fs
         .read_to_string(&dirty_flag(mount))
         .ok()
-        .and_then(|text| flag_time(&text, "seen"));
+        .and_then(|text| flag_time(&text, "seen"))
+        .and_then(|s| UNIX_EPOCH.checked_add(Duration::from_secs(s)));
     if seen.is_none() {
         ctx.log(
             "the dirty flag records no time the volume was last seen in use, \
              so the newest write alone ends the window of recent files",
         );
     }
-    seen.map(|s| UNIX_EPOCH + Duration::from_secs(s))
+    seen
 }
 
 /// Process names of the set-up tools that may write through the link, in
@@ -602,9 +608,10 @@ mod tests {
         for text in [
             // The old format, set after the write: its start is no sighting.
             "in use since {start}; cleared by `dev-cache eject`\n",
-            // Cut short by the pull, or unreadable.
+            // Damaged, hand-edited, or a time SystemTime cannot hold.
             "",
             "in use since {start}; seen soon",
+            "in use since {start}; seen 18446744073709551615; cleared by `dev-cache eject`\n",
         ] {
             let w = World::new();
             let t0 = w.sys.now.get();

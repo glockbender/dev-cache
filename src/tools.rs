@@ -225,7 +225,8 @@ pub const TOOLS: &[Tool] = &[
         // huggingface_hub 2.8). Only `dev-cache eject` clears the dirty flag,
         // so after a Finder eject or a pulled cable a model fetched in the
         // last minutes before the volume was last seen in use is downloaded
-        // again; an older one stays (see `recovery::cut_short`).
+        // again; one fetched ten minutes or more before that stays (see
+        // `recovery::cut_short`).
         recovery: Recovery {
             recent: &["hub"],
             leftovers: &[("hub", ".incomplete"), ("hub/.locks", ".lock")],

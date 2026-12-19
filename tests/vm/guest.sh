@@ -220,6 +220,8 @@ if ! out=$(zcargo 2>&1); then
     fail "cargo build before the detach" "$out"
 fi
 touch "$work/old-build"
+# For scenario 5e: written now, so that it is older than the window by then.
+mkdir -p "$external/go-build/ff" && printf old >"$external/go-build/ff/unnoticed-old"
 older=$SECONDS
 while ((SECONDS - older < 11 * 60)); do sleep 10; done
 rs_value 2
@@ -307,6 +309,56 @@ if wait_for 90 link_is "$external" >/dev/null && (($(recoveries) > seen)); then
     pass "the LaunchAgent recovers the volume and moves the link back after the build"
 else
     fail "link back after the build" "link $(link), recoveries $(recoveries) (was $seen)"
+fi
+
+# 5e. A forced detach and attach that no agent run sees: the agent is booted
+#     out meanwhile. Its first run once it is back finds the flag naming
+#     another attachment of the disk and recovers before the link is used
+#     further: a file written just before the detach goes, one written before
+#     scenario 5b's wait stays, and the flag names the new attachment.
+attachment() { sed -n 's/.*; attach \([^;]*\);.*/\1/p' /Volumes/devcache/.dev-cache-dirty 2>/dev/null; }
+noticed() { grep -c 'was detached and attached again since' "$log_file" 2>/dev/null || true; }
+plist="$HOME/Library/LaunchAgents/$label.plist"
+dc switch >/dev/null
+first=$(attachment)
+printf cut >"$external/go-build/ff/unnoticed-cut"
+launchctl bootout "gui/$(id -u)/$label" 2>/dev/null
+if launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then
+    fail "unnoticed detach and attach" "the LaunchAgent could not be booted out"
+fi
+seen=$(recoveries)
+noticed_before=$(noticed)
+detach -force
+sleep 2 # the device node's time has whole seconds
+attach "$work/main"
+if ! link_is "$external" || ! [[ -e $external/go-build/ff/unnoticed-cut ]]; then
+    fail "unnoticed detach and attach" "the volume did not come back as it was: link $(link)"
+fi
+# bootstrap can fail for a moment right after a bootout.
+for _ in $(seq 1 10); do
+    launchctl bootstrap "gui/$(id -u)" "$plist" 2>/dev/null && break
+    sleep 1
+done
+second=""
+if wait_for 90 test ! -e "$external/go-build/ff/unnoticed-cut" >/dev/null &&
+    wait_for 30 link_is "$external" >/dev/null &&
+    (($(noticed) == noticed_before + 1)) && (($(recoveries) > seen)) &&
+    [[ -e $external/go-build/ff/unnoticed-old ]] &&
+    second=$(attachment) && [[ -n $first && -n $second && $second != "$first" ]]; then
+    pass "a detach and attach no agent run saw is recovered (old file kept, recent one deleted)"
+else
+    fail "unnoticed detach and attach" "link $(link); attachment ${first:-?} -> ${second:-?}; noticed $(noticed) (was $noticed_before); old file $([[ -e $external/go-build/ff/unnoticed-old ]] && echo kept || echo gone); $(tail -5 "$log_file")"
+fi
+
+# 5f. Without a detach a run only records the sighting.
+seen=$(recoveries)
+out=$(dc --json switch 2>&1)
+if [[ $out == *'"outcome": "unchanged"'* && $out == *'"recovery": null'* &&
+    $out == *'"reattached_unnoticed": false'* ]] && (($(recoveries) == seen)) &&
+    [[ -n $second && $(attachment) == "$second" ]] && link_is "$external"; then
+    pass "a run without a detach does not recover"
+else
+    fail "a run without a detach does not recover" "attachment $(attachment) (was ${second:-?}): $out"
 fi
 
 # 6. Another disk named devcache without the marker is ignored.

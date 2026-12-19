@@ -198,8 +198,8 @@ fn cargo_writers() -> &'static [&'static str] {
 /// for `older_than_days`, in the local folder and on the volume if attached.
 ///
 /// # Errors
-/// When not set up, the lock is held too long, Cargo builds run (unless
-/// `dry_run`), or a `cargo-build` folder cannot be read.
+/// When not set up, the lock is held too long, or Cargo builds run (unless
+/// `dry_run`). Trouble during the run is in the report instead.
 pub fn run(ctx: &Ctx<'_>, older_than_days: u64, dry_run: bool) -> Result<Prune> {
     let state = ctx.require_state()?;
     // A dry run only reads, so it does not hold up a switch.
@@ -232,7 +232,7 @@ pub fn run(ctx: &Ctx<'_>, older_than_days: u64, dry_run: bool) -> Result<Prune> 
             roots.push(Paths::external_target(&mount).join(TOOL));
         }
     }
-    let mut prune = prune_roots(ctx, &roots, older_than_days, dry_run)?;
+    let mut prune = prune_roots(ctx, &roots, older_than_days, dry_run);
     prune.skipped.splice(0..0, skipped);
     if !dry_run && (!prune.removed.is_empty() || !prune.complete()) {
         ctx.log(&format!(
@@ -271,18 +271,14 @@ fn hex_named(path: &Path, len: usize) -> bool {
     })
 }
 
-/// The work of [`run`] on the given `cargo-build` folders. Only folders
-/// shaped `<2 hex>/<14 hex>` are considered, and a root that is a symlink is
-/// not followed.
+/// The work of [`run`] on the given `cargo-build` folders.
 ///
-/// # Errors
-/// When a root or one of its groups cannot be read, or `ps` fails.
-pub fn prune_roots(
-    ctx: &Ctx<'_>,
-    roots: &[PathBuf],
-    older_than_days: u64,
-    dry_run: bool,
-) -> Result<Prune> {
+/// Only folders shaped `<2 hex>/<14 hex>` are considered, and a root that is
+/// a symlink is not followed. A root or group that cannot be read is
+/// reported and skipped; `ps` failing stops the run. Either way the report
+/// keeps what was already removed.
+#[must_use]
+pub fn prune_roots(ctx: &Ctx<'_>, roots: &[PathBuf], older_than_days: u64, dry_run: bool) -> Prune {
     let now = ctx.sys.now();
     let limit = DAY.saturating_mul(u32::try_from(older_than_days).unwrap_or(u32::MAX));
     let mut prune = Prune::new(older_than_days, dry_run);
@@ -297,8 +293,22 @@ pub fn prune_roots(
             ));
             continue;
         }
-        for group in dirs(ctx, root)?.into_iter().filter(|g| hex_named(g, 2)) {
-            for folder in dirs(ctx, &group)?.into_iter().filter(|f| hex_named(f, 14)) {
+        let groups = match dirs(ctx, root) {
+            Ok(g) => g,
+            Err(e) => {
+                prune.failed.push((root.clone(), e.message().to_owned()));
+                continue;
+            }
+        };
+        for group in groups.into_iter().filter(|g| hex_named(g, 2)) {
+            let folders = match dirs(ctx, &group) {
+                Ok(f) => f,
+                Err(e) => {
+                    prune.failed.push((group, e.message().to_owned()));
+                    continue;
+                }
+            };
+            for folder in folders.into_iter().filter(|f| hex_named(f, 14)) {
                 let (newest, bytes) = match measure(ctx, &folder, now) {
                     Ok(Some(m)) => m,
                     Ok(None) => continue,
@@ -314,13 +324,22 @@ pub fn prune_roots(
                 }
                 if !dry_run {
                     // A build can start in an old folder at any time.
-                    let busy = ctx.sys.processes_named(cargo_writers())?;
-                    if !busy.is_empty() {
-                        prune.stopped = Some(format!(
-                            "stopped: Cargo builds started ({}); prune again when they end",
-                            switch::describe_procs(&busy)
-                        ));
-                        return Ok(prune);
+                    match ctx.sys.processes_named(cargo_writers()) {
+                        Ok(busy) if busy.is_empty() => {}
+                        Ok(busy) => {
+                            prune.stopped = Some(format!(
+                                "stopped: Cargo builds started ({}); prune again when they end",
+                                switch::describe_procs(&busy)
+                            ));
+                            return prune;
+                        }
+                        Err(e) => {
+                            prune.stopped = Some(format!(
+                                "stopped: cannot tell whether Cargo builds run ({}); prune again",
+                                e.message()
+                            ));
+                            return prune;
+                        }
                     }
                     match ctx.fs.remove_dir_all(&folder) {
                         Ok(()) => {}
@@ -365,7 +384,7 @@ pub fn prune_roots(
             ));
         }
     }
-    Ok(prune)
+    prune
 }
 
 /// When a compile last wrote the file behind `meta`: its modification time
@@ -504,7 +523,7 @@ mod tests {
         }
         fn prune(&self, dry_run: bool) -> Prune {
             let roots = [self.local.clone(), self.external.clone()];
-            prune_roots(&self.ctx(), &roots, 30, dry_run).unwrap()
+            prune_roots(&self.ctx(), &roots, 30, dry_run)
         }
         fn now(&self) -> SystemTime {
             self.sys.now.get()
@@ -675,7 +694,7 @@ mod tests {
             remove_finds_nothing: false,
             pull: None,
         };
-        let p = prune_roots(&w.ctx_with(&fs), &roots, 30, false).unwrap();
+        let p = prune_roots(&w.ctx_with(&fs), &roots, 30, false);
         assert!(p.complete(), "{:?}", p.failed);
         assert_eq!(paths_of(&p), vec![w.local.join(OLD)]);
         assert_eq!(p.kept, 1);
@@ -690,7 +709,7 @@ mod tests {
             remove_finds_nothing: true,
             pull: None,
         };
-        let p = prune_roots(&w.ctx_with(&fs), std::slice::from_ref(&w.local), 30, false).unwrap();
+        let p = prune_roots(&w.ctx_with(&fs), std::slice::from_ref(&w.local), 30, false);
         assert!(p.removed.is_empty());
         assert_eq!(p.freed(), 0);
         // The root is still there: someone else removed the folder.
@@ -707,7 +726,7 @@ mod tests {
             remove_finds_nothing: false,
             pull: Some(w.local.clone()),
         };
-        let p = prune_roots(&w.ctx_with(&fs), std::slice::from_ref(&w.local), 30, false).unwrap();
+        let p = prune_roots(&w.ctx_with(&fs), std::slice::from_ref(&w.local), 30, false);
         assert!(p.removed.is_empty());
         assert!(!p.complete());
         assert!(p.stopped.as_deref().unwrap().contains("disappeared"));
@@ -716,7 +735,7 @@ mod tests {
             "nothing removed; 0 younger folders kept"
         );
         // A root that was never there is no news.
-        let p = prune_roots(&w.ctx(), std::slice::from_ref(&w.local), 30, false).unwrap();
+        let p = prune_roots(&w.ctx(), std::slice::from_ref(&w.local), 30, false);
         assert!(p.complete());
     }
 
@@ -732,7 +751,7 @@ mod tests {
             pull: Some(w.external.clone()),
         };
         let roots = [w.local.clone(), w.external.clone()];
-        let p = prune_roots(&w.ctx_with(&fs), &roots, 30, false).unwrap();
+        let p = prune_roots(&w.ctx_with(&fs), &roots, 30, false);
         assert!(!p.complete());
         assert!(
             p.stopped
@@ -761,6 +780,50 @@ mod tests {
         assert_eq!(p.failed[0].0, w.local.join(OLD));
         assert_eq!(paths_of(&p), vec![w.local.join(GONE)]);
         assert!(p.lines().iter().any(|l| l.starts_with("could not handle")));
+    }
+
+    #[test]
+    fn an_unreadable_root_keeps_the_report_of_what_was_removed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let w = World::new();
+        let now = w.now();
+        file(&w.local, &format!("{OLD}/x"), days(45), now);
+        file(&w.external, &format!("{GONE}/x"), days(45), now);
+        file(&w.external, "ef/00000000000004/x", days(45), now);
+        let lock = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // The volume's root cannot be read, and on the local side a group.
+        fs::create_dir_all(w.local.join("cd")).unwrap();
+        lock(&w.local.join("cd"), 0o000);
+        lock(&w.external, 0o000);
+        let p = w.prune(false);
+        lock(&w.external, 0o755);
+        lock(&w.local.join("cd"), 0o755);
+        assert_eq!(paths_of(&p), vec![w.local.join(OLD)]);
+        let failed: Vec<&PathBuf> = p.failed.iter().map(|(f, _)| f).collect();
+        assert_eq!(failed, [&w.local.join("cd"), &w.external]);
+        assert!(p.failed[1].1.starts_with("read "), "{:?}", p.failed);
+        assert!(!p.complete());
+        assert!(w.external.join(GONE).exists());
+    }
+
+    #[test]
+    fn a_failing_ps_mid_run_keeps_the_report_of_what_was_removed() {
+        let w = World::new();
+        let now = w.now();
+        file(&w.local, &format!("{OLD}/x"), days(45), now);
+        file(&w.local, &format!("{GONE}/x"), days(45), now);
+        *w.sys.procs_error.borrow_mut() = Some((1, "ps: cannot run".into()));
+        let p = w.prune(false);
+        assert_eq!(paths_of(&p), vec![w.local.join(OLD)]);
+        assert!(w.local.join(GONE).exists());
+        assert!(!p.complete());
+        assert!(
+            p.stopped.as_deref().unwrap().contains("ps: cannot run"),
+            "{:?}",
+            p.stopped
+        );
     }
 
     #[test]

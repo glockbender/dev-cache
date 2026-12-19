@@ -1,6 +1,6 @@
 //! `status`: where the link points and why, volume, dirty flag, tools.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::app::Ctx;
 use crate::error::Result;
@@ -23,6 +23,9 @@ pub struct Status {
     pub volume: Volume,
     /// Dirty flag, when the volume is ready.
     pub dirty: Option<bool>,
+    /// Whether the flag names another attachment of the disk than the
+    /// current one (`None`: no flag, or cannot tell).
+    pub reattached: Option<bool>,
     /// Tools and their settings.
     pub tools: Vec<ToolView>,
     /// Whether the LaunchAgent is loaded (`None`: cannot tell).
@@ -46,6 +49,10 @@ impl Status {
             ),
             ("volume", self.volume.to_json()),
             ("dirty", self.dirty.map_or(Json::Null, Json::Bool)),
+            (
+                "reattached_unnoticed",
+                self.reattached.map_or(Json::Null, Json::Bool),
+            ),
             (
                 "agent_loaded",
                 self.agent_loaded.map_or(Json::Null, Json::Bool),
@@ -78,10 +85,12 @@ impl Status {
         if let Some(dirty) = self.dirty {
             lines.push(format!(
                 "dirty flag: {}",
-                if dirty {
-                    "set (in use, not ejected yet)"
-                } else {
-                    "clear"
+                match (dirty, self.reattached) {
+                    (true, Some(true)) =>
+                        "set; the disk was detached and attached again since it was last seen \
+                         in use, so the next switch recovers it",
+                    (true, _) => "set (in use, not ejected yet)",
+                    (false, _) => "clear",
                 }
             ));
         }
@@ -102,6 +111,15 @@ impl Status {
     }
 }
 
+/// Whether the dirty flag on `mount` names another attachment of the disk
+/// than the current one; read without a line in the log, since status
+/// changes nothing.
+fn reattached(ctx: &Ctx<'_>, mount: &Path) -> Option<bool> {
+    switch::recorded_attachment(ctx, mount)
+        .zip(ctx.sys.attachment(mount).ok())
+        .map(|(recorded, current)| recorded != current.id())
+}
+
 /// Collects the status; never changes anything.
 ///
 /// # Errors
@@ -114,11 +132,12 @@ pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
         &ctx.paths,
         state.as_ref().and_then(|s| s.volume_uuid.as_deref()),
     );
-    let dirty = match &volume {
-        Volume::Ready { mount, .. } => {
-            Some(ctx.fs.symlink_metadata(&switch::dirty_flag(mount)).is_ok())
-        }
-        _ => None,
+    let (dirty, reattached) = match &volume {
+        Volume::Ready { mount, .. } => (
+            Some(ctx.fs.symlink_metadata(&switch::dirty_flag(mount)).is_ok()),
+            reattached(ctx, mount),
+        ),
+        _ => (None, None),
     };
     Ok(Status {
         set_up: state.is_some(),
@@ -127,6 +146,7 @@ pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
         tools: ops::tool_views(ctx, state.as_ref()),
         agent_loaded: ctx.sys.agent_loaded().ok(),
         dirty,
+        reattached,
         volume,
     })
 }
@@ -136,6 +156,7 @@ mod tests {
     use super::*;
     use crate::fs::RealFs;
     use crate::ops::{InitOptions, init};
+    use crate::paths::Paths;
     use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
 
     #[test]
@@ -193,11 +214,12 @@ mod tests {
                 uuid: "U".into(),
             },
             dirty: Some(true),
+            reattached: Some(false),
             tools: Vec::new(),
             agent_loaded: None,
         };
         let lines = s.lines();
-        assert!(lines.iter().any(|l| l.contains("dirty flag: set")));
+        assert!(lines.iter().any(|l| l.contains("dirty flag: set (in use")));
         assert!(lines.iter().any(|l| l.contains("~/dev-cache is missing")));
         assert!(lines.iter().any(|l| l.contains("LaunchAgent: unknown")));
         let clean = Status {
@@ -212,5 +234,61 @@ mod tests {
                 .any(|l| l.contains("dirty flag: clear"))
         );
         assert!(clean.lines().iter().any(|l| l.contains("not loaded")));
+    }
+
+    #[test]
+    fn shows_a_disk_attached_again_unnoticed() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let mount = dir.path().join("vol");
+        std::fs::create_dir_all(&mount).unwrap();
+        let flag = switch::dirty_flag(&mount);
+        let current = sys.attachment.borrow().clone().unwrap().id();
+        let reads = |text: &str| {
+            std::fs::write(&flag, text).unwrap();
+            reattached(&ctx, &mount)
+        };
+        assert_eq!(
+            reads(&format!("in use since 1; seen 2; attach {current}; x\n")),
+            Some(false)
+        );
+        assert_eq!(
+            reads("in use since 1; seen 2; attach boot-0/disk9s1/1; x\n"),
+            Some(true)
+        );
+        // An older flag, or an attachment that cannot be read: cannot tell.
+        assert_eq!(reads("in use since 1; x\n"), None);
+        *sys.attachment.borrow_mut() = None;
+        assert_eq!(
+            reads("in use since 1; seen 2; attach boot-0/disk9s1/1; x\n"),
+            None
+        );
+        assert!(!paths.log_file().exists(), "status writes no log");
+
+        let s = Status {
+            set_up: true,
+            link: Some(Paths::external_target(&mount)),
+            desired: Paths::external_target(&mount),
+            volume: Volume::Ready {
+                mount,
+                uuid: "U".into(),
+            },
+            dirty: Some(true),
+            reattached: Some(true),
+            tools: Vec::new(),
+            agent_loaded: Some(true),
+        };
+        assert!(s.lines().iter().any(|l| l.contains("next switch recovers")));
+        assert_eq!(
+            s.to_json().get("reattached_unnoticed").unwrap().as_bool(),
+            Some(true)
+        );
     }
 }

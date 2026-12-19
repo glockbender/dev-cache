@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 use crate::error::{Error, Result};
 use crate::fs::{Fs, RealFs};
 use crate::paths::Paths;
-use crate::sys::{AgentRun, Proc, Signature, Sys, Toolchain};
+use crate::sys::{AgentRun, Attachment, Proc, Signature, Sys, Toolchain};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -205,6 +205,10 @@ pub struct FakeSys {
     pub agent_run: RefCell<std::result::Result<Option<AgentRun>, String>>,
     /// Result of `signature`.
     pub signature: RefCell<std::result::Result<Signature, String>>,
+    /// Result of `attachment`, for every mount; `None` cannot be read. The
+    /// default is attached at the start of 1970, before any write a test
+    /// makes, so it bounds no recovery window.
+    pub attachment: RefCell<Option<Attachment>>,
 }
 
 impl FakeSys {
@@ -245,6 +249,11 @@ impl FakeSys {
             signature: RefCell::new(Ok(Signature::Signed {
                 identifier: "io.github.glockbender.dev-cache".to_owned(),
                 authority: "dev-cache local signing".to_owned(),
+            })),
+            attachment: RefCell::new(Some(Attachment {
+                boot: "boot-1".to_owned(),
+                device: "disk9s1".to_owned(),
+                since: 1,
             })),
         }
     }
@@ -388,6 +397,12 @@ impl Sys for FakeSys {
         }
         self.unmounted.borrow_mut().push(mount.to_path_buf());
         Ok(())
+    }
+    fn attachment(&self, _mount: &Path) -> Result<Attachment> {
+        self.attachment
+            .borrow()
+            .clone()
+            .ok_or_else(|| Error::new("diskutil info failed"))
     }
     fn now(&self) -> SystemTime {
         self.now.get()

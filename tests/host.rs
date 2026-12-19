@@ -465,6 +465,64 @@ fn busy_processes_defer_the_switch_back() {
 }
 
 #[test]
+fn a_disk_attached_again_unnoticed_is_recovered() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    assert_eq!(w.link(), mount.join("dev-cache"));
+    let flag = || fs::read_to_string(mount.join(".dev-cache-dirty")).unwrap();
+    let attachment = |text: &str| {
+        text.split("; ")
+            .find_map(|p| p.strip_prefix("attach "))
+            .map(str::to_owned)
+    };
+    w.ok(&["switch"]);
+    let first = attachment(&flag()).expect("the flag names the attachment");
+    let cut = mount.join("dev-cache/go-build/00/cut-d");
+    fs::create_dir_all(cut.parent().unwrap()).unwrap();
+    fs::write(&cut, "partial").unwrap();
+
+    // Pulled out and back before any switch runs. The device node's time
+    // has whole seconds.
+    w.images[img].detach(true);
+    sleep(Duration::from_millis(1100));
+    assert_eq!(w.attach(img), mount, "back at the same place");
+    assert_eq!(w.link(), mount.join("dev-cache"));
+    let status = w.ok(&["status"]);
+    assert_eq!(
+        status.get("reattached_unnoticed"),
+        Some(&Json::Bool(true)),
+        "{}",
+        status.to_pretty()
+    );
+
+    let recovered = w.ok(&["switch"]);
+    assert_eq!(s(&recovered, &["outcome"]), "flipped");
+    assert_eq!(
+        recovered.get("reattached_unnoticed"),
+        Some(&Json::Bool(true))
+    );
+    let deleted = recovered
+        .get("recovery")
+        .and_then(|r| r.get("recent_files_deleted"))
+        .and_then(Json::as_i64)
+        .unwrap();
+    assert!(deleted >= 1, "{}", recovered.to_pretty());
+    assert!(!cut.exists());
+    assert_eq!(w.link(), mount.join("dev-cache"));
+    let second = attachment(&flag()).unwrap();
+    assert_ne!(first, second);
+
+    // Without a remount a run only records the sighting.
+    let again = w.ok(&["switch"]);
+    assert_eq!(s(&again, &["outcome"]), "unchanged");
+    assert_eq!(again.get("recovery"), Some(&Json::Null));
+    assert_eq!(attachment(&flag()), Some(second));
+    w.build();
+}
+
+#[test]
 fn unmarked_and_foreign_volumes_are_ignored() {
     let mut w = World::new();
     w.ok(&["init", "--enable", "go-build", "--yes"]);

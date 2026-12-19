@@ -7,9 +7,10 @@
 //! session. Volume commands stay real: tests use their own disk images.
 
 use std::fs;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
 use crate::paths::AGENT_LABEL;
@@ -24,6 +25,38 @@ pub struct Proc {
     pub pid: u32,
     /// Command name.
     pub name: String,
+}
+
+/// One attachment of a disk.
+///
+/// It tells one attachment from the next time the same disk is attached at
+/// the same place: the volume UUID, the device name and the device number
+/// all come back the same; the device node does not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    /// The boot session (`kern.bootsessionuuid`): a restart attaches every
+    /// disk anew.
+    pub boot: String,
+    /// The volume's device, such as `disk5s1`.
+    pub device: String,
+    /// When devfs made the device node, in whole seconds since 1970: when the
+    /// disk was attached. Unmounting and mounting again, which `diskutil
+    /// verifyVolume` does, keeps the node; detaching removes it.
+    pub since: u64,
+}
+
+impl Attachment {
+    /// The id the dirty flag records: `<boot>/<device>/<since>`.
+    #[must_use]
+    pub fn id(&self) -> String {
+        format!("{}/{}/{}", self.boot, self.device, self.since)
+    }
+
+    /// When the disk was attached; `None` past what `SystemTime` holds.
+    #[must_use]
+    pub fn time(&self) -> Option<SystemTime> {
+        UNIX_EPOCH.checked_add(Duration::from_secs(self.since))
+    }
 }
 
 /// A toolchain rustup has installed.
@@ -224,6 +257,12 @@ pub trait Sys {
     /// # Errors
     /// When `diskutil` refuses.
     fn unmount_volume(&self, mount: &Path) -> Result<()>;
+
+    /// Which attachment of its disk the volume mounted at `mount` is.
+    ///
+    /// # Errors
+    /// When `diskutil`, the device node or `sysctl` cannot be read.
+    fn attachment(&self, mount: &Path) -> Result<Attachment>;
 
     /// The current time.
     fn now(&self) -> SystemTime {
@@ -759,6 +798,30 @@ impl Sys for RealSys {
     fn unmount_volume(&self, mount: &Path) -> Result<()> {
         run_ok("/usr/sbin/diskutil", &["unmount", path_arg(mount)?]).map(drop)
     }
+
+    fn attachment(&self, mount: &Path) -> Result<Attachment> {
+        let info = run_ok("/usr/sbin/diskutil", &["info", path_arg(mount)?])?;
+        let node = parse_info_field(&info, "Device Node")
+            .ok_or_else(|| Error::new(format!("no device node for {}", mount.display())))?;
+        let node = PathBuf::from(node);
+        let meta = fs::metadata(&node).map_err(|e| Error::io("inspect", &node, &e))?;
+        let since = u64::try_from(meta.ctime())
+            .map_err(|_| Error::new(format!("{} is dated before 1970", node.display())))?;
+        let boot = run_ok("/usr/sbin/sysctl", &["-n", "kern.bootsessionuuid"])?
+            .trim()
+            .to_owned();
+        if boot.is_empty() {
+            return Err(Error::new("sysctl printed no boot session"));
+        }
+        let device = node
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        Ok(Attachment {
+            boot,
+            device,
+            since,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -834,6 +897,24 @@ mod tests {
                 authority: "dev-cache local signing".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn reads_the_attachment_of_a_real_volume() {
+        let sys = RealSys::new(None);
+        let a = sys.attachment(Path::new("/")).unwrap();
+        assert!(a.device.starts_with("disk"), "{a:?}");
+        assert!(!a.boot.is_empty() && !a.boot.contains('/'), "{a:?}");
+        assert!(a.time().unwrap() <= SystemTime::now());
+        assert_eq!(a.id(), format!("{}/{}/{}", a.boot, a.device, a.since));
+        assert_eq!(sys.attachment(Path::new("/")).unwrap(), a);
+        let none = Attachment {
+            since: u64::MAX,
+            ..a
+        };
+        assert_eq!(none.time(), None);
+        let missing = sys.attachment(Path::new("/nonexistent/x")).unwrap_err();
+        assert!(missing.message().contains("diskutil"), "{missing:?}");
     }
 
     #[test]

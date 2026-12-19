@@ -550,11 +550,13 @@ fn version_check(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Check {
     }
 }
 
-/// Whether every toolchain rustup has installed, besides the default, has a
-/// new enough program. doctor cannot know which workspace pins which, so an
-/// old one is only a warning; one that is pinned but not installed yet is
-/// not seen. Without rustup a toolchain file means nothing, so nothing is
-/// said.
+/// Whether every toolchain rustup has installed has a new enough program.
+/// doctor cannot know which workspace pins which, so an old one is only a
+/// warning; one that is pinned but not installed yet is not seen. Without
+/// rustup a toolchain file means nothing, so nothing is said. The default
+/// counts too: the home folder may run another program (an override for
+/// it, another cargo earlier in PATH); when it prints the same version line,
+/// [`version_check`] has judged it already.
 fn toolchain_checks(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Vec<Check> {
     let program = needs.program;
     let (major, minor) = needs.min;
@@ -569,9 +571,19 @@ fn toolchain_checks(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Vec<Check> {
             )];
         }
     };
+    let home = toolchains
+        .iter()
+        .any(|t| t.default)
+        .then(|| ctx.sys.program_version(program, ctx.paths.home()).ok())
+        .flatten();
     let mut old = Vec::new();
     let mut unread = Vec::new();
-    for t in toolchains.iter().filter(|t| !t.default) {
+    for t in &toolchains {
+        let name = if t.default {
+            format!("{} (default)", t.name)
+        } else {
+            t.name.clone()
+        };
         // A toolchain without the program (a linked one, say) borrows it
         // from another.
         let path = t.dir.join("bin").join(program);
@@ -582,12 +594,13 @@ fn toolchain_checks(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Vec<Check> {
             .sys
             .program_version(&path.to_string_lossy(), ctx.paths.home())
         {
+            Ok(line) if t.default && home.as_deref() == Some(line.as_str()) => {}
             Ok(line) => match sys::parse_version(&line) {
                 Some(v) if v.meets(needs.min) => {}
-                Some(_) => old.push(format!("{} ({line})", t.name)),
-                None => unread.push(format!("{}: {line}", t.name)),
+                Some(_) => old.push(format!("{name} ({line})")),
+                None => unread.push(format!("{name}: {line}")),
             },
-            Err(e) => unread.push(format!("{}: {}", t.name, e.message())),
+            Err(e) => unread.push(format!("{name}: {}", e.message())),
         }
     }
     let mut out = Vec::new();
@@ -796,12 +809,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn warns_about_installed_toolchains_older_than_cargo_1_91() {
-        use crate::sys::Toolchain;
+    const OLD_CARGO: &str = "cargo 1.90.0 (840b83a10 2025-07-30)";
+    const NEW_CARGO: &str = "cargo 1.98.1 (x 2026-08-05)";
+
+    /// A set-up home with `cargo-build` enabled and a new enough cargo in
+    /// the home folder.
+    fn cargo_setup() -> (TempDir, crate::paths::Paths, FakeSys) {
         let (d, paths, sys) = setup();
         let ctx = Ctx {
-            paths,
+            paths: paths.clone(),
             fs: &RealFs,
             sys: &sys,
             exe: PathBuf::from("/x"),
@@ -811,39 +827,64 @@ mod tests {
             ..InitOptions::default()
         };
         init(&ctx, &options).unwrap();
-        // A toolchain folder; `version` is what its cargo prints, `None`
-        // for a toolchain without cargo (a linked one).
-        let toolchain = |name: &str, default: bool, version: Option<&str>| {
-            let dir = d.path().join("rustup").join(name);
-            fs::create_dir_all(dir.join("bin")).unwrap();
-            if let Some(v) = version {
-                let cargo = dir.join("bin/cargo");
-                fs::write(&cargo, "").unwrap();
-                sys.versions
-                    .borrow_mut()
-                    .insert(cargo.display().to_string(), v.to_owned());
-            }
-            Toolchain {
-                name: name.to_owned(),
-                dir,
-                default,
-            }
-        };
-        let old = "cargo 1.90.0 (840b83a10 2025-07-30)";
         sys.versions
             .borrow_mut()
-            .insert("cargo".to_owned(), "cargo 1.98.1 (x 2026-08-05)".to_owned());
-        let lines = |d: &Doctor| -> Vec<(Level, String)> {
-            d.checks
-                .iter()
-                .filter(|c| c.name == "cargo-build" && c.detail.contains("toolchains"))
-                .map(|c| (c.level, c.detail.clone()))
-                .collect()
+            .insert("cargo".to_owned(), NEW_CARGO.to_owned());
+        (d, paths, sys)
+    }
+
+    /// A toolchain folder under `d`; `version` is what its cargo prints,
+    /// `None` for a toolchain without cargo (a linked one).
+    fn toolchain(
+        d: &TempDir,
+        sys: &FakeSys,
+        name: &str,
+        default: bool,
+        version: Option<&str>,
+    ) -> sys::Toolchain {
+        let dir = d.path().join("rustup").join(name);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        if let Some(v) = version {
+            let cargo = dir.join("bin/cargo");
+            fs::write(&cargo, "").unwrap();
+            sys.versions
+                .borrow_mut()
+                .insert(cargo.display().to_string(), v.to_owned());
+        }
+        sys::Toolchain {
+            name: name.to_owned(),
+            dir,
+            default,
+        }
+    }
+
+    /// doctor's lines about rustup toolchains.
+    fn toolchain_lines(d: &Doctor) -> Vec<(Level, String)> {
+        d.checks
+            .iter()
+            .filter(|c| c.name == "cargo-build" && c.detail.contains("toolchains"))
+            .map(|c| (c.level, c.detail.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn warns_about_installed_toolchains_older_than_cargo_1_91() {
+        let (d, paths, sys) = cargo_setup();
+        let ctx = Ctx {
+            paths,
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
         };
+        let toolchain = |name: &str, default: bool, version: Option<&str>| {
+            toolchain(&d, &sys, name, default, version)
+        };
+        let old = OLD_CARGO;
+        let lines = toolchain_lines;
 
         *sys.toolchains.borrow_mut() = Some(vec![
-            // The default is checked on its own; an old one fails there.
-            toolchain("stable", true, Some(old)),
+            // The default the home folder runs: checked on its own.
+            toolchain("stable", true, Some(NEW_CARGO)),
             toolchain("1.90.0", false, Some(old)),
             toolchain(
                 "nightly-2025-08-01",
@@ -903,6 +944,36 @@ mod tests {
                 "cannot list the rustup toolchains: rustup: broken".to_owned()
             )
         );
+    }
+
+    #[test]
+    fn checks_the_default_toolchain_unless_the_home_folder_runs_it() {
+        let (d, paths, sys) = cargo_setup();
+        let ctx = Ctx {
+            paths,
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        // An old default the home folder does not run (a Homebrew cargo
+        // earlier in PATH, say) is checked like any other.
+        *sys.toolchains.borrow_mut() =
+            Some(vec![toolchain(&d, &sys, "stable", true, Some(OLD_CARGO))]);
+        let found = toolchain_lines(&run(&ctx, false).unwrap());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].1.starts_with(
+                "rustup toolchains older than cargo 1.91: stable (default) (cargo 1.90.0"
+            ),
+            "{found:?}"
+        );
+        // When the home folder runs it, its own check fails, and only there.
+        sys.versions
+            .borrow_mut()
+            .insert("cargo".to_owned(), OLD_CARGO.to_owned());
+        let doctor = run(&ctx, false).unwrap();
+        assert!(toolchain_lines(&doctor).is_empty(), "{:#?}", doctor.checks);
+        assert!(!doctor.healthy());
     }
 
     #[test]

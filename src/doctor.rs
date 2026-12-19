@@ -287,7 +287,13 @@ fn tool_checks(ctx: &Ctx<'_>, id: &str, record: &ToolRecord) -> Vec<Check> {
         }
     }
     if let Some(old) = tool.old_default {
-        out.extend(old_default_checks(ctx, tool, old, record.enabled_at));
+        out.extend(old_default_checks(
+            ctx,
+            tool,
+            old,
+            record.enabled_at,
+            WALK_LIMIT,
+        ));
     }
     out
 }
@@ -314,12 +320,14 @@ impl Budget {
 
 /// Whether the tool's old default folder was written after the tool was
 /// enabled. Then some process bypasses the setting, and its data piles up on
-/// the internal disk again.
+/// the internal disk again. The walks of each folder list at most `limit`
+/// entries together.
 fn old_default_checks(
     ctx: &Ctx<'_>,
     tool: &Tool,
     old: OldDefault,
     enabled_at: Option<u64>,
+    limit: usize,
 ) -> Vec<Check> {
     let now = ctx.sys.now();
     let recorded = enabled_at.map(|secs| UNIX_EPOCH + Duration::from_secs(secs));
@@ -366,20 +374,41 @@ fn old_default_checks(
                     return None;
                 }
             }
-            let mut budget = Budget(WALK_LIMIT);
-            let last = newest_write(&probe, since, &mut budget)?;
-            let (bytes, complete) = tree_size(&folder, &mut budget);
+            let mut budget = Budget(limit);
+            let (last, searched_all) = newest_write(&probe, since, &mut budget);
+            let Some(last) = last else {
+                return (!searched_all).then(|| {
+                    check(
+                        tool.id,
+                        Level::Warn,
+                        format!(
+                            "{} holds more entries than doctor reads ({limit}), so it cannot \
+                             tell whether the folder was written {when}; if nothing should use \
+                             it, move it to the Trash",
+                            folder.display()
+                        ),
+                    )
+                });
+            };
+            let size = match tree_size(&folder, &mut budget) {
+                (bytes, true) => prune::size(bytes),
+                (0, false) => "size not counted".to_owned(),
+                (bytes, false) => format!("over {}", prune::size(bytes)),
+            };
             Some(check(
                 tool.id,
                 Level::Warn,
                 format!(
-                    "{} ({}{}, last written {}) was written {when}, so something bypasses \
+                    "{} ({size}, last written {}{}) was written {when}, so something bypasses \
                      the setting: {}; once it is found, move the folder to the Trash so that \
                      the next such write shows here",
                     folder.display(),
-                    if complete { "" } else { "over " },
-                    prune::size(bytes),
                     ago(now, last),
+                    if searched_all {
+                        String::new()
+                    } else {
+                        format!(" or later: the search stopped after {limit} entries")
+                    },
                     old.bypass,
                 ),
             ))
@@ -406,15 +435,16 @@ fn old_default_folders(ctx: &Ctx<'_>, old: OldDefault) -> Vec<PathBuf> {
     }
 }
 
-/// The newest file written after `since` under `root`, if any, without
-/// reading every file: adding a file changes its folder's modification time,
+/// The newest file written after `since` under `root`, if any, and whether
+/// every entry was looked at before the budget ran out. It does not read
+/// every file: adding a file changes its folder's modification time,
 /// so only the files of folders changed since then are looked at. A file
 /// rewritten in place in an older folder is missed; Go writes new files.
 /// Entry kinds come from the folder listing, so files cost nothing until
 /// then. What cannot be read is skipped, a symlink is never followed, and
 /// names starting with a dot do not count: Go writes none there, and Finder
 /// leaves a `.DS_Store` in a folder someone opens.
-fn newest_write(root: &Path, since: SystemTime, budget: &mut Budget) -> Option<SystemTime> {
+fn newest_write(root: &Path, since: SystemTime, budget: &mut Budget) -> (Option<SystemTime>, bool) {
     let mut newest = None;
     let mut folders = vec![root.to_path_buf()];
     while let Some(dir) = folders.pop() {
@@ -430,7 +460,7 @@ fn newest_write(root: &Path, since: SystemTime, budget: &mut Budget) -> Option<S
         };
         for entry in entries.flatten() {
             if !budget.take() {
-                return newest;
+                return (newest, false);
             }
             if entry.file_name().as_encoded_bytes().starts_with(b".") {
                 continue;
@@ -448,7 +478,7 @@ fn newest_write(root: &Path, since: SystemTime, budget: &mut Budget) -> Option<S
             }
         }
     }
-    newest
+    (newest, true)
 }
 
 /// Bytes of the files under `root`, and whether all were counted before the
@@ -1182,9 +1212,94 @@ mod tests {
         // Both walks share one budget, and the search stops when it runs out.
         let mut budget = Budget(4);
         let long_ago = SystemTime::UNIX_EPOCH;
-        assert!(newest_write(dir.path(), long_ago, &mut budget).is_some());
+        assert!(newest_write(dir.path(), long_ago, &mut budget).0.is_some());
         assert!(!tree_size(dir.path(), &mut budget).1);
-        assert_eq!(newest_write(dir.path(), long_ago, &mut Budget(0)), None);
+        assert_eq!(
+            newest_write(dir.path(), long_ago, &mut Budget(0)),
+            (None, false)
+        );
+        assert!(newest_write(dir.path(), long_ago, &mut Budget(10)).1);
+    }
+
+    #[test]
+    fn a_search_cut_short_says_so() {
+        let (_d, paths, sys) = setup();
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let tool = tools::find("go-build").unwrap();
+        let old = tool.old_default.unwrap();
+        let real = SystemTime::now();
+        sys.now.set(real + Duration::from_secs(30));
+        let enabled = real - Duration::from_hours(24);
+        let enabled = Some(enabled.duration_since(UNIX_EPOCH).unwrap().as_secs());
+        let lines = |limit| -> Vec<String> {
+            old_default_checks(&ctx, tool, old, enabled, limit)
+                .into_iter()
+                .inspect(|c| assert_eq!(c.level, Level::Warn))
+                .map(|c| c.detail)
+                .collect()
+        };
+        let cache = paths.home().join("Library/Caches/go-build");
+
+        // Old entries only, more than the search may list: it says it
+        // cannot tell.
+        let before = real - Duration::from_hours(48);
+        for name in ["00/a-d", "01/b-d"] {
+            let file = cache.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "x").unwrap();
+            stamp(&file, before);
+            stamp(file.parent().unwrap(), before);
+        }
+        stamp(&cache, before);
+        assert!(lines(10).is_empty());
+        let found = lines(1);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with(&format!(
+                "{} holds more entries than doctor reads (1), so it cannot tell whether the \
+                 folder was written since go-build was enabled 24 h ago",
+                cache.display()
+            )),
+            "{found:?}"
+        );
+
+        // A new entry found with the last of the budget: no size to show.
+        let (_d2, paths2, _) = setup();
+        let ctx2 = Ctx {
+            paths: paths2.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let lines2 = || -> Vec<String> {
+            old_default_checks(&ctx2, tool, old, enabled, 1)
+                .into_iter()
+                .map(|c| c.detail)
+                .collect()
+        };
+        let only = paths2.home().join("Library/Caches/go-build");
+        fs::create_dir_all(&only).unwrap();
+        fs::write(only.join("e-d"), "x").unwrap();
+        let found = lines2();
+        assert!(
+            found[0].contains("(size not counted, last written just now) was written"),
+            "{found:?}"
+        );
+        // Found before the budget ran out, with entries left unread.
+        fs::write(only.join("f-d"), "x").unwrap();
+        let found = lines2();
+        assert!(
+            found[0].contains(
+                "(size not counted, last written just now or later: the search stopped after \
+                 1 entries) was written"
+            ),
+            "{found:?}"
+        );
     }
 
     #[test]

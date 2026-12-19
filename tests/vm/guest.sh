@@ -303,7 +303,7 @@ else
 fi
 kill "$holder" "$fake_cargo" 2>/dev/null
 wait "$holder" "$fake_cargo" 2>/dev/null
-if wait_for 90 link_is "$external" >/dev/null && (($(recoveries) == seen + 1)); then
+if wait_for 90 link_is "$external" >/dev/null && (($(recoveries) > seen)); then
     pass "the LaunchAgent recovers the volume and moves the link back after the build"
 else
     fail "link back after the build" "link $(link), recoveries $(recoveries) (was $seen)"

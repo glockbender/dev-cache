@@ -644,8 +644,11 @@ mod tests {
     #[test]
     fn a_program_version_is_read_without_rustup_toolchain() {
         use std::os::unix::fs::PermissionsExt as _;
-        // Tests run under rustup, which sets the variable for them.
-        assert!(std::env::var_os("RUSTUP_TOOLCHAIN").is_some());
+        // Under rustup's cargo the tests inherit the variable; without
+        // rustup there is nothing to drop and nothing to show.
+        if std::env::var_os("RUSTUP_TOOLCHAIN").is_none() {
+            return;
+        }
         let dir = TempDir::new();
         let probe = dir.path().join("probe");
         fs::write(

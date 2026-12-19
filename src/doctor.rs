@@ -521,15 +521,22 @@ fn version_check(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Check {
     let program = needs.program;
     let (major, minor) = needs.min;
     match ctx.sys.program_version(program, ctx.paths.home()) {
-        Ok(line) => match sys::parse_version(&line) {
-            Some(v) if v.meets(needs.min) => {
-                check(id, Level::Ok, format!("{line} ({})", needs.scope))
-            }
-            Some(_) => check(
+        Ok(line) => match sys::parse_version(&line).map(|v| v.meets(needs.min)) {
+            Some(Some(true)) => check(id, Level::Ok, format!("{line} ({})", needs.scope)),
+            Some(Some(false)) => check(
                 id,
                 Level::Fail,
                 format!(
                     "{line}: {} (needs {program} {major}.{minor} or newer; {}); {}",
+                    needs.otherwise, needs.scope, needs.remedy
+                ),
+            ),
+            Some(None) => check(
+                id,
+                Level::Warn,
+                format!(
+                    "{line}: cannot tell whether this pre-release of {program} {major}.{minor} \
+                     is new enough, since some predate what it needs; if not, {} ({}); {}",
                     needs.otherwise, needs.scope, needs.remedy
                 ),
             ),
@@ -577,6 +584,7 @@ fn toolchain_checks(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Vec<Check> {
         .then(|| ctx.sys.program_version(program, ctx.paths.home()).ok())
         .flatten();
     let mut old = Vec::new();
+    let mut unsure = Vec::new();
     let mut unread = Vec::new();
     for t in &toolchains {
         let name = if t.default {
@@ -595,9 +603,10 @@ fn toolchain_checks(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Vec<Check> {
             .program_version(&path.to_string_lossy(), ctx.paths.home())
         {
             Ok(line) if t.default && home.as_deref() == Some(line.as_str()) => {}
-            Ok(line) => match sys::parse_version(&line) {
-                Some(v) if v.meets(needs.min) => {}
-                Some(_) => old.push(format!("{name} ({line})")),
+            Ok(line) => match sys::parse_version(&line).map(|v| v.meets(needs.min)) {
+                Some(Some(true)) => {}
+                Some(Some(false)) => old.push(format!("{name} ({line})")),
+                Some(None) => unsure.push(format!("{name} ({line})")),
                 None => unread.push(format!("{name}: {line}")),
             },
             Err(e) => unread.push(format!("{name}: {}", e.message())),
@@ -613,6 +622,19 @@ fn toolchain_checks(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Vec<Check> {
                  rust-toolchain.toml pins one, {}; move the pin to a newer release, or remove a \
                  toolchain nothing uses with `rustup toolchain uninstall <name>`",
                 old.join(", "),
+                needs.otherwise
+            ),
+        ));
+    }
+    if !unsure.is_empty() {
+        out.push(check(
+            id,
+            Level::Warn,
+            format!(
+                "cannot tell whether these rustup toolchains, pre-releases of {program} \
+                 {major}.{minor}, are new enough, since some predate what it needs: {}; if not, \
+                 in a workspace whose rust-toolchain.toml pins one, {}; pin a release instead",
+                unsure.join(", "),
                 needs.otherwise
             ),
         ));
@@ -891,19 +913,29 @@ mod tests {
                 false,
                 Some("cargo 1.91.0-nightly (a 2025-08-01)"),
             ),
+            toolchain("beta", false, Some("cargo 1.91.0-beta.3 (b 2025-09-20)")),
             toolchain("1.98.1", false, Some("cargo 1.98.1 (x 2026-08-05)")),
             toolchain("linked", false, None),
         ]);
         let d = run(&ctx, false).unwrap();
         let found = lines(&d);
-        assert_eq!(found.len(), 1, "{found:?}");
-        let (level, detail) = &found[0];
-        assert_eq!(*level, Level::Warn);
-        assert!(detail.starts_with(
-            "rustup toolchains older than cargo 1.91: 1.90.0 (cargo 1.90.0 (840b83a10 2025-07-30)), \
-             nightly-2025-08-01 (cargo 1.91.0-nightly (a 2025-08-01)); in a workspace whose \
-             rust-toolchain.toml pins one, older Cargo ignores CARGO_BUILD_BUILD_DIR"
-        ), "{detail}");
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().all(|(level, _)| *level == Level::Warn));
+        assert!(found[0].1.starts_with(
+            "rustup toolchains older than cargo 1.91: 1.90.0 (cargo 1.90.0 (840b83a10 2025-07-30)); \
+             in a workspace whose rust-toolchain.toml pins one, older Cargo ignores \
+             CARGO_BUILD_BUILD_DIR"
+        ), "{found:?}");
+        // A 1.91 nightly may predate build.build-dir; its beta came after.
+        assert!(
+            found[1].1.starts_with(
+                "cannot tell whether these rustup toolchains, pre-releases of cargo 1.91, are new \
+             enough, since some predate what it needs: nightly-2025-08-01 (cargo 1.91.0-nightly \
+             (a 2025-08-01)); if not, in a workspace whose rust-toolchain.toml pins one, older \
+             Cargo ignores CARGO_BUILD_BUILD_DIR"
+            ),
+            "{found:?}"
+        );
         assert!(d.healthy(), "{:#?}", d.checks);
 
         // All new enough: nothing to say.
@@ -1039,11 +1071,22 @@ mod tests {
         assert!(!d.healthy());
         assert!(d.lines().last().unwrap().contains("cannot repair"));
 
-        // A nightly from before build.build-dir was stable.
+        // A 1.91 nightly may predate build.build-dir: doctor cannot tell.
         set("cargo 1.91.0-nightly (abc 2025-08-01)");
+        let last = cargo(&run(&ctx, false).unwrap()).pop().unwrap();
+        assert_eq!(last.0, Level::Warn);
+        assert!(
+            last.1.starts_with(
+                "cargo 1.91.0-nightly (abc 2025-08-01): cannot tell whether this pre-release of \
+                 cargo 1.91 is new enough"
+            ),
+            "{last:?}"
+        );
+        // A 1.91 beta branched after it was stable.
+        set("cargo 1.91.0-beta.3 (abc 2025-09-20)");
         assert_eq!(
             cargo(&run(&ctx, false).unwrap()).pop().unwrap().0,
-            Level::Fail
+            Level::Ok
         );
 
         set("cargo unknown");

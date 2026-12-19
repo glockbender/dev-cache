@@ -367,7 +367,7 @@ impl Sys for FakeSys {
             .cloned()
             .collect())
     }
-    fn open_files_under(&self, dir: &Path) -> Result<Vec<Proc>> {
+    fn open_files_under(&self, dirs: &[&Path]) -> Result<Vec<Proc>> {
         if let Some(e) = self.open_error.borrow().clone() {
             return Err(Error::new(e));
         }
@@ -380,7 +380,7 @@ impl Sys for FakeSys {
             .open
             .borrow()
             .iter()
-            .filter(|(p, _)| p.starts_with(dir))
+            .filter(|(p, _)| dirs.iter().any(|d| p.starts_with(d)))
             .map(|(_, p)| p.clone())
             .collect())
     }

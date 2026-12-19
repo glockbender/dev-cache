@@ -240,11 +240,11 @@ pub trait Sys {
     /// When `ps` fails.
     fn processes_named(&self, names: &[&str]) -> Result<Vec<Proc>>;
 
-    /// Processes with a file open under `dir`.
+    /// Processes with a file open under any of `dirs`, from one `lsof` run.
     ///
     /// # Errors
     /// When `lsof` fails.
-    fn open_files_under(&self, dir: &Path) -> Result<Vec<Proc>>;
+    fn open_files_under(&self, dirs: &[&Path]) -> Result<Vec<Proc>>;
 
     /// `diskutil verifyVolume`.
     ///
@@ -512,9 +512,10 @@ pub fn parse_ps(output: &str, names: &[&str]) -> Vec<Proc> {
         .collect()
 }
 
-/// Parses `lsof -F pcn` output, keeping processes with a file under `dir`.
+/// Parses `lsof -F pcn` output, keeping processes with a file under any of
+/// `dirs`.
 #[must_use]
-pub fn parse_lsof(output: &str, dir: &Path) -> Vec<Proc> {
+pub fn parse_lsof(output: &str, dirs: &[PathBuf]) -> Vec<Proc> {
     let mut found = Vec::new();
     let mut pid = 0;
     let mut name = String::new();
@@ -523,7 +524,11 @@ pub fn parse_lsof(output: &str, dir: &Path) -> Vec<Proc> {
         match chars.next() {
             Some('p') => pid = chars.as_str().parse().unwrap_or(0),
             Some('c') => chars.as_str().clone_into(&mut name),
-            Some('n') if Path::new(chars.as_str()).starts_with(dir) => {
+            Some('n')
+                if dirs
+                    .iter()
+                    .any(|d| Path::new(chars.as_str()).starts_with(d)) =>
+            {
                 let proc = Proc {
                     pid,
                     name: name.clone(),
@@ -758,12 +763,15 @@ impl Sys for RealSys {
         Ok(parse_ps(&listing, names))
     }
 
-    fn open_files_under(&self, dir: &Path) -> Result<Vec<Proc>> {
+    fn open_files_under(&self, dirs: &[&Path]) -> Result<Vec<Proc>> {
         // Resolve symlinks (`/tmp` → `/private/tmp`): lsof prints real paths.
-        let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let dirs: Vec<PathBuf> = dirs
+            .iter()
+            .map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()))
+            .collect();
         // `-w` silences warnings; exit status 1 only means "nothing listed".
         let out = run("/usr/sbin/lsof", &["-n", "-P", "-w", "-F", "pcn"])?;
-        Ok(parse_lsof(&String::from_utf8_lossy(&out.stdout), &dir))
+        Ok(parse_lsof(&String::from_utf8_lossy(&out.stdout), &dirs))
     }
 
     fn verify_volume(&self, mount: &Path) -> Result<()> {
@@ -973,8 +981,8 @@ mod tests {
 
     #[test]
     fn parses_lsof_output() {
-        let out = "p10\ncgo\nf1\nn/dev/null\nn/v/dev-cache/a\nn/v/dev-cache/b\np11\nctart\nn/other\np12\ncvim\nn/v/dev-cache\n";
-        let procs = parse_lsof(out, Path::new("/v/dev-cache"));
+        let out = "p10\ncgo\nf1\nn/dev/null\nn/v/dev-cache/a\nn/v/dev-cache/b\np11\nctart\nn/other\np12\ncvim\nn/v/dev-cache\np13\nchf\nn/w/x\n";
+        let procs = parse_lsof(out, &[PathBuf::from("/v/dev-cache")]);
         assert_eq!(
             procs,
             vec![
@@ -988,6 +996,9 @@ mod tests {
                 }
             ]
         );
+        let both = [PathBuf::from("/v/dev-cache"), PathBuf::from("/w")];
+        let pids: Vec<u32> = parse_lsof(out, &both).iter().map(|p| p.pid).collect();
+        assert_eq!(pids, [10, 12, 13]);
     }
 
     #[test]
@@ -1031,9 +1042,16 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.path().join("held");
         let _file = fs::File::create(&path).unwrap();
-        let procs = RealSys::new(None).open_files_under(dir.path()).unwrap();
+        let other = TempDir::new();
+        let sys = RealSys::new(None);
+        let procs = sys.open_files_under(&[other.path(), dir.path()]).unwrap();
         assert!(
             procs.iter().any(|p| p.pid == std::process::id()),
+            "{procs:?}"
+        );
+        let procs = sys.open_files_under(&[other.path()]).unwrap();
+        assert!(
+            !procs.iter().any(|p| p.pid == std::process::id()),
             "{procs:?}"
         );
     }

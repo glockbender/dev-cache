@@ -8,7 +8,8 @@
 //!   continues locally;
 //! - volume back before any run saw it gone (the dirty flag names another
 //!   attachment of the disk) → once no Cargo build runs, flip to local and
-//!   go on as above.
+//!   go on as above, also waiting for files open on the volume, since the
+//!   recovery deletes recent ones.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -37,7 +38,9 @@ pub enum Outcome {
     Unchanged,
     /// The link now points at the right target.
     Flipped,
-    /// The volume is back but these processes are busy; still local.
+    /// The volume is back but these processes are busy, and the link stays
+    /// where `to` says: local, or on the volume while Cargo builds started
+    /// there before a run noticed its disk was attached again.
     Deferred(Vec<Proc>),
 }
 
@@ -213,15 +216,36 @@ fn secs(t: SystemTime) -> u64 {
 
 /// The dirty flag's text, `key value` parts on one line: since when the
 /// volume is in use and when it was last seen in use, in seconds since 1970,
-/// and which attachment of its disk that was (see [`Attachment`]).
+/// and which attachment of its disk that was (see [`Attachment`]). A run
+/// that finds the disk attached again adds a part (see [`with_reattached`]).
 fn flag_text(since: u64, seen: u64, attach: Option<&str>) -> String {
     let attach = attach.map(|a| format!("attach {a}; ")).unwrap_or_default();
     format!("in use since {since}; seen {seen}; {attach}cleared by `dev-cache eject`\n")
 }
 
-/// What the dirty flag records under `key` (`in use since`, `seen` or
-/// `attach`); `None` when it records nothing there: older versions wrote no
-/// `seen` or `attach`, and a damaged or hand-edited flag may hold anything.
+/// The flag's `text` with `reattached <at>` added before its closing words:
+/// when the attachment a run first found in place of the recorded one was
+/// made. Every other part stays as it was.
+fn with_reattached(text: &str, at: u64) -> String {
+    let field = format!("reattached {at}");
+    let mut parts: Vec<&str> = text
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split("; ")
+        .collect();
+    let end = parts
+        .iter()
+        .position(|p| p.starts_with("cleared by"))
+        .unwrap_or(parts.len());
+    parts.insert(end, &field);
+    format!("{}\n", parts.join("; "))
+}
+
+/// What the dirty flag records under `key` (`in use since`, `seen`, `attach`
+/// or `reattached`); `None` when it records nothing there: older versions
+/// wrote no `seen` or `attach`, and a damaged or hand-edited flag may hold
+/// anything.
 fn flag_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     text.lines()
         .next()?
@@ -268,6 +292,24 @@ pub(crate) fn recorded_attachment(ctx: &Ctx<'_>, mount: &Path) -> Option<String>
     flag_field(&text, "attach").map(str::to_owned)
 }
 
+/// Whether the dirty flag on `mount` says that its disk was detached and
+/// attached again since the flag was written, `current` being the attachment
+/// now: it records when a run first found that, or names another attachment.
+/// `None` when that cannot be told: no flag, one that names no attachment,
+/// or `current` unknown.
+pub(crate) fn reattached_since_flag(
+    ctx: &Ctx<'_>,
+    mount: &Path,
+    current: Option<&Attachment>,
+) -> Option<bool> {
+    let text = ctx.fs.read_to_string(&dirty_flag(mount)).ok()?;
+    if flag_field(&text, "reattached").is_some() {
+        return Some(true);
+    }
+    let recorded = flag_field(&text, "attach")?;
+    current.map(|c| c.id() != recorded)
+}
+
 /// Writes a new dirty flag: in use from now, in this attachment of the disk.
 /// An attachment that cannot be read is left out; the next sighting adds it.
 fn set_flag(ctx: &Ctx<'_>, mount: &Path) -> Result<()> {
@@ -305,6 +347,13 @@ pub fn mark_dirty(ctx: &Ctx<'_>, mount: &Path) -> Result<()> {
 /// sighting as it was, which only widens a recovery; the second records
 /// this attachment from now on.
 ///
+/// The first run that finds another attachment also records when it was
+/// made, and no later run changes that while the recovery is owed: Cargo
+/// builds may hold the recovery for hours, writing to the volume, and the
+/// disk may be attached once more meanwhile (eject keeps the flag, a restart,
+/// a pull the agent notices), so the attachment found at the recovery would
+/// let those writes end its window.
+///
 /// # Errors
 /// When there was no flag and it cannot be written. Rewriting an existing
 /// one only logs a failure: an older sighting only widens a recovery, and
@@ -315,17 +364,31 @@ fn mark_seen(ctx: &Ctx<'_>, mount: &Path) -> Result<bool> {
         mark_dirty(ctx, mount)?;
         return Ok(false);
     };
-    let Some(current) = attachment(ctx, mount).map(|a| a.id()) else {
-        return Ok(false);
-    };
-    if let Some(recorded) = flag_field(&text, "attach").filter(|r| *r != current) {
+    let current = attachment(ctx, mount);
+    if reattached_since_flag(ctx, mount, current.as_ref()) == Some(true) {
         ctx.log(&format!(
             "the disk of {} was detached and attached again since it was last seen in use \
-             ({recorded}, now {current}); recovering it",
-            mount.display()
+             ({}, now {}); recovering it",
+            mount.display(),
+            flag_field(&text, "attach").unwrap_or("?"),
+            current
+                .as_ref()
+                .map_or_else(|| "unknown".to_owned(), Attachment::id)
         ));
+        if let Some(current) = current.filter(|_| flag_field(&text, "reattached").is_none())
+            && let Err(e) = ctx
+                .fs
+                .write_atomic(&flag, with_reattached(&text, current.since).as_bytes())
+        {
+            ctx.log(&format!(
+                "could not record when the disk was attached again: {e}"
+            ));
+        }
         return Ok(true);
     }
+    let Some(current) = current.map(|a| a.id()) else {
+        return Ok(false);
+    };
     let now = secs(ctx.sys.now());
     let since = flag_time(&text, "in use since").unwrap_or(now);
     if let Err(e) = write_flag(ctx, &flag, since, now, Some(&current)) {
@@ -341,12 +404,17 @@ fn mark_seen(ctx: &Ctx<'_>, mount: &Path) -> Result<bool> {
 fn bounds(ctx: &Ctx<'_>, mount: &Path, text: &str) -> recovery::Bounds {
     // Only a disk attached again since the flag was written has writes that
     // came after the disconnect; for one that never left (a recovery after
-    // eject gave up), every write of this attachment may have been cut.
-    let attached = flag_field(text, "attach").and_then(|recorded| {
+    // eject gave up), every write of this attachment may have been cut. The
+    // earliest attachment known since counts: the one a run recorded when it
+    // first found it (see `mark_seen`), or the current one.
+    let recorded =
+        flag_time(text, "reattached").and_then(|s| UNIX_EPOCH.checked_add(Duration::from_secs(s)));
+    let current = flag_field(text, "attach").and_then(|recorded| {
         attachment(ctx, mount)
             .filter(|current| current.id() != recorded)
             .and_then(|current| current.time())
     });
+    let attached = recorded.into_iter().chain(current).min();
     recovery::Bounds {
         seen: last_seen(ctx, text),
         attached,
@@ -475,11 +543,23 @@ fn leave_volume(
 
 /// Processes that keep a flip to the volume waiting.
 ///
+/// These are writers of set-up tools, files open under the local target and,
+/// when the volume at `recovering` is about to be recovered, files open on
+/// it, which the recovery could delete while they are written (a disk
+/// attached again before any run noticed may have them).
+///
 /// # Errors
 /// When `ps` or `lsof` fails.
-pub fn busy(ctx: &Ctx<'_>, state: &State, local: &Path) -> Result<Vec<Proc>> {
+pub fn busy(
+    ctx: &Ctx<'_>,
+    state: &State,
+    local: &Path,
+    recovering: Option<&Path>,
+) -> Result<Vec<Proc>> {
     let mut procs = ctx.sys.processes_named(&writers(state))?;
-    for p in ctx.sys.open_files_under(local)? {
+    let mut dirs = vec![local];
+    dirs.extend(recovering);
+    for p in ctx.sys.open_files_under(&dirs)? {
         if !procs.contains(&p) {
             procs.push(p);
         }
@@ -545,26 +625,17 @@ pub fn apply(ctx: &Ctx<'_>, state: &State, volume: Volume, wait: Duration) -> Re
         from = Some(local.clone());
     }
 
-    // Moving onto the volume: only wait if tools may be writing locally now.
-    if from.as_deref() == Some(local.as_path()) {
-        let deadline = ctx.sys.now() + wait;
-        loop {
-            let procs = busy(ctx, state, &local)?;
-            if procs.is_empty() {
-                break;
-            }
-            if ctx.sys.now() >= deadline {
-                ctx.log(&format!("switch deferred: busy {}", describe_procs(&procs)));
-                result.to = local;
-                result.outcome = Outcome::Deferred(procs);
-                return Ok(result);
-            }
-            ctx.sys.sleep(POLL);
-        }
+    // Moving onto the volume: only wait if tools may be writing locally now,
+    // or on the volume where a recovery would delete what they write.
+    let flag = dirty_flag(&mount);
+    let dirty = ctx.fs.symlink_metadata(&flag).is_ok();
+    let waits = from.as_deref() == Some(local.as_path());
+    let deadline = ctx.sys.now() + wait;
+    if waits && !wait_until_idle(ctx, state, &mut result, dirty.then_some(&mount), deadline)? {
+        return Ok(result);
     }
 
-    let flag = dirty_flag(&mount);
-    if ctx.fs.symlink_metadata(&flag).is_ok() {
+    if dirty {
         ctx.log(&format!(
             "{} was not ejected cleanly; recovering",
             mount.display()
@@ -572,15 +643,52 @@ pub fn apply(ctx: &Ctx<'_>, state: &State, volume: Volume, wait: Duration) -> Re
         let text = ctx.fs.read_to_string(&flag).unwrap_or_default();
         let bounds = bounds(ctx, &mount, &text);
         result.recovery = Some(recovery::run(ctx, &mount, bounds)?);
+        // The volume is clean now, and nothing writes to it while the link
+        // is local, so the flag goes: whatever fails from here on leaves no
+        // recovery to repeat. A recovered flag would also name the attachment
+        // it was written in, and the next run would recover again.
+        match ctx.fs.remove_file(&flag) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                return Err(Error::io("remove", &flag, &e));
+            }
+            _ => {}
+        }
+        // A build that started during the recovery, which can take minutes,
+        // resolved the link to the local folder.
+        if waits && !wait_until_idle(ctx, state, &mut result, None, deadline)? {
+            return Ok(result);
+        }
     }
     ensure_target(ctx, &desired, state)?;
-    // A fresh flag: a recovered one would name the attachment it was
-    // written in, and the next run would recover again. Read after the
-    // recovery, which remounts the volume.
-    set_flag(ctx, &mount)?;
+    mark_dirty(ctx, &mount)?;
     flip(ctx, &desired)?;
     result.outcome = Outcome::Flipped;
     Ok(result)
+}
+
+/// Waits until `deadline` for [`busy`] to find nothing. Returns whether it
+/// did; when it did not, the switch is deferred with the link local.
+fn wait_until_idle(
+    ctx: &Ctx<'_>,
+    state: &State,
+    result: &mut Switch,
+    recovering: Option<&Path>,
+    deadline: SystemTime,
+) -> Result<bool> {
+    let local = ctx.paths.local_target();
+    loop {
+        let procs = busy(ctx, state, &local, recovering)?;
+        if procs.is_empty() {
+            return Ok(true);
+        }
+        if ctx.sys.now() >= deadline {
+            ctx.log(&format!("switch deferred: busy {}", describe_procs(&procs)));
+            result.to = local;
+            result.outcome = Outcome::Deferred(procs);
+            return Ok(false);
+        }
+        ctx.sys.sleep(POLL);
+    }
 }
 
 #[cfg(test)]
@@ -838,7 +946,10 @@ mod tests {
         assert!(matches!(&s.outcome, Outcome::Deferred(busy) if busy.len() == 1));
         assert_eq!(s.to, w.external());
         assert_eq!(w.link(), Some(w.external()), "never moved under the build");
-        assert_eq!(w.flag(), before, "neither the attachment nor the sighting");
+        // Neither the attachment nor the sighting changes; only when the
+        // disk was found attached again is added.
+        let owed = with_reattached(&before, secs(seen + 40 * SEC));
+        assert_eq!(w.flag(), owed);
         assert!(cut.exists());
         assert!(w.log().contains("waits for cargo (7)"), "{}", w.log());
         // The builds go on for an hour, writing to the volume; their writes
@@ -847,7 +958,7 @@ mod tests {
         let last = w.cache_file("last-d", seen + HOUR);
         let s = w.switch_at(seen + HOUR, w.ready()).unwrap();
         assert!(matches!(s.outcome, Outcome::Deferred(_)));
-        assert_eq!(w.flag(), before);
+        assert_eq!(w.flag(), owed);
         w.sys.procs.borrow_mut().clear();
         let s = w.switch_at(seen + HOUR + MIN, w.ready()).unwrap();
         assert_eq!(s.outcome, Outcome::Flipped);
@@ -880,11 +991,243 @@ mod tests {
         assert_eq!(s.to, w.paths.local_target());
         assert_eq!(w.link(), Some(w.paths.local_target()));
         assert!(s.recovery.is_none() && cut.exists());
-        assert_eq!(w.flag(), before);
+        assert_eq!(w.flag(), with_reattached(&before, secs(seen + 40 * SEC)));
         // The next run sees an ordinary reattach.
         w.sys.procs.borrow_mut().clear();
         let s = w.switch_at(seen + 2 * MIN, w.ready()).unwrap();
         assert!(!s.reattached);
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert_eq!(s.recovery.unwrap().recent, 1);
+        assert!(!cut.exists());
+    }
+
+    /// A world whose disk, seen in use a day in, was cut short 20 s later
+    /// and attached again 40 s after the sighting with no run noticing, while
+    /// a Cargo build that started there holds the recovery. Returns the
+    /// sighting, an old file, the cut one and the flag the deferral leaves.
+    fn deferred_by_cargo(w: &World) -> (SystemTime, PathBuf, PathBuf, String) {
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.switch_at(t0, w.ready()).unwrap();
+        let old = w.cache_file("old-d", t0 + HOUR);
+        let seen = t0 + DAY;
+        w.switch_at(seen, w.ready()).unwrap();
+        let cut = w.cache_file("cut-d", seen + 20 * SEC);
+        w.attach_at("B-1", seen + 40 * SEC);
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 7,
+            name: "cargo".into(),
+        });
+        let s = w.switch_at(seen + MIN, w.ready()).unwrap();
+        assert!(matches!(s.outcome, Outcome::Deferred(_)));
+        let flag = w.flag();
+        assert!(flag.contains(&format!("reattached {}", secs(seen + 40 * SEC))));
+        (seen, old, cut, flag)
+    }
+
+    #[test]
+    fn a_disk_attached_once_more_while_its_recovery_waits_keeps_the_first_reattach() {
+        // The build writes to the volume for hours; then eject moves the
+        // link local and keeps the flag, and the disk is attached later. The
+        // attachment found then would let the build's writes end the window.
+        let w = World::new().with_cargo();
+        let (seen, old, cut, owed) = deferred_by_cargo(&w);
+        let late = w.cache_file("late-d", seen + 3 * HOUR);
+        flip(&w.ctx(&RealFs), &w.paths.local_target()).unwrap();
+        w.attach_at("B-1", seen + 4 * HOUR);
+        w.sys.procs.borrow_mut().clear();
+        assert_eq!(w.flag(), owed);
+        let s = w.switch_at(seen + 4 * HOUR + MIN, w.ready()).unwrap();
+        assert!(!s.reattached, "the link was local: an ordinary reattach");
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert_eq!(s.recovery.unwrap().recent, 2);
+        assert!(!cut.exists() && !late.exists());
+        assert!(old.exists());
+        assert!(!w.flag().contains("reattached"), "{}", w.flag());
+    }
+
+    #[test]
+    fn later_attachments_and_a_restart_keep_the_first_reattach() {
+        let w = World::new().with_cargo();
+        let (seen, old, cut, owed) = deferred_by_cargo(&w);
+        let late = w.cache_file("late-d", seen + 3 * HOUR);
+        // Pulled once more while the build runs, again unnoticed: the time
+        // recorded first stays.
+        w.attach_at("B-1", seen + 3 * HOUR + MIN);
+        let s = w.switch_at(seen + 3 * HOUR + 2 * MIN, w.ready()).unwrap();
+        assert!(s.reattached && matches!(s.outcome, Outcome::Deferred(_)));
+        assert_eq!(w.flag(), owed);
+        // Then a restart, which ends the build, with the link still on the
+        // volume.
+        w.sys.procs.borrow_mut().clear();
+        w.attach_at("B-2", seen + 5 * HOUR);
+        let s = w.switch_at(seen + 5 * HOUR + MIN, w.ready()).unwrap();
+        assert!(s.reattached);
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert_eq!(s.recovery.unwrap().recent, 2);
+        assert!(!cut.exists() && !late.exists());
+        assert!(old.exists());
+    }
+
+    #[test]
+    fn a_recorded_reattach_is_recovered_when_the_attachment_cannot_be_read() {
+        let w = World::new().with_cargo();
+        let (seen, old, cut, _) = deferred_by_cargo(&w);
+        w.sys.procs.borrow_mut().clear();
+        *w.sys.attachment.borrow_mut() = None;
+        let s = w.switch_at(seen + HOUR, w.ready()).unwrap();
+        assert!(s.reattached);
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert_eq!(s.recovery.unwrap().recent, 1);
+        assert!(!cut.exists() && old.exists());
+        assert!(w.log().contains("now unknown"), "{}", w.log());
+    }
+
+    #[test]
+    fn a_failed_record_of_the_reattach_is_logged_and_the_recovery_goes_on() {
+        struct NoFlag;
+        impl Fs for NoFlag {
+            fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+                RealFs.create_dir_all(path)
+            }
+            fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+                if path.ends_with(DIRTY_NAME) {
+                    return Err(std::io::Error::other("disk full"));
+                }
+                RealFs.write_atomic(path, data)
+            }
+            fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+                RealFs.replace_symlink(target, link)
+            }
+            fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+                RealFs.remove_file(path)
+            }
+            fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+                RealFs.remove_dir_all(path)
+            }
+        }
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.switch_at(t0, w.ready()).unwrap();
+        let before = w.flag();
+        w.attach_at("B-1", t0 + HOUR);
+        w.sys.now.set(t0 + 2 * HOUR);
+        let err = apply(&w.ctx(&NoFlag), &w.state, w.ready(), Duration::ZERO).unwrap_err();
+        assert!(err.message().contains("disk full"), "{}", err.message());
+        assert!(
+            w.log()
+                .contains("could not record when the disk was attached again"),
+            "{}",
+            w.log()
+        );
+        // Recovered, and the flag removed before the fresh one failed: the
+        // link stays local and no recovery repeats.
+        assert!(!dirty_flag(&w.mount()).exists(), "{before}");
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        let s = w.switch_at(t0 + 2 * HOUR + MIN, w.ready()).unwrap();
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert!(s.recovery.is_none());
+        assert_eq!(w.link(), Some(w.external()));
+    }
+
+    #[test]
+    fn files_open_on_a_volume_attached_again_unnoticed_hold_its_recovery() {
+        // A download that started on the volume after the reattach is not a
+        // writer of a set-up tool, but the recovery could delete its file.
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.switch_at(t0, w.ready()).unwrap();
+        let seen = t0 + DAY;
+        w.switch_at(seen, w.ready()).unwrap();
+        let cut = w.cache_file("cut-d", seen + 20 * SEC);
+        w.attach_at("B-1", seen + 40 * SEC);
+        let held = w.cache_file("held-d", seen + 50 * SEC);
+        w.sys.open.borrow_mut().push((
+            held.clone(),
+            Proc {
+                pid: 9,
+                name: "hf".into(),
+            },
+        ));
+        w.sys.open_for_calls.set(1);
+        let s = w.switch_at(seen + MIN, w.ready()).unwrap();
+        assert!(s.reattached);
+        assert!(matches!(&s.outcome, Outcome::Deferred(b) if b[0].name == "hf"));
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert!(s.recovery.is_none() && cut.exists() && held.exists());
+        assert!(w.flag().contains("reattached"));
+        let s = w.switch_at(seen + 2 * MIN, w.ready()).unwrap();
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert_eq!(s.recovery.unwrap().recent, 2);
+        assert!(!cut.exists() && !held.exists());
+    }
+
+    #[test]
+    fn files_open_on_a_clean_volume_do_not_hold_the_switch() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.switch_at(t0, Volume::Absent).unwrap();
+        w.sys.open.borrow_mut().push((
+            w.external().join("go-build/x"),
+            Proc {
+                pid: 9,
+                name: "hf".into(),
+            },
+        ));
+        w.sys.open_for_calls.set(5);
+        let s = w.switch_at(t0 + MIN, w.ready()).unwrap();
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert!(s.recovery.is_none());
+    }
+
+    #[test]
+    fn a_build_started_during_a_recovery_keeps_the_link_local() {
+        let w = World::new().with_cargo();
+        let t0 = w.sys.now.get();
+        w.switch_at(t0, w.ready()).unwrap();
+        w.switch_at(t0 + MIN, Volume::Absent).unwrap();
+        // Unseen by the wait before the recovery, seen by the one after.
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 7,
+            name: "cargo".into(),
+        });
+        w.sys.procs_start_after.set(1);
+        w.sys.procs_for_calls.set(1);
+        let s = w.switch_at(t0 + HOUR, w.ready()).unwrap();
+        assert!(s.recovery.is_some());
+        assert!(matches!(&s.outcome, Outcome::Deferred(b) if b[0].name == "cargo"));
+        assert_eq!(s.to, w.paths.local_target());
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert!(!dirty_flag(&w.mount()).exists());
+        // Once it ends, the switch flips with no second recovery.
+        let s = w.switch_at(t0 + HOUR + MIN, w.ready()).unwrap();
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert!(s.recovery.is_none());
+        assert_eq!(w.link(), Some(w.external()));
+        let now = secs(t0 + HOUR + MIN);
+        assert_eq!(w.flag(), flag_text(now, now, Some(&w.attach_id())));
+    }
+
+    #[test]
+    fn a_cargo_build_that_ends_within_the_wait_lets_an_unnoticed_reattach_recover() {
+        let w = World::new().with_cargo();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.switch_at(t0, w.ready()).unwrap();
+        let seen = t0 + DAY;
+        w.switch_at(seen, w.ready()).unwrap();
+        let cut = w.cache_file("cut-d", seen + 20 * SEC);
+        w.attach_at("B-1", seen + 40 * SEC);
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 7,
+            name: "cargo".into(),
+        });
+        w.sys.procs_for_calls.set(3);
+        w.sys.now.set(seen + MIN);
+        let s = apply(&w.ctx(&MtimeOnly), &w.state, w.ready(), 10 * SEC).unwrap();
+        assert!(s.reattached);
         assert_eq!(s.outcome, Outcome::Flipped);
         assert_eq!(s.recovery.unwrap().recent, 1);
         assert!(!cut.exists());

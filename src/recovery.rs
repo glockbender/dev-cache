@@ -360,16 +360,26 @@ mod tests {
             names(cut_short(&same_second, t(126), unseen)),
             ["tail", "later"]
         );
-        // No write before the attach: the newest up to now ends the window.
-        let f = files(&[("after", t(70)), ("later", t(125))]);
-        assert_eq!(names(cut_short(&f, t(126), unseen)), ["later"]);
-        // An attach later than the clock bounds nothing past the clock.
-        let f = files(&[("old", t(40)), ("cut", t(58)), ("ahead", t(300))]);
+        // No write before the attach: the newest up to now ends the window,
+        // not one stamped ahead of the clock.
+        let f = files(&[("after", t(70)), ("later", t(125)), ("future", t(300))]);
+        assert_eq!(names(cut_short(&f, t(126), unseen)), ["later", "future"]);
+        // An attach later than the clock bounds nothing past the clock: a
+        // write between the clock and the attach does not end the window.
+        let f = files(&[
+            ("old", t(40)),
+            ("cut", t(58)),
+            ("between", t(150)),
+            ("ahead", t(300)),
+        ]);
         let ahead = Bounds {
             seen: None,
             attached: Some(t(200)),
         };
-        assert_eq!(names(cut_short(&f, t(126), ahead)), ["cut", "ahead"]);
+        assert_eq!(
+            names(cut_short(&f, t(126), ahead)),
+            ["cut", "between", "ahead"]
+        );
     }
 
     fn touch(path: &Path, age: Duration, now: SystemTime) {

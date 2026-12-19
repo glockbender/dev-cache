@@ -74,6 +74,10 @@ pub struct ToolRecord {
     pub var: String,
     /// What to restore.
     pub previous: Previous,
+    /// When the setting took effect, in seconds since 1970; `None` in a
+    /// record from before this was kept. doctor uses it to tell writes to
+    /// the tool's old default folder that bypass the setting.
+    pub enabled_at: Option<u64>,
 }
 
 /// The whole state file.
@@ -127,6 +131,12 @@ impl State {
                     ("status", Json::str(r.status.as_str())),
                     ("var", Json::str(r.var.clone())),
                     ("previous", previous),
+                    (
+                        "enabled_at",
+                        r.enabled_at
+                            .and_then(|t| i64::try_from(t).ok())
+                            .map_or(Json::Null, Json::Int),
+                    ),
                 ]);
                 (id.clone(), record)
             })
@@ -183,12 +193,19 @@ impl State {
                 },
                 other => return Err(format!("unknown previous kind {other}")),
             };
+            // Only doctor reads it, so a bad value counts as missing rather
+            // than blocking `disable` and `uninstall`.
+            let enabled_at = r
+                .get("enabled_at")
+                .and_then(Json::as_i64)
+                .and_then(|t| u64::try_from(t).ok());
             tools.insert(
                 id.clone(),
                 ToolRecord {
                     status,
                     var: text(r, "var")?,
                     previous,
+                    enabled_at,
                 },
             );
         }
@@ -263,6 +280,7 @@ mod tests {
                 status: Status::Enabled,
                 var: "GOCACHE".into(),
                 previous: Previous::GoEnv { value: None },
+                enabled_at: Some(1_800_000_000),
             },
         );
         s.tools.insert(
@@ -274,6 +292,7 @@ mod tests {
                     launchctl: Some("/x".into()),
                     zshenv_line: "export TART_HOME='/y'".into(),
                 },
+                enabled_at: None,
             },
         );
         s
@@ -310,6 +329,27 @@ mod tests {
     }
 
     #[test]
+    fn a_record_from_before_the_enable_time_was_kept_loads() {
+        let json = Json::parse(
+            r#"{"version": 1, "volume_name": "d", "volume_uuid": null, "tools": {"go-mod": {"status": "enabled", "var": "GOMODCACHE", "previous": {"kind": "go-env", "value": null}}}}"#,
+        )
+        .unwrap();
+        let s = State::from_json(&json).unwrap();
+        assert_eq!(s.tools["go-mod"].enabled_at, None);
+        // A bad value counts as missing.
+        for bad in ["-1", r#""today""#] {
+            let json = Json::parse(&format!(
+                r#"{{"version": 1, "volume_name": "d", "volume_uuid": null, "tools": {{"go-mod": {{"status": "enabled", "var": "GOMODCACHE", "previous": {{"kind": "go-env", "value": null}}, "enabled_at": {bad}}}}}}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                State::from_json(&json).unwrap().tools["go-mod"].enabled_at,
+                None
+            );
+        }
+    }
+
+    #[test]
     fn unset_and_empty_previous_values_stay_distinct() {
         let mut s = State::new("d".into());
         for (id, value) in [("a", None), ("b", Some(String::new()))] {
@@ -319,6 +359,7 @@ mod tests {
                     status: Status::Applying,
                     var: "V".into(),
                     previous: Previous::GoEnv { value },
+                    enabled_at: None,
                 },
             );
         }
@@ -335,12 +376,13 @@ mod tests {
             launchctl in proptest::option::of(".{0,30}"),
             line in ".{0,30}",
             created in any::<bool>(),
+            enabled_at in proptest::option::of(0..=i64::MAX as u64),
         ) {
             let mut s = State::new(name);
             s.volume_uuid = uuid;
             s.zshenv_created = created;
-            s.tools.insert("go-mod".into(), ToolRecord { status: Status::Applying, var: "GOMODCACHE".into(), previous: Previous::GoEnv { value } });
-            s.tools.insert("uv".into(), ToolRecord { status: Status::Enabled, var: "UV_CACHE_DIR".into(), previous: Previous::EnvVar { launchctl, zshenv_line: line } });
+            s.tools.insert("go-mod".into(), ToolRecord { status: Status::Applying, var: "GOMODCACHE".into(), previous: Previous::GoEnv { value }, enabled_at });
+            s.tools.insert("uv".into(), ToolRecord { status: Status::Enabled, var: "UV_CACHE_DIR".into(), previous: Previous::EnvVar { launchctl, zshenv_line: line }, enabled_at: None });
             let back = State::from_json(&Json::parse(&s.to_json().to_pretty()).unwrap()).unwrap();
             prop_assert_eq!(back, s);
         }

@@ -112,9 +112,13 @@ fn tool_list(text: &str) -> Result<Vec<&'static Tool>> {
         .collect()
 }
 
+/// The longest wait accepted: a deadline past the clock's range would
+/// panic, and a year is as good as forever here.
+const MAX_SECONDS: u64 = 365 * 24 * 3600;
+
 fn seconds(text: &str) -> Result<Duration> {
     text.parse::<u64>()
-        .map(Duration::from_secs)
+        .map(|s| Duration::from_secs(s.min(MAX_SECONDS)))
         .map_err(|_| Error::usage(format!("not a number of seconds: {text}")))
 }
 

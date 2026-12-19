@@ -26,6 +26,59 @@ pub struct Proc {
     pub name: String,
 }
 
+/// A toolchain rustup has installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toolchain {
+    /// Its name, such as `1.90.0-aarch64-apple-darwin`.
+    pub name: String,
+    /// Its folder; the programs are in `bin`.
+    pub dir: PathBuf,
+    /// Whether it is rustup's default.
+    pub default: bool,
+}
+
+/// What kind of build a version is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pre {
+    /// A release.
+    Release,
+    /// A beta, such as `1.91.0-beta.3`.
+    Beta,
+    /// A nightly or any other pre-release, such as `1.91.0-nightly` or
+    /// `1.91.0-dev`.
+    Other,
+}
+
+/// A program's version: major, minor and what kind of build it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Version {
+    /// Major version.
+    pub major: u32,
+    /// Minor version.
+    pub minor: u32,
+    /// Whether, and how, it is a pre-release.
+    pub pre: Pre,
+}
+
+impl Version {
+    /// Whether this is release `min` (major, minor) or later; `None` when
+    /// that cannot be told. A beta of `min` is: a release's beta branches
+    /// once what the release brings is in. A nightly or other build of `min`
+    /// itself may predate it, as `build.build-dir` became stable during the
+    /// 1.91 nightlies, and its version does not say.
+    #[must_use]
+    pub fn meets(self, min: (u32, u32)) -> Option<bool> {
+        let v = (self.major, self.minor);
+        if v != min {
+            return Some(v > min);
+        }
+        match self.pre {
+            Pre::Release | Pre::Beta => Some(true),
+            Pre::Other => None,
+        }
+    }
+}
+
 /// Everything the tool asks of the operating system.
 pub trait Sys {
     /// The APFS volume UUID of the volume mounted at `mount`.
@@ -40,6 +93,13 @@ pub trait Sys {
     /// # Errors
     /// When the program is missing or fails.
     fn program_version(&self, program: &str, dir: &Path) -> Result<String>;
+
+    /// The toolchains rustup has installed (`rustup toolchain list -v`);
+    /// `None` when rustup is not installed.
+    ///
+    /// # Errors
+    /// When rustup fails.
+    fn rustup_toolchains(&self) -> Result<Option<Vec<Toolchain>>>;
 
     /// `go env <var>`: the value Go uses.
     ///
@@ -209,11 +269,14 @@ pub fn parse_volume_uuid(info: &str) -> Option<String> {
     parse_info_field(info, "Volume UUID")
 }
 
-/// The (major, minor) version in a `--version` line such as
+/// The version in a `--version` line such as
 /// `cargo 1.98.1 (abc123 2026-10-01)`: the first word that starts with a
 /// digit.
+///
+/// A `-` in it marks a pre-release: `-beta` a beta, anything else
+/// (`-nightly`, `-dev`) another kind.
 #[must_use]
-pub fn parse_version(line: &str) -> Option<(u32, u32)> {
+pub fn parse_version(line: &str) -> Option<Version> {
     let word = line
         .split_whitespace()
         .find(|w| w.starts_with(|c: char| c.is_ascii_digit()))?;
@@ -225,7 +288,46 @@ pub fn parse_version(line: &str) -> Option<(u32, u32)> {
         .next()?
         .parse()
         .ok()?;
-    Some((major, minor))
+    let pre = match word.split_once('-') {
+        None => Pre::Release,
+        Some((_, tag)) if tag.starts_with("beta") => Pre::Beta,
+        Some(_) => Pre::Other,
+    };
+    Some(Version { major, minor, pre })
+}
+
+/// Parses `rustup toolchain list -v`: lines of a name, optional tags in
+/// parentheses, and the toolchain's folder. Blank lines and `no installed
+/// toolchains` are skipped.
+///
+/// # Errors
+/// On any other line: a format this does not know could hide a toolchain.
+pub fn parse_toolchains(text: &str) -> Result<Vec<Toolchain>> {
+    let toolchain = |line: &str| {
+        let (name, rest) = line.split_once(char::is_whitespace)?;
+        let rest = rest.trim_start();
+        let (tags, dir) = match rest.strip_prefix('(') {
+            Some(r) => r.split_once(')')?,
+            None => ("", rest),
+        };
+        let dir = dir.trim();
+        dir.starts_with('/').then(|| Toolchain {
+            name: name.to_owned(),
+            dir: PathBuf::from(dir),
+            default: tags.split(',').any(|t| t.trim() == "default"),
+        })
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && *line != "no installed toolchains")
+        .map(|line| {
+            toolchain(line).ok_or_else(|| {
+                Error::new(format!(
+                    "cannot read this line of `rustup toolchain list -v`: {line}"
+                ))
+            })
+        })
+        .collect()
 }
 
 fn is_mount_point(path: &Path) -> bool {
@@ -312,6 +414,27 @@ impl Sys for RealSys {
             .next()
             .unwrap_or_default()
             .to_owned())
+    }
+
+    fn rustup_toolchains(&self) -> Result<Option<Vec<Toolchain>>> {
+        // RUSTUP_TOOLCHAIN would only mark another toolchain active; drop
+        // it like `program_version` does.
+        let out = match Command::new("rustup")
+            .args(["toolchain", "list", "-v"])
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .output()
+        {
+            Ok(out) => out,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::new(format!("cannot run rustup: {e}"))),
+        };
+        if !out.status.success() {
+            return Err(Error::new(format!(
+                "rustup toolchain list failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        parse_toolchains(&String::from_utf8_lossy(&out.stdout)).map(Some)
     }
 
     fn go_env(&self, var: &str) -> Result<String> {
@@ -608,18 +731,102 @@ mod tests {
 
     #[test]
     fn parses_version_lines() {
+        let v = |major, minor, pre| Some(Version { major, minor, pre });
         assert_eq!(
             parse_version("cargo 1.98.1 (abc123 2026-10-01)"),
-            Some((1, 98))
+            v(1, 98, Pre::Release)
         );
         assert_eq!(
             parse_version("cargo 1.91.0-nightly (abc 2025-08-01)"),
-            Some((1, 91))
+            v(1, 91, Pre::Other)
         );
-        assert_eq!(parse_version("tool 2.7"), Some((2, 7)));
+        assert_eq!(
+            parse_version("cargo 1.91.0-beta.3 (abc 2025-09-20)"),
+            v(1, 91, Pre::Beta)
+        );
+        assert_eq!(parse_version("rustc 1.91.0-dev"), v(1, 91, Pre::Other));
+        assert_eq!(parse_version("tool 2.7"), v(2, 7, Pre::Release));
         assert_eq!(parse_version("cargo 1"), None);
         assert_eq!(parse_version("cargo"), None);
         assert_eq!(parse_version(""), None);
+    }
+
+    #[test]
+    fn a_beta_of_the_minimum_meets_it_and_a_nightly_cannot_tell() {
+        let meets = |line: &str| parse_version(line).unwrap().meets((1, 91));
+        assert_eq!(meets("cargo 1.91.0 (ea2d97820 2025-10-10)"), Some(true));
+        assert_eq!(meets("cargo 1.100.0-nightly (abc 2027-03-01)"), Some(true));
+        assert_eq!(meets("cargo 1.92.0-nightly (abc 2025-10-01)"), Some(true));
+        assert_eq!(meets("cargo 1.92.0-beta.2 (abc 2025-11-01)"), Some(true));
+        // A 1.91 beta branched after `build.build-dir` was stable.
+        assert_eq!(meets("cargo 1.91.0-beta.3 (abc 2025-09-20)"), Some(true));
+        assert_eq!(meets("cargo 1.91.0-nightly (abc 2025-08-01)"), None);
+        assert_eq!(meets("cargo 1.90.0 (840b83a10 2025-07-30)"), Some(false));
+        assert_eq!(meets("cargo 1.90.0-beta.1 (abc 2025-07-01)"), Some(false));
+    }
+
+    #[test]
+    fn parses_rustup_toolchain_lists() {
+        let text = "stable-aarch64-apple-darwin (active, default) /u/.rustup/toolchains/stable-aarch64-apple-darwin\n\
+                    1.90.0-aarch64-apple-darwin /u/.rustup/toolchains/1.90.0-aarch64-apple-darwin\n\
+                    nightly-2025-08-01-aarch64-apple-darwin (active)\t/My Files/rustup/toolchains/nightly\n\
+                    \n\
+                    no installed toolchains\n";
+        let list = parse_toolchains(text).unwrap();
+        let names: Vec<(&str, &str, bool)> = list
+            .iter()
+            .map(|t| (t.name.as_str(), t.dir.to_str().unwrap(), t.default))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (
+                    "stable-aarch64-apple-darwin",
+                    "/u/.rustup/toolchains/stable-aarch64-apple-darwin",
+                    true
+                ),
+                (
+                    "1.90.0-aarch64-apple-darwin",
+                    "/u/.rustup/toolchains/1.90.0-aarch64-apple-darwin",
+                    false
+                ),
+                (
+                    "nightly-2025-08-01-aarch64-apple-darwin",
+                    "/My Files/rustup/toolchains/nightly",
+                    false
+                ),
+            ]
+        );
+        // A line in another format is not dropped: it could be a toolchain.
+        let err =
+            parse_toolchains(&format!("{text}stable (default) ~/rustup/stable\n")).unwrap_err();
+        assert_eq!(
+            err.message(),
+            "cannot read this line of `rustup toolchain list -v`: stable (default) ~/rustup/stable"
+        );
+        assert!(
+            parse_toolchains("no installed toolchains\n")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn lists_the_installed_rustup_toolchains() {
+        // Without rustup there is nothing to list.
+        let Some(list) = RealSys::new(None).rustup_toolchains().unwrap() else {
+            return;
+        };
+        assert!(list.iter().all(|t| t.dir.is_dir()), "{list:?}");
+        // The toolchain that built this test is among them, if rustup's.
+        let cargo = Path::new(env!("CARGO"));
+        if cargo.components().any(|c| c.as_os_str() == ".rustup") {
+            assert!(
+                list.iter().any(|t| cargo.starts_with(&t.dir)),
+                "{} not in {list:?}",
+                cargo.display()
+            );
+        }
     }
 
     #[test]
@@ -629,7 +836,7 @@ mod tests {
         let line = sys.program_version(env!("CARGO"), dir.path()).unwrap();
         assert!(line.starts_with("cargo "), "{line}");
         assert!(!line.contains('\n'));
-        assert!(parse_version(&line).is_some_and(|v| v >= (1, 91)));
+        assert!(parse_version(&line).is_some_and(|v| v.meets((1, 91)) == Some(true)));
         // ls has no --version on macOS: the failure names the program.
         assert!(
             sys.program_version("/bin/ls", dir.path())

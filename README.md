@@ -30,6 +30,8 @@ tool runs `go env -w`, which changes every running shell at once.
 
 ### Moving tart VMs
 
+tart keeps every VM in one `TART_HOME`, and a clone shares blocks with its
+base only on the same volume, so tart moves as a whole or not at all.
 `dev-cache enable tart` only sets `TART_HOME`; VMs already in `~/.tart` stay
 there and no longer show in `tart list`. Copy them first, so that shells
 started after `enable` find them at once. Attach the volume, make sure no VM
@@ -44,11 +46,15 @@ tart list                    # in the new shell: the moved VMs
 
 Copy to the volume's own path, not through `~/dev-cache`: a flip during the
 copy would put the rest of it on the internal disk. The script keeps the disk
-image sparse and compares the copy with the original; `dd conv=sparse` filled
-some holes of a VM disk, and `cp` copied it at about 5 MB/s. VMs cloned
-from one base no longer share blocks after the move. Trash `~/.tart` once no
-shell or app started before `enable tart` still uses it; the space comes back
-when the Trash is emptied. Without the disk, the moved VMs are unavailable,
+image sparse, compares the contents of every copied file with the original
+and only then renames `<name>.partial` to `<name>`; a run that stops halfway
+leaves `<name>.partial` to trash. Modes and symlinks are copied but not
+compared; extended attributes and ACLs are not copied. `dd conv=sparse` filled
+some holes of a VM disk, and `cp` copied it at about 5 MB/s. VMs cloned from
+one base no longer share blocks after the move. Trash `~/.tart` once no shell
+or app started before `enable tart` still uses it; that also discards
+`~/.tart/cache` (pulled images and IPSWs), and the space comes back when the
+Trash is emptied. Without the disk, the moved VMs are unavailable,
 and a VM pulled or cloned meanwhile lands in the local folder and is out of
 `tart list` once the volume is back.
 

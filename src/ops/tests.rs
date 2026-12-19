@@ -82,6 +82,8 @@ fn unset_go_setting_is_restored_as_unset() {
     let mut state = w.init();
     let before = w.snapshot();
     let ctx = w.ctx(&RealFs);
+    // Part way through a second: the enable time rounds up.
+    w.sys.now.set(w.sys.now.get() - Duration::from_millis(400));
     assert_eq!(
         enable(&ctx, &mut state, tool("go-build")).unwrap(),
         Change::Enabled

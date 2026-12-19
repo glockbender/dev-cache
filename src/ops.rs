@@ -209,13 +209,14 @@ pub fn enable(ctx: &Ctx<'_>, state: &mut State, tool: &'static Tool) -> Result<C
         record.status = Status::Enabled;
         // Set when the setting first takes effect; re-applying an enabled
         // tool keeps it, as writes to the old default folder since then
-        // still bypassed the setting.
+        // still bypassed the setting. Rounded up: a write earlier in the
+        // same second came before the setting.
         record.enabled_at = ctx
             .sys
             .now()
             .duration_since(UNIX_EPOCH)
             .ok()
-            .map(|d| d.as_secs());
+            .map(|d| d.as_secs() + u64::from(d.subsec_nanos() > 0));
         ctx.save(state)?;
     }
     ctx.log(&format!("{}: enabled", tool.id));

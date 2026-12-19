@@ -31,23 +31,26 @@ tool runs `go env -w`, which changes every running shell at once.
 ### Moving tart VMs
 
 `dev-cache enable tart` only sets `TART_HOME`; VMs already in `~/.tart` stay
-there and no longer show in `tart list`. To move them, attach the volume, make
-sure no VM runs (`pgrep -x tart` prints nothing), then:
+there and no longer show in `tart list`. Copy them first, so that shells
+started after `enable` find them at once. Attach the volume, make sure no VM
+runs (`pgrep -x tart` prints nothing), then:
 
 ```sh
-dev-cache enable tart        # then open a new shell
 mkdir -p /Volumes/devcache/dev-cache/tart/vms
 scripts/sparse-copy.py ~/.tart/vms/<name> /Volumes/devcache/dev-cache/tart/vms/<name>
+dev-cache enable tart        # then open a new shell
 tart list                    # in the new shell: the moved VMs
 ```
 
 Copy to the volume's own path, not through `~/dev-cache`: a flip during the
 copy would put the rest of it on the internal disk. The script keeps the disk
-image sparse and compares the copy with the original; `ditto` and
-`dd conv=sparse` fill the holes, and `cp` is very slow on a VM disk. VMs cloned
+image sparse and compares the copy with the original; `dd conv=sparse` filled
+some holes of a VM disk, and `cp` copied it at about 5 MB/s. VMs cloned
 from one base no longer share blocks after the move. Trash `~/.tart` once no
 shell or app started before `enable tart` still uses it; the space comes back
-when the Trash is emptied. Without the disk, the moved VMs are unavailable.
+when the Trash is emptied. Without the disk, the moved VMs are unavailable,
+and a VM pulled or cloned meanwhile lands in the local folder and is out of
+`tart list` once the volume is back.
 
 uv is better left on the internal disk: its environments are APFS clones of its
 cache, so a cache on another volume makes every install a full copy (see

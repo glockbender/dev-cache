@@ -6,11 +6,11 @@ SHELL := /bin/bash
 
 # Line-coverage floor in percent. Raise it when coverage grows; never lower it.
 COVERAGE_FLOOR := $(shell cat .coverage-floor)
-SHELL_SCRIPTS := hooks/pre-push $(wildcard scripts/*.sh) $(wildcard tests/vm/*.sh)
+SHELL_SCRIPTS := hooks/pre-push $(wildcard scripts/*.sh) $(wildcard tests/*.sh) $(wildcard tests/vm/*.sh)
 
-.PHONY: check fmt fmt-fix lint doc deny audit machete typos shellcheck test coverage mutants vm-test hooks
+.PHONY: check fmt fmt-fix lint doc deny audit machete typos shellcheck test sparse-copy-test coverage mutants vm-test hooks
 
-check: fmt lint doc deny audit machete typos shellcheck coverage
+check: fmt lint doc deny audit machete typos shellcheck sparse-copy-test coverage
 
 fmt:
 	cargo fmt --all --check
@@ -42,6 +42,10 @@ shellcheck:
 # Plain test run without coverage, for quick iteration.
 test:
 	cargo nextest run --locked
+
+# scripts/sparse-copy.py, used by hand to move tart VMs (see README).
+sparse-copy-test:
+	tests/sparse-copy.sh
 
 # Runs the whole test suite once, instrumented, and enforces the floor.
 coverage:

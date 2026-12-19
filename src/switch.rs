@@ -342,6 +342,32 @@ pub fn mark_dirty(ctx: &Ctx<'_>, mount: &Path) -> Result<()> {
     set_flag(ctx, mount)
 }
 
+/// Adds to the dirty flag on `mount` when `current`, an attachment other
+/// than the one it names, was made, unless it already records one: the
+/// first found counts (see [`mark_seen`]). Nothing without `current`; a
+/// failure only logs, and the window then goes by the attachment found at
+/// the recovery.
+pub(crate) fn record_reattached(ctx: &Ctx<'_>, mount: &Path, current: Option<&Attachment>) {
+    let flag = dirty_flag(mount);
+    let Some(current) = current else {
+        return;
+    };
+    let Ok(text) = ctx.fs.read_to_string(&flag) else {
+        return;
+    };
+    if flag_field(&text, "reattached").is_some() {
+        return;
+    }
+    if let Err(e) = ctx
+        .fs
+        .write_atomic(&flag, with_reattached(&text, current.since).as_bytes())
+    {
+        ctx.log(&format!(
+            "could not record when the disk was attached again: {e}"
+        ));
+    }
+}
+
 /// Records on the dirty flag that the volume is in use now, for a volume
 /// the link already points at, unless the disk was detached and attached
 /// again since the flag was written: then the flag stays for the recovery
@@ -387,15 +413,7 @@ fn mark_seen(ctx: &Ctx<'_>, mount: &Path) -> Result<bool> {
                 .as_ref()
                 .map_or_else(|| "unknown".to_owned(), Attachment::id)
         ));
-        if let Some(current) = current.filter(|_| flag_field(&text, "reattached").is_none())
-            && let Err(e) = ctx
-                .fs
-                .write_atomic(&flag, with_reattached(&text, current.since).as_bytes())
-        {
-            ctx.log(&format!(
-                "could not record when the disk was attached again: {e}"
-            ));
-        }
+        record_reattached(ctx, mount, current.as_ref());
         return Ok(true);
     }
     let Some(current) = current.map(|a| a.id()) else {

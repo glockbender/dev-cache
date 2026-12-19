@@ -61,6 +61,19 @@ pub struct Tool {
     pub unsafe_to_mix: bool,
     /// Cleanup after an unclean disconnect.
     pub recovery: Recovery,
+    /// The oldest version of the tool that reads the setting, if any.
+    pub needs: Option<Needs>,
+}
+
+/// A program version a tool needs before its setting has any effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Needs {
+    /// The program whose `--version` is checked.
+    pub program: &'static str,
+    /// The oldest (major, minor) version that works.
+    pub min: (u32, u32),
+    /// What happens on an older version.
+    pub otherwise: &'static str,
 }
 
 /// Every supported tool, in display order.
@@ -78,6 +91,7 @@ pub const TOOLS: &[Tool] = &[
             leftovers: &[],
             go_partial: false,
         },
+        needs: None,
     },
     Tool {
         id: "go-mod",
@@ -92,6 +106,7 @@ pub const TOOLS: &[Tool] = &[
             leftovers: &[("cache/download", ".lock"), ("cache/download", ".tmp")],
             go_partial: true,
         },
+        needs: None,
     },
     Tool {
         id: "cargo-build",
@@ -109,6 +124,13 @@ pub const TOOLS: &[Tool] = &[
             leftovers: &[],
             go_partial: false,
         },
+        // build.build-dir is stable since Cargo 1.91; older Cargo ignores
+        // the variable without a word.
+        needs: Some(Needs {
+            program: "cargo",
+            min: (1, 91),
+            otherwise: "older Cargo ignores CARGO_BUILD_BUILD_DIR and builds into target/",
+        }),
     },
     Tool {
         id: "tart",
@@ -124,6 +146,7 @@ pub const TOOLS: &[Tool] = &[
             leftovers: &[],
             go_partial: false,
         },
+        needs: None,
     },
     Tool {
         id: "huggingface",
@@ -138,6 +161,7 @@ pub const TOOLS: &[Tool] = &[
             leftovers: &[("hub", ".incomplete"), ("hub/.locks", ".lock")],
             go_partial: false,
         },
+        needs: None,
     },
     Tool {
         id: "uv",
@@ -153,6 +177,7 @@ pub const TOOLS: &[Tool] = &[
             leftovers: &[],
             go_partial: false,
         },
+        needs: None,
     },
 ];
 

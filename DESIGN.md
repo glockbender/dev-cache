@@ -26,7 +26,7 @@ Every command has human output by default and `--json` for machines. Non-interac
 - `dev-cache switch` — choose the target and flip the symlink (see "Switching"). Run by the LaunchAgent; safe to run by hand; idempotent.
 - `dev-cache eject` — planned disconnect (see "Planned eject").
 - `dev-cache status` — where the link points and why, volume state, dirty flag, enabled tools.
-- `dev-cache doctor` — check that every enabled tool really resolves to `~/dev-cache/<tool>` (for Go: `go env GOCACHE`), that the link, LaunchAgent and marker are sane; report and, with `--fix`, repair.
+- `dev-cache doctor` — check that every enabled tool really resolves to `~/dev-cache/<tool>` (for Go: `go env GOCACHE`), that the link, LaunchAgent and marker are sane, and that a tool which needs a minimum version has it (Cargo 1.91 for `cargo-build`, checked from the home folder, so a workspace that pins an older toolchain is not covered); report and, with `--fix`, repair what can be repaired.
 - `dev-cache uninstall` — restore every tool's previous value, remove the LaunchAgent, leave the data in place.
 
 ## Tool registry

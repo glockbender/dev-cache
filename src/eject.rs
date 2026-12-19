@@ -39,9 +39,10 @@ pub enum Left {
     /// On the local folder, where it was before the eject.
     Local,
     /// On the local folder, because Cargo builds started there during the
-    /// eject and outlasted the wait for them. The dirty flag is cleared:
-    /// this is no unclean disconnect, so the next switch moves the link
-    /// back, once the builds end, without a recovery.
+    /// eject and outlasted the wait for them. The dirty flag stays: eject
+    /// gave up because the volume was in use, so a disk pulled now must be
+    /// recovered. The next switch recovers it and moves the link back once
+    /// the builds end.
     Building(Vec<Proc>),
     /// On the local folder, because the volume disappeared; its flag stays
     /// for the recovery on reattach.
@@ -62,8 +63,9 @@ impl Left {
             Self::Volume | Self::Local => None,
             Self::Building(busy) => Some(format!(
                 "~/dev-cache stays on the local folder: Cargo builds started there during the \
-                 eject ({}), and pointing it back would change their build folder halfway; \
-                 `dev-cache switch` (the LaunchAgent runs it every minute) moves it back once they end",
+                 eject ({}), and pointing it back would change their build folder halfway; the \
+                 volume was in use, so it keeps its dirty flag, and `dev-cache switch` (the \
+                 LaunchAgent runs it every minute) recovers it and moves the link back once they end",
                 describe_procs(busy)
             )),
             Self::Gone => {
@@ -255,9 +257,7 @@ pub fn eject_mount(ctx: &Ctx<'_>, state: &State, mount: &Path, timeout: Duration
 /// the local folder meanwhile: those get up to `timeout` to end.
 ///
 /// # Errors
-/// When the flag or the link cannot be written, `ps` fails, or the flag
-/// cannot be removed while builds run (then the link stays local with the
-/// flag set, and the next switch recovers the volume).
+/// When the flag or the link cannot be written, or `ps` fails.
 fn point_back(
     ctx: &Ctx<'_>,
     state: &State,
@@ -289,25 +289,16 @@ fn point_back(
             Builds::Done => {}
             Builds::VolumeGone => return Ok(Left::Gone),
             Builds::Running(busy) => {
-                // Neither move the link under the builds nor leave it local
-                // with the flag, which reads as an unclean disconnect.
-                let flag = switch::dirty_flag(mount);
-                return match ctx.fs.remove_file(&flag) {
-                    Err(e) if !gone(&e) => Err(Error::new(format!(
-                        "~/dev-cache stays on the local folder while Cargo builds run there ({}), \
-                         and {} could not be removed ({e}); the next switch treats the volume as \
-                         not ejected cleanly and runs a recovery before moving back",
-                        describe_procs(&busy),
-                        flag.display()
-                    ))),
-                    _ => {
-                        ctx.log(&format!(
-                            "eject left the link local: building {}",
-                            describe_procs(&busy)
-                        ));
-                        Ok(Left::Building(busy))
-                    }
-                };
+                // Do not move the link under the builds. The flag stays:
+                // eject got here because the volume was in use (files open,
+                // an unmount refused, `lsof` failing), so whatever holds
+                // files on it may still write, and a disk pulled now must be
+                // recovered on reattach.
+                ctx.log(&format!(
+                    "eject left the link local: building {}",
+                    describe_procs(&busy)
+                ));
+                return Ok(Left::Building(busy));
             }
         }
     }
@@ -652,9 +643,9 @@ mod tests {
         // It waited a second timeout for the build before giving up.
         assert!(w.sys.now.get() >= start + Duration::from_secs(6));
         assert_eq!(w.link(), Some(w.paths.local_target()));
-        // Not an unclean disconnect: the next switch moves back without
-        // recovery once the build ends.
-        assert!(!switch::dirty_flag(&w.mount()).exists());
+        // vim still holds a file on the volume: were the disk pulled now,
+        // the flag must bring a recovery on reattach.
+        assert!(switch::dirty_flag(&w.mount()).exists());
         assert!(w.sys.unmounted.borrow().is_empty());
         assert_eq!(
             e,
@@ -671,8 +662,8 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[1].contains("stays on the local folder") && lines[1].contains("cargo (7)"));
 
-        // Once the build ends, the LaunchAgent's switch moves back without
-        // a recovery.
+        // Once the build ends, the LaunchAgent's switch recovers the volume
+        // and moves back.
         w.sys.procs.borrow_mut().clear();
         w.sys.open.borrow_mut().clear();
         let ready = Volume::Ready {
@@ -681,7 +672,7 @@ mod tests {
         };
         let s = switch::apply(&w.ctx(), &w.state, ready, Duration::ZERO).unwrap();
         assert_eq!(s.outcome, switch::Outcome::Flipped);
-        assert_eq!(s.recovery, None);
+        assert!(s.recovery.is_some());
         assert!(switch::dirty_flag(&w.mount()).exists());
     }
 
@@ -725,27 +716,8 @@ mod tests {
         assert!(err.message().starts_with("Resource busy; "), "{err}");
         assert!(err.message().contains("rustc (7)"), "{err}");
         assert_eq!(w.link(), Some(w.paths.local_target()));
-        assert!(!switch::dirty_flag(&w.mount()).exists());
-    }
-
-    #[test]
-    fn a_flag_that_cannot_be_removed_while_a_build_runs_keeps_the_link_local() {
-        use std::os::unix::fs::PermissionsExt as _;
-        // Both rules cannot hold: the build wins, and the flag stays.
-        let w = World::with_tools(&["cargo-build"]);
-        w.attach();
-        w.sys.procs.borrow_mut().push(proc(7, "cargo"));
-        w.sys.procs_start_after.set(1);
-        let lock = |mode| {
-            std::fs::set_permissions(w.mount(), std::fs::Permissions::from_mode(mode)).unwrap();
-        };
-        lock(0o555);
-        let result = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO);
-        lock(0o755);
-        let err = result.unwrap_err();
-        assert!(err.message().starts_with("remove"), "{err}");
-        assert!(err.message().contains("recovery"), "{err}");
-        assert_eq!(w.link(), Some(w.paths.local_target()));
+        // lsof saw nothing, yet the unmount was refused: something still
+        // holds the volume, so the flag stays.
         assert!(switch::dirty_flag(&w.mount()).exists());
     }
 

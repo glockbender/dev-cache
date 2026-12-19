@@ -9,7 +9,7 @@
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::app::Ctx;
 use crate::error::{Error, Result};
@@ -192,7 +192,34 @@ pub fn dirty_flag(mount: &Path) -> PathBuf {
     mount.join(DIRTY_NAME)
 }
 
-/// Sets the dirty flag: the volume is in use and not cleanly ejected.
+fn secs(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The dirty flag's text: since when the volume is in use, and when it was
+/// last seen in use, in seconds since 1970.
+fn flag_text(since: u64, seen: u64) -> String {
+    format!("in use since {since}; seen {seen}; cleared by `dev-cache eject`\n")
+}
+
+/// The time the dirty flag records under `key` (`in use since` or `seen`);
+/// `None` when it records none or it cannot be read: older versions wrote
+/// no `seen`, and a damaged or hand-edited flag may hold anything.
+fn flag_time(text: &str, key: &str) -> Option<u64> {
+    text.lines()
+        .next()?
+        .split("; ")
+        .find_map(|part| part.strip_prefix(key)?.strip_prefix(' ')?.parse().ok())
+}
+
+fn write_flag(ctx: &Ctx<'_>, flag: &Path, since: u64, seen: u64) -> Result<()> {
+    ctx.fs
+        .write_atomic(flag, flag_text(since, seen).as_bytes())
+        .map_err(|e| Error::io("write", flag, &e))
+}
+
+/// Sets the dirty flag: the volume is in use and not cleanly ejected. An
+/// existing flag stays as it is: it may await a recovery.
 ///
 /// # Errors
 /// When the flag cannot be written.
@@ -201,17 +228,59 @@ pub fn mark_dirty(ctx: &Ctx<'_>, mount: &Path) -> Result<()> {
     if ctx.fs.symlink_metadata(&flag).is_ok() {
         return Ok(());
     }
-    let secs = ctx
-        .sys
-        .now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    ctx.fs
-        .write_atomic(
-            &flag,
-            format!("in use since {secs}; cleared by `dev-cache eject`\n").as_bytes(),
-        )
-        .map_err(|e| Error::io("write", &flag, &e))
+    let now = secs(ctx.sys.now());
+    write_flag(ctx, &flag, now, now)
+}
+
+/// Records on the dirty flag that the volume is in use now, for a volume
+/// the link already points at. Writes reach the volume only through the
+/// link, and the LaunchAgent comes by every minute while the Mac is awake,
+/// so the last sighting before an unclean disconnect is at most about a
+/// minute before it; recovery's window then reaches back from there (see
+/// `recovery::run`). Anywhere else the flag may await a recovery, and a
+/// newer sighting would hide the disconnect. A disconnect no run noticed
+/// (the disk back at the same path within launchd's ten seconds between
+/// runs) got no recovery before either; this sighting now also ends later
+/// windows after it (see DESIGN.md, recovery).
+///
+/// # Errors
+/// When there was no flag and it cannot be written. Rewriting an existing
+/// one only logs a failure: an older sighting only widens a recovery, and
+/// an error would fail every run of the agent, and `enable` with it.
+fn mark_seen(ctx: &Ctx<'_>, mount: &Path) -> Result<()> {
+    let flag = dirty_flag(mount);
+    let Ok(text) = ctx.fs.read_to_string(&flag) else {
+        return mark_dirty(ctx, mount);
+    };
+    let now = secs(ctx.sys.now());
+    let since = flag_time(&text, "in use since").unwrap_or(now);
+    if let Err(e) = write_flag(ctx, &flag, since, now) {
+        ctx.log(&format!(
+            "could not record the volume as seen in use: {}",
+            e.message()
+        ));
+    }
+    Ok(())
+}
+
+/// When the dirty flag says the volume was last seen in use; `None`, with
+/// a log line, when it does not say.
+fn last_seen(ctx: &Ctx<'_>, mount: &Path) -> Option<SystemTime> {
+    // A time past what SystemTime holds is no sighting: adding it would panic
+    // on every run while the recovery is owed.
+    let seen = ctx
+        .fs
+        .read_to_string(&dirty_flag(mount))
+        .ok()
+        .and_then(|text| flag_time(&text, "seen"))
+        .and_then(|s| UNIX_EPOCH.checked_add(Duration::from_secs(s)));
+    if seen.is_none() {
+        ctx.log(
+            "the dirty flag records no time the volume was last seen in use, \
+             so the newest write alone ends the window of recent files",
+        );
+    }
+    seen
 }
 
 /// Process names of the set-up tools that may write through the link, in
@@ -301,7 +370,7 @@ pub fn apply(ctx: &Ctx<'_>, state: &State, volume: Volume, wait: Duration) -> Re
     let mount = mount.clone();
     if from.as_deref() == Some(desired.as_path()) {
         ensure_target(ctx, &desired, state)?;
-        mark_dirty(ctx, &mount)?;
+        mark_seen(ctx, &mount)?;
         return Ok(result);
     }
 
@@ -328,7 +397,8 @@ pub fn apply(ctx: &Ctx<'_>, state: &State, volume: Volume, wait: Duration) -> Re
             "{} was not ejected cleanly; recovering",
             mount.display()
         ));
-        result.recovery = Some(recovery::run(ctx, &mount)?);
+        let seen = last_seen(ctx, &mount);
+        result.recovery = Some(recovery::run(ctx, &mount, seen)?);
     }
     ensure_target(ctx, &desired, state)?;
     mark_dirty(ctx, &mount)?;
@@ -342,8 +412,12 @@ mod tests {
     use super::*;
     use crate::fs::{Fs, RealFs};
     use crate::state::{Previous, Status, ToolRecord};
-    use crate::testutil::{FailFs, FakeSys, Steps, TempDir, test_paths};
-    use std::fs;
+    use crate::testutil::{FailFs, FakeSys, MtimeOnly, Steps, TempDir, test_paths};
+    use std::fs::{self, File, FileTimes};
+
+    const MIN: Duration = Duration::from_mins(1);
+    const HOUR: Duration = Duration::from_hours(1);
+    const DAY: Duration = Duration::from_hours(24);
 
     struct World {
         dir: TempDir,
@@ -407,6 +481,218 @@ mod tests {
         fn link(&self) -> Option<PathBuf> {
             current_link(&self.ctx(&RealFs)).unwrap()
         }
+
+        /// A switch at `at` in which recovery goes by the mtimes tests set.
+        fn switch_at(&self, at: SystemTime, volume: Volume) -> Result<Switch> {
+            self.sys.now.set(at);
+            apply(&self.ctx(&MtimeOnly), &self.state, volume, Duration::ZERO)
+        }
+
+        /// A Go cache file written at `at`.
+        fn cache_file(&self, name: &str, at: SystemTime) -> PathBuf {
+            let path = self.external().join("go-build/00").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "x").unwrap();
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(at))
+                .unwrap();
+            path
+        }
+
+        fn flag(&self) -> String {
+            fs::read_to_string(dirty_flag(&self.mount())).unwrap()
+        }
+
+        fn log(&self) -> String {
+            fs::read_to_string(self.paths.log_file()).unwrap_or_default()
+        }
+    }
+
+    #[test]
+    fn reads_the_times_the_flag_records() {
+        let text = flag_text(100, 160);
+        assert_eq!(flag_time(&text, "in use since"), Some(100));
+        assert_eq!(flag_time(&text, "seen"), Some(160));
+        let old = "in use since 100; cleared by `dev-cache eject`\n";
+        assert_eq!(flag_time(old, "in use since"), Some(100));
+        assert_eq!(flag_time(old, "seen"), None);
+        for bad in [
+            "",
+            "in use sin",
+            "in use since 1; seen",
+            "x; seen x",
+            "x; seen5",
+        ] {
+            assert_eq!(flag_time(bad, "seen"), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_agent_records_each_sighting_while_the_link_is_on_the_volume() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        let t = |d: Duration| secs(t0 + d);
+        w.switch_at(t0, w.ready()).unwrap();
+        assert_eq!(w.flag(), flag_text(t(Duration::ZERO), t(Duration::ZERO)));
+        let s = w.switch_at(t0 + 5 * MIN, w.ready()).unwrap();
+        assert_eq!(s.outcome, Outcome::Unchanged);
+        assert_eq!(w.flag(), flag_text(t(Duration::ZERO), t(5 * MIN)));
+        // A flag in the old format gains a sighting and keeps its start.
+        fs::write(
+            dirty_flag(&w.mount()),
+            "in use since 5; cleared by `dev-cache eject`\n",
+        )
+        .unwrap();
+        w.switch_at(t0 + 10 * MIN, w.ready()).unwrap();
+        assert_eq!(w.flag(), flag_text(5, t(10 * MIN)));
+        // A flag gone missing is set again.
+        fs::remove_file(dirty_flag(&w.mount())).unwrap();
+        w.switch_at(t0 + 11 * MIN, w.ready()).unwrap();
+        assert_eq!(w.flag(), flag_text(t(11 * MIN), t(11 * MIN)));
+    }
+
+    #[test]
+    fn an_old_write_outlives_a_disconnect_long_after_it() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.switch_at(t0, w.ready()).unwrap();
+        let old = w.cache_file("old-d", t0 + HOUR);
+        // A week without writes, the volume seen all along; then pulled out
+        // and back an hour later.
+        w.switch_at(t0 + 7 * DAY, w.ready()).unwrap();
+        w.switch_at(t0 + 7 * DAY, Volume::Absent).unwrap();
+        let s = w.switch_at(t0 + 7 * DAY + HOUR, w.ready()).unwrap();
+        assert_eq!(s.recovery.unwrap().recent, 0);
+        assert!(old.exists());
+    }
+
+    #[test]
+    fn writes_in_the_minutes_before_the_last_sighting_go() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        let seen = t0 + 7 * DAY;
+        w.switch_at(t0, w.ready()).unwrap();
+        let earlier = w.cache_file("earlier-d", seen - 12 * MIN);
+        let near = w.cache_file("near-d", seen - 5 * MIN);
+        w.switch_at(seen, w.ready()).unwrap();
+        w.switch_at(seen + MIN, Volume::Absent).unwrap();
+        let s = w.switch_at(seen + HOUR, w.ready()).unwrap();
+        assert_eq!(s.recovery.unwrap().recent, 1);
+        assert!(!near.exists());
+        assert!(earlier.exists());
+    }
+
+    #[test]
+    fn writes_after_the_last_sighting_end_the_window() {
+        // The agent missed its runs after the sighting; the writes went on.
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        let seen = t0 + DAY;
+        w.switch_at(t0, w.ready()).unwrap();
+        w.switch_at(seen, w.ready()).unwrap();
+        let kept = w.cache_file("kept-d", seen + 15 * MIN);
+        let cut = w.cache_file("cut-d", seen + 25 * MIN);
+        let last = w.cache_file("last-d", seen + 30 * MIN);
+        w.switch_at(seen + 31 * MIN, Volume::Absent).unwrap();
+        let s = w.switch_at(seen + 2 * HOUR, w.ready()).unwrap();
+        assert_eq!(s.recovery.unwrap().recent, 2);
+        assert!(kept.exists());
+        assert!(!cut.exists() && !last.exists());
+    }
+
+    #[test]
+    fn a_flag_without_a_sighting_leaves_the_newest_write_to_end_the_window() {
+        for text in [
+            // The old format, set after the write: its start is no sighting.
+            "in use since {start}; cleared by `dev-cache eject`\n",
+            // Damaged, hand-edited, or a time SystemTime cannot hold.
+            "",
+            "in use since {start}; seen soon",
+            "in use since {start}; seen 18446744073709551615; cleared by `dev-cache eject`\n",
+        ] {
+            let w = World::new();
+            let t0 = w.sys.now.get();
+            w.switch_at(t0, w.ready()).unwrap();
+            let old = w.cache_file("old-d", t0 + HOUR);
+            let text = text.replace("{start}", &secs(t0 + DAY).to_string());
+            fs::write(dirty_flag(&w.mount()), &text).unwrap();
+            w.switch_at(t0 + 2 * DAY, Volume::Absent).unwrap();
+            let s = w.switch_at(t0 + 7 * DAY, w.ready()).unwrap();
+            assert_eq!(s.recovery.unwrap().recent, 1, "{text:?}");
+            assert!(!old.exists(), "{text:?}");
+            assert!(w.log().contains("records no time the volume was last seen"));
+        }
+    }
+
+    #[test]
+    fn a_sighting_later_than_the_clock_is_not_trusted() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.switch_at(t0, w.ready()).unwrap();
+        let old = w.cache_file("old-d", t0 + HOUR);
+        // Seen "in a month": a clock that was wrong then. Trusting it, or
+        // capping it at the current time, would keep a write the disconnect
+        // may have cut short.
+        fs::write(
+            dirty_flag(&w.mount()),
+            flag_text(secs(t0), secs(t0 + 30 * DAY)),
+        )
+        .unwrap();
+        w.switch_at(t0 + 2 * HOUR, Volume::Absent).unwrap();
+        let s = w.switch_at(t0 + 7 * DAY, w.ready()).unwrap();
+        assert_eq!(s.recovery.unwrap().recent, 1);
+        assert!(!old.exists());
+        assert!(w.log().contains("last seen in use later than the clock"));
+    }
+
+    #[test]
+    fn a_flag_awaiting_recovery_keeps_its_sighting() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.switch_at(t0, w.ready()).unwrap();
+        w.switch_at(t0 + MIN, Volume::Absent).unwrap();
+        let before = w.flag();
+        // Back while a Go build runs locally: the switch waits.
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 7,
+            name: "go".into(),
+        });
+        let s = w.switch_at(t0 + DAY, w.ready()).unwrap();
+        assert!(matches!(s.outcome, Outcome::Deferred(_)));
+        assert_eq!(w.flag(), before);
+        // Then verification fails: the link stays local.
+        w.sys.procs.borrow_mut().clear();
+        *w.sys.verify_error.borrow_mut() = Some("bad".into());
+        assert!(w.switch_at(t0 + DAY + MIN, w.ready()).is_err());
+        assert_eq!(w.flag(), before);
+    }
+
+    #[test]
+    fn a_failed_sighting_is_logged_and_the_switch_goes_on() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.switch_at(t0, w.ready()).unwrap();
+        // Count the steps of a run with the link on the volume; the flag is
+        // written last.
+        let steps = Steps::none();
+        let failing = FailFs(steps.clone());
+        w.sys.now.set(t0 + MIN);
+        apply(&w.ctx(&failing), &w.state, w.ready(), Duration::ZERO).unwrap();
+        let before = w.flag();
+        steps.reset(Some(steps.count() - 1));
+        w.sys.now.set(t0 + 2 * MIN);
+        let s = apply(&w.ctx(&failing), &w.state, w.ready(), Duration::ZERO).unwrap();
+        assert_eq!(s.outcome, Outcome::Unchanged);
+        assert_eq!(w.flag(), before);
+        let log = w.log();
+        assert!(
+            log.contains("could not record the volume as seen in use"),
+            "{log}"
+        );
+        assert!(log.contains(DIRTY_NAME), "{log}");
     }
 
     #[test]
@@ -515,6 +801,9 @@ mod tests {
     #[test]
     fn dirty_volume_is_recovered_before_flipping_back() {
         let w = World::new();
+        // The file below gets a real change time: the sighting the switch
+        // records must come from the same clock, as on a real Mac.
+        w.sys.now.set(SystemTime::now());
         w.switch(w.ready(), Duration::ZERO).unwrap();
         let file = w.external().join("go-build/00/x-d");
         fs::create_dir_all(file.parent().unwrap()).unwrap();

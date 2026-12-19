@@ -67,6 +67,8 @@ prompt = no
 [dn]
 CN = dev-cache local signing
 [ext]
+basicConstraints = critical, CA:false
+keyUsage = critical, digitalSignature
 extendedKeyUsage = critical, codeSigning
 EOF
 /usr/bin/openssl genrsa -out key.pem 2048
@@ -77,6 +79,10 @@ rm key.pem
 security find-identity -p codesigning   # lists "dev-cache local signing"
 ```
 
+- Keep all three extensions. With `extendedKeyUsage` alone, or with
+  `basicConstraints` added, `find-identity` still lists the certificate but
+  `codesign` answers "no identity found", so `make install` stops at signing
+  (the installed program stays as it was).
 - Make the key with `genrsa`, which writes a traditional RSA key. `req
   -newkey` in macOS's LibreSSL writes a PKCS#8 key, which `security import -f
   openssl` rejects.

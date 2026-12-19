@@ -6,6 +6,7 @@ use crate::app::Ctx;
 use crate::error::Result;
 use crate::json::Json;
 use crate::ops::{self, ToolView};
+use crate::paths::Paths;
 use crate::state::State;
 use crate::switch;
 use crate::volume::{self, Volume};
@@ -111,10 +112,15 @@ impl Status {
     }
 }
 
-/// Whether the dirty flag on `mount` names another attachment of the disk
-/// than the current one; read without a line in the log, since status
+/// Whether the disk was detached and attached again while `link` stayed on
+/// its volume: the dirty flag on `mount` names another attachment than the
+/// current one. With the link elsewhere the detach was noticed, and the
+/// recovery is owed anyway. Read without a line in the log, since status
 /// changes nothing.
-fn reattached(ctx: &Ctx<'_>, mount: &Path) -> Option<bool> {
+fn reattached(ctx: &Ctx<'_>, mount: &Path, link: Option<&Path>) -> Option<bool> {
+    if link != Some(Paths::external_target(mount).as_path()) {
+        return Some(false);
+    }
     switch::recorded_attachment(ctx, mount)
         .zip(ctx.sys.attachment(mount).ok())
         .map(|(recorded, current)| recorded != current.id())
@@ -132,16 +138,17 @@ pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
         &ctx.paths,
         state.as_ref().and_then(|s| s.volume_uuid.as_deref()),
     );
+    let link = switch::current_link(ctx)?;
     let (dirty, reattached) = match &volume {
         Volume::Ready { mount, .. } => (
             Some(ctx.fs.symlink_metadata(&switch::dirty_flag(mount)).is_ok()),
-            reattached(ctx, mount),
+            reattached(ctx, mount, link.as_deref()),
         ),
         _ => (None, None),
     };
     Ok(Status {
         set_up: state.is_some(),
-        link: switch::current_link(ctx)?,
+        link,
         desired: switch::desired_target(&ctx.paths, &volume),
         tools: ops::tool_views(ctx, state.as_ref()),
         agent_loaded: ctx.sys.agent_loaded().ok(),
@@ -156,7 +163,6 @@ mod tests {
     use super::*;
     use crate::fs::RealFs;
     use crate::ops::{InitOptions, init};
-    use crate::paths::Paths;
     use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
 
     #[test]
@@ -251,9 +257,10 @@ mod tests {
         std::fs::create_dir_all(&mount).unwrap();
         let flag = switch::dirty_flag(&mount);
         let current = sys.attachment.borrow().clone().unwrap().id();
+        let on_volume = Paths::external_target(&mount);
         let reads = |text: &str| {
             std::fs::write(&flag, text).unwrap();
-            reattached(&ctx, &mount)
+            reattached(&ctx, &mount, Some(&on_volume))
         };
         assert_eq!(
             reads(&format!("in use since 1; seen 2; attach {current}; x\n")),
@@ -262,6 +269,11 @@ mod tests {
         assert_eq!(
             reads("in use since 1; seen 2; attach boot-0/disk9s1/1; x\n"),
             Some(true)
+        );
+        // With the link local the detach was noticed: not an unnoticed one.
+        assert_eq!(
+            reattached(&ctx, &mount, Some(&paths.local_target())),
+            Some(false)
         );
         // An older flag, or an attachment that cannot be read: cannot tell.
         assert_eq!(reads("in use since 1; x\n"), None);

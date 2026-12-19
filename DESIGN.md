@@ -69,7 +69,7 @@ Writes cannot be paused: the volume disappears without warning and pending write
 - On use the tool sets a dirty flag on the volume; a clean `eject` clears it.
 - Volume disappeared → flip to local at once; builds that were writing fail and are simply re-run.
 - Volume reattached with the dirty flag set → before flipping back: `diskutil verifyVolume`; delete cache files written in the last minutes before the disconnect; remove half-downloaded Go modules and stale `.lock` files; then flip. `diskutil verifyVolume` unmounts the volume while it checks and does not always remount it at a custom mount point, so the tool remounts it at the same path itself. On the real encrypted volume at `/Volumes/devcache`, `verifyVolume` restores the mount itself and the volume stays unlocked, so recovery never needs the passphrase.
-- "The last minutes" end at the newest file written no later than the current time. A file a build script stamped in the future is deleted too, but it does not move the window; a reattach after that stamp's time is not covered.
+- "The last minutes" end at the newest write no later than the current time. A file whose modification time is in the future (a build script can stamp one) is judged by its change time (ctime), which the kernel sets on every write and every change of the times; so such a file is deleted only if it was really written in the last minutes.
 - A tart VM running from the volume dies like on power loss; its guest filesystem recovers on next boot.
 
 ## LaunchAgent

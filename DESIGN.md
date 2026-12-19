@@ -35,7 +35,7 @@ Built in, one entry per tool: id, mechanism, default location, how doctor verifi
 
 - `go-build` — `go env -w GOCACHE=…` (Go reads its own env file on every run, from any shell, app or launchd). Verify with `go env GOCACHE`.
 - `go-mod` — `go env -w GOMODCACHE=…`.
-- `cargo-build` — env var `CARGO_BUILD_BUILD_DIR=~/dev-cache/cargo-build/{workspace-path-hash}` (Cargo's `build.build-dir`, stable since Cargo 1.91). Cargo expands the template, so each workspace gets its own folder of intermediate artifacts; final binaries stay in the workspace's `target/`. The registry and toolchains stay put: they share `~/.cargo` and `~/.rustup` with `~/.cargo/bin`, which must work without the disk.
+- `cargo-build` — env var `CARGO_BUILD_BUILD_DIR=~/dev-cache/cargo-build/{workspace-path-hash}` (Cargo's `build.build-dir`, stable since Cargo 1.91). Cargo expands the template, so each workspace gets its own folder of intermediate artifacts; final binaries stay in the workspace's `target/`. The registry and toolchains stay put: they share `~/.cargo` and `~/.rustup` with `~/.cargo/bin`, which must work without the disk. Known costs: Cargo copies final artifacts into `target/` on every build, which is a cheap APFS clone on one disk but a real copy across disks; and the per-workspace folders of deleted workspaces are never removed (a cleanup by age is future work).
 - `tart` — env var `TART_HOME`: written to `~/.zshenv` and set for apps with `launchctl setenv` at login by the LaunchAgent. Moving existing VMs is a separate, manual step (they are APFS clones; a plain copy inflates them).
 - `huggingface` — env var `HF_HOME`.
 - `uv` — env var `UV_CACHE_DIR`.
@@ -60,7 +60,7 @@ Not in scope: a global `CARGO_TARGET_DIR` (it would mix all projects' builds; `b
 
 ## Planned eject
 
-`dev-cache eject`: flip to local, wait (bounded) until `lsof /Volumes/devcache` shows no open files, clear the dirty flag, `diskutil unmount` of the `devcache` volume only. Unmounting rather than ejecting the whole disk leaves the disk's other partitions (the exFAT one) alone; eject the disk from Finder afterwards. If files stay open, name the processes and do not eject. Ejecting from Finder stays possible: macOS refuses while files are open.
+`dev-cache eject`: refuse while a build runs (the same process list the switch waits for: `go`, `cargo`, `rustc`, `cargo-nextest`, `cargo-llvm-cov`, `tart`), because Cargo's build folder is not content-addressed and a build that changes folders halfway can link outputs from both. Otherwise flip to local, wait (bounded) until `lsof /Volumes/devcache` shows no open files, clear the dirty flag, `diskutil unmount` of the `devcache` volume only. Unmounting rather than ejecting the whole disk leaves the disk's other partitions (the exFAT one) alone; eject the disk from Finder afterwards. If files stay open, name the processes and do not eject. Ejecting from Finder stays possible: macOS refuses while files are open.
 
 ## Pulled out mid-write: recovery
 

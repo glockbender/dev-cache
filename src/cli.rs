@@ -603,7 +603,11 @@ pub fn execute(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<
             dry_run,
         } => {
             let p = prune::run(ctx, *older_than_days, *dry_run)?;
-            Ok(Report::ok(p.lines(), p.to_json()))
+            Ok(Report {
+                lines: p.lines(),
+                json: p.to_json(),
+                exit_code: u8::from(!p.complete()),
+            })
         }
         Command::Uninstall(confirmed) => uninstall_cmd(ctx, *confirmed, prompt),
         Command::Agent => agent_cmd(ctx),

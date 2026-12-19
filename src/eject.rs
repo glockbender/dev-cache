@@ -203,7 +203,8 @@ pub fn eject_mount(ctx: &Ctx<'_>, state: &State, mount: &Path, timeout: Duration
     let local = ctx.paths.local_target();
     let on_volume = from.as_deref() == Some(external.as_path());
     // One deadline for the waits up to the unmount; pointing back may wait
-    // another `timeout`, so the lock is held at most twice that.
+    // another `timeout`, so the lock is held for about twice that at most,
+    // plus the time lsof, ps and diskutil take.
     let deadline = ctx.sys.now() + timeout;
 
     // Only a flip can mix outputs, and there is none when the link is

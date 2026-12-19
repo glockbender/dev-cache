@@ -149,6 +149,9 @@ pub struct FakeSys {
     pub procs: RefCell<Vec<Proc>>,
     /// How many more `processes_named` calls still see the processes.
     pub procs_for_calls: Cell<usize>,
+    /// How many `processes_named` calls see nothing before the processes
+    /// start.
+    pub procs_start_after: Cell<usize>,
     /// Open files: (path, process).
     pub open: RefCell<Vec<(PathBuf, Proc)>>,
     /// How many more `open_files_under` calls still see the open files.
@@ -191,6 +194,7 @@ impl FakeSys {
             open_for_calls: Cell::new(usize::MAX),
             open_error: RefCell::default(),
             procs_for_calls: Cell::new(usize::MAX),
+            procs_start_after: Cell::new(0),
             verify_error: RefCell::default(),
             unmount_error: RefCell::default(),
             unmounted: RefCell::default(),
@@ -272,6 +276,11 @@ impl Sys for FakeSys {
         Ok(self.loaded.get())
     }
     fn processes_named(&self, names: &[&str]) -> Result<Vec<Proc>> {
+        let before = self.procs_start_after.get();
+        if before > 0 {
+            self.procs_start_after.set(before - 1);
+            return Ok(Vec::new());
+        }
         let left = self.procs_for_calls.get();
         if left == 0 {
             return Ok(Vec::new());

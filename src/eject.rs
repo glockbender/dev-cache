@@ -280,7 +280,7 @@ fn unmount_when_closed(
     deadline: SystemTime,
 ) -> Result<Eject> {
     let open = loop {
-        let open = ctx.sys.open_files_under(mount)?;
+        let open = ctx.sys.open_files_under(&[mount])?;
         if open.is_empty() || ctx.sys.now() >= deadline {
             break open;
         }
@@ -296,14 +296,14 @@ fn unmount_when_closed(
 
     // A flag found while the link points elsewhere is from an unclean
     // disconnect whose recovery has not run yet; it must survive. So must
-    // one that names another attachment of the disk: it was detached and
-    // attached again before any run noticed, and its recovery is owed too.
-    // An attachment that cannot be read keeps it as well; that costs at most
-    // a needless recovery.
+    // one that names another attachment of the disk, or records when a run
+    // found one: it was detached and attached again before any run noticed,
+    // and its recovery is owed too. An attachment that cannot be read keeps
+    // it as well; that costs at most a needless recovery.
     if on_volume {
-        let owed = switch::recorded_attachment(ctx, mount).is_some_and(|recorded| {
-            switch::attachment(ctx, mount).is_none_or(|current| current.id() != recorded)
-        });
+        let owed = switch::recorded_attachment(ctx, mount).is_some()
+            && switch::reattached_since_flag(ctx, mount, switch::attachment(ctx, mount).as_ref())
+                != Some(false);
         let flag = switch::dirty_flag(mount);
         if owed {
             ctx.log(&format!(

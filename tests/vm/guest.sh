@@ -410,7 +410,7 @@ doctor=$(dc doctor 2>&1)
 if [[ $out == *'"outcome": "deferred"'* && $out == *'"reattached_unnoticed": true'* &&
     $out == *'"recovery": null'* ]] && link_is "$local_target" &&
     [[ -e $cut && -e $held ]] && grep -q 'reattached ' /Volumes/devcache/.dev-cache-dirty &&
-    [[ $doctor == *'or on the volume, which is recovered first'* ]]; then
+    [[ $doctor == *"open for writing in the volume's dev-cache folder, which is recovered first"* ]]; then
     wait "$holder"
     out=$(dc --json switch 2>&1)
     if [[ $out == *'"outcome": "flipped"'* ]] && (($(recoveries) > seen)) &&

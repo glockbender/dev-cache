@@ -282,7 +282,8 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
                     w => format!("{w} to finish and for "),
                 },
                 if recovering {
-                    " or on the volume, which is recovered first,"
+                    ", or open for writing in the volume's dev-cache folder, which is recovered \
+                     first,"
                 } else {
                     ""
                 }
@@ -324,7 +325,7 @@ fn recovery_check(
             format!(
                 "owed: the disk was detached and attached again before any run noticed; {} \
                  (the LaunchAgent switches every minute)",
-                status::owed_text(&status::recovery_waits(ctx, Some(state)))
+                status::owed_text(&status::recovery_waits(ctx, Some(state), mount))
             ),
         )
     })
@@ -905,7 +906,7 @@ mod tests {
             name: "cargo".into(),
         });
         let c = recovery_check(&ctx, &state, &mount, Some(&on_volume)).unwrap();
-        assert!(c.detail.contains("after cargo (7) end"), "{}", c.detail);
+        assert!(c.detail.contains("waits for cargo (7)"), "{}", c.detail);
     }
 
     #[test]

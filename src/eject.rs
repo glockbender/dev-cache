@@ -22,12 +22,57 @@ const POLL: Duration = Duration::from_secs(1);
 pub enum Eject {
     /// Unmounted; safe to unplug once the disk's other partitions are ejected.
     Ejected(PathBuf),
-    /// Files stayed open; nothing was unmounted and the link is back.
-    Refused(PathBuf, Vec<Proc>),
+    /// Files stayed open; nothing was unmounted. The last field says where
+    /// the link was left.
+    Refused(PathBuf, Vec<Proc>, Left),
     /// Builds were running, so the link was left alone: Cargo's build folder
     /// is not content-addressed, and a build that changes folders halfway
     /// can link outputs from both.
     Busy(PathBuf, Vec<Proc>),
+}
+
+/// Where an eject that did not finish left the link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Left {
+    /// Back on the volume, which stays in use (dirty flag set).
+    Volume,
+    /// On the local folder, where it was before the eject.
+    Local,
+    /// On the local folder, because Cargo builds started there during the
+    /// eject and outlasted the wait for them. The dirty flag stays: eject
+    /// gave up because the volume was in use, so a disk pulled now must be
+    /// recovered. The next switch recovers it and moves the link back once
+    /// the builds end.
+    Building(Vec<Proc>),
+    /// On the local folder, because the volume disappeared; its flag stays
+    /// for the recovery on reattach.
+    Gone,
+}
+
+impl Left {
+    const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Volume => "volume",
+            _ => "local",
+        }
+    }
+
+    /// What people need to know, if anything.
+    fn describe(&self) -> Option<String> {
+        match self {
+            Self::Volume | Self::Local => None,
+            Self::Building(busy) => Some(format!(
+                "~/dev-cache stays on the local folder: Cargo builds started there during the \
+                 eject ({}), and pointing it back would change their build folder halfway; the \
+                 volume was in use, so it keeps its dirty flag, and `dev-cache switch` (the \
+                 LaunchAgent runs it every minute) recovers it and moves the link back once they end",
+                describe_procs(busy)
+            )),
+            Self::Gone => {
+                Some("the volume disappeared; ~/dev-cache points to the local folder".to_owned())
+            }
+        }
+    }
 }
 
 impl Eject {
@@ -40,16 +85,25 @@ impl Eject {
     /// The JSON form.
     #[must_use]
     pub fn to_json(&self) -> Json {
-        let (outcome, mount, open, busy) = match self {
-            Self::Ejected(m) => ("ejected", m, Vec::new(), Vec::new()),
-            Self::Refused(m, open) => ("refused", m, open.clone(), Vec::new()),
-            Self::Busy(m, busy) => ("busy", m, Vec::new(), busy.clone()),
+        let none = Vec::new();
+        let (outcome, mount, open, busy, link, building) = match self {
+            Self::Ejected(m) => ("ejected", m, &none, &none, "local", &none),
+            Self::Refused(m, open, left) => {
+                let building = match left {
+                    Left::Building(b) => b,
+                    _ => &none,
+                };
+                ("refused", m, open, &none, left.as_str(), building)
+            }
+            Self::Busy(m, busy) => ("busy", m, &none, busy, "volume", &none),
         };
         Json::obj([
             ("outcome", Json::str(outcome)),
             ("mount", Json::str(mount.display().to_string())),
-            ("open_by", procs_json(&open)),
-            ("busy", procs_json(&busy)),
+            ("open_by", procs_json(open)),
+            ("busy", procs_json(busy)),
+            ("link", Json::str(link)),
+            ("building", procs_json(building)),
         ])
     }
 
@@ -64,11 +118,11 @@ impl Eject {
                 ),
                 "eject the disk's other partitions in Finder before unplugging".to_owned(),
             ],
-            Self::Refused(m, open) => vec![format!(
-                "not ejected: {} still has open files ({}); close them and try again",
-                m.display(),
-                describe_procs(open)
-            )],
+            Self::Refused(m, open, left) => {
+                let mut lines = vec![refused(m, open)];
+                lines.extend(left.describe());
+                lines
+            }
             Self::Busy(m, busy) => vec![format!(
                 "not ejected: builds are running ({}); let them finish and try again; {} stays in use",
                 describe_procs(busy),
@@ -76,6 +130,14 @@ impl Eject {
             )],
         }
     }
+}
+
+fn refused(mount: &Path, open: &[Proc]) -> String {
+    format!(
+        "not ejected: {} still has open files ({}); close them and try again",
+        mount.display(),
+        describe_procs(open)
+    )
 }
 
 /// Ejects the marked volume, waiting up to `timeout` for open files.
@@ -94,32 +156,77 @@ pub fn run(ctx: &Ctx<'_>, timeout: Duration) -> Result<Eject> {
     }
 }
 
+/// How a wait for builds ended.
+enum Builds {
+    /// None runs.
+    Done,
+    /// These still run at the deadline.
+    Running(Vec<Proc>),
+    /// The volume disappeared meanwhile.
+    VolumeGone,
+}
+
+/// Waits until `deadline` for the processes `names` to end, watching that
+/// the volume (its `external` target) stays.
+fn wait_for_builds(
+    ctx: &Ctx<'_>,
+    names: &[&str],
+    external: &Path,
+    deadline: SystemTime,
+) -> Result<Builds> {
+    loop {
+        // A pulled disk takes the folder with it. Only "not found" counts:
+        // a flip to local on a passing error would leave the flag behind
+        // as if the volume had been lost.
+        if matches!(ctx.fs.symlink_metadata(external), Err(e) if e.kind() == ErrorKind::NotFound) {
+            return Ok(Builds::VolumeGone);
+        }
+        let busy = ctx.sys.processes_named(names)?;
+        if busy.is_empty() {
+            return Ok(Builds::Done);
+        }
+        if ctx.sys.now() >= deadline {
+            return Ok(Builds::Running(busy));
+        }
+        ctx.sys.sleep(POLL);
+    }
+}
+
 /// Ejects the volume at `mount`, with the lock held.
 ///
 /// # Errors
-/// When a step fails; the link is then pointed back where it was.
+/// When a step fails; the link is then pointed back where it was, unless
+/// Cargo builds started in the local folder meanwhile.
 pub fn eject_mount(ctx: &Ctx<'_>, state: &State, mount: &Path, timeout: Duration) -> Result<Eject> {
     let from = switch::current_link(ctx)?;
     let external = Paths::external_target(mount);
     let local = ctx.paths.local_target();
     let on_volume = from.as_deref() == Some(external.as_path());
-    // One deadline for both waits, so the lock is held at most `timeout`.
+    // One deadline for the waits up to the unmount; pointing back may wait
+    // another `timeout`, so the lock is held for about twice that at most,
+    // plus the time lsof, ps and diskutil take.
     let deadline = ctx.sys.now() + timeout;
 
     // Only a flip can mix outputs, and there is none when the link is
     // already elsewhere (a switch still waiting for builds, say).
     let names = switch::unmixable_writers(state);
     if on_volume && !names.is_empty() {
-        loop {
-            let busy = ctx.sys.processes_named(&names)?;
-            if busy.is_empty() {
-                break;
-            }
-            if ctx.sys.now() >= deadline {
+        match wait_for_builds(ctx, &names, &external, deadline)? {
+            Builds::Done => {}
+            Builds::Running(busy) => {
                 ctx.log(&format!("eject refused: busy {}", describe_procs(&busy)));
                 return Ok(Eject::Busy(mount.to_path_buf(), busy));
             }
-            ctx.sys.sleep(POLL);
+            // As `switch` does when the volume is gone, without waiting for
+            // the LaunchAgent, which this lock holds up.
+            Builds::VolumeGone => {
+                switch::ensure_target(ctx, &local, state)?;
+                switch::flip(ctx, &local)?;
+                return Err(Error::new(format!(
+                    "{} disappeared while eject waited for builds; ~/dev-cache now points to the local folder",
+                    mount.display()
+                )));
+            }
         }
     }
 
@@ -127,29 +234,77 @@ pub fn eject_mount(ctx: &Ctx<'_>, state: &State, mount: &Path, timeout: Duration
     if from.as_deref() != Some(local.as_path()) {
         switch::flip(ctx, &local)?;
     }
-    // Anything but a finished eject points the link back where it was.
-    let restore = |ctx: &Ctx<'_>| -> Result<()> {
-        if on_volume {
-            switch::mark_dirty(ctx, mount)?;
-            switch::flip(ctx, &external)?;
-        }
-        Ok(())
-    };
+    let back = |ctx: &Ctx<'_>| point_back(ctx, state, mount, on_volume, timeout);
     match unmount_when_closed(ctx, mount, on_volume, deadline) {
-        Ok(ejected @ Eject::Ejected(_)) => Ok(ejected),
-        Ok(other) => {
-            restore(ctx)?;
-            Ok(other)
-        }
-        // The step's error is the one to report; a failed restore is added.
-        Err(e) => Err(match restore(ctx) {
-            Ok(()) => e,
-            Err(r) => e.with_note(&format!(
-                "~/dev-cache could not be pointed back to the volume: {}",
-                r.message()
-            )),
+        Ok(Eject::Refused(m, open, _)) => match back(ctx) {
+            Ok(left) => Ok(Eject::Refused(m, open, left)),
+            Err(r) => Err(Error::new(refused(&m, &open)).with_note(r.message())),
+        },
+        Ok(other) => Ok(other),
+        // The step's error is the one to report; where the link was left
+        // is added.
+        Err(e) => Err(match back(ctx) {
+            Ok(left) => match left.describe() {
+                Some(note) => e.with_note(&note),
+                None => e,
+            },
+            Err(r) => e.with_note(r.message()),
         }),
     }
+}
+
+/// After an eject that did not finish, points the link back at the volume
+/// it was on, unless that would move it under Cargo builds that started in
+/// the local folder meanwhile: those get up to `timeout` to end.
+///
+/// # Errors
+/// When the flag or the link cannot be written, or `ps` fails.
+fn point_back(
+    ctx: &Ctx<'_>,
+    state: &State,
+    mount: &Path,
+    on_volume: bool,
+    timeout: Duration,
+) -> Result<Left> {
+    if !on_volume {
+        return Ok(Left::Local);
+    }
+    let external = Paths::external_target(mount);
+    let gone = |e: &std::io::Error| e.kind() == ErrorKind::NotFound;
+    if matches!(ctx.fs.symlink_metadata(&external), Err(e) if gone(&e)) {
+        return Ok(Left::Gone);
+    }
+    let not_back = |e: Error| {
+        Error::new(format!(
+            "~/dev-cache could not be pointed back to the volume: {}",
+            e.message()
+        ))
+    };
+    // In use again; set before the wait, so a disk pulled during it is
+    // recovered.
+    switch::mark_dirty(ctx, mount).map_err(not_back)?;
+    let names = switch::unmixable_writers(state);
+    if !names.is_empty() {
+        let deadline = ctx.sys.now() + timeout;
+        match wait_for_builds(ctx, &names, &external, deadline).map_err(not_back)? {
+            Builds::Done => {}
+            Builds::VolumeGone => return Ok(Left::Gone),
+            Builds::Running(busy) => {
+                // Do not move the link under the builds. The flag stays:
+                // eject got here because the volume was in use (files open,
+                // an unmount refused, `lsof` failing), so whatever holds
+                // files on it may still write, and a disk pulled now must be
+                // recovered on reattach.
+                ctx.log(&format!(
+                    "eject left the link local: building {}",
+                    describe_procs(&busy)
+                ));
+                return Ok(Left::Building(busy));
+            }
+        }
+    }
+    switch::flip(ctx, &external).map_err(not_back)?;
+    Ok(Left::Volume)
 }
 
 /// With the link off the volume: waits until `deadline` for open files,
@@ -172,7 +327,7 @@ fn unmount_when_closed(
             "eject refused: open files by {}",
             describe_procs(&open)
         ));
-        return Ok(Eject::Refused(mount.to_path_buf(), open));
+        return Ok(Eject::Refused(mount.to_path_buf(), open, Left::Local));
     }
 
     // A flag found while the link points elsewhere is from an unclean
@@ -221,6 +376,7 @@ mod tests {
                         status: Status::Enabled,
                         var: String::new(),
                         previous: Previous::GoEnv { value: None },
+                        enabled_at: None,
                     },
                 );
             }
@@ -381,7 +537,8 @@ mod tests {
                 vec![Proc {
                     pid: 3,
                     name: "go".into()
-                }]
+                }],
+                Left::Volume
             )
         );
         assert!(!e.succeeded());
@@ -461,6 +618,141 @@ mod tests {
         );
         assert_eq!(err.exit_code(), 1);
         // Without a flag the volume must not be used again: the link stays local.
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+    }
+
+    /// An editor keeps a file open on the volume, so eject is refused.
+    fn hold_a_file(w: &World) {
+        w.sys
+            .open
+            .borrow_mut()
+            .push((w.mount().join("dev-cache/go-build/x"), proc(3, "vim")));
+    }
+
+    #[test]
+    fn a_build_that_starts_during_the_wait_keeps_the_link_local() {
+        // No build when eject starts; one starts in the local folder once
+        // the link points there, and outlasts the wait.
+        let w = World::with_tools(&["cargo-build"]);
+        w.attach();
+        hold_a_file(&w);
+        w.sys.procs.borrow_mut().push(proc(7, "cargo"));
+        w.sys.procs_start_after.set(1);
+        let start = w.sys.now.get();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::from_secs(3)).unwrap();
+        assert!(!e.succeeded());
+        // It waited a second timeout for the build before giving up.
+        assert!(w.sys.now.get() >= start + Duration::from_secs(6));
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        // vim still holds a file on the volume: were the disk pulled now,
+        // the flag must bring a recovery on reattach.
+        assert!(switch::dirty_flag(&w.mount()).exists());
+        assert!(w.sys.unmounted.borrow().is_empty());
+        assert_eq!(
+            e,
+            Eject::Refused(
+                w.mount(),
+                vec![proc(3, "vim")],
+                Left::Building(vec![proc(7, "cargo")])
+            )
+        );
+        let json = e.to_json();
+        assert_eq!(json.get("link").unwrap().as_str(), Some("local"));
+        assert_eq!(json.get("building").unwrap().as_array().unwrap().len(), 1);
+        let lines = e.lines();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].contains("stays on the local folder") && lines[1].contains("cargo (7)"));
+
+        // Once the build ends, the LaunchAgent's switch recovers the volume
+        // and moves back.
+        w.sys.procs.borrow_mut().clear();
+        w.sys.open.borrow_mut().clear();
+        let ready = Volume::Ready {
+            mount: w.mount(),
+            uuid: "U".into(),
+        };
+        let s = switch::apply(&w.ctx(), &w.state, ready, Duration::ZERO).unwrap();
+        assert_eq!(s.outcome, switch::Outcome::Flipped);
+        assert!(s.recovery.is_some());
+        assert!(switch::dirty_flag(&w.mount()).exists());
+    }
+
+    #[test]
+    fn a_volume_gone_before_pointing_back_leaves_the_link_local() {
+        let w = World::new();
+        w.attach();
+        hold_a_file(&w);
+        std::fs::remove_dir_all(w.mount()).unwrap();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap();
+        assert!(matches!(e, Eject::Refused(_, _, Left::Gone)));
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert!(e.lines()[1].contains("disappeared"));
+        assert_eq!(e.to_json().get("link").unwrap().as_str(), Some("local"));
+    }
+
+    #[test]
+    fn waits_for_a_build_that_started_during_the_wait_before_pointing_back() {
+        let w = World::with_tools(&["cargo-build"]);
+        w.attach();
+        hold_a_file(&w);
+        w.sys.procs.borrow_mut().push(proc(7, "cargo"));
+        w.sys.procs_start_after.set(1);
+        w.sys.procs_for_calls.set(2);
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::from_secs(3)).unwrap();
+        assert!(!e.succeeded());
+        assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
+        assert!(switch::dirty_flag(&w.mount()).exists());
+        assert_eq!(e.lines().len(), 1);
+        assert_eq!(e.to_json().get("link").unwrap().as_str(), Some("volume"));
+    }
+
+    #[test]
+    fn a_failed_unmount_with_a_build_running_leaves_the_link_local() {
+        let w = World::with_tools(&["cargo-build"]);
+        w.attach();
+        *w.sys.unmount_error.borrow_mut() = Some("Resource busy".into());
+        w.sys.procs.borrow_mut().push(proc(7, "rustc"));
+        w.sys.procs_start_after.set(1);
+        let err = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap_err();
+        assert!(err.message().starts_with("Resource busy; "), "{err}");
+        assert!(err.message().contains("rustc (7)"), "{err}");
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        // lsof saw nothing, yet the unmount was refused: something still
+        // holds the volume, so the flag stays.
+        assert!(switch::dirty_flag(&w.mount()).exists());
+    }
+
+    #[test]
+    fn a_volume_pulled_while_eject_waits_for_builds_flips_local_at_once() {
+        let w = World::with_tools(&["cargo-build"]);
+        w.attach();
+        w.sys.procs.borrow_mut().push(proc(7, "cargo"));
+        std::fs::remove_dir_all(w.mount()).unwrap();
+        let start = w.sys.now.get();
+        let err = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::from_secs(30)).unwrap_err();
+        assert!(err.message().contains("disappeared"), "{err}");
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert!(w.sys.now.get() < start + Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_refusal_that_cannot_point_back_says_both() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let w = World::new();
+        w.attach();
+        hold_a_file(&w);
+        // No flag, and none can be written back.
+        std::fs::remove_file(switch::dirty_flag(&w.mount())).unwrap();
+        let lock = |mode| {
+            std::fs::set_permissions(w.mount(), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        lock(0o555);
+        let result = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO);
+        lock(0o755);
+        let err = result.unwrap_err();
+        assert!(err.message().starts_with("not ejected: "), "{err}");
+        assert!(err.message().contains("vim (3)"), "{err}");
+        assert!(err.message().contains("could not be pointed back"), "{err}");
         assert_eq!(w.link(), Some(w.paths.local_target()));
     }
 

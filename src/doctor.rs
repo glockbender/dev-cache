@@ -3,7 +3,9 @@
 //! Each enabled tool must really resolve to `~/dev-cache/<tool>`. With
 //! `--fix`, it repairs what it can by re-running the idempotent steps.
 
-use std::time::Duration;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::agent;
 use crate::app::Ctx;
@@ -11,10 +13,11 @@ use crate::error::Result;
 use crate::json::Json;
 use crate::lock;
 use crate::ops;
-use crate::state::{State, Status};
+use crate::prune;
+use crate::state::{State, Status, ToolRecord};
 use crate::switch;
 use crate::sys;
-use crate::tools::{self, Mechanism, Needs};
+use crate::tools::{self, Mechanism, Needs, OldDefault, Tool, Under};
 use crate::volume::{self, Volume};
 use crate::zshenv;
 
@@ -255,20 +258,20 @@ fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
         Err(e) => check("LaunchAgent", Level::Warn, e.message()),
     });
     for (id, record) in &state.tools {
-        out.extend(tool_checks(ctx, id, record.status));
+        out.extend(tool_checks(ctx, id, record));
     }
     out
 }
 
-fn tool_checks(ctx: &Ctx<'_>, id: &str, status: Status) -> Vec<Check> {
+fn tool_checks(ctx: &Ctx<'_>, id: &str, record: &ToolRecord) -> Vec<Check> {
     let Some(tool) = tools::find(id) else {
         return vec![check(id, Level::Warn, "unknown tool in the state file")];
     };
-    if status != Status::Enabled {
+    if record.status != Status::Enabled {
         return vec![check(
             id,
             Level::Fail,
-            format!("interrupted while {}", status.as_str()),
+            format!("interrupted while {}", record.status.as_str()),
         )];
     }
     let var = tool.mechanism.var();
@@ -277,8 +280,238 @@ fn tool_checks(ctx: &Ctx<'_>, id: &str, status: Status) -> Vec<Check> {
         Mechanism::GoEnv(_) => vec![go_check(ctx, id, var, &expected)],
         Mechanism::EnvVar(_) => env_checks(ctx, id, var, &expected),
     };
-    out.extend(tool.needs.map(|n| version_check(ctx, id, n)));
+    if let Some(needs) = tool.needs {
+        out.push(version_check(ctx, id, needs));
+        if needs.per_toolchain {
+            out.extend(toolchain_checks(ctx, id, needs));
+        }
+    }
+    if let Some(old) = tool.old_default {
+        out.extend(old_default_checks(
+            ctx,
+            tool,
+            old,
+            record.enabled_at,
+            WALK_LIMIT,
+        ));
+    }
     out
+}
+
+/// How far back writes to an old default folder count when the state file
+/// does not say when the tool was enabled (a record from an older dev-cache).
+const UNDATED_WINDOW: Duration = Duration::from_hours(7 * 24);
+
+/// Entries the walks of one old default folder may list together, so that
+/// even a huge cache costs a moment, not minutes.
+const WALK_LIMIT: usize = 200_000;
+
+/// What is left of [`WALK_LIMIT`].
+struct Budget(usize);
+
+impl Budget {
+    /// Takes one entry; `false` once none is left.
+    const fn take(&mut self) -> bool {
+        let left = self.0 > 0;
+        self.0 = self.0.saturating_sub(1);
+        left
+    }
+}
+
+/// Whether the tool's old default folder was written after the tool was
+/// enabled. Then some process bypasses the setting, and its data piles up on
+/// the internal disk again. The walks of each folder list at most `limit`
+/// entries together.
+fn old_default_checks(
+    ctx: &Ctx<'_>,
+    tool: &Tool,
+    old: OldDefault,
+    enabled_at: Option<u64>,
+    limit: usize,
+) -> Vec<Check> {
+    let now = ctx.sys.now();
+    let recorded = enabled_at.map(|secs| UNIX_EPOCH + Duration::from_secs(secs));
+    let (since, when) = match recorded {
+        Some(at) if at <= now => (
+            at,
+            format!("since {} was enabled {}", tool.id, ago(now, at)),
+        ),
+        // No time, or one ahead of the clock (it was set ahead then).
+        _ => (
+            now.checked_sub(UNDATED_WINDOW).unwrap_or(UNIX_EPOCH),
+            if recorded.is_some() {
+                format!(
+                    "in the last 7 days (the recorded enable time of {} is in the future)",
+                    tool.id
+                )
+            } else {
+                format!(
+                    "in the last 7 days (the state file does not say when {} was enabled)",
+                    tool.id
+                )
+            },
+        ),
+    };
+    let mut seen = Vec::new();
+    old_default_folders(ctx, old)
+        .into_iter()
+        .filter_map(|folder| {
+            // A symlink in its place routes the writes elsewhere.
+            let meta = std::fs::symlink_metadata(&folder)
+                .ok()
+                .filter(std::fs::Metadata::is_dir)?;
+            // One folder reached by two paths (a symlinked ~/go) warns once.
+            let key = (meta.dev(), meta.ino());
+            if seen.contains(&key) {
+                return None;
+            }
+            seen.push(key);
+            // So does a symlink on the way to the searched sub-folder.
+            let mut probe = folder.clone();
+            for part in Path::new(old.probe).components() {
+                probe.push(part);
+                if !std::fs::symlink_metadata(&probe).is_ok_and(|m| m.is_dir()) {
+                    return None;
+                }
+            }
+            let mut budget = Budget(limit);
+            let (last, searched_all) = newest_write(&probe, since, &mut budget);
+            let Some(last) = last else {
+                return (!searched_all).then(|| {
+                    check(
+                        tool.id,
+                        Level::Warn,
+                        format!(
+                            "{} holds more entries than doctor reads ({limit}), so it cannot \
+                             tell whether the folder was written {when}; if nothing should use \
+                             it, move it to the Trash",
+                            folder.display()
+                        ),
+                    )
+                });
+            };
+            let size = match tree_size(&folder, &mut budget) {
+                (bytes, true) => prune::size(bytes),
+                (0, false) => "size not counted".to_owned(),
+                (bytes, false) => format!("over {}", prune::size(bytes)),
+            };
+            Some(check(
+                tool.id,
+                Level::Warn,
+                format!(
+                    "{} ({size}, last written {}{}) was written {when}, so something bypasses \
+                     the setting: {}; once it is found, move the folder to the Trash so that \
+                     the next such write shows here",
+                    folder.display(),
+                    ago(now, last),
+                    if searched_all {
+                        String::new()
+                    } else {
+                        format!(" or later: the search stopped after {limit} entries")
+                    },
+                    old.bypass,
+                ),
+            ))
+        })
+        .collect()
+}
+
+/// Where the old default folder can be.
+fn old_default_folders(ctx: &Ctx<'_>, old: OldDefault) -> Vec<PathBuf> {
+    let home = ctx.paths.home();
+    match old.under {
+        Under::Home => vec![home.join(old.path)],
+        Under::GoPath => {
+            // Go's default GOPATH, and the one set here: a process with
+            // GOENV=off still reads a GOPATH environment variable.
+            let mut out = vec![home.join("go").join(old.path)];
+            if let Ok(gopath) = ctx.sys.go_env("GOPATH")
+                && let Some(first) = gopath.split(':').next().filter(|p| !p.is_empty())
+            {
+                out.push(Path::new(first).join(old.path));
+            }
+            out
+        }
+    }
+}
+
+/// The newest file written after `since` under `root`, if any, and whether
+/// every entry was looked at before the budget ran out. It does not read
+/// every file: adding a file changes its folder's modification time,
+/// so only the files of folders changed since then are looked at. A file
+/// rewritten in place in an older folder is missed; Go writes new files.
+/// Entry kinds come from the folder listing, so files cost nothing until
+/// then. What cannot be read is skipped, a symlink is never followed, and
+/// names starting with a dot do not count: Go writes none there, and Finder
+/// leaves a `.DS_Store` in a folder someone opens.
+fn newest_write(root: &Path, since: SystemTime, budget: &mut Budget) -> (Option<SystemTime>, bool) {
+    let mut newest = None;
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(dir) = folders.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let changed = meta.modified().is_ok_and(|t| t > since);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !budget.take() {
+                return (newest, false);
+            }
+            if entry.file_name().as_encoded_bytes().starts_with(b".") {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                folders.push(entry.path());
+            } else if changed
+                && let Ok(t) = entry.metadata().and_then(|m| m.modified())
+                && t > since
+            {
+                newest = newest.max(Some(t));
+            }
+        }
+    }
+    (newest, true)
+}
+
+/// Bytes of the files under `root`, and whether all were counted before the
+/// budget ran out.
+fn tree_size(root: &Path, budget: &mut Budget) -> (u64, bool) {
+    let mut bytes = 0u64;
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(dir) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !budget.take() {
+                return (bytes, false);
+            }
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => folders.push(entry.path()),
+                Ok(_) => bytes += entry.metadata().map_or(0, |m| m.len()),
+                Err(_) => {}
+            }
+        }
+    }
+    (bytes, true)
+}
+
+/// How long before `now` a moment was, in words.
+fn ago(now: SystemTime, then: SystemTime) -> String {
+    match now.duration_since(then).map_or(0, |d| d.as_secs()) {
+        s if s < 60 => "just now".to_owned(),
+        s if s < 2 * 3600 => format!("{} min ago", s / 60),
+        s if s < 48 * 3600 => format!("{} h ago", s / 3600),
+        s => format!("{} days ago", s / 86_400),
+    }
 }
 
 /// Whether the installed program is new enough to read the setting. Run in
@@ -288,13 +521,22 @@ fn version_check(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Check {
     let program = needs.program;
     let (major, minor) = needs.min;
     match ctx.sys.program_version(program, ctx.paths.home()) {
-        Ok(line) => match sys::parse_version(&line) {
-            Some(v) if v >= needs.min => check(id, Level::Ok, format!("{line} ({})", needs.scope)),
-            Some(_) => check(
+        Ok(line) => match sys::parse_version(&line).map(|v| v.meets(needs.min)) {
+            Some(Some(true)) => check(id, Level::Ok, format!("{line} ({})", needs.scope)),
+            Some(Some(false)) => check(
                 id,
                 Level::Fail,
                 format!(
                     "{line}: {} (needs {program} {major}.{minor} or newer; {}); {}",
+                    needs.otherwise, needs.scope, needs.remedy
+                ),
+            ),
+            Some(None) => check(
+                id,
+                Level::Warn,
+                format!(
+                    "{line}: cannot tell whether this pre-release of {program} {major}.{minor} \
+                     is new enough, since some predate what it needs; if not, {} ({}); {}",
                     needs.otherwise, needs.scope, needs.remedy
                 ),
             ),
@@ -313,6 +555,101 @@ fn version_check(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Check {
             ),
         ),
     }
+}
+
+/// Whether every toolchain rustup has installed has a new enough program.
+/// doctor cannot know which workspace pins which, so an old one is only a
+/// warning; one that is pinned but not installed yet is not seen. Without
+/// rustup a toolchain file means nothing, so nothing is said. The default
+/// counts too: the home folder may run another program (an override for
+/// it, another cargo earlier in PATH); when it prints the same version line,
+/// [`version_check`] has judged it already.
+fn toolchain_checks(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Vec<Check> {
+    let program = needs.program;
+    let (major, minor) = needs.min;
+    let toolchains = match ctx.sys.rustup_toolchains() {
+        Ok(Some(list)) => list,
+        Ok(None) => return Vec::new(),
+        Err(e) => {
+            return vec![check(
+                id,
+                Level::Warn,
+                format!("cannot list the rustup toolchains: {}", e.message()),
+            )];
+        }
+    };
+    let home = toolchains
+        .iter()
+        .any(|t| t.default)
+        .then(|| ctx.sys.program_version(program, ctx.paths.home()).ok())
+        .flatten();
+    let mut old = Vec::new();
+    let mut unsure = Vec::new();
+    let mut unread = Vec::new();
+    for t in &toolchains {
+        let name = if t.default {
+            format!("{} (default)", t.name)
+        } else {
+            t.name.clone()
+        };
+        // A toolchain without the program (a linked one, say) borrows it
+        // from another.
+        let path = t.dir.join("bin").join(program);
+        if ctx.fs.metadata(&path).is_err() {
+            continue;
+        }
+        match ctx
+            .sys
+            .program_version(&path.to_string_lossy(), ctx.paths.home())
+        {
+            Ok(line) if t.default && home.as_deref() == Some(line.as_str()) => {}
+            Ok(line) => match sys::parse_version(&line).map(|v| v.meets(needs.min)) {
+                Some(Some(true)) => {}
+                Some(Some(false)) => old.push(format!("{name} ({line})")),
+                Some(None) => unsure.push(format!("{name} ({line})")),
+                None => unread.push(format!("{name}: {line}")),
+            },
+            Err(e) => unread.push(format!("{name}: {}", e.message())),
+        }
+    }
+    let mut out = Vec::new();
+    if !old.is_empty() {
+        out.push(check(
+            id,
+            Level::Warn,
+            format!(
+                "rustup toolchains older than {program} {major}.{minor}: {}; in a workspace whose \
+                 rust-toolchain.toml pins one, {}; move the pin to a newer release, or remove a \
+                 toolchain nothing uses with `rustup toolchain uninstall <name>`",
+                old.join(", "),
+                needs.otherwise
+            ),
+        ));
+    }
+    if !unsure.is_empty() {
+        out.push(check(
+            id,
+            Level::Warn,
+            format!(
+                "cannot tell whether these rustup toolchains, pre-releases of {program} \
+                 {major}.{minor}, are new enough, since some predate what it needs: {}; if not, \
+                 in a workspace whose rust-toolchain.toml pins one, {}; pin a release instead",
+                unsure.join(", "),
+                needs.otherwise
+            ),
+        ));
+    }
+    if !unread.is_empty() {
+        out.push(check(
+            id,
+            Level::Warn,
+            format!(
+                "cannot read the {program} version of rustup toolchains: {}",
+                unread.join("; ")
+            ),
+        ));
+    }
+    out
 }
 
 fn go_check(ctx: &Ctx<'_>, id: &str, var: &str, expected: &str) -> Check {
@@ -494,6 +831,183 @@ mod tests {
         );
     }
 
+    const OLD_CARGO: &str = "cargo 1.90.0 (840b83a10 2025-07-30)";
+    const NEW_CARGO: &str = "cargo 1.98.1 (x 2026-08-05)";
+
+    /// A set-up home with `cargo-build` enabled and a new enough cargo in
+    /// the home folder.
+    fn cargo_setup() -> (TempDir, crate::paths::Paths, FakeSys) {
+        let (d, paths, sys) = setup();
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let options = InitOptions {
+            enable: vec![tools::find("cargo-build").unwrap()],
+            ..InitOptions::default()
+        };
+        init(&ctx, &options).unwrap();
+        sys.versions
+            .borrow_mut()
+            .insert("cargo".to_owned(), NEW_CARGO.to_owned());
+        (d, paths, sys)
+    }
+
+    /// A toolchain folder under `d`; `version` is what its cargo prints,
+    /// `None` for a toolchain without cargo (a linked one).
+    fn toolchain(
+        d: &TempDir,
+        sys: &FakeSys,
+        name: &str,
+        default: bool,
+        version: Option<&str>,
+    ) -> sys::Toolchain {
+        let dir = d.path().join("rustup").join(name);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        if let Some(v) = version {
+            let cargo = dir.join("bin/cargo");
+            fs::write(&cargo, "").unwrap();
+            sys.versions
+                .borrow_mut()
+                .insert(cargo.display().to_string(), v.to_owned());
+        }
+        sys::Toolchain {
+            name: name.to_owned(),
+            dir,
+            default,
+        }
+    }
+
+    /// doctor's lines about rustup toolchains.
+    fn toolchain_lines(d: &Doctor) -> Vec<(Level, String)> {
+        d.checks
+            .iter()
+            .filter(|c| c.name == "cargo-build" && c.detail.contains("toolchains"))
+            .map(|c| (c.level, c.detail.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn warns_about_installed_toolchains_older_than_cargo_1_91() {
+        let (d, paths, sys) = cargo_setup();
+        let ctx = Ctx {
+            paths,
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let toolchain = |name: &str, default: bool, version: Option<&str>| {
+            toolchain(&d, &sys, name, default, version)
+        };
+        let old = OLD_CARGO;
+        let lines = toolchain_lines;
+
+        *sys.toolchains.borrow_mut() = Some(vec![
+            // The default the home folder runs: checked on its own.
+            toolchain("stable", true, Some(NEW_CARGO)),
+            toolchain("1.90.0", false, Some(old)),
+            toolchain(
+                "nightly-2025-08-01",
+                false,
+                Some("cargo 1.91.0-nightly (a 2025-08-01)"),
+            ),
+            toolchain("beta", false, Some("cargo 1.91.0-beta.3 (b 2025-09-20)")),
+            toolchain("1.98.1", false, Some("cargo 1.98.1 (x 2026-08-05)")),
+            toolchain("linked", false, None),
+        ]);
+        let d = run(&ctx, false).unwrap();
+        let found = lines(&d);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().all(|(level, _)| *level == Level::Warn));
+        assert!(found[0].1.starts_with(
+            "rustup toolchains older than cargo 1.91: 1.90.0 (cargo 1.90.0 (840b83a10 2025-07-30)); \
+             in a workspace whose rust-toolchain.toml pins one, older Cargo ignores \
+             CARGO_BUILD_BUILD_DIR"
+        ), "{found:?}");
+        // A 1.91 nightly may predate build.build-dir; its beta came after.
+        assert!(
+            found[1].1.starts_with(
+                "cannot tell whether these rustup toolchains, pre-releases of cargo 1.91, are new \
+             enough, since some predate what it needs: nightly-2025-08-01 (cargo 1.91.0-nightly \
+             (a 2025-08-01)); if not, in a workspace whose rust-toolchain.toml pins one, older \
+             Cargo ignores CARGO_BUILD_BUILD_DIR"
+            ),
+            "{found:?}"
+        );
+        assert!(d.healthy(), "{:#?}", d.checks);
+
+        // All new enough: nothing to say.
+        *sys.toolchains.borrow_mut() =
+            Some(vec![toolchain("1.98.1", false, Some("cargo 1.98.1 (x)"))]);
+        assert!(lines(&run(&ctx, false).unwrap()).is_empty());
+
+        // A cargo that cannot be read, and rustup failing, are warnings; an
+        // old toolchain does not hide one that cannot be read.
+        let broken = toolchain("broken", false, Some("cargo ?"));
+        *sys.toolchains.borrow_mut() =
+            Some(vec![broken.clone(), toolchain("1.90.0", false, Some(old))]);
+        let found = lines(&run(&ctx, false).unwrap());
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found[0]
+                .1
+                .starts_with("rustup toolchains older than cargo 1.91: 1.90.0")
+        );
+        assert!(
+            found[1]
+                .1
+                .starts_with("cannot read the cargo version of rustup toolchains: broken: cargo ?"),
+            "{found:?}"
+        );
+        *sys.toolchains.borrow_mut() = Some(vec![broken]);
+        sys.versions
+            .borrow_mut()
+            .retain(|k, _| !k.ends_with("broken/bin/cargo"));
+        let found = lines(&run(&ctx, false).unwrap());
+        assert!(found[0].1.contains("broken: cannot run"), "{found:?}");
+        *sys.toolchains_error.borrow_mut() = Some("rustup: broken".into());
+        let found = lines(&run(&ctx, false).unwrap());
+        assert_eq!(
+            found[0],
+            (
+                Level::Warn,
+                "cannot list the rustup toolchains: rustup: broken".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn checks_the_default_toolchain_unless_the_home_folder_runs_it() {
+        let (d, paths, sys) = cargo_setup();
+        let ctx = Ctx {
+            paths,
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        // An old default the home folder does not run (a Homebrew cargo
+        // earlier in PATH, say) is checked like any other.
+        *sys.toolchains.borrow_mut() =
+            Some(vec![toolchain(&d, &sys, "stable", true, Some(OLD_CARGO))]);
+        let found = toolchain_lines(&run(&ctx, false).unwrap());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].1.starts_with(
+                "rustup toolchains older than cargo 1.91: stable (default) (cargo 1.90.0"
+            ),
+            "{found:?}"
+        );
+        // When the home folder runs it, its own check fails, and only there.
+        sys.versions
+            .borrow_mut()
+            .insert("cargo".to_owned(), OLD_CARGO.to_owned());
+        let doctor = run(&ctx, false).unwrap();
+        assert!(toolchain_lines(&doctor).is_empty(), "{:#?}", doctor.checks);
+        assert!(!doctor.healthy());
+    }
+
     #[test]
     fn checks_the_cargo_version_only_for_cargo_build() {
         let (_d, paths, sys) = setup();
@@ -536,7 +1050,7 @@ mod tests {
         assert_eq!(last.0, Level::Ok);
         assert!(
             last.1
-                .starts_with("cargo 1.91.0 (ea2d97820 2025-10-10) (default toolchain;")
+                .starts_with("cargo 1.91.0 (ea2d97820 2025-10-10) (default toolchain)")
         );
         assert!(d.healthy(), "{:#?}", d.checks);
 
@@ -557,10 +1071,35 @@ mod tests {
         assert!(!d.healthy());
         assert!(d.lines().last().unwrap().contains("cannot repair"));
 
+        // A 1.91 nightly may predate build.build-dir: doctor cannot tell.
+        set("cargo 1.91.0-nightly (abc 2025-08-01)");
+        let last = cargo(&run(&ctx, false).unwrap()).pop().unwrap();
+        assert_eq!(last.0, Level::Warn);
+        assert!(
+            last.1.starts_with(
+                "cargo 1.91.0-nightly (abc 2025-08-01): cannot tell whether this pre-release of \
+                 cargo 1.91 is new enough"
+            ),
+            "{last:?}"
+        );
+        // A 1.91 beta branched after it was stable.
+        set("cargo 1.91.0-beta.3 (abc 2025-09-20)");
+        assert_eq!(
+            cargo(&run(&ctx, false).unwrap()).pop().unwrap().0,
+            Level::Ok
+        );
+
         set("cargo unknown");
         assert_eq!(
             cargo(&run(&ctx, false).unwrap()).pop().unwrap().0,
             Level::Warn
+        );
+
+        // Without rustup there is no toolchain line.
+        assert!(
+            cargo(&run(&ctx, false).unwrap())
+                .iter()
+                .all(|(_, d)| !d.contains("toolchains"))
         );
 
         // Only cargo-build asks: Go tools get no version line.
@@ -572,5 +1111,319 @@ mod tests {
                 .filter(|c| c.name == "go-build")
                 .all(|c| !c.detail.contains("--version"))
         );
+    }
+
+    /// Sets the modification time of a file or folder.
+    fn stamp(path: &Path, t: SystemTime) {
+        use std::fs::{File, FileTimes};
+        File::open(path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(t))
+            .unwrap();
+    }
+
+    /// The warnings about writes to `id`'s old default folder.
+    fn bypasses(d: &Doctor, id: &str) -> Vec<String> {
+        d.checks
+            .iter()
+            .filter(|c| c.name == id && c.detail.contains("bypasses"))
+            .inspect(|c| assert_eq!(c.level, Level::Warn))
+            .map(|c| c.detail.clone())
+            .collect()
+    }
+
+    #[test]
+    fn warns_when_an_old_default_folder_is_written_after_enable() {
+        let (_d, paths, sys) = setup();
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        // Enabled a day ago by the fake clock; files written below carry
+        // the real time.
+        let real = SystemTime::now();
+        sys.now.set(real - Duration::from_hours(24));
+        let options = InitOptions {
+            enable: vec![
+                tools::find("go-build").unwrap(),
+                tools::find("go-mod").unwrap(),
+            ],
+            ..InitOptions::default()
+        };
+        init(&ctx, &options).unwrap();
+        sys.now.set(real + Duration::from_secs(30));
+        let doctor = || run(&ctx, false).unwrap();
+        assert!(bypasses(&doctor(), "go-build").is_empty());
+
+        // A cache kept from before the enable is fine.
+        let cache = paths.home().join("Library/Caches/go-build");
+        let before = real - Duration::from_hours(48);
+        for name in ["README", "00/a-d", "00/b-d", "ff/c-a"] {
+            let file = cache.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "x").unwrap();
+            stamp(&file, before);
+        }
+        for dir in ["00", "ff", ""] {
+            stamp(&cache.join(dir), before);
+        }
+        assert!(bypasses(&doctor(), "go-build").is_empty());
+        // Removing an entry changes its folder, but writes nothing.
+        fs::remove_file(cache.join("00/b-d")).unwrap();
+        assert!(bypasses(&doctor(), "go-build").is_empty());
+        // Only the files of changed folders are read: a new file in a
+        // folder whose time was set back is not seen.
+        fs::write(cache.join("00/late-d"), "x").unwrap();
+        stamp(&cache.join("00"), before);
+        assert!(bypasses(&doctor(), "go-build").is_empty());
+        // Finder's .DS_Store is no bypass.
+        fs::write(cache.join(".DS_Store"), "x").unwrap();
+        assert!(bypasses(&doctor(), "go-build").is_empty());
+
+        // Go run with GOENV=off writes a new entry.
+        fs::write(cache.join("ff/d-d"), vec![0u8; 3000]).unwrap();
+        let d = doctor();
+        let found = bypasses(&d, "go-build");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(
+            found[0],
+            format!(
+                "{} (2.9 KB, last written just now) was written since go-build was enabled \
+                 24 h ago, so something bypasses the setting: a process that runs Go with \
+                 GOENV=off (Go then skips its env file) or with GOCACHE in its own \
+                 environment, or a program started before go-build was enabled that kept the \
+                 old location; once it is found, move the folder to the Trash so that the next \
+                 such write shows here",
+                cache.display()
+            )
+        );
+        assert!(d.healthy(), "{:#?}", d.checks);
+        assert!(bypasses(&d, "go-mod").is_empty());
+
+        // A symlink in its place leads elsewhere and is not followed.
+        let moved = paths.home().join("moved-go-build");
+        fs::rename(&cache, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &cache).unwrap();
+        assert!(bypasses(&doctor(), "go-build").is_empty());
+
+        // go-mod: only the download cache is searched, never through a
+        // symlink, and Go's default GOPATH, which `go env GOPATH` prints
+        // too, warns once.
+        let modcache = paths.home().join("go/pkg/mod");
+        let extracted = modcache.join("example.com/m@v1.0.0/m.go");
+        fs::create_dir_all(extracted.parent().unwrap()).unwrap();
+        fs::write(&extracted, "package m").unwrap();
+        assert!(bypasses(&doctor(), "go-mod").is_empty());
+        let routed = paths.home().join("routed");
+        let download = |root: &Path| {
+            let info = root.join("download/example.com/m/@v/v1.0.0.info");
+            fs::create_dir_all(info.parent().unwrap()).unwrap();
+            fs::write(&info, "{}").unwrap();
+        };
+        download(&routed);
+        std::os::unix::fs::symlink(&routed, modcache.join("cache")).unwrap();
+        assert!(bypasses(&doctor(), "go-mod").is_empty());
+        fs::remove_file(modcache.join("cache")).unwrap();
+        download(&modcache.join("cache"));
+        let found = bypasses(&doctor(), "go-mod");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with(&format!("{} (11 B,", modcache.display())));
+        let moved = paths.home().join("moved-mod");
+        fs::rename(&modcache, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &modcache).unwrap();
+        assert!(bypasses(&doctor(), "go-mod").is_empty());
+        let gopath = paths.home().join("work");
+        sys.go_file
+            .borrow_mut()
+            .insert("GOPATH".into(), format!("{}:/elsewhere", gopath.display()));
+        let info = gopath.join("pkg/mod/cache/download/example.com/m/@v/v1.0.0.info");
+        fs::create_dir_all(info.parent().unwrap()).unwrap();
+        fs::write(&info, "{}").unwrap();
+        let found = bypasses(&doctor(), "go-mod");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with(&format!(
+                "{} (2 B, last written just now) was written since go-mod was enabled",
+                gopath.join("pkg/mod").display()
+            )) && found[0].contains("GOMODCACHE in its own environment"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn without_an_enable_time_the_last_seven_days_count() {
+        let (_d, paths, sys) = setup();
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let options = InitOptions {
+            enable: vec![tools::find("go-build").unwrap()],
+            ..InitOptions::default()
+        };
+        init(&ctx, &options).unwrap();
+        let mut state = State::load(&RealFs, &paths).unwrap().unwrap();
+        state.tools.get_mut("go-build").unwrap().enabled_at = None;
+        state.save(&RealFs, &paths).unwrap();
+        let real = SystemTime::now();
+        sys.now.set(real);
+
+        let cache = paths.home().join("Library/Caches/go-build");
+        let entry = cache.join("0a/e-d");
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(&entry, "x").unwrap();
+        let age = |days: u64| {
+            let t = real - Duration::from_hours(days * 24);
+            for p in [&entry, &cache.join("0a"), &cache] {
+                stamp(p, t);
+            }
+        };
+        age(8);
+        assert!(bypasses(&run(&ctx, false).unwrap(), "go-build").is_empty());
+        age(6);
+        let found = bypasses(&run(&ctx, false).unwrap(), "go-build");
+        assert!(
+            found[0].contains(
+                "(1 B, last written 6 days ago) was written in the last 7 days (the state \
+                 file does not say when go-build was enabled)"
+            ),
+            "{found:?}"
+        );
+
+        // An enable time ahead of the clock would hide every write.
+        let ahead = real + Duration::from_hours(24);
+        state.tools.get_mut("go-build").unwrap().enabled_at =
+            Some(ahead.duration_since(UNIX_EPOCH).unwrap().as_secs());
+        state.save(&RealFs, &paths).unwrap();
+        let found = bypasses(&run(&ctx, false).unwrap(), "go-build");
+        assert!(
+            found[0].contains(
+                "was written in the last 7 days (the recorded enable time of go-build is in \
+                 the future)"
+            ),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn sizes_stop_counting_at_the_limit() {
+        let dir = TempDir::new();
+        for (name, len) in [("a", 10), ("b/c", 20), ("b/d", 30)] {
+            let file = dir.path().join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, vec![0u8; len]).unwrap();
+        }
+        assert_eq!(tree_size(dir.path(), &mut Budget(10)), (60, true));
+        assert!(!tree_size(dir.path(), &mut Budget(2)).1);
+        assert_eq!(
+            tree_size(&dir.path().join("none"), &mut Budget(10)),
+            (0, true)
+        );
+        // Both walks share one budget, and the search stops when it runs out.
+        let mut budget = Budget(4);
+        let long_ago = SystemTime::UNIX_EPOCH;
+        assert!(newest_write(dir.path(), long_ago, &mut budget).0.is_some());
+        assert!(!tree_size(dir.path(), &mut budget).1);
+        assert_eq!(
+            newest_write(dir.path(), long_ago, &mut Budget(0)),
+            (None, false)
+        );
+        assert!(newest_write(dir.path(), long_ago, &mut Budget(10)).1);
+    }
+
+    #[test]
+    fn a_search_cut_short_says_so() {
+        let (_d, paths, sys) = setup();
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let tool = tools::find("go-build").unwrap();
+        let old = tool.old_default.unwrap();
+        let real = SystemTime::now();
+        sys.now.set(real + Duration::from_secs(30));
+        let enabled = real - Duration::from_hours(24);
+        let enabled = Some(enabled.duration_since(UNIX_EPOCH).unwrap().as_secs());
+        let lines = |limit| -> Vec<String> {
+            old_default_checks(&ctx, tool, old, enabled, limit)
+                .into_iter()
+                .inspect(|c| assert_eq!(c.level, Level::Warn))
+                .map(|c| c.detail)
+                .collect()
+        };
+        let cache = paths.home().join("Library/Caches/go-build");
+
+        // Old entries only, more than the search may list: it says it
+        // cannot tell.
+        let before = real - Duration::from_hours(48);
+        for name in ["00/a-d", "01/b-d"] {
+            let file = cache.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "x").unwrap();
+            stamp(&file, before);
+            stamp(file.parent().unwrap(), before);
+        }
+        stamp(&cache, before);
+        assert!(lines(10).is_empty());
+        let found = lines(1);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with(&format!(
+                "{} holds more entries than doctor reads (1), so it cannot tell whether the \
+                 folder was written since go-build was enabled 24 h ago",
+                cache.display()
+            )),
+            "{found:?}"
+        );
+
+        // A new entry found with the last of the budget: no size to show.
+        let (_d2, paths2, _) = setup();
+        let ctx2 = Ctx {
+            paths: paths2.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let lines2 = || -> Vec<String> {
+            old_default_checks(&ctx2, tool, old, enabled, 1)
+                .into_iter()
+                .map(|c| c.detail)
+                .collect()
+        };
+        let only = paths2.home().join("Library/Caches/go-build");
+        fs::create_dir_all(&only).unwrap();
+        fs::write(only.join("e-d"), "x").unwrap();
+        let found = lines2();
+        assert!(
+            found[0].contains("(size not counted, last written just now) was written"),
+            "{found:?}"
+        );
+        // Found before the budget ran out, with entries left unread.
+        fs::write(only.join("f-d"), "x").unwrap();
+        let found = lines2();
+        assert!(
+            found[0].contains(
+                "(size not counted, last written just now or later: the search stopped after \
+                 1 entries) was written"
+            ),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn ages_read_well() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_hours(1000);
+        let ago_by = |secs: u64| ago(now, now - Duration::from_secs(secs));
+        assert_eq!(ago_by(59), "just now");
+        assert_eq!(ago_by(60 * 61), "61 min ago");
+        assert_eq!(ago_by(3600 * 47), "47 h ago");
+        assert_eq!(ago_by(3600 * 49), "2 days ago");
+        assert_eq!(ago(now, now + Duration::from_secs(5)), "just now");
     }
 }

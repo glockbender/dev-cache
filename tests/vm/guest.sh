@@ -176,8 +176,8 @@ detach -force
 wait "$builder"
 build_exit=$?
 if wait_for 90 link_is "$local_target" >/dev/null && (cd "$work/hello" && go build -o /dev/null .); then
-    attach "$work/main"
     seen=$(recoveries)
+    attach "$work/main"
     if wait_for 150 link_is "$external" >/dev/null &&
         (($(recoveries) > seen)) &&
         (cd "$work/hello" && go build -a -o /dev/null std); then
@@ -213,11 +213,15 @@ fi
 
 # 5b. Forced detach during a cargo rebuild over an older build. Recovery
 #     must keep the old units and delete the recent ones, and Cargo must then
-#     rebuild b against the new a, not link the stale one.
+#     rebuild b against the new a, not link the stale one. Recovery judges a
+#     file by its change time (ctime), which nothing can set back, so the
+#     older build has to be older than the 10-minute window for real.
 if ! out=$(zcargo 2>&1); then
     fail "cargo build before the detach" "$out"
 fi
-find "$external/cargo-build" -exec touch -h -t 202001010000 {} +
+touch "$work/old-build"
+older=$SECONDS
+while ((SECONDS - older < 11 * 60)); do sleep 10; done
 rs_value 2
 zcargo >/dev/null 2>&1 &
 cargo_job=$!
@@ -236,8 +240,8 @@ attach "$work/main"
 if ((cargo_exit == 0)); then
     fail "forced detach during a cargo build" "the build finished before the detach; nothing was interrupted"
 elif wait_for 150 link_is "$external" >/dev/null && (($(recoveries) > seen)) &&
-    kept=$(find "$external/cargo-build" -type f ! -newermt 2021-01-01 | wc -l) && ((kept > 0)) &&
-    left=$(find "$external/cargo-build" -type f -newermt 2021-01-01 | wc -l) && ((left == 0)) &&
+    kept=$(find "$external/cargo-build" -type f ! -newercc "$work/old-build" | wc -l) && ((kept > 0)) &&
+    left=$(find "$external/cargo-build" -type f -newercc "$work/old-build" | wc -l) && ((left == 0)) &&
     out=$(zcargo 2>&1) && ! [[ -d $work/rs/target/debug/deps ]]; then
     pass "forced detach during a cargo rebuild recovers (build exit $cargo_exit, $((kept)) old files kept, recent ones deleted)"
 else
@@ -271,6 +275,39 @@ fi
 detach
 attach "$work/main"
 wait_for 150 link_is "$external" >/dev/null
+
+# 5d. A Cargo build that starts in the local folder while eject waits for an
+#     open file keeps the link there: eject is refused, the flag stays (the
+#     volume was in use), and the LaunchAgent recovers the volume and moves
+#     the link back after the build. Linking a real binary needs a C linker the VM lacks, so a
+#     copy of sleep named cargo stands in for a long build.
+mkdir -p "$work/fake"
+cp /bin/sleep "$work/fake/cargo"
+(exec 3>"$external/go-build/held"; exec sleep 60) &
+holder=$!
+sleep 1
+seen=$(recoveries)
+dc --json eject --timeout 3 >"$work/eject.json" 2>&1 &
+eject_job=$!
+wait_for 10 link_is "$local_target" >/dev/null
+"$work/fake/cargo" 30 &
+fake_cargo=$!
+wait "$eject_job"
+code=$?
+out=$(cat "$work/eject.json")
+if ((code == 1)) && [[ $out == *'"outcome": "refused"'* && $out == *'"link": "local"'* ]] &&
+    link_is "$local_target" && [[ -e /Volumes/devcache/.dev-cache-dirty ]]; then
+    pass "eject keeps the link local while a Cargo build started there runs"
+else
+    fail "eject keeps the link local while a Cargo build started there runs" "code $code, link $(link): $out"
+fi
+kill "$holder" "$fake_cargo" 2>/dev/null
+wait "$holder" "$fake_cargo" 2>/dev/null
+if wait_for 90 link_is "$external" >/dev/null && (($(recoveries) > seen)); then
+    pass "the LaunchAgent recovers the volume and moves the link back after the build"
+else
+    fail "link back after the build" "link $(link), recoveries $(recoveries) (was $seen)"
+fi
 
 # 6. Another disk named devcache without the marker is ignored.
 detach

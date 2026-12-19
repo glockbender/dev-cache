@@ -82,6 +82,8 @@ fn unset_go_setting_is_restored_as_unset() {
     let mut state = w.init();
     let before = w.snapshot();
     let ctx = w.ctx(&RealFs);
+    // Part way through a second: the enable time rounds up.
+    w.sys.now.set(w.sys.now.get() - Duration::from_millis(400));
     assert_eq!(
         enable(&ctx, &mut state, tool("go-build")).unwrap(),
         Change::Enabled
@@ -95,7 +97,9 @@ fn unset_go_setting_is_restored_as_unset() {
         Previous::GoEnv { value: None }
     );
     assert!(w.paths.local_target().join("go-build").is_dir());
-    // Re-enabling keeps the recorded previous value.
+    assert_eq!(state.tools["go-build"].enabled_at, Some(1_800_000_007));
+    // Re-enabling keeps the recorded previous value and the enable time.
+    w.sys.now.set(w.sys.now.get() + Duration::from_hours(5));
     assert_eq!(
         enable(&ctx, &mut state, tool("go-build")).unwrap(),
         Change::AlreadyEnabled
@@ -103,6 +107,10 @@ fn unset_go_setting_is_restored_as_unset() {
     assert_eq!(
         state.tools["go-build"].previous,
         Previous::GoEnv { value: None }
+    );
+    assert_eq!(
+        State::load(&RealFs, &w.paths).unwrap().unwrap().tools["go-build"].enabled_at,
+        Some(1_800_000_007)
     );
     assert_eq!(
         disable(&ctx, &mut state, "go-build").unwrap(),

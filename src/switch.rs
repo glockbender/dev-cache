@@ -364,6 +364,7 @@ mod tests {
                     status: Status::Enabled,
                     var: "GOCACHE".into(),
                     previous: Previous::GoEnv { value: None },
+                    enabled_at: None,
                 },
             );
             Self {

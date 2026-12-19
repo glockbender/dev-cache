@@ -49,6 +49,9 @@ pub struct Tool {
     pub mechanism: Mechanism,
     /// Where the tool keeps its data by default.
     pub default_location: &'static str,
+    /// That folder, when it is a fixed one doctor can watch: whatever is
+    /// written there after the tool was enabled bypassed the setting.
+    pub old_default: Option<OldDefault>,
     /// Appended to `~/dev-cache/<id>` to form the setting's value; empty for
     /// most tools. Cargo's `{workspace-path-hash}` gives each workspace its
     /// own folder; Hugging Face's `/hub` keeps the hub cache in the same
@@ -66,6 +69,30 @@ pub struct Tool {
     pub needs: Option<Needs>,
 }
 
+/// What a folder path is relative to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Under {
+    /// The home folder.
+    Home,
+    /// Go's GOPATH: `~/go`, and the first entry of `go env GOPATH` when that
+    /// differs.
+    GoPath,
+}
+
+/// A tool's default folder, watched once the tool points elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OldDefault {
+    /// What `path` is relative to.
+    pub under: Under,
+    /// The folder.
+    pub path: &'static str,
+    /// The sub-folder every write passes through (`""` for all of it); only
+    /// it is searched, to keep the walk short.
+    pub probe: &'static str,
+    /// What writes there although the tool is enabled, for the report.
+    pub bypass: &'static str,
+}
+
 /// A program version a tool needs before its setting has any effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Needs {
@@ -79,6 +106,10 @@ pub struct Needs {
     pub scope: &'static str,
     /// What to do about an older version.
     pub remedy: &'static str,
+    /// Whether the program comes with each rustup toolchain, so that every
+    /// installed one is checked too: a workspace whose `rust-toolchain.toml`
+    /// pins one gets it, whatever the default is.
+    pub per_toolchain: bool,
 }
 
 /// Every supported tool, in display order.
@@ -88,6 +119,14 @@ pub const TOOLS: &[Tool] = &[
         what: "Go build cache",
         mechanism: Mechanism::GoEnv("GOCACHE"),
         default_location: "~/Library/Caches/go-build",
+        old_default: Some(OldDefault {
+            under: Under::Home,
+            path: "Library/Caches/go-build",
+            probe: "",
+            bypass: "a process that runs Go with GOENV=off (Go then skips its env file) or with \
+                     GOCACHE in its own environment, or a program started before go-build was \
+                     enabled that kept the old location",
+        }),
         value_suffix: "",
         writers: &["go"],
         unsafe_to_mix: false,
@@ -103,6 +142,15 @@ pub const TOOLS: &[Tool] = &[
         what: "Go module cache",
         mechanism: Mechanism::GoEnv("GOMODCACHE"),
         default_location: "~/go/pkg/mod",
+        old_default: Some(OldDefault {
+            under: Under::GoPath,
+            path: "pkg/mod",
+            // Go downloads every module here before it extracts it beside.
+            probe: "cache/download",
+            bypass: "a process that runs Go with GOENV=off (Go then skips its env file) or with \
+                     GOMODCACHE in its own environment, or a program started before go-mod was \
+                     enabled that kept the old location",
+        }),
         value_suffix: "",
         writers: &["go"],
         unsafe_to_mix: false,
@@ -118,6 +166,7 @@ pub const TOOLS: &[Tool] = &[
         what: "Cargo intermediate build artifacts (build.build-dir)",
         mechanism: Mechanism::EnvVar("CARGO_BUILD_BUILD_DIR"),
         default_location: "<workspace>/target",
+        old_default: None,
         value_suffix: "/{workspace-path-hash}",
         writers: &["cargo", "rustc", "cargo-nextest", "cargo-llvm-cov"],
         unsafe_to_mix: true,
@@ -135,8 +184,9 @@ pub const TOOLS: &[Tool] = &[
             program: "cargo",
             min: (1, 91),
             otherwise: "older Cargo ignores CARGO_BUILD_BUILD_DIR and builds into target/",
-            scope: "default toolchain; a workspace whose rust-toolchain.toml pins an older one is not checked",
+            scope: "default toolchain",
             remedy: "make a newer toolchain the default, e.g. `rustup update stable && rustup default stable`",
+            per_toolchain: true,
         }),
     },
     Tool {
@@ -144,6 +194,7 @@ pub const TOOLS: &[Tool] = &[
         what: "tart virtual machines and images",
         mechanism: Mechanism::EnvVar("TART_HOME"),
         default_location: "~/.tart",
+        old_default: None,
         value_suffix: "",
         writers: &["tart"],
         unsafe_to_mix: false,
@@ -162,6 +213,7 @@ pub const TOOLS: &[Tool] = &[
         // HF_HOME on the internal disk.
         mechanism: Mechanism::EnvVar("HF_HUB_CACHE"),
         default_location: "~/.cache/huggingface/hub",
+        old_default: None,
         value_suffix: "/hub",
         writers: &[],
         unsafe_to_mix: false,
@@ -187,6 +239,7 @@ pub const TOOLS: &[Tool] = &[
         what: "uv package cache",
         mechanism: Mechanism::EnvVar("UV_CACHE_DIR"),
         default_location: "~/.cache/uv",
+        old_default: None,
         value_suffix: "",
         writers: &[],
         unsafe_to_mix: false,

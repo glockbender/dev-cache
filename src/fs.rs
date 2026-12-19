@@ -5,9 +5,10 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
-use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -86,6 +87,13 @@ pub trait Fs {
         fs::metadata(path)
     }
 
+    /// The change time (ctime) of the file behind `meta`, if it has a
+    /// readable one. Tests replace it to age files through their mtime: a
+    /// real ctime cannot be set back.
+    fn changed(&self, meta: &fs::Metadata) -> Option<SystemTime> {
+        ctime(meta)
+    }
+
     /// Entries of a folder, sorted.
     ///
     /// # Errors
@@ -97,6 +105,14 @@ pub trait Fs {
         entries.sort();
         Ok(entries)
     }
+}
+
+/// The change time (ctime) of the file behind `meta`; `None` before 1970.
+#[must_use]
+pub fn ctime(meta: &fs::Metadata) -> Option<SystemTime> {
+    let secs = u64::try_from(meta.ctime()).ok()?;
+    let nanos = u32::try_from(meta.ctime_nsec()).ok()?;
+    Some(SystemTime::UNIX_EPOCH + Duration::new(secs, nanos))
 }
 
 /// The real file system.

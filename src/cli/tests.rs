@@ -75,6 +75,16 @@ fn parses_every_command() {
         parsed("eject --timeout=2"),
         Command::Eject(Duration::from_secs(2))
     );
+    // A wait too long for the clock is cut to a year.
+    let year = Duration::from_hours(365 * 24);
+    assert_eq!(
+        parsed("eject --timeout 18446744073709551615"),
+        Command::Eject(year)
+    );
+    assert_eq!(
+        parsed("switch --wait 18446744073709551615"),
+        Command::Switch(year)
+    );
     assert_eq!(parsed("status"), Command::Status);
     assert_eq!(parsed("doctor --fix"), Command::Doctor(true));
     assert_eq!(parsed("uninstall"), Command::Uninstall(false));

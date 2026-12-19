@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 use crate::error::{Error, Result};
 use crate::fs::{Fs, RealFs};
 use crate::paths::Paths;
-use crate::sys::{Proc, Sys};
+use crate::sys::{Proc, Sys, Toolchain};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -149,6 +149,11 @@ pub struct FakeSys {
     pub procs: RefCell<Vec<Proc>>,
     /// How many more `processes_named` calls still see the processes.
     pub procs_for_calls: Cell<usize>,
+    /// How many `processes_named` calls see nothing before the processes
+    /// start.
+    pub procs_start_after: Cell<usize>,
+    /// `ps` fails with this message after the given number of calls.
+    pub procs_error: RefCell<Option<(usize, String)>>,
     /// Open files: (path, process).
     pub open: RefCell<Vec<(PathBuf, Proc)>>,
     /// How many more `open_files_under` calls still see the open files.
@@ -165,6 +170,10 @@ pub struct FakeSys {
     pub now: Cell<SystemTime>,
     /// What `program_version` prints per program; a missing one cannot run.
     pub versions: RefCell<BTreeMap<String, String>>,
+    /// rustup's toolchains; `None` without rustup.
+    pub toolchains: RefCell<Option<Vec<Toolchain>>>,
+    /// Result of `rustup_toolchains` (rustup failing).
+    pub toolchains_error: RefCell<Option<String>>,
 }
 
 impl FakeSys {
@@ -179,6 +188,7 @@ impl FakeSys {
             "GOMODCACHE".to_owned(),
             home.join("go/pkg/mod").display().to_string(),
         );
+        go_defaults.insert("GOPATH".to_owned(), home.join("go").display().to_string());
         Self {
             steps,
             uuids: RefCell::default(),
@@ -191,11 +201,15 @@ impl FakeSys {
             open_for_calls: Cell::new(usize::MAX),
             open_error: RefCell::default(),
             procs_for_calls: Cell::new(usize::MAX),
+            procs_start_after: Cell::new(0),
+            procs_error: RefCell::default(),
             verify_error: RefCell::default(),
             unmount_error: RefCell::default(),
             unmounted: RefCell::default(),
             now: Cell::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007)),
             versions: RefCell::default(),
+            toolchains: RefCell::default(),
+            toolchains_error: RefCell::default(),
         }
     }
 
@@ -211,6 +225,12 @@ impl Sys for FakeSys {
             .get(program)
             .cloned()
             .ok_or_else(|| Error::new(format!("cannot run {program}: not found")))
+    }
+    fn rustup_toolchains(&self) -> Result<Option<Vec<Toolchain>>> {
+        if let Some(e) = self.toolchains_error.borrow().clone() {
+            return Err(Error::new(e));
+        }
+        Ok(self.toolchains.borrow().clone())
     }
     fn volume_uuid(&self, mount: &Path) -> Result<String> {
         self.uuids
@@ -272,6 +292,17 @@ impl Sys for FakeSys {
         Ok(self.loaded.get())
     }
     fn processes_named(&self, names: &[&str]) -> Result<Vec<Proc>> {
+        if let Some((calls, e)) = self.procs_error.borrow_mut().as_mut() {
+            if *calls == 0 {
+                return Err(Error::new(e.clone()));
+            }
+            *calls -= 1;
+        }
+        let before = self.procs_start_after.get();
+        if before > 0 {
+            self.procs_start_after.set(before - 1);
+            return Ok(Vec::new());
+        }
         let left = self.procs_for_calls.get();
         if left == 0 {
             return Ok(Vec::new());

@@ -277,9 +277,9 @@ attach "$work/main"
 wait_for 150 link_is "$external" >/dev/null
 
 # 5d. A Cargo build that starts in the local folder while eject waits for an
-#     open file keeps the link there: eject is refused, the flag is cleared,
-#     and the LaunchAgent moves the link back after the build, without a
-#     recovery. Linking a real binary needs a C linker the VM lacks, so a
+#     open file keeps the link there: eject is refused, the flag stays (the
+#     volume was in use), and the LaunchAgent recovers the volume and moves
+#     the link back after the build. Linking a real binary needs a C linker the VM lacks, so a
 #     copy of sleep named cargo stands in for a long build.
 mkdir -p "$work/fake"
 cp /bin/sleep "$work/fake/cargo"
@@ -296,15 +296,15 @@ wait "$eject_job"
 code=$?
 out=$(cat "$work/eject.json")
 if ((code == 1)) && [[ $out == *'"outcome": "refused"'* && $out == *'"link": "local"'* ]] &&
-    link_is "$local_target" && ! [[ -e /Volumes/devcache/.dev-cache-dirty ]]; then
+    link_is "$local_target" && [[ -e /Volumes/devcache/.dev-cache-dirty ]]; then
     pass "eject keeps the link local while a Cargo build started there runs"
 else
     fail "eject keeps the link local while a Cargo build started there runs" "code $code, link $(link): $out"
 fi
 kill "$holder" "$fake_cargo" 2>/dev/null
 wait "$holder" "$fake_cargo" 2>/dev/null
-if wait_for 90 link_is "$external" >/dev/null && (($(recoveries) == seen)); then
-    pass "the LaunchAgent moves the link back after the build without a recovery"
+if wait_for 90 link_is "$external" >/dev/null && (($(recoveries) == seen + 1)); then
+    pass "the LaunchAgent recovers the volume and moves the link back after the build"
 else
     fail "link back after the build" "link $(link), recoveries $(recoveries) (was $seen)"
 fi

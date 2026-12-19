@@ -536,6 +536,45 @@ mod tests {
     }
 
     #[test]
+    fn stale_go_module_locks_older_than_the_window_go_too() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        // A clock behind every real change time makes the window follow the
+        // mtimes set here, as files written long ago on a real volume do.
+        let now = SystemTime::now() - Duration::from_hours(24);
+        sys.now.set(now);
+        let mount = dir.path().join("vol");
+        let gm = Paths::external_target(&mount).join("go-mod");
+        let ok = gm.join("cache/download/example.com/ok/@v");
+        let min = |m: u64| Duration::from_secs(m * 60);
+        for name in ["v1.0.0.lock", "v1.0.0.zip123.tmp", "v1.0.0.zip"] {
+            touch(&ok.join(name), min(120), now);
+        }
+        let info = gm.join("cache/download/example.com/new/@v/v2.0.0.info");
+        touch(&info, min(1), now);
+
+        let ctx = Ctx {
+            paths,
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/bin/dev-cache"),
+        };
+        assert_eq!(
+            run(&ctx, &mount).unwrap(),
+            Report {
+                recent: 1,
+                leftovers: 2,
+                partial_modules: 0
+            }
+        );
+        assert!(!info.exists());
+        assert!(!ok.join("v1.0.0.lock").exists());
+        assert!(!ok.join("v1.0.0.zip123.tmp").exists());
+        assert!(ok.join("v1.0.0.zip").exists());
+    }
+
+    #[test]
     fn a_copy_that_kept_an_older_mtime_counts_as_written_when_copied() {
         // `cp -p` writes the data, then sets the old mtime: the ctime is the
         // copy time. Cut short now, it must go with the other recent writes.

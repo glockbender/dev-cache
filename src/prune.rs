@@ -286,12 +286,11 @@ pub fn prune_roots(
     let now = ctx.sys.now();
     let limit = DAY.saturating_mul(u32::try_from(older_than_days).unwrap_or(u32::MAX));
     let mut prune = Prune::new(older_than_days, dry_run);
-    for root in roots {
-        if ctx
-            .fs
-            .symlink_metadata(root)
-            .is_ok_and(|m| m.file_type().is_symlink())
-        {
+    // Taken before any root is walked: a disk can be pulled while an
+    // earlier root is still being pruned.
+    let found: Vec<_> = roots.iter().map(|r| ctx.fs.symlink_metadata(r)).collect();
+    for (root, meta) in roots.iter().zip(found) {
+        if meta.as_ref().is_ok_and(|m| m.file_type().is_symlink()) {
             prune.skipped.push(format!(
                 "{} is a symlink; prune does not follow it",
                 root.display()
@@ -355,6 +354,15 @@ pub fn prune_roots(
                     _ => {}
                 }
             }
+        }
+        // A pulled disk takes its mount point with it: every folder then
+        // reads as gone, which must not pass for a finished run.
+        if meta.is_ok() && ctx.fs.symlink_metadata(root).is_err() {
+            prune.stopped = Some(format!(
+                "stopped: {} disappeared during the run (disk disconnected?); \
+                 prune again when it is back",
+                root.display()
+            ));
         }
     }
     Ok(prune)
@@ -588,8 +596,11 @@ mod tests {
     /// build deletes a temporary file mid-walk.
     #[derive(Debug)]
     struct VanishingFs {
-        /// `remove_dir_all` finds the folder gone (its volume pulled out).
+        /// `remove_dir_all` finds the folder gone.
         remove_finds_nothing: bool,
+        /// `remove_dir_all` takes this whole root away first, as a pulled
+        /// disk does.
+        pull: Option<PathBuf>,
     }
 
     impl Fs for VanishingFs {
@@ -606,7 +617,10 @@ mod tests {
             RealFs.remove_file(path)
         }
         fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
-            if self.remove_finds_nothing {
+            if let Some(root) = &self.pull {
+                RealFs.remove_dir_all(root)?;
+            }
+            if self.remove_finds_nothing || self.pull.is_some() {
                 return Err(ErrorKind::NotFound.into());
             }
             RealFs.remove_dir_all(path)
@@ -639,6 +653,7 @@ mod tests {
         let roots = [w.local.clone()];
         let fs = VanishingFs {
             remove_finds_nothing: false,
+            pull: None,
         };
         let p = prune_roots(&w.ctx_with(&fs), &roots, 30, false).unwrap();
         assert!(p.complete(), "{:?}", p.failed);
@@ -653,10 +668,58 @@ mod tests {
         file(&w.local, &format!("{OLD}/x"), days(45), now);
         let fs = VanishingFs {
             remove_finds_nothing: true,
+            pull: None,
         };
         let p = prune_roots(&w.ctx_with(&fs), std::slice::from_ref(&w.local), 30, false).unwrap();
         assert!(p.removed.is_empty());
         assert_eq!(p.freed(), 0);
+        // The root is still there: someone else removed the folder.
+        assert!(p.complete());
+    }
+
+    #[test]
+    fn a_disk_pulled_mid_run_stops_it() {
+        let w = World::new();
+        let now = w.now();
+        file(&w.local, &format!("{OLD}/x"), days(45), now);
+        file(&w.local, &format!("{GONE}/x"), days(45), now);
+        let fs = VanishingFs {
+            remove_finds_nothing: false,
+            pull: Some(w.local.clone()),
+        };
+        let p = prune_roots(&w.ctx_with(&fs), std::slice::from_ref(&w.local), 30, false).unwrap();
+        assert!(p.removed.is_empty());
+        assert!(!p.complete());
+        assert!(p.stopped.as_deref().unwrap().contains("disappeared"));
+        assert_eq!(
+            p.lines().last().unwrap(),
+            "nothing removed; 0 younger folders kept"
+        );
+        // A root that was never there is no news.
+        let p = prune_roots(&w.ctx(), std::slice::from_ref(&w.local), 30, false).unwrap();
+        assert!(p.complete());
+    }
+
+    #[test]
+    fn a_disk_pulled_while_an_earlier_root_is_pruned_stops_it() {
+        let w = World::new();
+        let now = w.now();
+        file(&w.local, &format!("{OLD}/x"), days(45), now);
+        file(&w.external, &format!("{GONE}/x"), days(45), now);
+        // Removing the local folder is when the volume goes.
+        let fs = VanishingFs {
+            remove_finds_nothing: false,
+            pull: Some(w.external.clone()),
+        };
+        let roots = [w.local.clone(), w.external.clone()];
+        let p = prune_roots(&w.ctx_with(&fs), &roots, 30, false).unwrap();
+        assert!(!p.complete());
+        assert!(
+            p.stopped
+                .as_deref()
+                .unwrap()
+                .contains(&w.external.display().to_string())
+        );
     }
 
     #[test]

@@ -34,6 +34,13 @@ pub trait Sys {
     /// When `diskutil` fails or prints no UUID.
     fn volume_uuid(&self, mount: &Path) -> Result<String>;
 
+    /// The first line `<program> --version` prints, run in `dir` so that a
+    /// toolchain file in the current folder does not choose the version.
+    ///
+    /// # Errors
+    /// When the program is missing or fails.
+    fn program_version(&self, program: &str, dir: &Path) -> Result<String>;
+
     /// `go env <var>`: the value Go uses.
     ///
     /// # Errors
@@ -202,6 +209,25 @@ pub fn parse_volume_uuid(info: &str) -> Option<String> {
     parse_info_field(info, "Volume UUID")
 }
 
+/// The (major, minor) version in a `--version` line such as
+/// `cargo 1.98.1 (abc123 2026-10-01)`: the first word that starts with a
+/// digit.
+#[must_use]
+pub fn parse_version(line: &str) -> Option<(u32, u32)> {
+    let word = line
+        .split_whitespace()
+        .find(|w| w.starts_with(|c: char| c.is_ascii_digit()))?;
+    let mut parts = word.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts
+        .next()?
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    Some((major, minor))
+}
+
 fn is_mount_point(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     let parent = path.parent().unwrap_or(path);
@@ -264,6 +290,28 @@ impl Sys for RealSys {
         let info = run_ok("/usr/sbin/diskutil", &["info", path_arg(mount)?])?;
         parse_volume_uuid(&info)
             .ok_or_else(|| Error::new(format!("no volume UUID for {}", mount.display())))
+    }
+
+    fn program_version(&self, program: &str, dir: &Path) -> Result<String> {
+        // rustup sets RUSTUP_TOOLCHAIN for everything a toolchain binary
+        // starts, and it beats both the default and toolchain files.
+        let out = Command::new(program)
+            .arg("--version")
+            .current_dir(dir)
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .output()
+            .map_err(|e| Error::new(format!("cannot run {program}: {e}")))?;
+        if !out.status.success() {
+            return Err(Error::new(format!(
+                "{program} --version failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned())
     }
 
     fn go_env(&self, var: &str) -> Result<String> {
@@ -556,5 +604,62 @@ mod tests {
             procs.iter().any(|p| p.pid == std::process::id()),
             "{procs:?}"
         );
+    }
+
+    #[test]
+    fn parses_version_lines() {
+        assert_eq!(
+            parse_version("cargo 1.98.1 (abc123 2026-10-01)"),
+            Some((1, 98))
+        );
+        assert_eq!(
+            parse_version("cargo 1.91.0-nightly (abc 2025-08-01)"),
+            Some((1, 91))
+        );
+        assert_eq!(parse_version("tool 2.7"), Some((2, 7)));
+        assert_eq!(parse_version("cargo 1"), None);
+        assert_eq!(parse_version("cargo"), None);
+        assert_eq!(parse_version(""), None);
+    }
+
+    #[test]
+    fn reads_a_program_version_in_a_folder() {
+        let dir = TempDir::new();
+        let sys = RealSys::new(None);
+        let line = sys.program_version(env!("CARGO"), dir.path()).unwrap();
+        assert!(line.starts_with("cargo "), "{line}");
+        assert!(!line.contains('\n'));
+        assert!(parse_version(&line).is_some_and(|v| v >= (1, 91)));
+        // ls has no --version on macOS: the failure names the program.
+        assert!(
+            sys.program_version("/bin/ls", dir.path())
+                .is_err_and(|e| e.message().contains("/bin/ls --version failed"))
+        );
+        assert!(
+            sys.program_version("/nonexistent/prog", dir.path())
+                .is_err_and(|e| e.message().contains("cannot run /nonexistent/prog"))
+        );
+    }
+
+    #[test]
+    fn a_program_version_is_read_without_rustup_toolchain() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Under rustup's cargo the tests inherit the variable; without
+        // rustup there is nothing to drop and nothing to show.
+        if std::env::var_os("RUSTUP_TOOLCHAIN").is_none() {
+            return;
+        }
+        let dir = TempDir::new();
+        let probe = dir.path().join("probe");
+        fs::write(
+            &probe,
+            "#!/bin/sh\nif [ -z \"$RUSTUP_TOOLCHAIN\" ]; then echo 'probe unset'; else echo \"probe $RUSTUP_TOOLCHAIN\"; fi\necho second\n",
+        )
+        .unwrap();
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
+        let line = RealSys::new(None)
+            .program_version(probe.to_str().unwrap(), dir.path())
+            .unwrap();
+        assert_eq!(line, "probe unset");
     }
 }

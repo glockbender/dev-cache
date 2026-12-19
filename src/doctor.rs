@@ -13,7 +13,8 @@ use crate::lock;
 use crate::ops;
 use crate::state::{State, Status};
 use crate::switch;
-use crate::tools::{self, Mechanism};
+use crate::sys;
+use crate::tools::{self, Mechanism, Needs};
 use crate::volume::{self, Volume};
 use crate::zshenv;
 
@@ -64,6 +65,8 @@ pub struct Doctor {
     pub checks: Vec<Check>,
     /// Repairs made.
     pub fixed: Vec<String>,
+    /// Whether repairs were attempted (`--fix`).
+    pub repaired: bool,
 }
 
 impl Doctor {
@@ -110,7 +113,14 @@ impl Doctor {
                 .map(|c| format!("[{}] {}: {}", c.level.as_str(), c.name, c.detail)),
         );
         if !self.healthy() {
-            lines.push("run `dev-cache doctor --fix` to repair what can be repaired".to_owned());
+            lines.push(
+                if self.repaired {
+                    "`--fix` cannot repair what still fails; see each line"
+                } else {
+                    "run `dev-cache doctor --fix` to repair what can be repaired"
+                }
+                .to_owned(),
+            );
         }
         lines
     }
@@ -125,6 +135,7 @@ pub fn run(ctx: &Ctx<'_>, fix: bool) -> Result<Doctor> {
     Ok(Doctor {
         checks: checks(ctx),
         fixed,
+        repaired: fix,
     })
 }
 
@@ -262,9 +273,45 @@ fn tool_checks(ctx: &Ctx<'_>, id: &str, status: Status) -> Vec<Check> {
     }
     let var = tool.mechanism.var();
     let expected = ctx.paths.tool_value(tool);
-    match tool.mechanism {
+    let mut out = match tool.mechanism {
         Mechanism::GoEnv(_) => vec![go_check(ctx, id, var, &expected)],
         Mechanism::EnvVar(_) => env_checks(ctx, id, var, &expected),
+    };
+    out.extend(tool.needs.map(|n| version_check(ctx, id, n)));
+    out
+}
+
+/// Whether the installed program is new enough to read the setting. Run in
+/// the home folder: that is the toolchain a workspace without its own
+/// toolchain file gets.
+fn version_check(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Check {
+    let program = needs.program;
+    let (major, minor) = needs.min;
+    match ctx.sys.program_version(program, ctx.paths.home()) {
+        Ok(line) => match sys::parse_version(&line) {
+            Some(v) if v >= needs.min => check(id, Level::Ok, format!("{line} ({})", needs.scope)),
+            Some(_) => check(
+                id,
+                Level::Fail,
+                format!(
+                    "{line}: {} (needs {program} {major}.{minor} or newer; {}); {}",
+                    needs.otherwise, needs.scope, needs.remedy
+                ),
+            ),
+            None => check(
+                id,
+                Level::Warn,
+                format!("cannot read the version {program} printed: {line}"),
+            ),
+        },
+        Err(e) => check(
+            id,
+            Level::Warn,
+            format!(
+                "{}; it needs {program} {major}.{minor} or newer",
+                e.message()
+            ),
+        ),
     }
 }
 
@@ -444,6 +491,86 @@ mod tests {
                 .unwrap()
                 .tools
                 .contains_key("go-mod")
+        );
+    }
+
+    #[test]
+    fn checks_the_cargo_version_only_for_cargo_build() {
+        let (_d, paths, sys) = setup();
+        let ctx = Ctx {
+            paths,
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let options = InitOptions {
+            enable: vec![
+                tools::find("go-build").unwrap(),
+                tools::find("cargo-build").unwrap(),
+            ],
+            ..InitOptions::default()
+        };
+        init(&ctx, &options).unwrap();
+        let cargo = |d: &Doctor| -> Vec<(Level, String)> {
+            d.checks
+                .iter()
+                .filter(|c| c.name == "cargo-build")
+                .map(|c| (c.level, c.detail.clone()))
+                .collect()
+        };
+        let set = |v: &str| {
+            sys.versions
+                .borrow_mut()
+                .insert("cargo".to_owned(), v.to_owned());
+        };
+
+        let d = run(&ctx, false).unwrap();
+        let last = cargo(&d).pop().unwrap();
+        assert_eq!(last.0, Level::Warn);
+        assert!(last.1.contains("cannot run cargo") && last.1.contains("1.91 or newer"));
+        assert!(d.healthy());
+
+        set("cargo 1.91.0 (ea2d97820 2025-10-10)");
+        let d = run(&ctx, false).unwrap();
+        let last = cargo(&d).pop().unwrap();
+        assert_eq!(last.0, Level::Ok);
+        assert!(
+            last.1
+                .starts_with("cargo 1.91.0 (ea2d97820 2025-10-10) (default toolchain;")
+        );
+        assert!(d.healthy(), "{:#?}", d.checks);
+
+        set("cargo 1.90.0 (840b83a10 2025-07-30)");
+        let d = run(&ctx, false).unwrap();
+        let last = cargo(&d).pop().unwrap();
+        assert_eq!(last.0, Level::Fail);
+        assert!(last.1.contains("builds into target/") && last.1.contains("rustup default"));
+        assert!(!d.healthy());
+        assert!(
+            d.lines()
+                .last()
+                .unwrap()
+                .contains("run `dev-cache doctor --fix`")
+        );
+        // --fix cannot change the toolchain, and says so.
+        let d = run(&ctx, true).unwrap();
+        assert!(!d.healthy());
+        assert!(d.lines().last().unwrap().contains("cannot repair"));
+
+        set("cargo unknown");
+        assert_eq!(
+            cargo(&run(&ctx, false).unwrap()).pop().unwrap().0,
+            Level::Warn
+        );
+
+        // Only cargo-build asks: Go tools get no version line.
+        assert!(
+            run(&ctx, false)
+                .unwrap()
+                .checks
+                .iter()
+                .filter(|c| c.name == "go-build")
+                .all(|c| !c.detail.contains("--version"))
         );
     }
 }

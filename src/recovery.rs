@@ -226,6 +226,31 @@ mod tests {
     }
 
     #[test]
+    fn a_clock_behind_every_write_still_counts_them_all() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let now = SystemTime::now();
+        sys.now.set(now - Duration::from_hours(2));
+        let mount = dir.path().join("vol");
+        let gb = Paths::external_target(&mount).join("go-build");
+        let min = |m: u64| Duration::from_secs(m * 60);
+        touch(&gb.join("00/old"), min(60), now);
+        touch(&gb.join("01/new"), min(5), now);
+        touch(&gb.join("02/newest"), min(1), now);
+        let ctx = Ctx {
+            paths,
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/bin/dev-cache"),
+        };
+        assert_eq!(run(&ctx, &mount).unwrap().recent, 2);
+        assert!(gb.join("00/old").exists());
+        assert!(!gb.join("01/new").exists());
+        assert!(!gb.join("02/newest").exists());
+    }
+
+    #[test]
     fn cleans_recent_files_partial_modules_and_leftovers() {
         let dir = TempDir::new();
         let paths = test_paths(&dir);

@@ -277,6 +277,16 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_being_disabled_still_holds_eject() {
+        let mut w = World::with_tools(&["cargo-build"]);
+        w.state.tools.get_mut("cargo-build").unwrap().status = Status::Restoring;
+        w.attach();
+        w.sys.procs.borrow_mut().push(proc(7, "cargo"));
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap();
+        assert!(matches!(e, Eject::Busy(..)));
+    }
+
+    #[test]
     fn waits_for_a_cargo_build_that_ends() {
         let w = World::with_tools(&["cargo-build"]);
         w.attach();

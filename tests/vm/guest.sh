@@ -322,6 +322,7 @@ plist="$HOME/Library/LaunchAgents/$label.plist"
 dc switch >/dev/null
 first=$(attachment)
 printf cut >"$external/go-build/ff/unnoticed-cut"
+sync # so that the forced detach cannot lose it
 launchctl bootout "gui/$(id -u)/$label" 2>/dev/null
 if launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then
     fail "unnoticed detach and attach" "the LaunchAgent could not be booted out"
@@ -340,9 +341,12 @@ for _ in $(seq 1 10); do
     sleep 1
 done
 second=""
-if wait_for 90 test ! -e "$external/go-build/ff/unnoticed-cut" >/dev/null &&
-    wait_for 30 link_is "$external" >/dev/null &&
-    (($(noticed) == noticed_before + 1)) && (($(recoveries) > seen)) &&
+# verifyVolume unmounts the volume while it checks, so the file's absence
+# alone proves nothing; wait for the recovery's line and the link instead.
+recovered() { (($(recoveries) > seen)); }
+if wait_for 90 recovered >/dev/null && wait_for 150 link_is "$external" >/dev/null &&
+    ! [[ -e $external/go-build/ff/unnoticed-cut ]] &&
+    (($(noticed) == noticed_before + 1)) &&
     [[ -e $external/go-build/ff/unnoticed-old ]] &&
     second=$(attachment) && [[ -n $first && -n $second && $second != "$first" ]]; then
     pass "a detach and attach no agent run saw is recovered (old file kept, recent one deleted)"

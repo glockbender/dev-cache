@@ -153,6 +153,8 @@ pub struct FakeSys {
     pub open: RefCell<Vec<(PathBuf, Proc)>>,
     /// How many more `open_files_under` calls still see the open files.
     pub open_for_calls: Cell<usize>,
+    /// Result of `open_files_under` (`lsof` failing to run).
+    pub open_error: RefCell<Option<String>>,
     /// Result of `verify_volume`.
     pub verify_error: RefCell<Option<String>>,
     /// Result of `unmount_volume`.
@@ -185,6 +187,7 @@ impl FakeSys {
             procs: RefCell::default(),
             open: RefCell::default(),
             open_for_calls: Cell::new(usize::MAX),
+            open_error: RefCell::default(),
             procs_for_calls: Cell::new(usize::MAX),
             verify_error: RefCell::default(),
             unmount_error: RefCell::default(),
@@ -273,6 +276,9 @@ impl Sys for FakeSys {
             .collect())
     }
     fn open_files_under(&self, dir: &Path) -> Result<Vec<Proc>> {
+        if let Some(e) = self.open_error.borrow().clone() {
+            return Err(Error::new(e));
+        }
         let left = self.open_for_calls.get();
         if left == 0 {
             return Ok(Vec::new());

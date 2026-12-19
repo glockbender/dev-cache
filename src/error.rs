@@ -38,6 +38,13 @@ impl Error {
         Self::new(format!("{action} {}: {err}", path.display()))
     }
 
+    /// The same error with `note` added to its message; the exit code stays.
+    #[must_use]
+    pub fn with_note(mut self, note: &str) -> Self {
+        self.message = format!("{}; {note}", self.message);
+        self
+    }
+
     /// The message shown to the user.
     #[must_use]
     pub fn message(&self) -> &str {
@@ -62,6 +69,13 @@ impl std::error::Error for Error {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_keeps_the_exit_code() {
+        let e = Error::usage("bad flag").with_note("see --help");
+        assert_eq!(e.message(), "bad flag; see --help");
+        assert_eq!(e.exit_code(), 2);
+    }
 
     #[test]
     fn carries_message_and_code() {

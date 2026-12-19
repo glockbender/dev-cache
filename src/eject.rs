@@ -3,7 +3,7 @@
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::app::Ctx;
 use crate::error::{Error, Result};
@@ -127,6 +127,7 @@ pub fn eject_mount(ctx: &Ctx<'_>, state: &State, mount: &Path, timeout: Duration
     if from.as_deref() != Some(local.as_path()) {
         switch::flip(ctx, &local)?;
     }
+    // Anything but a finished eject points the link back where it was.
     let restore = |ctx: &Ctx<'_>| -> Result<()> {
         if on_volume {
             switch::mark_dirty(ctx, mount)?;
@@ -134,7 +135,31 @@ pub fn eject_mount(ctx: &Ctx<'_>, state: &State, mount: &Path, timeout: Duration
         }
         Ok(())
     };
+    match unmount_when_closed(ctx, mount, on_volume, deadline) {
+        Ok(ejected @ Eject::Ejected(_)) => Ok(ejected),
+        Ok(other) => {
+            restore(ctx)?;
+            Ok(other)
+        }
+        // The step's error is the one to report; a failed restore is added.
+        Err(e) => Err(match restore(ctx) {
+            Ok(()) => e,
+            Err(r) => e.with_note(&format!(
+                "~/dev-cache could not be pointed back to the volume: {}",
+                r.message()
+            )),
+        }),
+    }
+}
 
+/// With the link off the volume: waits until `deadline` for open files,
+/// then clears the flag and unmounts. Leaves the link to the caller.
+fn unmount_when_closed(
+    ctx: &Ctx<'_>,
+    mount: &Path,
+    on_volume: bool,
+    deadline: SystemTime,
+) -> Result<Eject> {
     let open = loop {
         let open = ctx.sys.open_files_under(mount)?;
         if open.is_empty() || ctx.sys.now() >= deadline {
@@ -147,7 +172,6 @@ pub fn eject_mount(ctx: &Ctx<'_>, state: &State, mount: &Path, timeout: Duration
             "eject refused: open files by {}",
             describe_procs(&open)
         ));
-        restore(ctx)?;
         return Ok(Eject::Refused(mount.to_path_buf(), open));
     }
 
@@ -162,10 +186,7 @@ pub fn eject_mount(ctx: &Ctx<'_>, state: &State, mount: &Path, timeout: Duration
             _ => {}
         }
     }
-    if let Err(e) = ctx.sys.unmount_volume(mount) {
-        restore(ctx)?;
-        return Err(e);
-    }
+    ctx.sys.unmount_volume(mount)?;
     ctx.log(&format!("ejected {}", mount.display()));
     Ok(Eject::Ejected(mount.to_path_buf()))
 }
@@ -388,6 +409,59 @@ mod tests {
         assert!(err.message().contains("busy"));
         assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
         assert!(switch::dirty_flag(&w.mount()).exists());
+    }
+
+    #[test]
+    fn a_failing_lsof_points_the_link_back() {
+        let w = World::new();
+        w.attach();
+        *w.sys.open_error.borrow_mut() = Some("lsof: cannot run".into());
+        let err = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap_err();
+        assert!(err.message().contains("lsof"));
+        assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
+        assert!(switch::dirty_flag(&w.mount()).exists());
+        assert!(w.sys.unmounted.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_flag_that_cannot_be_removed_points_the_link_back() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let w = World::new();
+        w.attach();
+        let lock = |mode| {
+            std::fs::set_permissions(w.mount(), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        lock(0o555);
+        let result = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO);
+        lock(0o755);
+        assert!(result.unwrap_err().message().starts_with("remove"));
+        assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
+        assert!(switch::dirty_flag(&w.mount()).exists());
+        assert!(w.sys.unmounted.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_failed_restore_is_added_to_the_unmount_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let w = World::new();
+        w.attach();
+        // No flag to remove, and none can be written back.
+        std::fs::remove_file(switch::dirty_flag(&w.mount())).unwrap();
+        let lock = |mode| {
+            std::fs::set_permissions(w.mount(), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        lock(0o555);
+        *w.sys.unmount_error.borrow_mut() = Some("Resource busy".into());
+        let result = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO);
+        lock(0o755);
+        let err = result.unwrap_err();
+        assert!(
+            err.message()
+                .starts_with("Resource busy; ~/dev-cache could not be pointed back")
+        );
+        assert_eq!(err.exit_code(), 1);
+        // Without a flag the volume must not be used again: the link stays local.
+        assert_eq!(w.link(), Some(w.paths.local_target()));
     }
 
     #[test]

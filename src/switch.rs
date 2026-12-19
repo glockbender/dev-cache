@@ -94,12 +94,21 @@ impl Switch {
     #[must_use]
     pub fn lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
+        // Deferred with the link still on the volume: Cargo builds started
+        // there hold the recovery.
+        let held_on_volume = matches!(&self.volume, Volume::Ready { mount, .. }
+            if Paths::external_target(mount) == self.to);
         if self.reattached {
-            lines.push(
-                "the disk was detached and attached again before dev-cache noticed; \
-                 it is recovered as on any reattach"
+            lines.push(match &self.outcome {
+                Outcome::Deferred(busy) if held_on_volume => format!(
+                    "the disk was detached and attached again before dev-cache noticed; \
+                     its recovery waits for {}, and deletes what they write there meanwhile too",
+                    describe_procs(busy)
+                ),
+                _ => "the disk was detached and attached again before dev-cache noticed; \
+                      it is recovered as on any reattach"
                     .to_owned(),
-            );
+            });
         }
         if let Some(r) = &self.recovery {
             lines.push(r.describe());
@@ -107,6 +116,9 @@ impl Switch {
         lines.push(match &self.outcome {
             Outcome::Unchanged => format!("~/dev-cache already points to {}", self.to.display()),
             Outcome::Flipped => format!("~/dev-cache now points to {}", self.to.display()),
+            Outcome::Deferred(_) if held_on_volume => {
+                format!("~/dev-cache still points to {}", self.to.display())
+            }
             Outcome::Deferred(busy) => format!(
                 "volume is back, but waiting for {} before switching; still using {}",
                 describe_procs(busy),
@@ -952,6 +964,15 @@ mod tests {
         assert_eq!(w.flag(), owed);
         assert!(cut.exists());
         assert!(w.log().contains("waits for cargo (7)"), "{}", w.log());
+        let lines = s.lines();
+        assert!(
+            lines[0].contains("its recovery waits for cargo (7)"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].starts_with("~/dev-cache still points to"),
+            "{lines:?}"
+        );
         // The builds go on for an hour, writing to the volume; their writes
         // must not end the window, or the cut file would stay.
         let during = w.cache_file("during-d", seen + 30 * MIN);

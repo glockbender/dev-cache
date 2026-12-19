@@ -262,6 +262,8 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
     let local = ctx.paths.local_target();
     let desired = switch::desired_target(&ctx.paths, &volume);
     let link = switch::current_link(ctx);
+    let recovering = matches!(&volume, Volume::Ready { mount, .. }
+        if ctx.fs.symlink_metadata(&switch::dirty_flag(mount)).is_ok());
     out.push(match &link {
         Err(e) => check("link", Level::Fail, e.message()),
         Ok(None) => check("link", Level::Fail, "~/dev-cache is missing"),
@@ -273,11 +275,16 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
             Level::Warn,
             format!(
                 "the volume is attached but ~/dev-cache still points to the local folder; \
-                 the switch waits for {}files open under it to close \
+                 the switch waits for {}files open under it{} to close \
                  (the LaunchAgent retries every minute)",
                 match switch::writers(state).join(", ") {
                     w if w.is_empty() => String::new(),
                     w => format!("{w} to finish and for "),
+                },
+                if recovering {
+                    " or on the volume, which is recovered first,"
+                } else {
+                    ""
                 }
             ),
         ),

@@ -279,13 +279,13 @@ fn version_check(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Check {
     let (major, minor) = needs.min;
     match ctx.sys.program_version(program, ctx.paths.home()) {
         Ok(line) => match sys::parse_version(&line) {
-            Some(v) if v >= needs.min => check(id, Level::Ok, line),
+            Some(v) if v >= needs.min => check(id, Level::Ok, format!("{line} ({})", needs.scope)),
             Some(_) => check(
                 id,
                 Level::Fail,
                 format!(
-                    "{line}: {} (needs {program} {major}.{minor} or newer)",
-                    needs.otherwise
+                    "{line}: {} (needs {program} {major}.{minor} or newer; {})",
+                    needs.otherwise, needs.scope
                 ),
             ),
             None => check(
@@ -522,9 +522,11 @@ mod tests {
 
         set("cargo 1.91.0 (ea2d97820 2025-10-10)");
         let d = run(&ctx, false).unwrap();
-        assert_eq!(
-            cargo(&d).pop().unwrap(),
-            (Level::Ok, "cargo 1.91.0 (ea2d97820 2025-10-10)".to_owned())
+        let last = cargo(&d).pop().unwrap();
+        assert_eq!(last.0, Level::Ok);
+        assert!(
+            last.1
+                .starts_with("cargo 1.91.0 (ea2d97820 2025-10-10) (default toolchain;")
         );
         assert!(d.healthy(), "{:#?}", d.checks);
 

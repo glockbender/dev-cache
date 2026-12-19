@@ -78,6 +78,8 @@ and `brew install shellcheck`.
   `/Volumes` and `DEV_CACHE_SANDBOX` keeps `launchctl` and process lookups in
   a folder, so these tests never touch the real account. They are part of
   `make check`.
+- `tests/sparse-copy.sh` checks `scripts/sparse-copy.py` on a small sparse
+  folder; it is part of `make check`.
 - `make vm-test` (`scripts/vm-test.sh`) clones a tart VM, runs
   `tests/vm/guest.sh` in the real user session there (LaunchAgent, WatchPaths,
   `launchctl setenv`, forced detach mid-build) and deletes the clone. Set

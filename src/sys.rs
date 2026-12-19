@@ -37,6 +37,32 @@ pub struct Toolchain {
     pub default: bool,
 }
 
+/// How a program is signed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Signature {
+    /// Not signed at all.
+    Unsigned,
+    /// Signed ad hoc, as the linker and `cargo install` leave a build. macOS
+    /// knows such a program only by its hash, so each build is a new one.
+    AdHoc,
+    /// Signed with a certificate.
+    Signed {
+        /// The identifier it was signed with.
+        identifier: String,
+        /// The certificate's name: the first `Authority` line.
+        authority: String,
+    },
+}
+
+/// The LaunchAgent's process while launchd runs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentRun {
+    /// Process id.
+    pub pid: u32,
+    /// How long it has run.
+    pub elapsed: Duration,
+}
+
 /// What kind of build a version is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pre {
@@ -162,6 +188,19 @@ pub trait Sys {
     /// When `launchctl` cannot be run.
     fn agent_loaded(&self) -> Result<bool>;
 
+    /// The LaunchAgent's process and how long it has run; `None` when it is
+    /// not running or not loaded.
+    ///
+    /// # Errors
+    /// When `launchctl` or `ps` cannot be run or prints what cannot be read.
+    fn agent_run(&self) -> Result<Option<AgentRun>>;
+
+    /// How `program` is signed (`codesign -dvv`).
+    ///
+    /// # Errors
+    /// When `codesign` cannot be run or cannot read the program.
+    fn signature(&self, program: &Path) -> Result<Signature>;
+
     /// Running processes whose command name is one of `names`.
     ///
     /// # Errors
@@ -250,6 +289,80 @@ fn sandbox_io(action: &str, path: &Path) -> impl FnOnce(std::io::Error) -> Error
     let path = path.to_path_buf();
     let action = action.to_owned();
     move |e| Error::io(&action, &path, &e)
+}
+
+/// The job's process id while launchd runs it, from `launchctl print`. Only
+/// the job's own `state` and `pid` lines count: nested blocks, one tab
+/// deeper, have a `state` of their own.
+#[must_use]
+pub fn parse_job_pid(text: &str) -> Option<u32> {
+    let mut running = false;
+    let mut pid = None;
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix('\t') else {
+            continue;
+        };
+        match rest.split_once(" = ") {
+            Some(("state", value)) => running = value == "running",
+            Some(("pid", value)) => pid = value.parse().ok(),
+            _ => {}
+        }
+    }
+    pid.filter(|_| running)
+}
+
+/// A process's elapsed time as `ps -o etime=` prints it: `[[dd-]hh:]mm:ss`.
+#[must_use]
+pub fn parse_etime(text: &str) -> Option<Duration> {
+    let text = text.trim();
+    let (days, clock) = match text.split_once('-') {
+        Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
+        None => (0, text),
+    };
+    let parts: Vec<&str> = clock.split(':').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    let mut secs = 0;
+    for part in parts {
+        secs = secs * 60 + part.parse::<u64>().ok()?;
+    }
+    Some(Duration::from_secs(days * 86_400 + secs))
+}
+
+/// How long process `pid` has run; `None` when it is gone.
+///
+/// # Errors
+/// When `ps` cannot be run or prints what cannot be read.
+pub fn process_elapsed(pid: u32) -> Result<Option<Duration>> {
+    let out = run("/bin/ps", &["-o", "etime=", "-p", &pid.to_string()])?;
+    // ps exits 1 and prints nothing when no such process runs.
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_etime(&text)
+        .map(Some)
+        .ok_or_else(|| Error::new(format!("cannot read how long pid {pid} has run: {text}")))
+}
+
+/// What `codesign -dvv` reports about a program it could read; it writes
+/// that to standard error.
+#[must_use]
+pub fn parse_signature(text: &str) -> Signature {
+    if text.lines().any(|l| l == "Signature=adhoc") {
+        return Signature::AdHoc;
+    }
+    let field = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    Signature::Signed {
+        identifier: field("Identifier="),
+        authority: field("Authority="),
+    }
 }
 
 /// A field of `diskutil info` output, such as `Volume UUID`.
@@ -560,6 +673,38 @@ impl Sys for RealSys {
         Ok(out.status.success())
     }
 
+    fn agent_run(&self) -> Result<Option<AgentRun>> {
+        if self.sandbox.is_some() {
+            return Ok(None);
+        }
+        let out = run(
+            "/bin/launchctl",
+            &["print", &format!("gui/{}/{AGENT_LABEL}", uid()?)],
+        )?;
+        let Some(pid) =
+            parse_job_pid(&String::from_utf8_lossy(&out.stdout)).filter(|_| out.status.success())
+        else {
+            return Ok(None);
+        };
+        Ok(process_elapsed(pid)?.map(|elapsed| AgentRun { pid, elapsed }))
+    }
+
+    fn signature(&self, program: &Path) -> Result<Signature> {
+        let out = run("/usr/bin/codesign", &["-dvv", path_arg(program)?])?;
+        let text = String::from_utf8_lossy(&out.stderr);
+        if out.status.success() {
+            Ok(parse_signature(&text))
+        } else if text.contains("code object is not signed at all") {
+            Ok(Signature::Unsigned)
+        } else {
+            Err(Error::new(format!(
+                "cannot read the signature of {}: {}",
+                program.display(),
+                text.trim()
+            )))
+        }
+    }
+
     fn processes_named(&self, names: &[&str]) -> Result<Vec<Proc>> {
         let listing = if let Some(sandbox) = &self.sandbox {
             let file = sandbox.join("processes");
@@ -633,6 +778,89 @@ mod tests {
             Some("disk8s1")
         );
         assert!(!is_mount_point(Path::new("/nonexistent/x")));
+    }
+
+    #[test]
+    fn parses_launchctl_print() {
+        // Trimmed from a real `launchctl print` of a running job.
+        let running = "gui/501/x = {\n\tactive count = 1\n\tstate = running\n\tprogram = /x\n\truns = 3\n\tpid = 87637\n\tendpoints = {\n\t\t\"x\" = {\n\t\t\tstate = active\n\t\t}\n\t}\n}\n";
+        assert_eq!(parse_job_pid(running), Some(87637));
+        let idle = "gui/501/x = {\n\tstate = not running\n\truns = 1559\n\tlast exit code = 0\n}\n";
+        assert_eq!(parse_job_pid(idle), None);
+        // A nested block's state and pid are not the job's.
+        let nested = "gui/501/x = {\n\tstate = not running\n\tsub = {\n\t\tstate = running\n\t\tpid = 5\n\t}\n}\n";
+        assert_eq!(parse_job_pid(nested), None);
+        assert_eq!(parse_job_pid("\tstate = running\n\tpid = x\n"), None);
+    }
+
+    #[test]
+    fn parses_ps_elapsed_time() {
+        let secs = |t: &str| parse_etime(t).map(|d| d.as_secs());
+        assert_eq!(secs("      00:01\n"), Some(1));
+        assert_eq!(secs("12:34"), Some(12 * 60 + 34));
+        assert_eq!(secs("01:02:03"), Some(3600 + 2 * 60 + 3));
+        assert_eq!(
+            secs("16-18:56:35"),
+            Some(16 * 86_400 + 18 * 3600 + 56 * 60 + 35)
+        );
+        for bad in ["", "5", "1:2:3:4", "a:01", "x-01:02"] {
+            assert_eq!(secs(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn reads_how_long_a_real_process_has_run() {
+        assert!(process_elapsed(std::process::id()).unwrap().is_some());
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        let gone = child.id();
+        child.wait().unwrap();
+        assert_eq!(process_elapsed(gone).unwrap(), None);
+        // The sandbox never asks launchd about the real agent.
+        let dir = TempDir::new();
+        let sandboxed = RealSys::new(Some(dir.path().to_path_buf()));
+        assert_eq!(sandboxed.agent_run().unwrap(), None);
+    }
+
+    #[test]
+    fn parses_codesign_output() {
+        // Trimmed from real `codesign -dvv` output.
+        let adhoc = "Executable=/x\nIdentifier=dev_cache-7e09a3bd78a48f33\nCodeDirectory v=20400 size=5080 flags=0x20002(adhoc,linker-signed)\nSignature=adhoc\nTeamIdentifier=not set\n";
+        assert_eq!(parse_signature(adhoc), Signature::AdHoc);
+        let signed = "Identifier=io.github.glockbender.dev-cache\nSignature size=1686\nAuthority=dev-cache local signing\nTeamIdentifier=not set\n";
+        assert_eq!(
+            parse_signature(signed),
+            Signature::Signed {
+                identifier: "io.github.glockbender.dev-cache".to_owned(),
+                authority: "dev-cache local signing".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn reads_real_signatures() {
+        let sys = RealSys::new(None);
+        // The linker signs a test binary ad hoc.
+        let me = std::env::current_exe().unwrap();
+        assert_eq!(sys.signature(&me).unwrap(), Signature::AdHoc);
+        match sys.signature(Path::new("/bin/ls")).unwrap() {
+            Signature::Signed {
+                identifier,
+                authority,
+            } => {
+                assert_eq!(identifier, "com.apple.ls");
+                assert!(!authority.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+        let dir = TempDir::new();
+        let script = dir.path().join("script.sh");
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+        assert_eq!(sys.signature(&script).unwrap(), Signature::Unsigned);
+        let err = sys.signature(&dir.path().join("missing")).unwrap_err();
+        assert!(
+            err.message().contains("cannot read the signature"),
+            "{err:?}"
+        );
     }
 
     #[test]

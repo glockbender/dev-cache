@@ -826,14 +826,14 @@ mod tests {
         assert!(run(&ctx, true).is_err());
     }
 
-    /// The real file system, except that any path at or under `.0` panics:
-    /// the volume behind it would hang.
-    struct OffVolume(PathBuf);
+    /// The real file system, except that any path at or under one of `.0`
+    /// panics: the volume behind it would hang.
+    struct OffVolume(Vec<PathBuf>);
 
     impl OffVolume {
         fn guard(&self, path: &Path) {
             assert!(
-                !path.starts_with(&self.0),
+                !self.0.iter().any(|root| path.starts_with(root)),
                 "doctor touched {}",
                 path.display()
             );
@@ -901,7 +901,8 @@ mod tests {
             ..InitOptions::default()
         };
         init(&real, &options).unwrap();
-        let off = OffVolume(paths.volumes_dir().to_path_buf());
+        // The volume, both where it is mounted and through ~/dev-cache.
+        let off = OffVolume(vec![paths.volumes_dir().to_path_buf(), paths.link()]);
         let ctx = Ctx {
             paths,
             fs: &off,

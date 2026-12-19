@@ -22,7 +22,8 @@ mkdir -p "$work/bin"
 cp "$shared/dc/dev-cache" "$work/bin/dev-cache"
 # A path without spaces for the shared Go toolchain; no cgo, so no C compiler.
 ln -sfn "$shared/go" "$work/go"
-export PATH="$work/bin:$work/go/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+ln -sfn "$shared/rust" "$work/rust"
+export PATH="$work/bin:$work/go/bin:$work/rust/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export GOTOOLCHAIN=local GOFLAGS=-modcacherw CGO_ENABLED=0
 log_file="$HOME/Library/Logs/dev-cache.log"
 recoveries() { grep -c 'recovery:' "$log_file" 2>/dev/null || true; }
@@ -73,7 +74,7 @@ snapshot() {
     # A missing env file and an empty one both mean "nothing set".
     echo "go env file:"; grep -v '^[[:space:]]*$' "$f" 2>/dev/null || echo "(none)"
     echo "zshenv:"; if [[ -e $HOME/.zshenv ]]; then shasum "$HOME/.zshenv"; else echo "(none)"; fi
-    for v in TART_HOME HF_HOME UV_CACHE_DIR; do echo "$v=$(launchctl getenv "$v")"; done
+    for v in TART_HOME HF_HOME UV_CACHE_DIR CARGO_BUILD_BUILD_DIR; do echo "$v=$(launchctl getenv "$v")"; done
     echo "agents:"; ls "$HOME/Library/LaunchAgents" 2>/dev/null
     launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 && echo loaded || echo not-loaded
     echo "link: $(link)"
@@ -86,7 +87,14 @@ reset() {
     attach "$work/main"
 }
 
-mkdir -p "$work/hello" "$work/sleeper"
+mkdir -p "$work/hello" "$work/sleeper" "$work/rs/src"
+# A library crate (no linker needed) that takes several seconds to build.
+printf '[package]\nname = "slow"\nversion = "0.1.0"\nedition = "2021"\n' >"$work/rs/Cargo.toml"
+for i in $(seq 1 3000); do
+    echo "pub fn f$i(x: u64) -> u64 { let v: Vec<u64> = (0..x).map(|j| j.wrapping_mul($i)).collect(); v.iter().fold(0, |a, b| a ^ b) }"
+done >"$work/rs/src/lib.rs"
+# Cargo started from zsh, so it reads the dev-cache block in ~/.zshenv.
+zcargo() { (cd "$work/rs" && zsh -c 'cargo build -q'); }
 printf 'module example.com/hello\n\ngo 1.21\n' >"$work/hello/go.mod"
 printf 'package main\n\nfunc main() {}\n' >"$work/hello/main.go"
 printf 'module example.com/sleeper\n\ngo 1.21\n' >"$work/sleeper/go.mod"
@@ -96,7 +104,7 @@ before=$(snapshot)
 
 # 1. Clean first run: init on an attached volume, real session effects.
 reset
-if dc init --enable go-build,go-mod,tart --yes >"$work/init.log" 2>&1 &&
+if dc init --enable go-build,go-mod,cargo-build,tart --yes >"$work/init.log" 2>&1 &&
     link_is "$external" &&
     [[ $(go env GOCACHE) == "$HOME/dev-cache/go-build" ]] &&
     [[ $(launchctl getenv TART_HOME) == "$HOME/dev-cache/tart" ]] &&
@@ -191,6 +199,26 @@ if wait_for 150 link_is "$external" >/dev/null &&
     pass "forced detach during module download recovers (download exit $cut)"
 else
     fail "forced detach during module download" "link $(link)"
+fi
+
+# 5b. Forced detach during a cargo build, then recovery and a clean rebuild.
+zcargo >/dev/null 2>&1 &
+cargo_job=$!
+sleep 2
+detach -force
+wait "$cargo_job"
+cargo_exit=$?
+wait_for 90 link_is "$local_target" >/dev/null
+seen=$(recoveries)
+attach "$work/main"
+if ((cargo_exit == 0)); then
+    fail "forced detach during a cargo build" "the build finished before the detach; nothing was interrupted"
+elif wait_for 150 link_is "$external" >/dev/null && (($(recoveries) > seen)) &&
+    out=$(zcargo 2>&1) && (($(find "$external/cargo-build" -type f | wc -l) > 10)) &&
+    ! [[ -d $work/rs/target/debug/deps ]]; then
+    pass "forced detach during a cargo build recovers (build exit $cargo_exit)"
+else
+    fail "recovery after forced detach during a cargo build" "link $(link); ${out:-}; $(tail -3 "$log_file")"
 fi
 
 # 6. Another disk named devcache without the marker is ignored.

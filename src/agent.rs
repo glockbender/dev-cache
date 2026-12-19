@@ -131,7 +131,7 @@ pub fn reapply_env(ctx: &Ctx<'_>, state: &State) -> Result<Vec<String>> {
         let Mechanism::EnvVar(var) = tool.mechanism else {
             continue;
         };
-        let value = ctx.paths.tool_path(id).display().to_string();
+        let value = ctx.paths.tool_value(tool);
         if ctx.sys.launchctl_getenv(var)?.as_deref() != Some(value.as_str()) {
             ctx.sys.launchctl_setenv(var, &value)?;
             set.push(var.to_owned());

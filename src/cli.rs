@@ -39,7 +39,7 @@ Commands:
   tools              list supported tools
   agent              what the LaunchAgent runs: re-apply app variables, then switch
 
-Tools: go-build, go-mod, tart, huggingface, uv
+Tools: go-build, go-mod, cargo-build, tart, huggingface, uv
 ";
 
 /// A parsed command.

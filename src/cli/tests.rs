@@ -176,7 +176,7 @@ fn interactive_init_uses_the_checklist() {
     let w = World::new();
     // Defaults: go-build and go-mod. Toggle go-mod off and uv on, a bad
     // answer in between, accept, confirm.
-    let script = Script::new(true, &["2 5", "9", "", "", "y"]);
+    let script = Script::new(true, &["2 6", "9", "", "", "y"]);
     let r = w.run("init", &script).unwrap();
     let tools_json = r.json.get("tools").unwrap();
     assert_eq!(
@@ -239,7 +239,7 @@ fn commands_report_lines_and_json() {
             .get("version")
             .is_some()
     );
-    assert_eq!(w.run("tools", &quiet).unwrap().lines.len(), 5);
+    assert_eq!(w.run("tools", &quiet).unwrap().lines.len(), 6);
     assert_eq!(
         w.run("agent", &quiet)
             .unwrap()

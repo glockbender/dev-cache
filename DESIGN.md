@@ -35,12 +35,13 @@ Built in, one entry per tool: id, mechanism, default location, how doctor verifi
 
 - `go-build` — `go env -w GOCACHE=…` (Go reads its own env file on every run, from any shell, app or launchd). Verify with `go env GOCACHE`.
 - `go-mod` — `go env -w GOMODCACHE=…`.
+- `cargo-build` — env var `CARGO_BUILD_BUILD_DIR=~/dev-cache/cargo-build/{workspace-path-hash}` (Cargo's `build.build-dir`, stable since Cargo 1.91). Cargo expands the template, so each workspace gets its own folder of intermediate artifacts; final binaries stay in the workspace's `target/`. The registry and toolchains stay put: they share `~/.cargo` and `~/.rustup` with `~/.cargo/bin`, which must work without the disk.
 - `tart` — env var `TART_HOME`: written to `~/.zshenv` and set for apps with `launchctl setenv` at login by the LaunchAgent. Moving existing VMs is a separate, manual step (they are APFS clones; a plain copy inflates them).
 - `huggingface` — env var `HF_HOME`.
 - `uv` — env var `UV_CACHE_DIR`.
 - Tools without a setting: replace their default folder with a symlink to `~/dev-cache/<tool>`.
 
-Not in scope: a global `CARGO_TARGET_DIR` (it would mix all projects' builds).
+Not in scope: a global `CARGO_TARGET_DIR` (it would mix all projects' builds; `build.build-dir` with the workspace hash keeps them apart).
 
 ## Previous values and rollback
 

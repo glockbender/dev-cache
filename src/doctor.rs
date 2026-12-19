@@ -65,6 +65,8 @@ pub struct Doctor {
     pub checks: Vec<Check>,
     /// Repairs made.
     pub fixed: Vec<String>,
+    /// Whether repairs were attempted (`--fix`).
+    pub repaired: bool,
 }
 
 impl Doctor {
@@ -111,7 +113,14 @@ impl Doctor {
                 .map(|c| format!("[{}] {}: {}", c.level.as_str(), c.name, c.detail)),
         );
         if !self.healthy() {
-            lines.push("run `dev-cache doctor --fix` to repair what can be repaired".to_owned());
+            lines.push(
+                if self.repaired {
+                    "`--fix` cannot repair what still fails; see each line"
+                } else {
+                    "run `dev-cache doctor --fix` to repair what can be repaired"
+                }
+                .to_owned(),
+            );
         }
         lines
     }
@@ -126,6 +135,7 @@ pub fn run(ctx: &Ctx<'_>, fix: bool) -> Result<Doctor> {
     Ok(Doctor {
         checks: checks(ctx),
         fixed,
+        repaired: fix,
     })
 }
 
@@ -284,8 +294,8 @@ fn version_check(ctx: &Ctx<'_>, id: &str, needs: Needs) -> Check {
                 id,
                 Level::Fail,
                 format!(
-                    "{line}: {} (needs {program} {major}.{minor} or newer; {})",
-                    needs.otherwise, needs.scope
+                    "{line}: {} (needs {program} {major}.{minor} or newer; {}); {}",
+                    needs.otherwise, needs.scope, needs.remedy
                 ),
             ),
             None => check(
@@ -534,8 +544,18 @@ mod tests {
         let d = run(&ctx, false).unwrap();
         let last = cargo(&d).pop().unwrap();
         assert_eq!(last.0, Level::Fail);
-        assert!(last.1.contains("builds into target/"));
+        assert!(last.1.contains("builds into target/") && last.1.contains("rustup default"));
         assert!(!d.healthy());
+        assert!(
+            d.lines()
+                .last()
+                .unwrap()
+                .contains("run `dev-cache doctor --fix`")
+        );
+        // --fix cannot change the toolchain, and says so.
+        let d = run(&ctx, true).unwrap();
+        assert!(!d.healthy());
+        assert!(d.lines().last().unwrap().contains("cannot repair"));
 
         set("cargo unknown");
         assert_eq!(

@@ -293,9 +293,12 @@ impl Sys for RealSys {
     }
 
     fn program_version(&self, program: &str, dir: &Path) -> Result<String> {
+        // rustup sets RUSTUP_TOOLCHAIN for everything a toolchain binary
+        // starts, and it beats both the default and toolchain files.
         let out = Command::new(program)
             .arg("--version")
             .current_dir(dir)
+            .env_remove("RUSTUP_TOOLCHAIN")
             .output()
             .map_err(|e| Error::new(format!("cannot run {program}: {e}")))?;
         if !out.status.success() {
@@ -636,5 +639,24 @@ mod tests {
             sys.program_version("/nonexistent/prog", dir.path())
                 .is_err_and(|e| e.message().contains("cannot run /nonexistent/prog"))
         );
+    }
+
+    #[test]
+    fn a_program_version_is_read_without_rustup_toolchain() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Tests run under rustup, which sets the variable for them.
+        assert!(std::env::var_os("RUSTUP_TOOLCHAIN").is_some());
+        let dir = TempDir::new();
+        let probe = dir.path().join("probe");
+        fs::write(
+            &probe,
+            "#!/bin/sh\nif [ -z \"$RUSTUP_TOOLCHAIN\" ]; then echo 'probe unset'; else echo \"probe $RUSTUP_TOOLCHAIN\"; fi\necho second\n",
+        )
+        .unwrap();
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
+        let line = RealSys::new(None)
+            .program_version(probe.to_str().unwrap(), dir.path())
+            .unwrap();
+        assert_eq!(line, "probe unset");
     }
 }

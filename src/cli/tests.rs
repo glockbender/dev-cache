@@ -78,6 +78,20 @@ fn parses_every_command() {
     assert_eq!(parsed("status"), Command::Status);
     assert_eq!(parsed("doctor --fix"), Command::Doctor(true));
     assert_eq!(parsed("uninstall"), Command::Uninstall(false));
+    assert_eq!(
+        parsed("prune"),
+        Command::Prune {
+            older_than_days: 30,
+            dry_run: false
+        }
+    );
+    assert_eq!(
+        parsed("prune --older-than 7 --dry-run"),
+        Command::Prune {
+            older_than_days: 7,
+            dry_run: true
+        }
+    );
     assert_eq!(parsed("tools"), Command::Tools);
     assert_eq!(parsed("agent"), Command::Agent);
     assert_eq!(parsed("--version"), Command::Version);
@@ -100,6 +114,8 @@ fn rejects_bad_arguments() {
         "switch --wait soon",
         "doctor --fix=1",
         "eject now",
+        "prune --older-than week",
+        "prune --dry-run=yes",
     ] {
         let err = parse(&args(bad)).unwrap_err();
         assert_eq!(err.exit_code(), 2, "{bad}");

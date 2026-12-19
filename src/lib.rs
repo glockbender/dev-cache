@@ -17,6 +17,7 @@ pub mod lock;
 pub mod ops;
 pub mod output;
 pub mod paths;
+pub mod prune;
 pub mod recovery;
 pub mod state;
 pub mod status;

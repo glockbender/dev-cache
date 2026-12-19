@@ -59,7 +59,7 @@ impl Report {
 /// was written. The kernel sets the change time (ctime) itself on every
 /// write and on every change of the times, so such a file is judged by its
 /// ctime, unless that is in the future too (a clock set back).
-fn written(meta: &Metadata, now: SystemTime) -> SystemTime {
+pub(crate) fn written(meta: &Metadata, now: SystemTime) -> SystemTime {
     let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
     if modified <= now {
         return modified;

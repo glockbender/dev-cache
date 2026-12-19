@@ -79,6 +79,10 @@ pub struct Needs {
     pub scope: &'static str,
     /// What to do about an older version.
     pub remedy: &'static str,
+    /// Whether the program comes with each rustup toolchain, so that every
+    /// installed one is checked too: a workspace whose `rust-toolchain.toml`
+    /// pins one gets it, whatever the default is.
+    pub per_toolchain: bool,
 }
 
 /// Every supported tool, in display order.
@@ -135,8 +139,9 @@ pub const TOOLS: &[Tool] = &[
             program: "cargo",
             min: (1, 91),
             otherwise: "older Cargo ignores CARGO_BUILD_BUILD_DIR and builds into target/",
-            scope: "default toolchain; a workspace whose rust-toolchain.toml pins an older one is not checked",
+            scope: "default toolchain",
             remedy: "make a newer toolchain the default, e.g. `rustup update stable && rustup default stable`",
+            per_toolchain: true,
         }),
     },
     Tool {

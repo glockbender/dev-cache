@@ -26,6 +26,39 @@ pub struct Proc {
     pub name: String,
 }
 
+/// A toolchain rustup has installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toolchain {
+    /// Its name, such as `1.90.0-aarch64-apple-darwin`.
+    pub name: String,
+    /// Its folder; the programs are in `bin`.
+    pub dir: PathBuf,
+    /// Whether it is rustup's default.
+    pub default: bool,
+}
+
+/// A program's version: major, minor and whether it is a pre-release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Version {
+    /// Major version.
+    pub major: u32,
+    /// Minor version.
+    pub minor: u32,
+    /// A pre-release such as `1.91.0-nightly` or `1.91.0-beta.3`.
+    pub pre: bool,
+}
+
+impl Version {
+    /// Whether this is release `min` (major, minor) or later. A pre-release
+    /// of `min` itself is not: it can predate what `min` brought, as
+    /// `build.build-dir` became stable during the 1.91 nightlies.
+    #[must_use]
+    pub fn meets(self, min: (u32, u32)) -> bool {
+        let v = (self.major, self.minor);
+        v > min || (v == min && !self.pre)
+    }
+}
+
 /// Everything the tool asks of the operating system.
 pub trait Sys {
     /// The APFS volume UUID of the volume mounted at `mount`.
@@ -40,6 +73,13 @@ pub trait Sys {
     /// # Errors
     /// When the program is missing or fails.
     fn program_version(&self, program: &str, dir: &Path) -> Result<String>;
+
+    /// The toolchains rustup has installed (`rustup toolchain list -v`);
+    /// `None` when rustup is not installed.
+    ///
+    /// # Errors
+    /// When rustup fails.
+    fn rustup_toolchains(&self) -> Result<Option<Vec<Toolchain>>>;
 
     /// `go env <var>`: the value Go uses.
     ///
@@ -209,11 +249,11 @@ pub fn parse_volume_uuid(info: &str) -> Option<String> {
     parse_info_field(info, "Volume UUID")
 }
 
-/// The (major, minor) version in a `--version` line such as
+/// The version in a `--version` line such as
 /// `cargo 1.98.1 (abc123 2026-10-01)`: the first word that starts with a
-/// digit.
+/// digit. A `-` in it marks a pre-release (`1.91.0-nightly`).
 #[must_use]
-pub fn parse_version(line: &str) -> Option<(u32, u32)> {
+pub fn parse_version(line: &str) -> Option<Version> {
     let word = line
         .split_whitespace()
         .find(|w| w.starts_with(|c: char| c.is_ascii_digit()))?;
@@ -225,7 +265,34 @@ pub fn parse_version(line: &str) -> Option<(u32, u32)> {
         .next()?
         .parse()
         .ok()?;
-    Some((major, minor))
+    Some(Version {
+        major,
+        minor,
+        pre: word.contains('-'),
+    })
+}
+
+/// Parses `rustup toolchain list -v`: lines of a name, optional tags in
+/// parentheses, and the toolchain's folder. Other lines (`no installed
+/// toolchains`) are skipped.
+#[must_use]
+pub fn parse_toolchains(text: &str) -> Vec<Toolchain> {
+    text.lines()
+        .filter_map(|line| {
+            let (name, rest) = line.trim().split_once(char::is_whitespace)?;
+            let rest = rest.trim_start();
+            let (tags, dir) = match rest.strip_prefix('(') {
+                Some(r) => r.split_once(')')?,
+                None => ("", rest),
+            };
+            let dir = dir.trim();
+            dir.starts_with('/').then(|| Toolchain {
+                name: name.to_owned(),
+                dir: PathBuf::from(dir),
+                default: tags.split(',').any(|t| t.trim() == "default"),
+            })
+        })
+        .collect()
 }
 
 fn is_mount_point(path: &Path) -> bool {
@@ -312,6 +379,29 @@ impl Sys for RealSys {
             .next()
             .unwrap_or_default()
             .to_owned())
+    }
+
+    fn rustup_toolchains(&self) -> Result<Option<Vec<Toolchain>>> {
+        // RUSTUP_TOOLCHAIN would only mark another toolchain active; drop
+        // it like `program_version` does.
+        let out = match Command::new("rustup")
+            .args(["toolchain", "list", "-v"])
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .output()
+        {
+            Ok(out) => out,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::new(format!("cannot run rustup: {e}"))),
+        };
+        if !out.status.success() {
+            return Err(Error::new(format!(
+                "rustup toolchain list failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(Some(parse_toolchains(&String::from_utf8_lossy(
+            &out.stdout,
+        ))))
     }
 
     fn go_env(&self, var: &str) -> Result<String> {
@@ -608,18 +698,72 @@ mod tests {
 
     #[test]
     fn parses_version_lines() {
+        let v = |major, minor, pre| Some(Version { major, minor, pre });
         assert_eq!(
             parse_version("cargo 1.98.1 (abc123 2026-10-01)"),
-            Some((1, 98))
+            v(1, 98, false)
         );
         assert_eq!(
             parse_version("cargo 1.91.0-nightly (abc 2025-08-01)"),
-            Some((1, 91))
+            v(1, 91, true)
         );
-        assert_eq!(parse_version("tool 2.7"), Some((2, 7)));
+        assert_eq!(parse_version("tool 2.7"), v(2, 7, false));
         assert_eq!(parse_version("cargo 1"), None);
         assert_eq!(parse_version("cargo"), None);
         assert_eq!(parse_version(""), None);
+    }
+
+    #[test]
+    fn a_pre_release_of_the_minimum_is_too_old() {
+        let meets = |line: &str| parse_version(line).unwrap().meets((1, 91));
+        assert!(meets("cargo 1.91.0 (ea2d97820 2025-10-10)"));
+        assert!(meets("cargo 1.100.0-nightly (abc 2027-03-01)"));
+        assert!(meets("cargo 1.92.0-beta.2 (abc 2025-11-01)"));
+        assert!(!meets("cargo 1.91.0-nightly (abc 2025-08-01)"));
+        assert!(!meets("cargo 1.91.0-beta.3 (abc 2025-09-20)"));
+        assert!(!meets("cargo 1.90.0 (840b83a10 2025-07-30)"));
+    }
+
+    #[test]
+    fn parses_rustup_toolchain_lists() {
+        let text = "stable-aarch64-apple-darwin (active, default) /u/.rustup/toolchains/stable-aarch64-apple-darwin\n\
+                    1.90.0-aarch64-apple-darwin /u/.rustup/toolchains/1.90.0-aarch64-apple-darwin\n\
+                    nightly-2025-08-01-aarch64-apple-darwin (active)\t/My Files/rustup/toolchains/nightly\n\
+                    no installed toolchains\n";
+        let list = parse_toolchains(text);
+        let names: Vec<(&str, &str, bool)> = list
+            .iter()
+            .map(|t| (t.name.as_str(), t.dir.to_str().unwrap(), t.default))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (
+                    "stable-aarch64-apple-darwin",
+                    "/u/.rustup/toolchains/stable-aarch64-apple-darwin",
+                    true
+                ),
+                (
+                    "1.90.0-aarch64-apple-darwin",
+                    "/u/.rustup/toolchains/1.90.0-aarch64-apple-darwin",
+                    false
+                ),
+                (
+                    "nightly-2025-08-01-aarch64-apple-darwin",
+                    "/My Files/rustup/toolchains/nightly",
+                    false
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn lists_the_installed_rustup_toolchains() {
+        // Without rustup there is nothing to list.
+        let Some(list) = RealSys::new(None).rustup_toolchains().unwrap() else {
+            return;
+        };
+        assert!(list.iter().all(|t| t.dir.is_dir()), "{list:?}");
     }
 
     #[test]
@@ -629,7 +773,7 @@ mod tests {
         let line = sys.program_version(env!("CARGO"), dir.path()).unwrap();
         assert!(line.starts_with("cargo "), "{line}");
         assert!(!line.contains('\n'));
-        assert!(parse_version(&line).is_some_and(|v| v >= (1, 91)));
+        assert!(parse_version(&line).is_some_and(|v| v.meets((1, 91))));
         // ls has no --version on macOS: the failure names the program.
         assert!(
             sys.program_version("/bin/ls", dir.path())

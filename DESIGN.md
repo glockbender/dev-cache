@@ -26,7 +26,7 @@ Every command has human output by default and `--json` for machines. Non-interac
 - `dev-cache switch` — choose the target and flip the symlink (see "Switching"). Run by the LaunchAgent; safe to run by hand; idempotent.
 - `dev-cache eject` — planned disconnect (see "Planned eject").
 - `dev-cache status` — where the link points and why, volume state, dirty flag, enabled tools.
-- `dev-cache doctor` — check that every enabled tool really resolves to `~/dev-cache/<tool>` (for Go: `go env GOCACHE`), that the link, LaunchAgent and marker are sane, and that a tool which needs a minimum version has it (Cargo 1.91 for `cargo-build`, checked from the home folder, so a workspace that pins an older toolchain is not covered); report and, with `--fix`, repair what can be repaired.
+- `dev-cache doctor` — check that every enabled tool really resolves to `~/dev-cache/<tool>` (for Go: `go env GOCACHE`), that the link, LaunchAgent and marker are sane, and that a tool which needs a minimum version has it (Cargo 1.91 for `cargo-build`; a pre-release of 1.91 such as `1.91.0-nightly` counts as older, since `build.build-dir` became stable during that cycle). The default toolchain is checked from the home folder; every other toolchain rustup has installed is checked too, as a warning, because a workspace whose `rust-toolchain.toml` pins one uses it. A pinned toolchain that is not installed yet is not seen, and without rustup a toolchain file means nothing. Report and, with `--fix`, repair what can be repaired.
 - `dev-cache uninstall` — restore every tool's previous value, remove the LaunchAgent, leave the data in place.
 
 ## Tool registry

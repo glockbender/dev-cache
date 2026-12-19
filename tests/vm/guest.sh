@@ -176,8 +176,8 @@ detach -force
 wait "$builder"
 build_exit=$?
 if wait_for 90 link_is "$local_target" >/dev/null && (cd "$work/hello" && go build -o /dev/null .); then
-    attach "$work/main"
     seen=$(recoveries)
+    attach "$work/main"
     if wait_for 150 link_is "$external" >/dev/null &&
         (($(recoveries) > seen)) &&
         (cd "$work/hello" && go build -a -o /dev/null std); then

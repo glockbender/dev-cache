@@ -146,7 +146,7 @@ fn env_var_tool_edits_zshenv_and_session() {
     w.sys
         .launchctl
         .borrow_mut()
-        .insert("HF_HOME".into(), "/old/hf".into());
+        .insert("HF_HUB_CACHE".into(), "/old/hf".into());
     let before = w.snapshot();
     let ctx = w.ctx(&RealFs);
     enable(&ctx, &mut state, tool("tart")).unwrap();
@@ -154,10 +154,16 @@ fn env_var_tool_edits_zshenv_and_session() {
     let text = fs::read_to_string(w.paths.zshenv()).unwrap();
     assert!(text.starts_with("export PATH=/bin\n"));
     assert!(text.contains(&format!("export TART_HOME='{}'", w.tool_path("tart"))));
+    // The hub cache sits in hub/ under the tool folder, as under HF_HOME.
     assert_eq!(
-        w.sys.launchctl.borrow().get("HF_HOME"),
-        Some(&w.tool_path("huggingface"))
+        w.sys.launchctl.borrow().get("HF_HUB_CACHE"),
+        Some(&format!("{}/hub", w.tool_path("huggingface")))
     );
+    assert!(text.contains(&format!(
+        "export HF_HUB_CACHE='{}/hub'",
+        w.tool_path("huggingface")
+    )));
+    assert!(w.paths.local_target().join("huggingface").is_dir());
     assert!(!state.zshenv_created);
     disable(&ctx, &mut state, "tart").unwrap();
     disable(&ctx, &mut state, "huggingface").unwrap();

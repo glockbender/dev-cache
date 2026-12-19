@@ -74,7 +74,7 @@ snapshot() {
     # A missing env file and an empty one both mean "nothing set".
     echo "go env file:"; grep -v '^[[:space:]]*$' "$f" 2>/dev/null || echo "(none)"
     echo "zshenv:"; if [[ -e $HOME/.zshenv ]]; then shasum "$HOME/.zshenv"; else echo "(none)"; fi
-    for v in TART_HOME HF_HOME UV_CACHE_DIR CARGO_BUILD_BUILD_DIR; do echo "$v=$(launchctl getenv "$v")"; done
+    for v in TART_HOME HF_HUB_CACHE UV_CACHE_DIR CARGO_BUILD_BUILD_DIR; do echo "$v=$(launchctl getenv "$v")"; done
     echo "agents:"; ls "$HOME/Library/LaunchAgents" 2>/dev/null
     launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 && echo loaded || echo not-loaded
     echo "link: $(link)"

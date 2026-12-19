@@ -669,12 +669,8 @@ mod tests {
         );
 
         // A second run finds nothing left to do.
-        assert_eq!(
-            run(&ctx, &mount, Bounds::default())
-                .unwrap()
-                .partial_modules,
-            0
-        );
+        let again = run(&ctx, &mount, Bounds::default()).unwrap();
+        assert_eq!(again.partial_modules, 0);
     }
 
     #[test]

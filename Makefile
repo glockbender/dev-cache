@@ -8,9 +8,9 @@ SHELL := /bin/bash
 COVERAGE_FLOOR := $(shell cat .coverage-floor)
 SHELL_SCRIPTS := hooks/pre-push $(wildcard scripts/*.sh) $(wildcard tests/*.sh) $(wildcard tests/vm/*.sh)
 
-.PHONY: check fmt fmt-fix lint doc deny audit machete typos shellcheck test sparse-copy-test coverage mutants vm-test hooks install
+.PHONY: check fmt fmt-fix lint doc deny audit machete typos shellcheck test sparse-copy-test install-test coverage mutants vm-test hooks install
 
-check: fmt lint doc deny audit machete typos shellcheck sparse-copy-test coverage
+check: fmt lint doc deny audit machete typos shellcheck sparse-copy-test install-test coverage
 
 fmt:
 	cargo fmt --all --check
@@ -46,6 +46,10 @@ test:
 # scripts/sparse-copy.py, used by hand to move tart VMs (see README).
 sparse-copy-test:
 	tests/sparse-copy.sh
+
+# scripts/install.sh, signing ad hoc into a temporary folder.
+install-test:
+	tests/install.sh
 
 # Runs the whole test suite once, instrumented, and enforces the floor.
 coverage:

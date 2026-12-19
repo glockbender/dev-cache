@@ -33,14 +33,17 @@ Install with `make install`, not `cargo install`. The LaunchAgent runs
 removable volumes and remembers the answer for that program. `cargo install`
 signs ad hoc, which makes every rebuild a new program to macOS, so it asks
 again after each one. `make install` signs with a local certificate and a
-fixed identifier, so the answer holds across rebuilds. Create the certificate
-once per Mac (see "Signing identity"); without it `make install` stops and
-changes nothing. `make install SIGN_IDENTITY=-` signs ad hoc instead.
+fixed identifier, so the answer holds across rebuilds as long as you keep
+the certificate; a new certificate is a new program to macOS. Create the
+certificate once per Mac (see "Signing identity"); without it `make install`
+stops and changes nothing. `make install SIGN_IDENTITY=-` signs ad hoc instead.
 `INSTALL_DIR=<folder>` installs elsewhere. The LaunchAgent never sees a
 half-installed program: `make install` builds in `target/install-stage`, then
 signs a copy next to the installed one and renames it over it. Cargo's install
-record is not updated, so `cargo uninstall` does not know this copy; delete
-the file instead.
+record is not updated. If you once installed with `cargo install`, that old
+record stays: `cargo install --list` shows its version, and `cargo uninstall
+dev-cache` deletes the copy `make install` put there. To remove dev-cache,
+delete the file.
 
 The first run after a signed install still asks once, so install while you
 are at the Mac and answer. Until someone answers, the agent waits, and other
@@ -48,7 +51,7 @@ programs' access to the volume may wait behind the same question: on
 2026-12-19, `go` and Cargo builds using the volume hung for almost two hours.
 The same holds for any script launchd runs against the volume.
 `dev-cache doctor` warns when the program the LaunchAgent runs is signed ad
-hoc, and when an agent run has lasted over three minutes.
+hoc, and when an agent run has lasted over a minute.
 
 ### Signing identity
 

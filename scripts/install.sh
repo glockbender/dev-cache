@@ -21,7 +21,7 @@ identities() {
     security find-identity -p codesigning |
         awk -v want="$1" '$1 ~ /^[0-9]+\)$/ && length($2) == 40 {
             name = $0; sub(/^[^"]*"/, "", name); sub(/".*$/, "", name)
-            if (name == want || $2 == want) print $2
+            if (name == want || $2 == toupper(want)) print $2
         }' | sort -u
 }
 

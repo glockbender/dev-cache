@@ -129,9 +129,10 @@ impl Doctor {
     }
 }
 
-/// How long a LaunchAgent run lasts before doctor says it may be stuck. A
-/// run takes seconds; a recovery's disk check can take minutes.
-pub const STUCK_AFTER: Duration = Duration::from_secs(180);
+/// How long a LaunchAgent run lasts before doctor says it may be stuck and
+/// stops reading the volume. A run takes seconds; a recovery's disk check
+/// can take minutes, and the warning says so.
+pub const STUCK_AFTER: Duration = Duration::from_secs(60);
 
 /// Runs the checks, repairing first when `fix` is set.
 ///
@@ -149,7 +150,7 @@ pub fn run(ctx: &Ctx<'_>, fix: bool) -> Result<Doctor> {
     Ok(Doctor {
         checks: checks(ctx, &agent_run),
         fixed,
-        repaired: fix,
+        repaired: fix && !stuck,
     })
 }
 
@@ -199,6 +200,7 @@ fn checks(ctx: &Ctx<'_>, agent_run: &Result<Option<sys::AgentRun>>) -> Vec<Check
         Level::Ok,
         ctx.paths.state_file().display().to_string(),
     )];
+    let stuck = matches!(agent_run, Ok(Some(r)) if r.elapsed > STUCK_AFTER);
     match agent_run {
         Ok(Some(r)) if r.elapsed > STUCK_AFTER => {
             out.push(check("LaunchAgent run", Level::Warn, stuck_text(*r)));
@@ -226,8 +228,17 @@ fn checks(ctx: &Ctx<'_>, agent_run: &Result<Option<sys::AgentRun>>) -> Vec<Check
         )
     });
     out.extend(agent_checks(ctx));
-    for (id, record) in &state.tools {
-        out.extend(tool_checks(ctx, id, record));
+    if stuck {
+        // `go env` may download a toolchain into GOMODCACHE, on the volume.
+        out.push(check(
+            "tools",
+            Level::Warn,
+            "not checked: `go env` may read the volume while that run lasts",
+        ));
+    } else {
+        for (id, record) in &state.tools {
+            out.extend(tool_checks(ctx, id, record));
+        }
     }
     out
 }
@@ -920,7 +931,7 @@ mod tests {
             let agent = find("LaunchAgent run");
             assert_eq!(agent.level, Level::Warn);
             assert!(
-                agent.detail.contains("pid 4242 has lasted 4 min"),
+                agent.detail.contains("pid 4242 has lasted 2 min"),
                 "{}",
                 agent.detail
             );
@@ -930,7 +941,14 @@ mod tests {
                 agent.detail
             );
             assert!(find("volume").detail.starts_with("not checked"));
+            assert!(find("tools").detail.starts_with("not checked"));
             assert!(d.checks.iter().all(|c| c.name != "link"));
+            assert!(
+                d.checks.iter().all(|c| !c.name.starts_with("go-build")),
+                "{:#?}",
+                d.checks
+            );
+            assert!(!d.repaired);
             assert!(d.fixed.is_empty(), "{:?}", d.fixed);
             assert!(d.healthy(), "{:#?}", d.checks);
         }
@@ -943,6 +961,7 @@ mod tests {
         let d = run(&real, false).unwrap();
         assert!(d.checks.iter().all(|c| c.name != "LaunchAgent run"));
         assert!(d.checks.iter().any(|c| c.name == "link"));
+        assert!(d.checks.iter().any(|c| c.name.starts_with("go-build")));
 
         // launchctl or ps failing is a warning, and the volume is read.
         *sys.agent_run.borrow_mut() = Err("launchctl print failed".to_owned());

@@ -384,6 +384,7 @@ mod tests {
                         status: Status::Enabled,
                         var: String::new(),
                         previous: Previous::GoEnv { value: None },
+                        enabled_at: None,
                     },
                 );
             }

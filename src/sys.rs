@@ -1248,7 +1248,11 @@ impl Sys for RealSys {
                 .map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()))
                 .collect()
         };
-        // `-w` silences warnings; exit status 1 only means "nothing listed".
+        // `-w` silences warnings. The status is not checked (unlike in
+        // `holders`): a run that failed reads as fewer open files. For eject
+        // that leads at most to a plain unmount, which macOS refuses while
+        // the volume is busy; for switch, to a flip or a recovery that does
+        // not wait for a writer it missed.
         let out = run("/usr/sbin/lsof", &["-n", "-P", "-w", "-F", "pcfan"])?;
         Ok(parse_lsof(
             &String::from_utf8_lossy(&out.stdout),

@@ -1,6 +1,7 @@
 //! Planned disconnect: flip to local, wait for open files to close, clear the
 //! dirty flag and unmount the volume (never the other partitions of the disk).
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -58,10 +59,10 @@ pub struct Detail {
     /// Every process the stops followed: one that outlived them gets no
     /// second stop.
     followed: Vec<u32>,
-    /// Every holder on a list the person agreed to, as agreed: pid, start,
-    /// and whether it was to be stopped. The volume is unmounted with force
-    /// under none but those agreed to be left running.
-    confirmed: Vec<(u32, i64, bool)>,
+    /// Every holder on a list the person agreed to, by pid and start, with
+    /// whether it was to be stopped, as last agreed. The volume is unmounted
+    /// with force under none but those last agreed to be left running.
+    confirmed: BTreeMap<(u32, i64), bool>,
 }
 
 impl Detail {
@@ -550,17 +551,22 @@ fn stop_holders(
         ));
         return Ok(Stop::Protected(kept));
     }
-    let agreed = |h: &Holding| (h.proc.pid, h.started_at, h.stoppable);
     let new = found
         .holders
         .iter()
-        .any(|h| !forced.confirmed.contains(&agreed(h)));
+        .any(|h| forced.confirmed.get(&(h.proc.pid, h.started_at)) != Some(&h.stoppable));
     if new {
         if !confirm(&found.holders)? {
             ctx.log("eject --force: the list was not confirmed");
             return Ok(Stop::Declined);
         }
-        forced.confirmed.extend(found.holders.iter().map(agreed));
+        // The latest answer stands.
+        forced.confirmed.extend(
+            found
+                .holders
+                .iter()
+                .map(|h| ((h.proc.pid, h.started_at), h.stoppable)),
+        );
     }
     if found.targets().is_empty() {
         return Ok(Stop::Done);
@@ -622,11 +628,12 @@ fn force_open(
             // it now, whatever ended: a holder not on the list, or one that
             // outlived SIGKILL, keeps it.
             let (now, found) = list_holders(ctx, mount)?;
+            // Told by pid and start: one `ps` does not show, or a pid reused
+            // since the answer, is no process agreed to.
             let left_running = |pid| {
-                forced
-                    .confirmed
-                    .iter()
-                    .any(|&(p, _, stop)| p == pid && !stop)
+                found.holders.iter().any(|h| {
+                    h.proc.pid == pid && forced.confirmed.get(&(pid, h.started_at)) == Some(&false)
+                })
             };
             let still: Vec<Proc> = now
                 .list
@@ -1670,6 +1677,84 @@ mod tests {
                 .borrow()
                 .contains(&(4, crate::sys::Signal::Int))
         );
+    }
+
+    /// A Cargo build, and a shell (4) working in the volume.
+    fn building_beside_a_shell(w: &World) {
+        cargo_building(w);
+        w.sys.run_proc(4, 1, "/bin/zsh");
+        w.sys
+            .working
+            .borrow_mut()
+            .push((w.mount().join("dev-cache/go-mod"), proc(4, "zsh")));
+    }
+
+    #[test]
+    fn a_list_unchanged_since_the_answer_is_not_asked_about_again() {
+        let w = World::with_tools(&["cargo-build"]);
+        w.attach();
+        building_beside_a_shell(&w);
+        let asked = std::cell::Cell::new(0);
+        let e = forced_eject(&w, &yes_to_all(&asked));
+        assert!(e.succeeded(), "{e:?}");
+        // Asked once, before the flip: the shell left after it is the one
+        // agreed to then.
+        assert_eq!(asked.get(), 1);
+        assert_eq!(*w.sys.forced.borrow(), vec![w.mount()]);
+        assert_eq!(e.detail().working, vec![proc(4, "zsh")]);
+    }
+
+    #[test]
+    fn the_latest_answer_about_a_process_stands() {
+        let w = World::with_tools(&["cargo-build"]);
+        w.attach();
+        building_beside_a_shell(&w);
+        // Agreed to be left running, then, as a reader after the flip, to be
+        // stopped: it closes its file and outlives every signal, in the
+        // volume.
+        w.sys.ends_at.borrow_mut().insert(4, None);
+        let asked = std::cell::Cell::new(0);
+        let confirm = |_: &[Holding]| {
+            asked.set(asked.get() + 1);
+            let file = w.mount().join("dev-cache/go-mod/x");
+            if asked.get() == 1 {
+                w.sys.open_reading.borrow_mut().push((file, proc(4, "zsh")));
+            } else {
+                w.sys.open_reading.borrow_mut().clear();
+            }
+            Ok(true)
+        };
+        let e = forced_eject(&w, &confirm);
+        assert_eq!(asked.get(), 2);
+        assert!(
+            matches!(&e, Eject::Held(_, kept, _, _) if kept == &vec![proc(4, "zsh")]),
+            "{e:?}"
+        );
+        assert!(w.sys.forced.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_pid_reused_after_the_answer_is_no_process_agreed_to() {
+        let w = World::new();
+        w.attach();
+        w.sys.run_proc(4, 1, "/bin/zsh");
+        w.sys
+            .working
+            .borrow_mut()
+            .push((w.mount().join("dev-cache/go-mod"), proc(4, "zsh")));
+        // The shell agreed to ends, and another process gets its pid.
+        let yes = |_: &[Holding]| {
+            for p in w.sys.table.borrow_mut().iter_mut().filter(|p| p.pid == 4) {
+                p.started_at += 60;
+            }
+            Ok(true)
+        };
+        let e = forced_eject(&w, &yes);
+        assert!(
+            matches!(&e, Eject::Held(_, kept, _, _) if kept == &vec![proc(4, "zsh")]),
+            "{e:?}"
+        );
+        assert!(w.sys.forced.borrow().is_empty());
     }
 
     #[test]

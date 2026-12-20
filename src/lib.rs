@@ -4,6 +4,7 @@
 
 use std::process::ExitCode;
 
+pub mod adapter;
 pub mod agent;
 pub mod app;
 pub mod cli;
@@ -19,6 +20,7 @@ pub mod lock;
 pub mod ops;
 pub mod output;
 pub mod paths;
+pub mod programs;
 pub mod prune;
 pub mod recovery;
 pub mod state;
@@ -45,6 +47,12 @@ pub fn run_main() -> ExitCode {
         [notify, title, text] if notify == sys::NOTIFY_ARG => {
             sys::show_notification(title, text);
             return ExitCode::SUCCESS;
+        }
+        // Agent Watch's contract: its own output, exit codes and errors.
+        [adapter, rest @ ..] if adapter == "adapter" => {
+            let out = adapter::run(rest, &|k| std::env::var(k).ok(), &fs::RealFs);
+            output::emit_lines(&out.lines);
+            return ExitCode::from(out.exit_code);
         }
         _ => {}
     }
@@ -86,7 +94,9 @@ pub fn run(args: &[String], prompt: &dyn output::Prompt) -> error::Result<output
         Some(name) => base.with_volume_name(&name),
         None => base,
     };
-    let sys = sys::RealSys::new(std::env::var_os(sys::SANDBOX_ENV).map(std::path::PathBuf::from));
+    let sandbox = paths::adapter_sandbox(|k| std::env::var(k).ok())?
+        .or_else(|| std::env::var_os(sys::SANDBOX_ENV).map(std::path::PathBuf::from));
+    let sys = sys::RealSys::new(sandbox);
     let ctx = app::Ctx {
         paths,
         fs: &fs::RealFs,

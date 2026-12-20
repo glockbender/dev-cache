@@ -1004,6 +1004,83 @@ fn errors_are_json_and_usage_has_its_own_exit_code() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("not set up"));
 }
 
+impl World {
+    /// Runs `dev-cache adapter <args>` as Agent Watch does; returns the exit
+    /// code and the JSON lines.
+    fn adapter(&self, args: &[&str], sandbox: Option<&Path>) -> (i32, Vec<Json>) {
+        let mut cmd = self.command(env!("CARGO_BIN_EXE_dev-cache"));
+        if let Some(dir) = sandbox {
+            cmd.env("AGENT_WATCH_ADAPTER_SANDBOX", dir);
+        }
+        let out = cmd.arg("adapter").args(args).output().unwrap();
+        let lines = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| Json::parse(l).unwrap_or_else(|e| panic!("{args:?}: {e}: {l}")))
+            .collect();
+        (out.status.code().unwrap(), lines)
+    }
+}
+
+#[test]
+fn adapter_commands_answer_in_json_lines_with_the_contracts_exit_codes() {
+    let w = World::new();
+    let (code, lines) = w.adapter(&["describe", "--json", "--contract", "1"], None);
+    assert_eq!(code, 0);
+    assert_eq!(s(&lines[0], &["type"]), "describe");
+    let go = lines[0].get("requirements").unwrap().as_array().unwrap()[0]
+        .get("found")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(Path::new(&go), w.go_dir.join("go"));
+    assert_eq!(s(&lines[1], &["outcome"]), "done");
+    let (code, lines) = w.adapter(&["describe", "--json", "--contract", "2"], None);
+    assert_eq!((code, s(&lines[0], &["code"])), (64, "contract"));
+    let (code, lines) = w.adapter(&["describe"], None);
+    assert_eq!((code, s(&lines[0], &["code"])), (2, "arguments"));
+    let (code, lines) = w.adapter(&["status", "--json", "--contract", "1"], None);
+    assert_eq!((code, s(&lines[0], &["code"])), (1, "not_set_up"));
+    let (code, lines) = w.adapter(
+        &["status", "--json", "--contract", "1"],
+        Some(Path::new("relative")),
+    );
+    assert_eq!((code, s(&lines[0], &["code"])), (1, "sandbox"));
+}
+
+#[test]
+fn agent_watchs_sandbox_takes_the_session_and_the_volumes_away_from_any_other() {
+    let mut w = World::new();
+    let aw = w.root.join("aw");
+    fs::create_dir_all(aw.join("Volumes")).unwrap();
+    let img = w.image("devcache");
+    let mount = w.images[img].attach(&aw.join("Volumes"));
+    let mut init = w.command(env!("CARGO_BIN_EXE_dev-cache"));
+    // Over the test's own sandbox, which keeps this test contained even if
+    // the variable were ignored.
+    init.env("AGENT_WATCH_ADAPTER_SANDBOX", &aw)
+        .args(["--json", "init", "--enable", "tart", "--yes"]);
+    let out = init.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(aw.join("launchctl/loaded").exists());
+    assert!(aw.join("launchctl/env/TART_HOME").exists());
+    assert!(!w.sandbox.join("launchctl/loaded").exists());
+    let json = Json::parse(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(
+        s(&json, &["switch", "to"]),
+        mount.join("dev-cache").to_str().unwrap(),
+        "the volume in the sandbox's volumes folder"
+    );
+    let mut status = w.command(env!("CARGO_BIN_EXE_dev-cache"));
+    status.env("AGENT_WATCH_ADAPTER_SANDBOX", "");
+    let out = status.args(["--json", "status"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "an empty sandbox is refused");
+}
+
 #[test]
 fn concurrent_inits_keep_the_original_previous_values() {
     // Two inits at once must not record each other's settings as the

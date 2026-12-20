@@ -108,6 +108,42 @@ impl Json {
         out
     }
 
+    /// Serializes on one line, without spaces or a trailing newline.
+    #[must_use]
+    pub fn to_line(&self) -> String {
+        let mut out = String::new();
+        self.write_line(&mut out);
+        out
+    }
+
+    fn write_line(&self, out: &mut String) {
+        match self {
+            Self::Arr(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write_line(out);
+                }
+                out.push(']');
+            }
+            Self::Obj(pairs) => {
+                out.push('{');
+                for (i, (k, v)) in pairs.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_string(out, k);
+                    out.push(':');
+                    v.write_line(out);
+                }
+                out.push('}');
+            }
+            scalar => scalar.write_pretty(out, 0),
+        }
+    }
+
     fn write_pretty(&self, out: &mut String, indent: usize) {
         match self {
             Self::Null => out.push_str("null"),
@@ -479,6 +515,13 @@ mod tests {
         #[test]
         fn round_trips(v in arb_json()) {
             prop_assert_eq!(Json::parse(&v.to_pretty()).unwrap(), v);
+        }
+
+        #[test]
+        fn one_line_round_trips(v in arb_json()) {
+            let line = v.to_line();
+            prop_assert!(!line.contains('\n'));
+            prop_assert_eq!(Json::parse(&line).unwrap(), v);
         }
 
         #[test]

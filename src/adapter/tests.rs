@@ -1,0 +1,377 @@
+use super::*;
+use crate::fs::RealFs;
+use crate::testutil::TempDir;
+use std::collections::BTreeMap;
+use std::io;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+
+/// The real file system for reading, which fails the test on any write and
+/// on any read under the volumes folder or behind the link.
+struct Guard {
+    volumes: PathBuf,
+    link: PathBuf,
+}
+
+impl Guard {
+    fn check(&self, path: &Path) {
+        assert!(
+            !path.starts_with(&self.volumes) && !path.starts_with(&self.link),
+            "touched {}",
+            path.display()
+        );
+    }
+}
+
+impl Fs for Guard {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        panic!("mkdir {}", path.display())
+    }
+    fn write_atomic(&self, path: &Path, _: &[u8]) -> io::Result<()> {
+        panic!("write {}", path.display())
+    }
+    fn replace_symlink(&self, _: &Path, link: &Path) -> io::Result<()> {
+        panic!("symlink {}", link.display())
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        panic!("rm {}", path.display())
+    }
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        panic!("rmdir {}", path.display())
+    }
+    fn read_to_string(&self, path: &Path) -> io::Result<String> {
+        self.check(path);
+        RealFs.read_to_string(path)
+    }
+    fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+        self.check(path);
+        RealFs.read_link(path)
+    }
+    fn symlink_metadata(&self, path: &Path) -> io::Result<std::fs::Metadata> {
+        self.check(path);
+        RealFs.symlink_metadata(path)
+    }
+    fn metadata(&self, path: &Path) -> io::Result<std::fs::Metadata> {
+        self.check(path);
+        RealFs.metadata(path)
+    }
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+        self.check(path);
+        RealFs.read_dir(path)
+    }
+}
+
+/// A home, a volumes folder and an environment for `adapter`.
+struct World {
+    dir: TempDir,
+    env: BTreeMap<String, String>,
+}
+
+impl World {
+    fn new() -> Self {
+        let dir = TempDir::new();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("HOME".to_owned(), home.display().to_string());
+        env.insert(
+            "DEV_CACHE_VOLUMES_DIR".to_owned(),
+            dir.path().join("volumes").display().to_string(),
+        );
+        env.insert("PATH".to_owned(), "/nonexistent".to_owned());
+        Self { dir, env }
+    }
+
+    fn home(&self) -> PathBuf {
+        self.dir.path().join("home")
+    }
+
+    fn set(&mut self, key: &str, value: &str) {
+        self.env.insert(key.to_owned(), value.to_owned());
+    }
+
+    fn guard(&self) -> Guard {
+        Guard {
+            volumes: self.dir.path().join("volumes"),
+            link: self.home().join("dev-cache"),
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let args: Vec<String> = args.iter().map(|&a| a.to_owned()).collect();
+        run(&args, &|k| self.env.get(k).cloned(), &self.guard())
+    }
+}
+
+/// An executable file `name` in `dir`.
+fn program(dir: &Path, name: &str) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn result(out: &Output) -> &Json {
+    let last = out.lines.last().unwrap();
+    assert_eq!(last.get("type").unwrap().as_str(), Some("result"));
+    last
+}
+
+fn field<'a>(json: &'a Json, key: &str) -> Option<&'a str> {
+    json.get(key).and_then(Json::as_str)
+}
+
+#[test]
+fn each_way_to_end_pairs_its_exit_code_with_its_outcome_and_code() {
+    let w = World::new();
+    let cases: [(&[&str], u8, &str, Option<&str>); 9] = [
+        (&["describe", "--json", "--contract", "1"], 0, "done", None),
+        (&[], 2, "refused", Some("arguments")),
+        (&["describe", "--json"], 2, "refused", Some("arguments")),
+        (
+            &["describe", "--json", "--contract"],
+            2,
+            "refused",
+            Some("arguments"),
+        ),
+        (
+            &["describe", "--json", "--contract", "one"],
+            2,
+            "refused",
+            Some("arguments"),
+        ),
+        (
+            &["describe", "--contract", "1"],
+            2,
+            "refused",
+            Some("arguments"),
+        ),
+        (
+            &["describe", "--json", "--contract", "1", "--x"],
+            2,
+            "refused",
+            Some("arguments"),
+        ),
+        (
+            &["run", "--json", "--contract", "1"],
+            2,
+            "refused",
+            Some("arguments"),
+        ),
+        // A version it does not speak wins over every other mistake.
+        (
+            &["nope", "--contract", "2"],
+            64,
+            "refused",
+            Some("contract"),
+        ),
+    ];
+    for (args, exit, outcome, code) in cases {
+        let out = w.run(args);
+        let r = result(&out);
+        assert_eq!(out.exit_code, exit, "{args:?}: {}", r.to_line());
+        assert_eq!(field(r, "outcome"), Some(outcome), "{args:?}");
+        assert_eq!(field(r, "code"), code, "{args:?}");
+        assert!(!field(r, "text").unwrap().is_empty());
+    }
+    let out = w.run(&["setup", "--json", "--contract", "1"]);
+    assert!(
+        field(result(&out), "text")
+            .unwrap()
+            .contains("no `adapter setup` yet")
+    );
+}
+
+#[test]
+fn describe_names_the_programs_it_found_by_their_files() {
+    let mut w = World::new();
+    let bin = w.dir.path().join("bin");
+    let go = program(&bin, "go");
+    let cargo = program(&w.home().join(".cargo/bin"), "cargo");
+    w.set("PATH", &bin.display().to_string());
+    let out = w.run(&["describe", "--json", "--contract", "1"]);
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(out.lines.len(), 2);
+    let d = &out.lines[0];
+    assert_eq!(field(d, "type"), Some("describe"));
+    assert_eq!(d.get("contract").unwrap().as_i64(), Some(CONTRACT));
+    assert_eq!(
+        field(d.get("tool").unwrap(), "version"),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(d.get("sandbox").unwrap().as_bool(), Some(true));
+    assert_eq!(field(d.get("service").unwrap(), "label"), Some(AGENT_LABEL));
+    assert_eq!(
+        d.get("actions").unwrap().as_array().map(<[Json]>::len),
+        Some(0)
+    );
+    // Not declared until dev-cache backs them.
+    assert!(d.get("access").is_none() && d.get("agent_hook").is_none());
+    assert!(d.get("setup").is_none());
+    let reqs = d.get("requirements").unwrap().as_array().unwrap();
+    let by = |name: &str| {
+        reqs.iter()
+            .find(|r| field(r, "program") == Some(name))
+            .unwrap()
+    };
+    assert_eq!(field(by("go"), "found"), go.to_str());
+    assert_eq!(field(by("cargo"), "found"), cargo.to_str());
+    // None in the test home; where installers put it, this Mac may have one.
+    let rustup = field(by("rustup"), "found").map(PathBuf::from);
+    assert!(rustup.is_none_or(|p| !p.starts_with(w.dir.path())));
+    let ids = |r: &Json| -> Vec<String> {
+        r.get("needed_for")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i.as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(ids(by("go")), ["go-build", "go-mod"]);
+    assert_eq!(ids(by("cargo")), ["cargo-build"]);
+    assert!(by("rustup").get("needed_for").is_none());
+    // CARGO_HOME moves Cargo's folder.
+    let moved = program(&w.dir.path().join("cargo-home/bin"), "rustup");
+    w.set(
+        "CARGO_HOME",
+        &w.dir.path().join("cargo-home").display().to_string(),
+    );
+    let out = w.run(&["describe", "--json", "--contract", "1"]);
+    let reqs = out.lines[0]
+        .get("requirements")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(field(&reqs[2], "found"), moved.to_str());
+}
+
+#[test]
+fn describe_never_looks_on_the_volume_or_behind_the_link() {
+    let mut w = World::new();
+    let on_volume = w.dir.path().join("volumes/devcache/bin");
+    let behind_link = w.home().join("dev-cache/go/bin");
+    program(&on_volume, "go");
+    program(&behind_link, "cargo");
+    w.set(
+        "PATH",
+        &format!("{}:{}", on_volume.display(), behind_link.display()),
+    );
+    // The guard fails the test on any read there.
+    let out = w.run(&["describe", "--json", "--contract", "1"]);
+    assert_eq!(out.exit_code, 0);
+}
+
+#[test]
+fn a_sandbox_that_is_not_an_absolute_folder_is_refused() {
+    for value in ["", "relative/dir"] {
+        let mut w = World::new();
+        w.set(paths::ADAPTER_SANDBOX_ENV, value);
+        for command in ["describe", "status"] {
+            let out = w.run(&[command, "--json", "--contract", "1"]);
+            assert_eq!(out.exit_code, 1, "{value:?} {command}");
+            assert_eq!(field(result(&out), "code"), Some("sandbox"));
+        }
+    }
+}
+
+#[test]
+fn a_sandbox_moves_the_volumes_folder_too() {
+    let mut w = World::new();
+    let sandbox = w.dir.path().join("aw");
+    w.set(paths::ADAPTER_SANDBOX_ENV, &sandbox.display().to_string());
+    let get = |k: &str| w.env.get(k).cloned();
+    let paths = Paths::from_env(get).unwrap();
+    assert_eq!(paths.volumes_dir(), sandbox.join("Volumes"));
+    // Its programs there are not looked at either.
+    let on_volume = sandbox.join("Volumes/devcache/bin");
+    program(&on_volume, "go");
+    w.set("PATH", &on_volume.display().to_string());
+    let guard = Guard {
+        volumes: sandbox.join("Volumes"),
+        link: w.home().join("dev-cache"),
+    };
+    let args: Vec<String> = ["describe", "--json", "--contract", "1"]
+        .iter()
+        .map(|&a| a.to_owned())
+        .collect();
+    let out = run(&args, &|k| w.env.get(k).cloned(), &guard);
+    let reqs = out.lines[0]
+        .get("requirements")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_ne!(field(&reqs[0], "found"), on_volume.join("go").to_str());
+}
+
+#[test]
+fn describe_without_a_home_fails() {
+    let mut w = World::new();
+    w.env.remove("HOME");
+    let out = w.run(&["describe", "--json", "--contract", "1"]);
+    assert_eq!(out.exit_code, 1);
+    assert_eq!(field(result(&out), "outcome"), Some("failed"));
+}
+
+#[test]
+fn status_prints_the_state_file_and_says_when_there_is_none() {
+    let w = World::new();
+    let status = || w.run(&["status", "--json", "--contract", "1"]);
+    let out = status();
+    assert_eq!(out.exit_code, 1);
+    assert_eq!(field(result(&out), "code"), Some("not_set_up"));
+    let dir = w.home().join("Library/Application Support/dev-cache");
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = Paths::from_env(|k| w.env.get(k).cloned()).unwrap();
+    State::new("devcache".into()).save(&RealFs, &paths).unwrap();
+    let out = status();
+    assert_eq!(out.exit_code, 0);
+    assert!(
+        field(result(&out), "text")
+            .unwrap()
+            .starts_with("no state written yet")
+    );
+    let file = dir.join("agentwatch-state.json");
+    std::fs::write(&file, r#"{"status": {"line": "Caches: devcache"}}"#).unwrap();
+    let out = status();
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(field(&out.lines[0], "type"), Some("state"));
+    assert_eq!(
+        field(
+            out.lines[0].get("state").unwrap().get("status").unwrap(),
+            "line"
+        ),
+        Some("Caches: devcache")
+    );
+    assert_eq!(field(result(&out), "text"), Some("Caches: devcache"));
+    std::fs::write(&file, "{").unwrap();
+    let out = status();
+    assert_eq!(
+        (out.exit_code, field(result(&out), "outcome")),
+        (1, Some("failed"))
+    );
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let out = status();
+    assert_eq!(
+        (out.exit_code, field(result(&out), "outcome")),
+        (1, Some("failed"))
+    );
+}
+
+#[test]
+fn every_line_is_one_line_of_json() {
+    let w = World::new();
+    for args in [
+        &["describe", "--json", "--contract", "1"][..],
+        &["status", "--json", "--contract", "1"][..],
+        &["x"][..],
+    ] {
+        for line in w.run(args).lines {
+            let text = line.to_line();
+            assert!(!text.contains('\n'));
+            assert_eq!(Json::parse(&text).unwrap(), line);
+        }
+    }
+}

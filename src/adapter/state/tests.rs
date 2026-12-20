@@ -130,6 +130,16 @@ impl World {
     fn log(&self) -> String {
         std::fs::read_to_string(self.paths.log_file()).unwrap_or_default()
     }
+
+    /// A file that says `go` holds the volume, as a run long ago left it.
+    fn held_long_ago(&self) {
+        std::fs::create_dir_all(self.paths.state_dir()).unwrap();
+        std::fs::write(
+            self.paths.adapter_state_file(),
+            r#"{"held_by": {"reason": "in_use", "since": 1, "list": [{"pid": 7}]}}"#,
+        )
+        .unwrap();
+    }
 }
 
 fn ran(started_at: i64, ended_at: i64, error: Option<(u8, &str)>) -> Update {
@@ -155,9 +165,9 @@ fn nothing_is_written_until_set_up_and_removing_it_twice_is_fine() {
     assert_eq!(w.at_path(&["program"]).as_str(), Some("/bin/dev-cache"));
     assert_eq!(w.at_path(&["setup"]).as_str(), Some("done"));
     assert_eq!(w.at_path(&["actions"]), Json::Arr(Vec::new()));
-    remove(&w.ctx(&RealFs)).unwrap();
+    remove(&w.ctx(&RealFs));
     assert!(!w.paths.adapter_state_file().exists());
-    remove(&w.ctx(&RealFs)).unwrap();
+    remove(&w.ctx(&RealFs));
 }
 
 #[test]
@@ -194,7 +204,8 @@ fn a_run_is_written_at_its_start_and_its_end_and_a_failed_one_says_why() {
         Some("the lock is held")
     );
     assert_eq!(w.at_path(&["service", "last_run", "exit"]), Json::Int(75));
-    assert!(w.file().get("status").unwrap().get("valid_for").is_none());
+    // Failing, it still runs every minute and rewrites the line.
+    assert_eq!(w.at_path(&["status", "valid_for"]), Json::Int(180));
     // A run that starts after a failed one is still failed until it ends.
     w.write(&Update {
         run: Some(Run::Started(T0 + 120)),
@@ -218,11 +229,14 @@ fn a_run_is_written_at_its_start_and_its_end_and_a_failed_one_says_why() {
     assert_eq!(w.at_path(&["service", "state"]).as_str(), Some("enabled"));
     assert_eq!(w.at_path(&["service", "last_error"]), Json::Null);
 
+    // Not loaded, nothing rewrites the line: it goes stale.
     w.sys.loaded.set(false);
     w.write(&Update::default());
-    assert_eq!(w.at_path(&["service", "state"]).as_str(), Some("failed"));
+    assert_eq!(w.at_path(&["service", "state"]).as_str(), Some("stopped"));
+    assert_eq!(w.at_path(&["service", "last_error"]), Json::Null);
+    assert_eq!(w.at_path(&["status", "valid_for"]), Json::Int(180));
     assert!(
-        w.at_path(&["service", "last_error"])
+        w.at_path(&["advice"])
             .as_str()
             .unwrap()
             .contains("not loaded")
@@ -262,6 +276,84 @@ fn the_last_action_is_written_at_its_start_and_its_end_and_kept() {
         w.at_path(&["last_action", "outcome"]).as_str(),
         Some("refused")
     );
+}
+
+#[test]
+fn an_action_that_never_wrote_its_end_is_ended_as_failed_by_the_next_writer() {
+    let w = World::new();
+    let eject = |started_at| Update {
+        action: Some(Action {
+            id: "eject",
+            started_at,
+            ended: None,
+        }),
+        ..Update::default()
+    };
+    w.at(T0);
+    w.write(&eject(T0));
+    w.at(T0 + 90);
+    w.write(&ran(T0 + 60, T0 + 61, None));
+    assert_eq!(
+        w.at_path(&["last_action", "outcome"]).as_str(),
+        Some("failed")
+    );
+    assert_eq!(w.at_path(&["last_action", "ended_at"]), Json::Int(T0 + 90));
+    assert_eq!(w.at_path(&["last_action", "started_at"]), Json::Int(T0));
+    assert!(
+        w.at_path(&["last_action", "text"])
+            .as_str()
+            .unwrap()
+            .contains("stopped")
+    );
+    // Ended once, it keeps that end.
+    w.at(T0 + 150);
+    w.write(&Update::default());
+    assert_eq!(w.at_path(&["last_action", "ended_at"]), Json::Int(T0 + 90));
+    // The start of the next one is not ended.
+    w.write(&eject(T0 + 150));
+    assert!(
+        w.file()
+            .get("last_action")
+            .unwrap()
+            .get("ended_at")
+            .is_none()
+    );
+}
+
+#[test]
+fn a_switch_rewrites_what_holds_the_volume_even_when_it_fails() {
+    let w = World::new();
+    w.held_long_ago();
+    // No volume, and a home where the link cannot be made.
+    let failing = Failing::new(10, true);
+    assert!(switch::run_locked(&w.ctx(&failing), &w.state, Duration::ZERO).is_err());
+    assert_eq!(w.at_path(&["held_by"]), Json::Null);
+    w.held_long_ago();
+    let s = switch::run_locked(&w.ctx(&RealFs), &w.state, Duration::ZERO).unwrap();
+    assert_eq!(s.volume, Volume::Absent);
+    assert_eq!(w.at_path(&["held_by"]), Json::Null);
+}
+
+#[test]
+fn without_a_switch_the_tools_running_hold_a_link_on_the_volume() {
+    let w = World::new();
+    w.go(7);
+    let ctx = w.ctx(&RealFs);
+    assert!(matches!(held_now(&ctx, &w.state), Held::Nothing), "no link");
+    w.ready();
+    let target = Paths::external_target(&w.mount());
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, w.paths.link()).unwrap();
+    assert!(matches!(
+        held_now(&ctx, &w.state),
+        Held::By {
+            reason: "in_use",
+            ..
+        }
+    ));
+    std::fs::remove_file(w.paths.link()).unwrap();
+    std::os::unix::fs::symlink(w.paths.local_target(), w.paths.link()).unwrap();
+    assert!(matches!(held_now(&ctx, &w.state), Held::Nothing), "local");
 }
 
 #[test]
@@ -580,6 +672,31 @@ fn a_file_that_cannot_be_written_never_fails_the_agent() {
     // With the file system back, the run is written.
     w.agent(&RealFs).unwrap();
     assert_eq!(w.at_path(&["service", "last_run", "exit"]), Json::Int(0));
+}
+
+#[test]
+fn a_run_that_fails_before_its_switch_rewrites_what_holds_the_volume() {
+    let mut w = World::new();
+    w.state.tools.insert(
+        "tart".into(),
+        ToolRecord {
+            status: Status::Enabled,
+            var: "TART_HOME".into(),
+            previous: Previous::EnvVar {
+                launchctl: None,
+                zshenv_line: String::new(),
+            },
+            enabled_at: None,
+        },
+    );
+    w.state.save(&RealFs, &w.paths).unwrap();
+    // Its first step, setting TART_HOME for apps again, fails.
+    w.sys = FakeSys::new(w.paths.home(), Steps::failing_at(0));
+    w.sys.loaded.set(true);
+    w.held_long_ago();
+    assert!(w.agent(&RealFs).is_err());
+    assert_eq!(w.at_path(&["service", "state"]).as_str(), Some("failed"));
+    assert_eq!(w.at_path(&["held_by"]), Json::Null);
 }
 
 #[test]

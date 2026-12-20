@@ -670,10 +670,9 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
                     .err()
                     .map(|e| (e.exit_code(), e.message().to_owned())),
             }),
-            held_by: ran
-                .as_ref()
-                .ok()
-                .map(|(_, s)| adapter::held_after(ctx, &state, s)),
+            // The switch wrote what holds the volume; a run that failed
+            // before it did not, and the old list must not stay.
+            held_by: ran.is_err().then(|| adapter::held_now(ctx, &state)),
             ..adapter::Update::default()
         },
     );

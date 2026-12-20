@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -30,6 +30,11 @@ pub const HANG_SWITCH: &str = "volume-hangs";
 
 /// How long a volume has to answer a probe.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long a system-wide `lsof` may run. It takes a fraction of a second,
+/// but a volume that stopped answering can block it, and `status` and
+/// `doctor` run it without the hang watcher.
+pub const LSOF_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The hidden subcommand that shows a notification (see [`Sys::notify`]).
 pub const NOTIFY_ARG: &str = "__notify";
@@ -505,13 +510,61 @@ pub trait Sys {
 #[derive(Debug, Clone, Default)]
 pub struct RealSys {
     sandbox: Option<PathBuf>,
+    /// Another `lsof`, for tests.
+    lsof: Option<PathBuf>,
+    /// Another time limit for it than [`LSOF_TIMEOUT`], for tests.
+    lsof_timeout: Option<Duration>,
 }
 
 impl RealSys {
     /// The real system; `sandbox` keeps session effects in a folder.
     #[must_use]
     pub const fn new(sandbox: Option<PathBuf>) -> Self {
-        Self { sandbox }
+        Self {
+            sandbox,
+            lsof: None,
+            lsof_timeout: None,
+        }
+    }
+
+    /// A system-wide listing of open files: `-w` silences warnings. One
+    /// that runs past its time limit is killed and failed.
+    fn lsof(&self) -> Result<Output> {
+        let program = self
+            .lsof
+            .as_deref()
+            .unwrap_or_else(|| Path::new("/usr/sbin/lsof"));
+        let mut child = Command::new(program)
+            .args(["-n", "-P", "-w", "-F", "pcfan"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| Error::new(format!("cannot run lsof: {e}")))?;
+        // Read while it runs: a full pipe would stop it.
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::new("lsof gave no output to read"))?;
+        let reader = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let _ = stdout.read_to_end(&mut out);
+            out
+        });
+        let timeout = self.lsof_timeout.unwrap_or(LSOF_TIMEOUT);
+        if !wait_up_to(&mut child, timeout) {
+            // Not waited for: one that macOS blocks may never end.
+            let _ = child.kill();
+            return Err(Error::new(format!("lsof did not end within {timeout:?}")));
+        }
+        let status = child
+            .wait()
+            .map_err(|e| Error::new(format!("cannot run lsof: {e}")))?;
+        Ok(Output {
+            status,
+            stdout: reader.join().unwrap_or_default(),
+            stderr: Vec::new(),
+        })
     }
 
     fn sandbox_env_file(&self, var: &str) -> Option<PathBuf> {
@@ -767,11 +820,11 @@ pub fn parse_process_table(output: &str) -> Vec<ProcInfo> {
         .collect()
 }
 
-/// What holds `mount`, from a system-wide `lsof` run. That always lists
-/// something (lsof itself), so any status but success means it failed,
-/// and what it printed may be only part of the list: a refusal, never "the
-/// rest holds nothing".
-fn holders_from(out: &Output, mount: &Path) -> Result<Holders> {
+/// What a system-wide `lsof` run printed. That always lists something
+/// (lsof itself), so any status but success means it failed, and what it
+/// printed may be only part of the list: an error, never "the rest holds
+/// nothing".
+fn lsof_listing(out: &Output) -> Result<std::borrow::Cow<'_, str>> {
     if !out.status.success() {
         return Err(Error::new(format!(
             "lsof failed ({}): {}",
@@ -779,7 +832,17 @@ fn holders_from(out: &Output, mount: &Path) -> Result<Holders> {
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    Ok(parse_holders(&String::from_utf8_lossy(&out.stdout), mount))
+    Ok(String::from_utf8_lossy(&out.stdout))
+}
+
+/// What holds `mount`, from a system-wide `lsof` run.
+fn holders_from(out: &Output, mount: &Path) -> Result<Holders> {
+    Ok(parse_holders(&lsof_listing(out)?, mount))
+}
+
+/// [`parse_lsof`] of a system-wide `lsof` run.
+fn open_files_from(out: &Output, dirs: &[PathBuf], written: &[PathBuf]) -> Result<Vec<Proc>> {
+    Ok(parse_lsof(&lsof_listing(out)?, dirs, written))
 }
 
 /// Seconds since 1970 of a UTC time `ps` shows as `Sun Dec 20 17:16:04
@@ -1248,17 +1311,7 @@ impl Sys for RealSys {
                 .map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()))
                 .collect()
         };
-        // `-w` silences warnings. The status is not checked (unlike in
-        // `holders`): a run that failed reads as fewer open files. For eject
-        // that leads at most to a plain unmount, which macOS refuses while
-        // the volume is busy; for switch, to a flip or a recovery that does
-        // not wait for a writer it missed.
-        let out = run("/usr/sbin/lsof", &["-n", "-P", "-w", "-F", "pcfan"])?;
-        Ok(parse_lsof(
-            &String::from_utf8_lossy(&out.stdout),
-            &real(dirs),
-            &real(written),
-        ))
+        open_files_from(&self.lsof()?, &real(dirs), &real(written))
     }
 
     fn verify_volume(&self, mount: &Path) -> Result<()> {
@@ -1303,10 +1356,7 @@ impl Sys for RealSys {
     fn holders(&self, mount: &Path) -> Result<Holders> {
         // lsof prints real paths (`/tmp` → `/private/tmp`).
         let real = fs::canonicalize(mount).unwrap_or_else(|_| mount.to_path_buf());
-        holders_from(
-            &run("/usr/sbin/lsof", &["-n", "-P", "-w", "-F", "pcfan"])?,
-            &real,
-        )
+        holders_from(&self.lsof()?, &real)
     }
 
     fn process_table(&self) -> Result<Vec<ProcInfo>> {
@@ -1650,12 +1700,65 @@ mod tests {
         let mount = Path::new("/Volumes/devcache");
         let listed = holders_from(&output(0), mount).unwrap();
         assert_eq!(listed.list.len(), 1);
+        let dirs = [mount.to_path_buf()];
+        assert_eq!(open_files_from(&output(0), &dirs, &[]).unwrap().len(), 1);
         // Killed (SIGKILL) after printing a working folder alone, or ended
         // with status 1: the rest may be missing.
         for status in [9, 1 << 8] {
             let err = holders_from(&output(status), mount).unwrap_err();
             assert!(err.message().contains("lsof failed"), "{err}");
+            let err = open_files_from(&output(status), &dirs, &[]).unwrap_err();
+            assert!(err.message().contains("lsof failed"), "{err}");
         }
+    }
+
+    #[test]
+    fn an_lsof_that_fails_after_listing_is_an_error_for_every_caller() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new();
+        let held = dir.path().join("held");
+        fs::create_dir(&held).unwrap();
+        let held = fs::canonicalize(&held).unwrap();
+        let lsof = dir.path().join("lsof");
+        fs::write(
+            &lsof,
+            format!(
+                "#!/bin/sh\nprintf 'p200\\nczsh\\nf3\\naw\\nn{}/a\\n'\nexit 1\n",
+                held.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&lsof, fs::Permissions::from_mode(0o755)).unwrap();
+        let sys = RealSys {
+            sandbox: None,
+            lsof: Some(lsof),
+            lsof_timeout: None,
+        };
+        let err = sys.open_files_under(&[&held], &[]).unwrap_err();
+        assert!(err.message().contains("lsof failed"), "{err}");
+        let err = sys.holders(&held).unwrap_err();
+        assert!(err.message().contains("lsof failed"), "{err}");
+    }
+
+    #[test]
+    fn an_lsof_that_does_not_end_is_given_up_for_every_caller() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new();
+        let lsof = dir.path().join("lsof");
+        fs::write(&lsof, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&lsof, fs::Permissions::from_mode(0o755)).unwrap();
+        let sys = RealSys {
+            sandbox: None,
+            lsof: Some(lsof),
+            lsof_timeout: Some(Duration::from_millis(300)),
+        };
+        let start = Instant::now();
+        let held = dir.path();
+        let err = sys.open_files_under(&[held], &[]).unwrap_err();
+        assert!(err.message().contains("did not end within 300ms"), "{err}");
+        let err = sys.holders(held).unwrap_err();
+        assert!(err.message().contains("did not end"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

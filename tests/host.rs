@@ -605,9 +605,13 @@ fn an_eject_taken_over_before_its_unmount_owes_a_recovery_only_once_the_disk_lef
     assert_eq!(w.attach(img), mount, "back at the same place");
     let back = w.ok(&["agent"]);
     assert_eq!(s(&back, &["switch", "outcome"]), "flipped");
-    assert_ne!(
-        back.get("switch").unwrap().get("recovery"),
-        Some(&Json::Null)
+    assert!(
+        matches!(
+            back.get("switch").unwrap().get("recovery"),
+            Some(Json::Obj(_))
+        ),
+        "{}",
+        back.to_pretty()
     );
     assert!(!cut.exists());
     assert!(!w.home.join(CLEARED_FLAG).exists());
@@ -1261,4 +1265,67 @@ fn cargo_builds_into_the_volume_through_zshenv() {
     w.ok(&["prune", "--older-than", "0"]);
     assert_eq!(files_under(&on_volume), 0);
     assert!(fs::read_dir(&on_volume).unwrap().next().is_none());
+}
+
+#[test]
+fn without_access_for_its_certificate_the_agent_leaves_the_volume_alone() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    assert_eq!(w.link(), mount.join("dev-cache"));
+    let dir = w.home.join("Library/Application Support/dev-cache");
+    let read = |name: &str| Json::parse(&fs::read_to_string(dir.join(name)).unwrap()).unwrap();
+    let grant = ["grant-access", "--json", "--contract", "1"];
+
+    // A test copy starts no job and raises no question: granted at once,
+    // for the signature it has, ad hoc here.
+    let (code, lines) = w.adapter(&grant, None);
+    assert_eq!(code, 0, "{lines:?}");
+    let doc = read("agentwatch-state.json");
+    assert_eq!(s(&doc, &["access", "state"]), "granted");
+    assert_eq!(
+        doc.get("access").unwrap().get("certificate_sha1"),
+        Some(&Json::Null)
+    );
+    w.ok(&["agent"]);
+    assert_eq!(w.link(), mount.join("dev-cache"));
+
+    // Granted to another certificate: nothing of the volume is touched,
+    // not even probed, and the link goes local.
+    fs::write(
+        dir.join("access.json"),
+        r#"{"version": 1, "state": "granted", "certificate_sha1": "0123456789ABCDEF0123456789ABCDEF01234567", "changed_at": 1}"#,
+    )
+    .unwrap();
+    let probes = || {
+        fs::read_to_string(w.sandbox.join("probes"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let before = probes();
+    let left = w.ok(&["agent"]);
+    assert_eq!(probes(), before);
+    assert_eq!(s(&left, &["switch", "volume", "state"]), "no-access");
+    assert_eq!(w.link(), w.local());
+    assert_eq!(
+        s(&read("agentwatch-state.json"), &["status", "line"]),
+        "Caches: local — disk access needed"
+    );
+
+    // Granted again: back on the volume. What was written there is
+    // recovered as after a detach: nothing tells that the disk stayed.
+    let (code, _) = w.adapter(&grant, None);
+    assert_eq!(code, 0);
+    let back = w.ok(&["agent"]);
+    assert_eq!(w.link(), mount.join("dev-cache"));
+    assert!(
+        matches!(
+            back.get("switch").unwrap().get("recovery"),
+            Some(Json::Obj(_))
+        ),
+        "{}",
+        back.to_pretty()
+    );
 }

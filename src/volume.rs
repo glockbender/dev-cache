@@ -58,6 +58,14 @@ pub enum Volume {
         /// The probe left waiting.
         probe: Probe,
     },
+    /// Listed, and left untouched: dev-cache has no access to removable
+    /// volumes for the certificate it is signed with now (see
+    /// [`crate::access`]).
+    NoAccess {
+        /// The first mount listed with the volume's name; not looked at,
+        /// so it may be a leftover folder.
+        mount: PathBuf,
+    },
 }
 
 impl Volume {
@@ -72,6 +80,7 @@ impl Volume {
             Self::Foreign { .. } => "foreign",
             Self::ReadOnly { .. } => "read-only",
             Self::Hung { .. } => "hung",
+            Self::NoAccess { .. } => "no-access",
         }
     }
 
@@ -100,6 +109,12 @@ impl Volume {
                  prompt (it may be behind other windows)",
                 mount.display()
             ),
+            Self::NoAccess { mount } => format!(
+                "{} is left untouched: dev-cache has no access to removable volumes for the \
+                 certificate it is signed with; run `dev-cache adapter grant-access --json \
+                 --contract 1` while you are at the Mac",
+                mount.display()
+            ),
         }
     }
 
@@ -112,7 +127,8 @@ impl Volume {
             | Self::Unmarked { mount }
             | Self::Foreign { mount, .. }
             | Self::ReadOnly { mount }
-            | Self::Hung { mount, .. } => (Some(mount), None),
+            | Self::Hung { mount, .. }
+            | Self::NoAccess { mount } => (Some(mount), None),
             Self::Absent => (None, None),
         };
         Json::obj([
@@ -244,6 +260,30 @@ fn candidates(fs: &dyn Fs, paths: &Paths) -> Vec<PathBuf> {
                 .is_some_and(|n| paths.is_candidate_mount_name(n))
         })
         .collect()
+}
+
+/// The mount points with the volume's name. Looks at each (`lstat`), so
+/// only the access probe calls it: macOS asks in the name of the process
+/// that touches a volume.
+#[must_use]
+pub fn mounted(fs: &dyn Fs, paths: &Paths) -> Vec<PathBuf> {
+    candidates(fs, paths)
+        .into_iter()
+        .filter(|m| is_mount_point(fs, m, paths.volumes_dir()))
+        .collect()
+}
+
+/// The volume as a switch without access finds it, touching nothing of it.
+///
+/// Only the volumes folder, on the internal disk, is listed:
+/// [`Volume::Absent`] when nothing there has the volume's name, so that a
+/// detach is still noticed; else [`Volume::NoAccess`].
+#[must_use]
+pub fn untouched(fs: &dyn Fs, paths: &Paths) -> Volume {
+    candidates(fs, paths)
+        .into_iter()
+        .next()
+        .map_or(Volume::Absent, |mount| Volume::NoAccess { mount })
 }
 
 /// The probe that finds `mount` not answering: the one an earlier run left

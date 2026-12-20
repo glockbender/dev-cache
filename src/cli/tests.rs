@@ -462,3 +462,23 @@ fn eject_force_asks_through_the_prompt_unless_yes() {
         );
     }
 }
+
+#[test]
+fn an_agent_run_removes_a_probe_job_that_a_stopped_grant_access_left() {
+    let w = World::new();
+    let quiet = Script::new(false, &[]);
+    w.run("init --yes", &quiet).unwrap();
+    let [plist, _, owner] = w.paths.access_probe_files();
+    std::fs::write(&plist, "plist").unwrap();
+    std::fs::write(&owner, r#"{"pid": 99, "started_at": 1}"#).unwrap();
+    w.run("agent", &quiet).unwrap();
+    assert_eq!(*w.sys.jobs_stopped.borrow(), [crate::access::probe_label()]);
+    assert!(!plist.exists() && !owner.exists());
+    // One it cannot tell about is logged, and the run goes on.
+    std::fs::write(&owner, r#"{"pid": 99, "started_at": 1}"#).unwrap();
+    *w.sys.table_error.borrow_mut() = Some("ps failed".to_owned());
+    w.run("agent", &quiet).unwrap();
+    assert!(owner.exists());
+    let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
+    assert!(log.contains("agent: ps failed"), "{log}");
+}

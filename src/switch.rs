@@ -15,6 +15,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::access;
 use crate::adapter::state as adapter;
 use crate::app::Ctx;
 use crate::error::{Error, Result};
@@ -816,7 +817,17 @@ pub fn run(ctx: &Ctx<'_>, wait: Duration) -> Result<Switch> {
 /// # Errors
 /// When a step fails; recovery failure leaves the link on the local target.
 pub fn run_locked(ctx: &Ctx<'_>, state: &State, wait: Duration) -> Result<Switch> {
-    let volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
+    // Without access for the certificate dev-cache is signed with now,
+    // macOS would ask the LaunchAgent, maybe with nobody at the Mac:
+    // nothing of the volume is touched, and the link goes local. So too
+    // from a terminal, though macOS asks there in the terminal's name: the
+    // LaunchAgent's next run would move the link back, and each return to
+    // the volume costs a recovery.
+    let volume = if access::closed(ctx).is_some() {
+        volume::untouched(ctx.fs, &ctx.paths)
+    } else {
+        volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref())
+    };
     let switched = apply(ctx, state, volume, wait);
     if let Ok(s) = &switched {
         note(ctx, s);
@@ -903,6 +914,18 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool) {
             "hung"
         }
         Volume::Ready { .. } => note_ready(ctx, s, &mut ev, now, &name),
+        Volume::NoAccess { .. } => {
+            // Answered meanwhile when its probe no longer waits: nothing
+            // looks at the volume while there is no access.
+            if ev
+                .hang
+                .as_ref()
+                .is_some_and(|h| !ctx.sys.probe_waiting(h.probe))
+            {
+                ev.hang = None;
+            }
+            "no-access"
+        }
         Volume::Absent | Volume::NotMounted { .. } => {
             // A volume left because it did not answer still had its flag.
             let left_hung = ev.hang.take().is_some_and(|h| h.left_volume);
@@ -2780,5 +2803,84 @@ mod tests {
         let s = run(&w.ctx(&RealFs), Duration::ZERO).unwrap();
         assert_eq!(s.volume, Volume::Absent);
         assert_eq!(w.link(), Some(w.paths.local_target()));
+    }
+
+    /// Records access to removable volumes as `state` for `certificate`.
+    fn access(w: &World, state: access::State, certificate: Option<&str>) {
+        let file = w.paths.access_file();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let json = Json::obj([
+            ("version", Json::Int(1)),
+            ("state", Json::str(state.as_str())),
+            ("certificate_sha1", Json::opt_str(certificate)),
+            ("changed_at", Json::Int(5)),
+        ]);
+        fs::write(file, json.to_line()).unwrap();
+    }
+
+    #[test]
+    fn without_access_a_switch_touches_nothing_of_the_volume() {
+        let w = World::new();
+        w.state.save(&RealFs, &w.paths).unwrap();
+        let ctx = w.ctx(&RealFs);
+        // The link on the volume, as before the certificate changed.
+        let mount = w.paths.volumes_dir().join("devcache");
+        fs::create_dir_all(Paths::external_target(&mount)).unwrap();
+        flip(&ctx, &Paths::external_target(&mount)).unwrap();
+        access(&w, access::State::Granted, Some("0000"));
+        let s = run(&ctx, Duration::ZERO).unwrap();
+        // Not probed: macOS would ask, maybe with nobody at the Mac.
+        assert_eq!(w.sys.probes.get(), 0);
+        assert_eq!(s.volume, Volume::NoAccess { mount });
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert_eq!(w.events().situation.as_deref(), Some("no-access"));
+        let doc = Json::parse(&fs::read_to_string(w.paths.adapter_state_file()).unwrap()).unwrap();
+        let status = doc.get("status").unwrap();
+        assert_eq!(
+            status.get("level").and_then(Json::as_str),
+            Some("attention")
+        );
+        assert_eq!(
+            status.get("line").and_then(Json::as_str),
+            Some("Caches: local — disk access needed")
+        );
+
+        // With nothing of its name listed, it is absent as ever, still
+        // untouched.
+        fs::remove_dir_all(w.paths.volumes_dir().join("devcache")).unwrap();
+        access(&w, access::State::Denied, Some(crate::testutil::CERT));
+        assert_eq!(run(&ctx, Duration::ZERO).unwrap().volume, Volume::Absent);
+        assert_eq!(w.sys.probes.get(), 0);
+
+        // Granted for the certificate it is signed with: probed as before.
+        fs::create_dir_all(w.paths.volumes_dir().join("devcache")).unwrap();
+        access(&w, access::State::Granted, Some(crate::testutil::CERT));
+        run(&ctx, Duration::ZERO).unwrap();
+        assert_eq!(w.sys.probes.get(), 1);
+    }
+
+    #[test]
+    fn without_access_a_hang_ends_once_its_probe_no_longer_waits() {
+        let w = World::new();
+        let ctx = w.ctx(&RealFs);
+        let ev = Events {
+            hang: Some(Hang {
+                since: 3,
+                mount: w.mount(),
+                probe: w.sys.hung_probe(),
+                left_volume: false,
+            }),
+            ..Events::default()
+        };
+        ev.save(&RealFs, &w.paths).unwrap();
+        let no_access = Volume::NoAccess { mount: w.mount() };
+        // Still waiting: the question is still on screen.
+        w.sys.probe_still_waiting.set(true);
+        note(&ctx, &w.switch(no_access.clone(), Duration::ZERO).unwrap());
+        assert!(w.events().hang.is_some());
+        w.sys.probe_still_waiting.set(false);
+        note(&ctx, &w.switch(no_access, Duration::ZERO).unwrap());
+        assert_eq!(w.events().hang, None);
+        assert_eq!(w.events().situation.as_deref(), Some("no-access"));
     }
 }

@@ -599,6 +599,7 @@ fn a_volume_that_stops_answering_during_a_run_is_left_by_the_watcher() {
 
     // Any other command that holds the lock fails, in its output format.
     let hung = hang_mid_run(&w);
+    let before = shown();
     let (code, out) = w.dc(&["eject"]);
     hung.join().unwrap();
     assert_eq!(code, 1);
@@ -607,6 +608,13 @@ fn a_volume_that_stops_answering_during_a_run_is_left_by_the_watcher() {
         "{}",
         out.to_pretty()
     );
+    // Nothing tells the user to unplug a disk that is still attached.
+    assert!(
+        !shown()[before.len()..].contains("is ejected"),
+        "{}",
+        shown()
+    );
+    assert!(mount.join(".dev-cache-volume").exists());
     assert_eq!(w.link(), w.local());
     // The lock is free again.
     fs::remove_file(w.sandbox.join("volume-hangs")).unwrap();

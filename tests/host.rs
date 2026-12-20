@@ -932,11 +932,13 @@ fn eject_force_unmounts_under_a_working_folder_and_never_stops_its_caller() {
     let (code, held_back) = w.dc(&["eject", "--timeout", "1", "--force", "--yes"]);
     assert_eq!(code, 1, "{}", held_back.to_pretty());
     let me = i64::from(std::process::id());
+    // Only a forced eject names what it does not stop: a plain one here
+    // means the command lost --force on the way to the eject.
     let kept = held_back.get("not_stopped").unwrap().as_array().unwrap();
     assert!(
         kept.iter()
             .any(|p| p.get("pid").unwrap().as_i64() == Some(me)),
-        "{}",
+        "eject --force ran as a plain eject: {}",
         held_back.to_pretty()
     );
     // In the form of Agent Watch's adapter contract.

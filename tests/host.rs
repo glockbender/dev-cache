@@ -12,7 +12,9 @@
     reason = "test code"
 )]
 
+use std::ffi::OsString;
 use std::fs;
+use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1079,6 +1081,14 @@ fn agent_watchs_sandbox_takes_the_session_and_the_volumes_away_from_any_other() 
     status.env("AGENT_WATCH_ADAPTER_SANDBOX", "");
     let out = status.args(["--json", "status"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1), "an empty sandbox is refused");
+    // One that is not UTF-8 is refused too, never read as not set.
+    let mut bytes = aw.clone().into_os_string().into_vec();
+    bytes.push(0xff);
+    let mut status = w.command(env!("CARGO_BIN_EXE_dev-cache"));
+    status.env("AGENT_WATCH_ADAPTER_SANDBOX", OsString::from_vec(bytes));
+    let out = status.args(["--json", "status"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "a sandbox not in UTF-8");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("UTF-8"));
 }
 
 #[test]

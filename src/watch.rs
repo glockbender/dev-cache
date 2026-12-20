@@ -1,0 +1,340 @@
+//! The watcher: a thread that ends a command holding the lock when the
+//! volume stops answering.
+//!
+//! While macOS waits for an answer to a disk access prompt, every access to
+//! the volume waits, and a command holding the lock holds up every other
+//! command, the LaunchAgent's runs included. So while this process holds the
+//! lock, a thread probes the volumes it reached every few seconds. When one
+//! does not answer, the thread takes the process over: it points the link to
+//! the local folder, records and shows that, releases the lock and ends the
+//! process. The link and the event file change only in [`guarded`] sections,
+//! so the two threads never act on them at the same time, and the process
+//! stops before it releases the lock once it is taken over.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread::{self, ThreadId};
+use std::time::Duration;
+
+use crate::app::Ctx;
+use crate::error::Error;
+use crate::fs::RealFs;
+use crate::output;
+use crate::paths::Paths;
+use crate::state::State;
+use crate::switch;
+use crate::sys::RealSys;
+use crate::volume::{self, Volume};
+
+/// How often the watcher probes.
+pub const EVERY: Duration = Duration::from_secs(5);
+
+/// What a command taken over reports.
+pub const STOPPED: &str = "the volume stopped answering while this command ran: macOS is likely \
+                           waiting for an answer to a disk access prompt. ~/dev-cache now points \
+                           to the local folder; run the command again once the prompt is answered";
+
+#[derive(Debug)]
+struct Shared {
+    /// Whether this process holds the lock.
+    holding: bool,
+    /// The lock file, to release the lock before the process ends.
+    lock_file: Option<File>,
+    /// The mounts this process reached while it held the lock.
+    mounts: Vec<PathBuf>,
+    /// The thread that took the process over.
+    taker: Option<ThreadId>,
+}
+
+/// What the command's threads and the watcher share.
+#[derive(Debug)]
+pub struct Watch {
+    shared: Mutex<Shared>,
+}
+
+/// This process's.
+pub static WATCH: Watch = Watch::new();
+
+impl Default for Watch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Watch {
+    /// Nothing held, nothing reached.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            shared: Mutex::new(Shared {
+                holding: false,
+                lock_file: None,
+                mounts: Vec::new(),
+                taker: None,
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The process took the lock; `file`, the lock file, lets a takeover
+    /// release it.
+    pub fn hold(&self, file: Option<File>) {
+        let mut s = self.lock();
+        s.holding = true;
+        s.lock_file = file;
+    }
+
+    /// The process is about to release the lock. Once another thread took
+    /// the process over, this waits for the end of the process instead.
+    pub fn release(&self) {
+        let mut s = self.lock();
+        if overruled(&s) {
+            drop(s);
+            wait_for_exit();
+        }
+        s.holding = false;
+        s.lock_file = None;
+        s.mounts.clear();
+    }
+
+    /// The process reached the volume at `mount`.
+    pub fn reached(&self, mount: &Path) {
+        let mut s = self.lock();
+        if s.holding && !s.mounts.iter().any(|m| m == mount) {
+            s.mounts.push(mount.to_path_buf());
+        }
+    }
+
+    /// The mounts to watch; `None` while the lock is not held.
+    fn watched(&self) -> Option<Vec<PathBuf>> {
+        let s = self.lock();
+        s.holding.then(|| s.mounts.clone())
+    }
+
+    /// Takes the process over, unless it no longer holds the lock or is
+    /// taken over already. Waits for a [`guarded`] section under way.
+    pub fn take_over(&self) -> bool {
+        let mut s = self.lock();
+        if !s.holding || s.taker.is_some() {
+            return false;
+        }
+        s.taker = Some(thread::current().id());
+        true
+    }
+
+    /// Releases the lock of a process taken over. It may not end at once:
+    /// a thread blocked by macOS can hold up the end of its process.
+    pub fn unlock_early(&self) {
+        let file = self.lock().lock_file.take();
+        if let Some(file) = file {
+            let _ = file.unlock();
+        }
+    }
+
+    /// Runs `f` while no takeover can start; `None`, without running it,
+    /// once another thread took the process over.
+    pub fn try_guarded<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        let s = self.lock();
+        if overruled(&s) {
+            return None;
+        }
+        let out = f();
+        drop(s);
+        Some(out)
+    }
+}
+
+fn overruled(s: &Shared) -> bool {
+    s.taker.is_some_and(|t| t != thread::current().id())
+}
+
+fn wait_for_exit() -> ! {
+    loop {
+        thread::park();
+    }
+}
+
+/// Runs `f`, which changes the link or the event file, while the watcher
+/// cannot take the process over. Once it has, waits for the end of the
+/// process instead.
+pub fn guarded<T>(f: impl FnOnce() -> T) -> T {
+    WATCH.try_guarded(f).unwrap_or_else(|| wait_for_exit())
+}
+
+/// Starts the watcher. It probes only while the process holds the lock.
+/// `agent`: a LaunchAgent run, which ends quietly; another command reports
+/// [`STOPPED`] and fails.
+pub fn start(paths: Paths, sys: RealSys, exe: PathBuf, json: bool, agent: bool) {
+    thread::spawn(move || {
+        loop {
+            thread::sleep(EVERY);
+            let Some(mut mounts) = WATCH.watched() else {
+                continue;
+            };
+            let ctx = Ctx {
+                paths: paths.clone(),
+                fs: &RealFs,
+                sys: &sys,
+                exe: exe.clone(),
+            };
+            if let Some(m) = link_mount(&ctx)
+                && !mounts.contains(&m)
+            {
+                mounts.push(m);
+            }
+            let Some(hung) = volume::unanswered_among(ctx.fs, ctx.sys, &ctx.paths, &mounts) else {
+                continue;
+            };
+            if !WATCH.take_over() {
+                continue;
+            }
+            hand_over(&ctx, hung);
+            WATCH.unlock_early();
+            if !agent {
+                output::emit_error(&Error::new(STOPPED), json);
+            }
+            std::process::exit(i32::from(!agent));
+        }
+    });
+}
+
+/// The mount the link points into, if it points to a volume.
+fn link_mount(ctx: &Ctx<'_>) -> Option<PathBuf> {
+    let target = ctx.fs.read_link(&ctx.paths.link()).ok()?;
+    ctx.paths.mount_of(&target)
+}
+
+/// What the watcher does once it has taken the process over: the switch a
+/// new run would make for the volume that does not answer.
+pub fn hand_over(ctx: &Ctx<'_>, hung: Volume) {
+    ctx.log("the volume stopped answering while a command held the lock; leaving it");
+    let state = match State::load(ctx.fs, &ctx.paths) {
+        Ok(Some(state)) => state,
+        Ok(None) => return,
+        Err(e) => {
+            ctx.log(&format!("could not leave the volume: {e}"));
+            return;
+        }
+    };
+    match switch::apply(ctx, &state, hung, Duration::ZERO) {
+        Ok(s) => {
+            ctx.log(&format!("left the volume: {}", s.lines().join("; ")));
+            switch::note(ctx, &s);
+        }
+        Err(e) => ctx.log(&format!("could not leave the volume: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    #[test]
+    fn a_takeover_waits_for_a_guarded_section_and_shuts_the_others_out() {
+        let watch = Arc::new(Watch::new());
+        // Not holding the lock: nothing to take over.
+        assert!(!watch.take_over());
+        watch.hold(None);
+        let done = Arc::new(AtomicBool::new(false));
+        let (w, d) = (Arc::clone(&watch), Arc::clone(&done));
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let section = thread::spawn(move || {
+            w.try_guarded(|| {
+                entered_tx.send(()).unwrap();
+                thread::sleep(Duration::from_millis(300));
+                d.store(true, Ordering::SeqCst);
+            })
+        });
+        entered.recv().unwrap();
+        let start = Instant::now();
+        assert!(watch.take_over());
+        assert!(
+            done.load(Ordering::SeqCst),
+            "the section ran to its end first"
+        );
+        assert!(start.elapsed() >= Duration::from_millis(100));
+        assert_eq!(section.join().unwrap(), Some(()));
+        assert!(!watch.take_over(), "taken over once");
+        // The taker goes on; every other thread is shut out.
+        assert_eq!(watch.try_guarded(|| 1), Some(1));
+        let w = Arc::clone(&watch);
+        assert_eq!(
+            thread::spawn(move || w.try_guarded(|| 1)).join().unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn only_a_process_holding_the_lock_is_watched() {
+        let watch = Watch::new();
+        watch.reached(Path::new("/V/a"));
+        assert_eq!(watch.watched(), None);
+        watch.hold(None);
+        watch.reached(Path::new("/V/a"));
+        watch.reached(Path::new("/V/a"));
+        assert_eq!(watch.watched(), Some(vec![PathBuf::from("/V/a")]));
+        watch.release();
+        assert_eq!(watch.watched(), None);
+        assert!(!watch.take_over());
+    }
+
+    #[test]
+    fn a_process_taken_over_leaves_the_volume() {
+        use crate::events::Events;
+        use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/a/dev-cache"),
+        };
+        let mount = paths.volumes_dir().join("devcache");
+        let hung = Volume::Hung {
+            mount: mount.clone(),
+            probe: sys.hung_probe(),
+        };
+        // Not set up: nothing to do.
+        hand_over(&ctx, hung.clone());
+        assert!(!paths.link().exists());
+        State::new("devcache".into()).save(&RealFs, &paths).unwrap();
+        std::fs::create_dir_all(Paths::external_target(&mount)).unwrap();
+        std::os::unix::fs::symlink(Paths::external_target(&mount), paths.link()).unwrap();
+        assert_eq!(link_mount(&ctx), Some(mount));
+        hand_over(&ctx, hung);
+        assert_eq!(
+            std::fs::read_link(paths.link()).unwrap(),
+            paths.local_target()
+        );
+        assert_eq!(link_mount(&ctx), None);
+        let ev = Events::load(&RealFs, &paths);
+        assert!(ev.hang.unwrap().left_volume);
+        assert_eq!(sys.notifications.borrow().len(), 1);
+        let log = std::fs::read_to_string(paths.log_file()).unwrap();
+        assert!(log.contains("while a command held the lock"), "{log}");
+    }
+
+    #[test]
+    fn a_takeover_releases_the_lock_early() {
+        let dir = crate::testutil::TempDir::new();
+        let path = dir.path().join("lock");
+        let file = File::create(&path).unwrap();
+        file.lock().unwrap();
+        let watch = Watch::new();
+        watch.hold(Some(file.try_clone().unwrap()));
+        assert!(watch.take_over());
+        let other = File::open(&path).unwrap();
+        assert!(other.try_lock().is_err());
+        watch.unlock_early();
+        other.try_lock().unwrap();
+    }
+}

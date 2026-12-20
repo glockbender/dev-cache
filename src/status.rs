@@ -121,7 +121,7 @@ impl Status {
             ));
         }
         lines.push(format!("volume: {}", self.volume.describe()));
-        if let (Volume::Hung { .. }, Some(since)) = (&self.volume, self.hung_since) {
+        if let Some(since) = self.hung_since {
             lines.push(format!("not answering since {}", ago(self.now, since)));
         }
         if let Some(e) = &self.last_detach {
@@ -228,7 +228,16 @@ pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
     let ev = Events::load(ctx.fs, &ctx.paths);
     Ok(Status {
         last_detach: ev.last(Kind::Detached).cloned(),
-        hung_since: ev.hang.as_ref().map(|h| h.since),
+        // Only while it does not answer: a record outlives that until the
+        // next switch.
+        hung_since: match &volume {
+            Volume::Hung { mount, .. } => ev
+                .hang
+                .as_ref()
+                .filter(|h| &h.mount == mount)
+                .map(|h| h.since),
+            _ => None,
+        },
         now: crate::events::secs(ctx.sys.now()),
         set_up: state.is_some(),
         link,
@@ -313,7 +322,7 @@ mod tests {
         ev.hang = Some(crate::events::Hang {
             since: now - 120,
             mount,
-            probe: 1,
+            probe: sys.hung_probe(),
             left_volume: true,
         });
         ev.save(&RealFs, &paths).unwrap();
@@ -340,6 +349,12 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("answer it, and until then"))
         );
+
+        // Answering again before the next switch: the record is not shown.
+        sys.hung.borrow_mut().clear();
+        let s = run(&ctx).unwrap();
+        assert!(!s.lines().iter().any(|l| l.contains("not answering")));
+        assert_eq!(s.to_json().get("hung_since"), Some(&Json::Null));
     }
 
     #[test]

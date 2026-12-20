@@ -544,7 +544,6 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
     // Under the lock, so it never re-applies a variable that uninstall or
     // disable is restoring at the same moment.
     let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
-    agent::arm();
     let Some(state) = State::load(ctx.fs, &ctx.paths)? else {
         return Ok(Report::ok(
             vec!["not set up".to_owned()],

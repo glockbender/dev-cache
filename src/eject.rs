@@ -337,6 +337,10 @@ fn unmount_when_closed(
 /// Records the eject in the event file and shows it, for whoever started
 /// the eject from a menu and does not see its output.
 fn note_ejected(ctx: &Ctx<'_>) {
+    crate::watch::guarded(|| note_ejected_now(ctx));
+}
+
+fn note_ejected_now(ctx: &Ctx<'_>) {
     let mut ev = Events::load(ctx.fs, &ctx.paths);
     ev.record(
         events::secs(ctx.sys.now()),

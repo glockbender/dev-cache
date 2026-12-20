@@ -434,9 +434,13 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
     if matches!(volume, Volume::Ready { .. }) {
         // Under the lock, so that the run that loading the agent starts,
         // which waits for it, sees the question.
-        let mut ev = Events::load(ctx.fs, &ctx.paths);
-        ev.access_asked = Some(events::secs(ctx.sys.now()));
-        ev.save(ctx.fs, &ctx.paths)?;
+        crate::watch::guarded(|| {
+            let mut ev = Events::load(ctx.fs, &ctx.paths);
+            ev.access_asked = Some(events::secs(ctx.sys.now()));
+            if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
+                ctx.log(&format!("could not ask for the LaunchAgent's access: {e}"));
+            }
+        });
     }
     let agent_changed = agent::install(ctx)?;
     Ok(InitReport {

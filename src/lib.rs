@@ -26,6 +26,7 @@ pub mod switch;
 pub mod sys;
 pub mod tools;
 pub mod volume;
+pub mod watch;
 pub mod zshenv;
 
 #[cfg(test)]
@@ -35,11 +36,16 @@ mod testutil;
 #[must_use]
 pub fn run_main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let [probe, mount] = args.as_slice()
-        && probe == sys::PROBE_ARG
-    {
-        volume::answer_probe(std::path::Path::new(mount));
-        return ExitCode::SUCCESS;
+    match args.as_slice() {
+        [probe, mount] if probe == sys::PROBE_ARG => {
+            volume::answer_probe(std::path::Path::new(mount));
+            return ExitCode::SUCCESS;
+        }
+        [notify, title, text] if notify == sys::NOTIFY_ARG => {
+            sys::show_notification(title, text);
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
     }
     let json = args.iter().any(|a| a == "--json");
     match run(&args, &output::Terminal) {
@@ -86,8 +92,12 @@ pub fn run(args: &[String], prompt: &dyn output::Prompt) -> error::Result<output
         sys: &sys,
         exe: cli::own_exe(),
     };
-    if matches!(cli.command, cli::Command::Agent) {
-        agent::watch(ctx.paths.clone(), sys.clone(), ctx.exe.clone());
-    }
+    watch::start(
+        ctx.paths.clone(),
+        sys.clone(),
+        ctx.exe.clone(),
+        args.iter().any(|a| a == "--json"),
+        matches!(cli.command, cli::Command::Agent),
+    );
     cli::execute(&ctx, &cli.command, prompt)
 }

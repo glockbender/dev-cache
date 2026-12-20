@@ -8,10 +8,17 @@ use crate::error::{Error, Result};
 use crate::paths::Paths;
 use crate::sys::Sys;
 
-/// Held lock; released when dropped.
+/// Held lock; released when dropped. While it is held, the watcher may
+/// take the process over (see [`crate::watch`]).
 #[derive(Debug)]
 pub struct Lock {
     _file: File,
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        crate::watch::WATCH.release();
+    }
 }
 
 /// Takes the lock, waiting up to `timeout`.
@@ -30,7 +37,10 @@ pub fn acquire(paths: &Paths, sys: &dyn Sys, timeout: Duration) -> Result<Lock> 
     let start = Instant::now();
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(Lock { _file: file }),
+            Ok(()) => {
+                crate::watch::WATCH.hold(file.try_clone().ok());
+                return Ok(Lock { _file: file });
+            }
             Err(TryLockError::WouldBlock) if start.elapsed() < timeout => {
                 sys.sleep(Duration::from_millis(100));
             }

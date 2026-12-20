@@ -387,11 +387,35 @@ fn uninstall_leaves_data_and_works_without_state() {
     let ctx = w.ctx(&RealFs);
     enable(&ctx, &mut state, tool("go-build")).unwrap();
     fs::write(w.paths.local_target().join("go-build/data"), "x").unwrap();
+    assert!(w.paths.events_file().exists());
+    // What an eject cut off before its unmount saved of a volume not
+    // attached stays, for when that volume is used again.
+    fs::write(w.paths.cleared_flag(), "U\nin use since 1\n").unwrap();
     let changes = uninstall(&ctx).unwrap();
+    assert!(w.paths.cleared_flag().exists());
+    assert!(!w.paths.events_file().exists());
     assert_eq!(changes, vec![("go-build", Change::Disabled)]);
     assert!(w.paths.local_target().join("go-build/data").exists());
     assert!(!w.paths.agent_plist().exists());
     assert!(uninstall(&ctx).unwrap().is_empty());
+}
+
+#[test]
+fn uninstall_puts_a_cleared_flag_back_on_its_ready_volume() {
+    let w = World::new();
+    w.init();
+    let ctx = w.ctx(&RealFs);
+    let mount = w.paths.volumes_dir().join("devcache");
+    fs::create_dir_all(&mount).unwrap();
+    fs::write(w.paths.cleared_flag(), "U\nin use since 1\n").unwrap();
+    let ready = Volume::Ready {
+        mount: mount.clone(),
+        uuid: "U".into(),
+    };
+    uninstall_with(&ctx, |_| ready).unwrap();
+    let flag = fs::read_to_string(switch::dirty_flag(&mount)).unwrap();
+    assert_eq!(flag, "in use since 1\n");
+    assert!(!w.paths.cleared_flag().exists());
 }
 
 #[test]

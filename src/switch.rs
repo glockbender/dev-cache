@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::app::Ctx;
 use crate::error::{Error, Result};
+use crate::events::{self, Events, Hang, Kind};
 use crate::json::Json;
 use crate::lock;
 use crate::paths::{DIRTY_NAME, Paths};
@@ -25,6 +26,7 @@ use crate::state::State;
 use crate::sys::{Attachment, Proc};
 use crate::tools::{self, Tool};
 use crate::volume::{self, Volume};
+use crate::watch;
 
 /// How long `switch` waits for the lock.
 pub const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -205,15 +207,28 @@ pub fn ensure_target(ctx: &Ctx<'_>, target: &Path, state: &State) -> Result<()> 
 /// When the symlink cannot be replaced.
 pub fn flip(ctx: &Ctx<'_>, target: &Path) -> Result<()> {
     let link = ctx.paths.link();
-    ctx.fs
-        .replace_symlink(target, &link)
-        .map_err(|e| Error::io("update", &link, &e))?;
-    ctx.log(&format!(
-        "flipped {} -> {}",
-        link.display(),
-        target.display()
-    ));
-    Ok(())
+    // Noted before the flip: should the flip fail, the link still points
+    // there, which a takeover counts the same.
+    if let Some(from) = ctx
+        .fs
+        .read_link(&link)
+        .ok()
+        .and_then(|t| ctx.paths.mount_of(&t))
+        && ctx.paths.mount_of(target).as_ref() != Some(&from)
+    {
+        watch::WATCH.leaving(&from);
+    }
+    watch::guarded(|| {
+        ctx.fs
+            .replace_symlink(target, &link)
+            .map_err(|e| Error::io("update", &link, &e))?;
+        ctx.log(&format!(
+            "flipped {} -> {}",
+            link.display(),
+            target.display()
+        ));
+        Ok(())
+    })
 }
 
 /// The dirty flag on a mounted volume.
@@ -322,9 +337,155 @@ pub(crate) fn reattached_since_flag(
     current.map(|c| c.id() != recorded)
 }
 
+/// What `cleared-flag` holds for the volume `uuid`: the dirty flag an eject
+/// cleared on a volume before an unmount it has not seen through (see
+/// [`settle_cleared_flag`]). The file's first line is that volume's UUID, the
+/// rest the flag as it was.
+pub(crate) enum Saved {
+    /// No file.
+    None,
+    /// The flag of the volume with this UUID, another one.
+    Other(String),
+    /// The flag of this volume.
+    Mine(String),
+    /// A file that cannot be read, or names no volume, and why: it counts as
+    /// this volume's flag, recording nothing, so a recovery runs.
+    Damaged(String),
+}
+
+/// Whether `s` can be a volume UUID: letters, digits and dashes. A flag
+/// line, which an earlier format put first, cannot.
+fn uuid_shaped(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// Reads what `cleared-flag` holds for the volume `uuid`, without a line in
+/// the log.
+pub(crate) fn saved_flag(ctx: &Ctx<'_>, uuid: &str) -> Saved {
+    match ctx.fs.read_to_string(&ctx.paths.cleared_flag()) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Saved::None,
+        Err(e) => Saved::Damaged(e.to_string()),
+        Ok(text) => match text.split_once('\n') {
+            Some((saved, flag)) if uuid_shaped(saved) && saved == uuid => {
+                Saved::Mine(flag.to_owned())
+            }
+            Some((saved, _)) if uuid_shaped(saved) => Saved::Other(saved.to_owned()),
+            _ => Saved::Damaged("it names no volume".to_owned()),
+        },
+    }
+}
+
+/// The flag eject cleared on the volume `uuid`, as it saved it; `None` when
+/// it saved none for this volume.
+pub(crate) fn cleared_flag(ctx: &Ctx<'_>, uuid: &str) -> Option<String> {
+    match saved_flag(ctx, uuid) {
+        Saved::Mine(flag) => Some(flag),
+        Saved::Damaged(why) => {
+            ctx.log(&format!(
+                "cannot read {}: {why}; taken as a dirty flag that records nothing",
+                ctx.paths.cleared_flag().display()
+            ));
+            Some(String::new())
+        }
+        Saved::None | Saved::Other(_) => None,
+    }
+}
+
+/// Drops what eject saved of the flag it cleared on the volume `uuid`; one
+/// of another volume stays. A failure only logs: the next run with the
+/// volume ready drops it again (see [`settle_cleared_flag`]).
+pub(crate) fn drop_cleared_flag(ctx: &Ctx<'_>, uuid: &str) {
+    if matches!(saved_flag(ctx, uuid), Saved::None | Saved::Other(_)) {
+        return;
+    }
+    let file = ctx.paths.cleared_flag();
+    if let Err(e) = ctx.fs.remove_file(&file) {
+        ctx.log(&format!("could not remove {}: {e}", file.display()));
+    }
+}
+
+/// Writes `text`, the flag eject cleared on the volume `uuid`, back on it at
+/// `mount`, unless a flag is there; from then on that flag carries whatever
+/// recovery is owed. Returns whether it wrote it.
+fn restore_cleared_flag(ctx: &Ctx<'_>, mount: &Path, uuid: &str, text: &str) -> Result<bool> {
+    let flag = dirty_flag(mount);
+    let absent = ctx.fs.symlink_metadata(&flag).is_err();
+    if absent {
+        ctx.fs
+            .write_atomic(&flag, text.as_bytes())
+            .map_err(|e| Error::io("write", &flag, &e))?;
+    }
+    drop_cleared_flag(ctx, uuid);
+    Ok(absent)
+}
+
+/// Puts the flag eject cleared on the volume `uuid`, ready at `mount`, back
+/// as it was, whatever the attachment: for `uninstall`, after which no run
+/// tells whether the disk left. The next `init` finds the link off the
+/// volume and the flag on it, and recovers it once.
+///
+/// # Errors
+/// When the flag cannot be written back.
+pub(crate) fn put_back_cleared_flag(ctx: &Ctx<'_>, mount: &Path, uuid: &str) -> Result<()> {
+    if let Some(text) = cleared_flag(ctx, uuid) {
+        restore_cleared_flag(ctx, mount, uuid, &text)?;
+    }
+    Ok(())
+}
+
+/// Whether the disk is still in the attachment the flag `text` names;
+/// `false` when either cannot be told.
+pub(crate) fn stayed_attached(text: &str, current: Option<&Attachment>) -> bool {
+    flag_field(text, "attach")
+        .zip(current)
+        .is_some_and(|(recorded, current)| current.id() == recorded)
+}
+
+/// Deals with the dirty flag an eject cleared before an unmount it did not
+/// see through (taken over or killed in between), for the volume `uuid`,
+/// ready at `mount`. Something `lsof` missed may have written there since,
+/// and the disk may have been pulled.
+///
+/// The flag comes back at once when the disk was attached again since, or
+/// that cannot be told, so that this run recovers it. While the disk stays
+/// attached nothing was cut, and it comes back when a run sets the flag
+/// again (see [`set_flag`]), naming the attachment it named: a disk pulled
+/// in between is then still found attached again. A flag in place makes
+/// what eject saved moot.
+///
+/// What eject saved names its volume's UUID: another disk of the same name
+/// never takes it, and the volume takes it back wherever it is mounted. It
+/// is kept apart from the event file, whose damage would lose it.
+///
+/// # Errors
+/// When the flag cannot be written back.
+pub(crate) fn settle_cleared_flag(ctx: &Ctx<'_>, mount: &Path, uuid: &str) -> Result<()> {
+    let Some(text) = cleared_flag(ctx, uuid) else {
+        return Ok(());
+    };
+    let absent = ctx.fs.symlink_metadata(&dirty_flag(mount)).is_err();
+    if absent && stayed_attached(&text, attachment(ctx, mount).as_ref()) {
+        return Ok(());
+    }
+    if restore_cleared_flag(ctx, mount, uuid, &text)? {
+        ctx.log(&format!(
+            "an eject of {} ended before its unmount, and the disk was attached again since \
+             (or that cannot be told): its dirty flag is back",
+            mount.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Writes a new dirty flag: in use from now, in this attachment of the disk.
 /// An attachment that cannot be read is left out; the next sighting adds it.
-fn set_flag(ctx: &Ctx<'_>, mount: &Path) -> Result<()> {
+///
+/// The flag an eject cleared comes back instead (see
+/// [`settle_cleared_flag`]).
+fn set_flag(ctx: &Ctx<'_>, mount: &Path, uuid: &str) -> Result<()> {
+    if let Some(text) = cleared_flag(ctx, uuid) {
+        return restore_cleared_flag(ctx, mount, uuid, &text).map(|_| ());
+    }
     let now = secs(ctx.sys.now());
     let attach = attachment(ctx, mount).map(|a| a.id());
     write_flag(ctx, &dirty_flag(mount), now, now, attach.as_deref())
@@ -335,11 +496,11 @@ fn set_flag(ctx: &Ctx<'_>, mount: &Path) -> Result<()> {
 ///
 /// # Errors
 /// When the flag cannot be written.
-pub fn mark_dirty(ctx: &Ctx<'_>, mount: &Path) -> Result<()> {
+pub fn mark_dirty(ctx: &Ctx<'_>, mount: &Path, uuid: &str) -> Result<()> {
     if ctx.fs.symlink_metadata(&dirty_flag(mount)).is_ok() {
         return Ok(());
     }
-    set_flag(ctx, mount)
+    set_flag(ctx, mount, uuid)
 }
 
 /// Adds to the dirty flag on `mount` when `current`, an attachment other
@@ -396,10 +557,10 @@ pub(crate) fn record_reattached(ctx: &Ctx<'_>, mount: &Path, current: Option<&At
 /// When there was no flag and it cannot be written. Rewriting an existing
 /// one only logs a failure: an older sighting only widens a recovery, and
 /// an error would fail every run of the agent, and `enable` with it.
-fn mark_seen(ctx: &Ctx<'_>, mount: &Path) -> Result<bool> {
+fn mark_seen(ctx: &Ctx<'_>, mount: &Path, uuid: &str) -> Result<bool> {
     let flag = dirty_flag(mount);
     let Ok(text) = ctx.fs.read_to_string(&flag) else {
-        mark_dirty(ctx, mount)?;
+        mark_dirty(ctx, mount, uuid)?;
         return Ok(false);
     };
     let current = attachment(ctx, mount);
@@ -611,13 +772,181 @@ pub fn run(ctx: &Ctx<'_>, wait: Duration) -> Result<Switch> {
     run_locked(ctx, &state, wait)
 }
 
-/// Switches with the lock already held.
+/// Switches with the lock already held, and records and shows what changed.
 ///
 /// # Errors
 /// When a step fails; recovery failure leaves the link on the local target.
 pub fn run_locked(ctx: &Ctx<'_>, state: &State, wait: Duration) -> Result<Switch> {
     let volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
-    apply(ctx, state, volume, wait)
+    let s = apply(ctx, state, volume, wait)?;
+    note(ctx, &s);
+    Ok(s)
+}
+
+/// Processes with how long each has run, for notifications.
+fn holders(ctx: &Ctx<'_>, procs: &[Proc]) -> String {
+    procs
+        .iter()
+        .map(|p| match ctx.sys.process_age(p.pid) {
+            Some(age) if age.as_secs() >= 2 * 3600 => {
+                format!("{} ({}, running {} h)", p.name, p.pid, age.as_secs() / 3600)
+            }
+            Some(age) => format!("{} ({}, running {} min)", p.name, p.pid, age.as_secs() / 60),
+            None => format!("{} ({})", p.name, p.pid),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Records in the event file what the switch `s` changed, and shows it as
+/// a notification.
+///
+/// A repeat of the last situation (a switch still deferred
+/// a minute later, a volume still not answering) is not an event. Failures
+/// are logged: the switch itself is done.
+pub fn note(ctx: &Ctx<'_>, s: &Switch) {
+    // Asked before the guarded section, which holds the watcher's lock.
+    let left = match &s.volume {
+        Volume::Hung { mount, .. } => watch::WATCH.has_left(mount),
+        _ => false,
+    };
+    watch::guarded(|| note_now(ctx, s, left));
+}
+
+/// [`note`]; `left`: this process moved the link off the volume that does
+/// not answer.
+fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool) {
+    let mut ev = Events::load(ctx.fs, &ctx.paths);
+    if ev.from_newer_version() {
+        ctx.log("the event file is from a newer dev-cache: this switch is not recorded");
+        return;
+    }
+    let now = events::secs(ctx.sys.now());
+    let name = ctx.paths.volume_name().to_owned();
+    let situation = match &s.volume {
+        Volume::Hung { mount, probe } => {
+            if let Some(h) = &mut ev.hang {
+                h.probe = *probe;
+            } else {
+                ev.hang = Some(Hang {
+                    since: now,
+                    mount: mount.clone(),
+                    probe: *probe,
+                    left_volume: left
+                        || s.from.as_deref() == Some(Paths::external_target(mount).as_path()),
+                });
+                ev.record(
+                    now,
+                    Kind::Hung,
+                    format!(
+                        "{name} does not answer: macOS is likely waiting for an answer to a disk \
+                         access prompt, which may be behind other windows. Until it is \
+                         answered, ~/dev-cache points to the local folder."
+                    ),
+                );
+            }
+            "hung"
+        }
+        Volume::Ready { .. } => note_ready(ctx, s, &mut ev, now, &name),
+        Volume::Absent | Volume::NotMounted { .. } => {
+            // A volume left because it did not answer still had its flag.
+            let left_hung = ev.hang.take().is_some_and(|h| h.left_volume);
+            let left_now = s.outcome == Outcome::Flipped
+                && s.from
+                    .as_deref()
+                    .is_some_and(|p| p != ctx.paths.local_target());
+            if left_hung || left_now {
+                ev.record(
+                    now,
+                    Kind::Detached,
+                    format!(
+                        "{name} was detached without eject. Builds running then may fail with \
+                         odd errors (SIGBUS, missing files): rerun them. It is recovered when \
+                         attached again."
+                    ),
+                );
+            }
+            "absent"
+        }
+        _ => "unusable",
+    };
+    ev.situation = Some(situation.to_owned());
+    ev.notify(ctx);
+    if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
+        ctx.log(&format!("could not record the switch: {e}"));
+    }
+}
+
+/// [`note`] for a volume that is ready; returns the situation.
+fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) -> &'static str {
+    let was_deferred = ev.situation.as_deref() == Some("deferred");
+    if s.reattached && !was_deferred {
+        ev.record(
+            now,
+            Kind::Detached,
+            format!(
+                "{name} was detached and attached again without eject; what was written just \
+                 before is deleted."
+            ),
+        );
+    }
+    if let Some(r) = &s.recovery {
+        ev.record(
+            now,
+            Kind::Recovered,
+            format!(
+                "{name} was not ejected cleanly: {} recently written files deleted.",
+                r.recent
+            ),
+        );
+    }
+    match &s.outcome {
+        Outcome::Deferred(busy) => {
+            if !was_deferred {
+                ev.record(
+                    now,
+                    Kind::Deferred,
+                    if s.to == ctx.paths.local_target() {
+                        format!(
+                            "{name} is attached; ~/dev-cache moves to it once these end: {}.",
+                            holders(ctx, busy)
+                        )
+                    } else {
+                        format!(
+                            "The recovery of {name} waits until these end: {}.",
+                            holders(ctx, busy)
+                        )
+                    },
+                );
+            }
+            "deferred"
+        }
+        Outcome::Flipped => {
+            let again = if ev.hang.take().is_some() {
+                " answers again, and"
+            } else {
+                " is attached, and"
+            };
+            ev.record(
+                now,
+                Kind::Attached,
+                format!("{name}{again} ~/dev-cache points to it."),
+            );
+            "attached"
+        }
+        Outcome::Unchanged => "attached",
+    }
+}
+
+/// Whether the volume at `mount` was left only because it stopped
+/// answering, and its disk has stayed attached since: then nothing was cut
+/// off, everything only waited, and no recovery is owed. An attachment that
+/// cannot be read is taken as a new one.
+fn left_only_hung(ctx: &Ctx<'_>, mount: &Path) -> bool {
+    Events::load(ctx.fs, &ctx.paths)
+        .hang
+        .is_some_and(|h| h.left_volume && h.mount == mount)
+        && reattached_since_flag(ctx, mount, attachment(ctx, mount).as_ref()) == Some(false)
 }
 
 /// Switches for an already probed `volume`, with the lock held.
@@ -638,17 +967,18 @@ pub fn apply(ctx: &Ctx<'_>, state: &State, volume: Volume, wait: Duration) -> Re
         reattached: false,
     };
 
-    let Volume::Ready { mount, .. } = &result.volume else {
+    let Volume::Ready { mount, uuid } = &result.volume else {
         if from.as_deref() != Some(desired.as_path()) {
             flip(ctx, &desired)?;
             result.outcome = Outcome::Flipped;
         }
         return Ok(result);
     };
-    let mount = mount.clone();
+    let (mount, uuid) = (mount.clone(), uuid.clone());
+    settle_cleared_flag(ctx, &mount, &uuid)?;
     if from.as_deref() == Some(desired.as_path()) {
         ensure_target(ctx, &desired, state)?;
-        if !mark_seen(ctx, &mount)? {
+        if !mark_seen(ctx, &mount, &uuid)? {
             return Ok(result);
         }
         result.reattached = true;
@@ -661,8 +991,16 @@ pub fn apply(ctx: &Ctx<'_>, state: &State, volume: Volume, wait: Duration) -> Re
     // Moving onto the volume: only wait if tools may be writing locally now,
     // or on the volume where a recovery would delete what they write.
     let flag = dirty_flag(&mount);
-    let dirty = ctx.fs.symlink_metadata(&flag).is_ok();
     let waits = from.as_deref() == Some(local.as_path());
+    let mut dirty = ctx.fs.symlink_metadata(&flag).is_ok();
+    if dirty && waits && left_only_hung(ctx, &mount) {
+        ctx.log(&format!(
+            "{} was left only because it did not answer, and its disk stayed attached; \
+             nothing to recover",
+            mount.display()
+        ));
+        dirty = false;
+    }
     let deadline = ctx.sys.now() + wait;
     if waits && !wait_until_idle(ctx, state, &mut result, dirty.then_some(&mount), deadline)? {
         return Ok(result);
@@ -693,7 +1031,7 @@ pub fn apply(ctx: &Ctx<'_>, state: &State, volume: Volume, wait: Duration) -> Re
         }
     }
     ensure_target(ctx, &desired, state)?;
-    mark_dirty(ctx, &mount)?;
+    mark_dirty(ctx, &mount, &uuid)?;
     flip(ctx, &desired)?;
     result.outcome = Outcome::Flipped;
     Ok(result)
@@ -853,6 +1191,484 @@ mod tests {
         fn log(&self) -> String {
             fs::read_to_string(self.paths.log_file()).unwrap_or_default()
         }
+    }
+
+    impl World {
+        /// A switch at `at` that records and shows its events.
+        fn noted(&self, at: SystemTime, volume: Volume) -> Switch {
+            self.sys.now.set(at);
+            let ctx = self.ctx(&MtimeOnly);
+            let s = apply(&ctx, &self.state, volume, Duration::ZERO).unwrap();
+            note(&ctx, &s);
+            s
+        }
+
+        fn hung(&self) -> Volume {
+            Volume::Hung {
+                mount: self.mount(),
+                probe: self.sys.hung_probe(),
+            }
+        }
+
+        fn events(&self) -> Events {
+            Events::load(&RealFs, &self.paths)
+        }
+
+        fn kinds(&self) -> Vec<Kind> {
+            self.events().events.iter().map(|e| e.kind).collect()
+        }
+
+        fn shown(&self) -> Vec<String> {
+            self.sys
+                .notifications
+                .borrow()
+                .iter()
+                .map(|(_, text)| text.clone())
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_volume_that_stops_answering_is_left_and_taken_back_without_recovery() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        let written = w.cache_file("written-d", t0 + MIN);
+        // macOS waits for an answer to a prompt: the link goes local.
+        let s = w.noted(t0 + 2 * MIN, w.hung());
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        let hang = w.events().hang.unwrap();
+        assert!(hang.left_volume);
+        assert_eq!(hang.since, events::secs(t0 + 2 * MIN));
+        assert_eq!(w.kinds(), [Kind::Attached, Kind::Hung]);
+        assert!(
+            w.shown()[1].contains("disk access prompt"),
+            "{:?}",
+            w.shown()
+        );
+        // Still waiting a minute later: nothing new to tell.
+        w.noted(t0 + 3 * MIN, w.hung());
+        assert_eq!(w.kinds(), [Kind::Attached, Kind::Hung]);
+        assert_eq!(w.shown().len(), 2);
+        // Answered, and the disk never left: everything only waited.
+        let s = w.noted(t0 + 10 * MIN, w.ready());
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert!(s.recovery.is_none());
+        assert!(written.exists());
+        assert_eq!(w.link(), Some(w.external()));
+        assert!(w.events().hang.is_none());
+        assert!(w.shown()[2].contains("answers again"), "{:?}", w.shown());
+        assert!(w.log().contains("nothing to recover"), "{}", w.log());
+    }
+
+    impl World {
+        /// What eject does up to its unmount, which it then does not see
+        /// through: the link local, the flag saved and removed.
+        fn unflag(&self) -> String {
+            let ctx = self.ctx(&RealFs);
+            flip(&ctx, &self.paths.local_target()).unwrap();
+            let text = self.flag();
+            fs::create_dir_all(self.paths.state_dir()).unwrap();
+            fs::write(self.paths.cleared_flag(), format!("U\n{text}")).unwrap();
+            fs::remove_file(dirty_flag(&self.mount())).unwrap();
+            text
+        }
+
+        fn saved(&self) -> bool {
+            self.paths.cleared_flag().exists()
+        }
+    }
+
+    #[test]
+    fn an_eject_cut_off_before_its_unmount_owes_a_recovery_once_the_disk_left() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        let kept = w.cache_file("kept-d", t0 + MIN);
+        let text = w.unflag();
+        // A run held up by a build sets no flag: what eject saved stays.
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 7,
+            name: "go".into(),
+        });
+        let s = w.noted(t0 + 2 * MIN, w.ready());
+        assert!(matches!(s.outcome, Outcome::Deferred(_)));
+        assert!(!dirty_flag(&w.mount()).exists());
+        assert!(w.saved());
+        // The disk stayed attached: nothing was cut, and the flag eject
+        // cleared is back, as it was.
+        w.sys.procs.borrow_mut().clear();
+        let s = w.noted(t0 + 3 * MIN, w.ready());
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert!(s.recovery.is_none());
+        assert!(kept.exists());
+        assert_eq!(w.flag(), text);
+        assert!(!w.saved());
+
+        // Cut off again, and the disk pulled and attached again before any
+        // run: the flag comes back, and the recovery runs.
+        w.noted(t0 + DAY, w.ready());
+        let cut = w.cache_file("cut-d", t0 + DAY + MIN);
+        w.unflag();
+        w.attach_at("B-1", t0 + DAY + 2 * MIN);
+        let s = w.noted(t0 + DAY + 3 * MIN, w.ready());
+        assert_eq!(s.recovery.as_ref().unwrap().recent, 1, "{}", w.log());
+        assert!(!cut.exists());
+        assert!(kept.exists());
+        assert!(!w.saved());
+        assert!(w.log().contains("its dirty flag is back"), "{}", w.log());
+
+        // A file in an earlier format, the flag alone, names no volume.
+        assert!(matches!(saved_flag(&w.ctx(&RealFs), "U"), Saved::None));
+        fs::write(w.paths.cleared_flag(), "in use since 1; seen 2\n").unwrap();
+        assert!(matches!(
+            saved_flag(&w.ctx(&RealFs), "U"),
+            Saved::Damaged(_)
+        ));
+
+        // What eject saved, found beside a flag, is moot.
+        fs::write(w.paths.cleared_flag(), "").unwrap();
+        let flag = w.flag();
+        settle_cleared_flag(&w.ctx(&RealFs), &w.mount(), "U").unwrap();
+        assert!(!w.saved());
+        assert_eq!(w.flag(), flag);
+    }
+
+    #[test]
+    fn another_disk_of_the_same_name_leaves_a_cleared_flag_alone() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        let cut = w.cache_file("cut-d", t0 + MIN);
+        let saved = w.unflag();
+        // Pulled; another disk of the same name, with a flag, is attached
+        // there, and no UUID pins the volume in the state.
+        let other = || Volume::Ready {
+            mount: w.mount(),
+            uuid: "B".into(),
+        };
+        let flag = dirty_flag(&w.mount());
+        w.attach_at("B-2", t0 + 2 * MIN);
+        fs::write(&flag, "in use since 1; seen 1; attach boot-1/disk9s1/1\n").unwrap();
+        w.noted(t0 + 3 * MIN, other());
+        assert!(w.saved(), "{}", w.log());
+        // Nor does it take the flag when a run sets one.
+        fs::remove_file(&flag).unwrap();
+        mark_dirty(&w.ctx(&RealFs), &w.mount(), "B").unwrap();
+        assert_ne!(w.flag(), saved);
+        assert!(w.saved());
+        // Ejected meanwhile, the other disk keeps its flag rather than lose
+        // the volume's.
+        crate::eject::eject_mount(
+            &w.ctx(&RealFs),
+            &w.state,
+            &w.mount(),
+            "B",
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(flag.exists());
+        assert!(w.saved());
+        assert!(
+            w.log().contains("it holds the flag of volume U"),
+            "{}",
+            w.log()
+        );
+        // The volume comes back, in another attachment: it is recovered.
+        fs::remove_file(&flag).unwrap();
+        w.attach_at("B-1", t0 + 4 * MIN);
+        let s = w.noted(t0 + 5 * MIN, w.ready());
+        assert!(s.recovery.is_some(), "{}", w.log());
+        assert!(!cut.exists());
+        assert!(!w.saved());
+    }
+
+    #[test]
+    fn uninstall_puts_a_cleared_flag_back_as_it_was() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        let text = w.unflag();
+        let ctx = w.ctx(&RealFs);
+        // Another volume's stays.
+        put_back_cleared_flag(&ctx, &w.mount(), "B").unwrap();
+        assert!(w.saved());
+        w.attach_at("B-1", t0 + MIN);
+        put_back_cleared_flag(&ctx, &w.mount(), "U").unwrap();
+        assert_eq!(w.flag(), text);
+        assert!(!w.saved());
+    }
+
+    #[test]
+    fn a_cleared_flag_is_the_volumes_wherever_it_is_mounted_again() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        let cut = w.cache_file("cut-d", t0 + MIN);
+        w.unflag();
+        // Pulled and attached again under another name.
+        let moved = w.dir.path().join("vol 1");
+        fs::rename(w.mount(), &moved).unwrap();
+        w.attach_at("B-1", t0 + 2 * MIN);
+        let s = w.noted(
+            t0 + 3 * MIN,
+            Volume::Ready {
+                mount: moved.clone(),
+                uuid: "U".into(),
+            },
+        );
+        assert_eq!(s.recovery.as_ref().unwrap().recent, 1, "{}", w.log());
+        assert!(!moved.join("dev-cache/go-build/00/cut-d").exists());
+        assert!(!cut.exists());
+        assert!(!w.saved());
+    }
+
+    #[test]
+    fn a_disk_attached_again_while_a_run_waits_still_owes_its_recovery() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        let cut = w.cache_file("cut-d", t0 + MIN);
+        let text = w.unflag();
+        // The run found the disk as it was, waited, and the disk was pulled
+        // and attached again meanwhile: the flag it then sets is the one
+        // eject cleared, naming the old attachment.
+        w.attach_at("B-1", t0 + 2 * MIN);
+        let ctx = w.ctx(&RealFs);
+        mark_dirty(&ctx, &w.mount(), "U").unwrap();
+        assert_eq!(w.flag(), text);
+        assert!(!w.saved());
+        flip(&ctx, &w.external()).unwrap();
+        // So the next run finds the reattach, and recovers.
+        let s = w.noted(t0 + 3 * MIN, w.ready());
+        assert!(s.reattached);
+        assert!(s.recovery.is_some(), "{}", w.log());
+        assert!(!cut.exists());
+    }
+
+    #[test]
+    fn a_cleared_flag_that_cannot_be_read_owes_a_recovery() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        let cut = w.cache_file("cut-d", t0 + MIN);
+        w.unflag();
+        // A damaged event file loses nothing: the flag is kept apart.
+        fs::write(w.paths.events_file(), "{ damaged").unwrap();
+        // And one that cannot be read counts as a flag that records nothing,
+        // even with the disk never gone.
+        fs::remove_file(w.paths.cleared_flag()).unwrap();
+        fs::create_dir(w.paths.cleared_flag()).unwrap();
+        fs::write(w.paths.cleared_flag().join("x"), "").unwrap();
+        let ctx = w.ctx(&RealFs);
+        settle_cleared_flag(&ctx, &w.mount(), "U").unwrap();
+        assert_eq!(w.flag(), "");
+        assert!(w.log().contains("records nothing"), "{}", w.log());
+        fs::remove_dir_all(w.paths.cleared_flag()).unwrap();
+        let s = w.noted(t0 + 2 * MIN, w.ready());
+        assert!(s.recovery.is_some(), "{}", w.log());
+        assert!(!cut.exists());
+    }
+
+    #[test]
+    fn an_unflagged_volume_whose_attachment_cannot_be_read_is_recovered() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        let cut = w.cache_file("cut-d", t0 + MIN);
+        w.unflag();
+        *w.sys.attachment.borrow_mut() = None;
+        let s = w.noted(t0 + 2 * MIN, w.ready());
+        assert!(s.recovery.is_some(), "{}", w.log());
+        assert!(!cut.exists());
+        // The flag cannot be put back: the run fails, and nothing is lost.
+        w.unflag();
+        let failing = FailFs(Steps::failing_at(0));
+        let ctx = w.ctx(&failing);
+        assert!(settle_cleared_flag(&ctx, &w.mount(), "U").is_err());
+        assert!(w.saved());
+    }
+
+    #[test]
+    fn a_volume_this_process_moved_the_link_off_is_recorded_as_left() {
+        let w = World::new();
+        let mount = w.paths.volumes_dir().join("devcache");
+        fs::create_dir_all(&mount).unwrap();
+        let ready = Volume::Ready {
+            mount: mount.clone(),
+            uuid: "U".into(),
+        };
+        let hung = Volume::Hung {
+            mount,
+            probe: w.sys.hung_probe(),
+        };
+        let ctx = w.ctx(&RealFs);
+        let left = |hold: bool| {
+            if hold {
+                watch::WATCH.hold(None);
+            }
+            apply(&ctx, &w.state, ready.clone(), Duration::ZERO).unwrap();
+            // Eject points the link to the local folder first.
+            flip(&ctx, &w.paths.local_target()).unwrap();
+            let s = apply(&ctx, &w.state, hung.clone(), Duration::ZERO).unwrap();
+            note(&ctx, &s);
+            watch::WATCH.release();
+            let left = w.events().hang.unwrap().left_volume;
+            Events::remove(&RealFs, &w.paths).unwrap();
+            left
+        };
+        assert!(left(true));
+        assert!(
+            !left(false),
+            "a process not holding the lock records nothing"
+        );
+    }
+
+    #[test]
+    fn a_volume_attached_again_after_it_stopped_answering_is_recovered() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        let written = w.cache_file("written-d", t0 + MIN);
+        w.noted(t0 + 2 * MIN, w.hung());
+        w.attach_at("B-1", t0 + 5 * MIN);
+        let s = w.noted(t0 + 10 * MIN, w.ready());
+        assert_eq!(s.recovery.as_ref().unwrap().recent, 1);
+        assert!(!written.exists());
+        assert_eq!(
+            w.kinds(),
+            [Kind::Attached, Kind::Hung, Kind::Recovered, Kind::Attached]
+        );
+    }
+
+    #[test]
+    fn a_volume_that_stopped_answering_and_went_away_was_detached() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.noted(t0, w.ready());
+        w.noted(t0 + MIN, w.hung());
+        let s = w.noted(t0 + 2 * MIN, Volume::Absent);
+        assert_eq!(s.outcome, Outcome::Unchanged);
+        assert_eq!(w.kinds(), [Kind::Attached, Kind::Hung, Kind::Detached]);
+        assert!(w.events().hang.is_none());
+        // While the link was local, a hang put nothing at risk.
+        w.noted(t0 + 3 * MIN, w.hung());
+        assert!(!w.events().hang.unwrap().left_volume);
+        w.noted(t0 + 4 * MIN, Volume::Absent);
+        assert_eq!(w.kinds().last(), Some(&Kind::Hung));
+    }
+
+    #[test]
+    fn each_change_is_told_once() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.noted(t0, w.ready());
+        w.cache_file("cut-d", t0 + MIN);
+        let s = w.noted(t0 + 2 * MIN, Volume::Absent);
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert!(w.shown()[1].contains("detached without eject"));
+        // Back, but a build holds the local folder.
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 7,
+            name: "go".into(),
+        });
+        w.sys.age.set(Some(47 * MIN));
+        w.noted(t0 + 3 * MIN, w.ready());
+        w.noted(t0 + 4 * MIN, w.ready());
+        assert_eq!(w.kinds(), [Kind::Attached, Kind::Detached, Kind::Deferred]);
+        assert!(
+            w.shown()[2].ends_with("moves to it once these end: go (7, running 47 min)."),
+            "{:?}",
+            w.shown()
+        );
+        w.sys.procs.borrow_mut().clear();
+        w.noted(t0 + 5 * MIN, w.ready());
+        w.noted(t0 + 6 * MIN, w.ready());
+        assert_eq!(
+            w.kinds(),
+            [
+                Kind::Attached,
+                Kind::Detached,
+                Kind::Deferred,
+                Kind::Recovered,
+                Kind::Attached
+            ]
+        );
+        assert_eq!(w.shown().len(), 4, "one notification per run");
+        assert!(w.shown()[3].contains("1 recently written files deleted"));
+        assert!(w.shown()[3].ends_with("~/dev-cache points to it."));
+    }
+
+    #[test]
+    fn an_unnoticed_reattach_is_told_as_a_detach() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        w.attach_at("B-1", t0 + MIN);
+        let s = w.noted(t0 + 2 * MIN, w.ready());
+        assert!(s.reattached);
+        assert_eq!(
+            w.kinds(),
+            [
+                Kind::Attached,
+                Kind::Detached,
+                Kind::Recovered,
+                Kind::Attached
+            ]
+        );
+        assert!(w.shown()[1].contains("attached again without eject"));
+    }
+
+    #[test]
+    fn a_recovery_held_by_cargo_builds_is_told_once() {
+        let w = World::new().with_cargo();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        w.attach_at("B-1", t0 + MIN);
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 7,
+            name: "cargo".into(),
+        });
+        w.noted(t0 + 2 * MIN, w.ready());
+        w.noted(t0 + 3 * MIN, w.ready());
+        assert_eq!(w.kinds(), [Kind::Attached, Kind::Detached, Kind::Deferred]);
+        assert!(
+            w.shown()[1].ends_with("The recovery of devcache waits until these end: cargo (7)."),
+            "{:?}",
+            w.shown()
+        );
+        w.sys.procs.borrow_mut().clear();
+        w.noted(t0 + 4 * MIN, w.ready());
+        assert_eq!(
+            w.kinds()[3..],
+            [Kind::Recovered, Kind::Attached],
+            "no second detach"
+        );
+    }
+
+    #[test]
+    fn holders_tell_how_long_they_run() {
+        let w = World::new();
+        let ctx = w.ctx(&RealFs);
+        let go = Proc {
+            pid: 7,
+            name: "go".into(),
+        };
+        assert_eq!(holders(&ctx, std::slice::from_ref(&go)), "go (7)");
+        w.sys.age.set(Some(3 * HOUR));
+        assert_eq!(holders(&ctx, &[go]), "go (7, running 3 h)");
     }
 
     #[test]

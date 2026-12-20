@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dev_cache::json::Json;
 
@@ -357,6 +357,8 @@ fn eject_and_reattach(w: &mut World, img: usize) {
     let eject = w.ok(&["eject", "--timeout", "10"]);
     assert_eq!(s(&eject, &["outcome"]), "ejected");
     assert_eq!(w.link(), w.local());
+    let shown = fs::read_to_string(w.sandbox.join("notifications")).unwrap();
+    assert!(shown.contains("eject the disk in Finder"), "{shown}");
     w.images[img].detach(false);
     assert_eq!(s(&w.ok(&["switch"]), &["outcome"]), "unchanged");
     w.build(); // works locally
@@ -404,6 +406,16 @@ fn pulled_out_and_recovered(w: &mut World, img: usize) -> PathBuf {
     assert!(deleted > 0, "{}", recovered.to_pretty());
     assert_eq!(w.link(), mount.join("dev-cache"));
     w.build(); // the next build succeeds on the cleaned cache
+    let shown = fs::read_to_string(w.sandbox.join("notifications")).unwrap();
+    assert!(shown.contains("detached without eject"), "{shown}");
+    assert!(shown.contains("recently written files deleted"), "{shown}");
+    let status = w.ok(&["status"]);
+    assert_eq!(
+        s(&status, &["last_unclean_detach", "kind"]),
+        "detached",
+        "{}",
+        status.to_pretty()
+    );
     mount
 }
 
@@ -461,6 +473,301 @@ fn busy_processes_defer_the_switch_back() {
     w.set_busy("");
     let flipped = w.ok(&["agent"]);
     assert_eq!(s(&flipped, &["switch", "outcome"]), "flipped");
+    assert_eq!(w.link(), mount.join("dev-cache"));
+}
+
+#[test]
+fn a_volume_that_does_not_answer_is_left_and_taken_back_without_recovery() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    let init = w.ok(&["init", "--enable", "go-build", "--yes"]);
+    // Sandboxed, no LaunchAgent runs, so init does not wait for it.
+    assert!(
+        s(&init, &["agent_access"]).contains("did not start"),
+        "{}",
+        init.to_pretty()
+    );
+    w.build();
+    let cache = mount.join("dev-cache/go-build");
+    let built = files_under(&cache);
+    assert!(built > 10);
+
+    // Every probe hangs, as while macOS waits for an answer to a prompt.
+    let hangs = w.sandbox.join("volume-hangs");
+    fs::write(&hangs, "").unwrap();
+    let left = w.ok(&["agent"]);
+    assert_eq!(s(&left, &["switch", "volume", "state"]), "hung");
+    assert_eq!(s(&left, &["switch", "outcome"]), "flipped");
+    assert_eq!(w.link(), w.local());
+    let status = w.ok(&["status"]);
+    assert_eq!(s(&status, &["volume", "state"]), "hung");
+    assert!(status.get("hung_since").unwrap().as_i64().is_some());
+    let (code, eject) = w.dc(&["eject"]);
+    assert_eq!(code, 1);
+    assert!(
+        eject.to_pretty().contains("nothing to eject"),
+        "{}",
+        eject.to_pretty()
+    );
+
+    // Answered: back on the volume, and the fresh cache stays.
+    fs::remove_file(&hangs).unwrap();
+    let back = w.ok(&["agent"]);
+    assert_eq!(s(&back, &["switch", "outcome"]), "flipped");
+    assert!(matches!(
+        back.get("switch").unwrap().get("recovery"),
+        Some(Json::Null)
+    ));
+    assert_eq!(w.link(), mount.join("dev-cache"));
+    assert_eq!(files_under(&cache), built);
+    let shown = fs::read_to_string(w.sandbox.join("notifications")).unwrap();
+    assert!(shown.contains("does not answer"), "{shown}");
+    assert!(shown.contains("answers again"), "{shown}");
+}
+
+/// Pauses the next run once its probe found the volume, and makes the
+/// volume stop answering then; returns the time it did.
+fn hang_mid_run(w: &World) -> std::thread::JoinHandle<Instant> {
+    hang_at(w, "after-probe")
+}
+
+/// Pauses the next run at its test point `point`, and makes the volume stop
+/// answering then; returns the time it did.
+fn hang_at(w: &World, point: &str) -> std::thread::JoinHandle<Instant> {
+    let sandbox = w.sandbox.clone();
+    let (pause, paused) = (
+        sandbox.join(format!("pause-{point}")),
+        sandbox.join(format!("paused-{point}")),
+    );
+    let _ = fs::remove_file(&paused);
+    fs::write(&pause, "30").unwrap();
+    std::thread::spawn(move || {
+        while !paused.exists() {
+            sleep(Duration::from_millis(50));
+        }
+        fs::remove_file(&pause).unwrap();
+        fs::write(sandbox.join("volume-hangs"), "").unwrap();
+        Instant::now()
+    })
+}
+
+#[test]
+fn an_eject_taken_over_before_its_unmount_owes_a_recovery_only_once_the_disk_left() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    let flag = mount.join(".dev-cache-dirty");
+    assert!(flag.exists());
+    let eject_cut_off = |w: &World| {
+        let hung = hang_at(w, "before-unmount");
+        let (code, out) = w.dc(&["eject"]);
+        hung.join().unwrap();
+        assert_eq!(code, 1, "{}", out.to_pretty());
+        assert!(s(&out, &["error"]).contains("stopped answering"));
+        assert!(!flag.exists());
+        assert!(mount.join(".dev-cache-volume").exists(), "still attached");
+        assert!(w.home.join(CLEARED_FLAG).exists());
+        // Eject had pointed the link to the local folder first.
+        assert_eq!(
+            events(w).get("hang").unwrap().get("left_volume"),
+            Some(&Json::Bool(true))
+        );
+        fs::remove_file(w.sandbox.join("volume-hangs")).unwrap();
+    };
+
+    // Answered, and the disk stayed: nothing was cut, and the flag is back
+    // with the link.
+    eject_cut_off(&w);
+    let kept = mount.join("dev-cache/go-build/00/kept-d");
+    fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    fs::write(&kept, "written while no flag was set").unwrap();
+    let back = w.ok(&["agent"]);
+    assert_eq!(s(&back, &["switch", "outcome"]), "flipped");
+    assert_eq!(
+        back.get("switch").unwrap().get("recovery"),
+        Some(&Json::Null)
+    );
+    assert!(kept.exists());
+    assert!(flag.exists());
+    assert!(!w.home.join(CLEARED_FLAG).exists());
+
+    // Cut off again, then pulled out and back before any run: the flag
+    // comes back, and the recovery runs.
+    eject_cut_off(&w);
+    let cut = mount.join("dev-cache/go-build/00/cut-d");
+    fs::write(&cut, "partial").unwrap();
+    w.images[img].detach(true);
+    sleep(Duration::from_millis(1100));
+    assert_eq!(w.attach(img), mount, "back at the same place");
+    let back = w.ok(&["agent"]);
+    assert_eq!(s(&back, &["switch", "outcome"]), "flipped");
+    assert_ne!(
+        back.get("switch").unwrap().get("recovery"),
+        Some(&Json::Null)
+    );
+    assert!(!cut.exists());
+    assert!(!w.home.join(CLEARED_FLAG).exists());
+}
+
+const CLEARED_FLAG: &str = "Library/Application Support/dev-cache/cleared-flag";
+
+#[test]
+fn every_command_holding_the_lock_stops_when_the_volume_stops_answering() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    for args in [&["switch"][..], &["prune"], &["doctor", "--fix"]] {
+        let hung = hang_mid_run(&w);
+        let (code, out) = w.dc(args);
+        hung.join().unwrap();
+        assert_eq!(code, 1, "{args:?}: {}", out.to_pretty());
+        assert!(
+            s(&out, &["error"]).contains("stopped answering"),
+            "{args:?}: {}",
+            out.to_pretty()
+        );
+        assert_eq!(w.link(), w.local(), "{args:?}");
+        fs::remove_file(w.sandbox.join("volume-hangs")).unwrap();
+        w.ok(&["agent"]);
+        assert_eq!(w.link(), mount.join("dev-cache"), "{args:?}");
+    }
+}
+
+fn events(w: &World) -> Json {
+    let file = w
+        .home
+        .join("Library/Application Support/dev-cache/events.json");
+    Json::parse(&fs::read_to_string(file).unwrap()).unwrap()
+}
+
+#[test]
+fn a_volume_that_stops_answering_during_a_run_is_left_by_the_watcher() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    w.build();
+    let cache = mount.join("dev-cache/go-build");
+    let built = files_under(&cache);
+    let shown = || fs::read_to_string(w.sandbox.join("notifications")).unwrap_or_default();
+    let before = shown();
+
+    // The LaunchAgent: the watcher points the link to the local folder,
+    // records that and ends the run quietly.
+    let hung = hang_mid_run(&w);
+    let run = w
+        .command(env!("CARGO_BIN_EXE_dev-cache"))
+        .arg("agent")
+        .output()
+        .unwrap();
+    let hung = hung.join().unwrap();
+    assert_eq!(run.status.code(), Some(0));
+    assert!(run.stdout.is_empty());
+    assert!(
+        hung.elapsed() < Duration::from_secs(15),
+        "taken over {:?} after the volume stopped answering",
+        hung.elapsed()
+    );
+    assert_eq!(w.link(), w.local());
+    let record = events(&w).get("hang").unwrap().clone();
+    assert_eq!(record.get("left_volume"), Some(&Json::Bool(true)));
+    assert_eq!(s(&record, &["mount"]), mount.to_str().unwrap());
+    let new = shown()[before.len()..].to_owned();
+    assert_eq!(new.lines().count(), 1, "{new}");
+    assert!(new.contains("does not answer"), "{new}");
+    let log = fs::read_to_string(w.home.join("Library/Logs/dev-cache.log")).unwrap();
+    assert!(log.contains("while a command held the lock"), "{log}");
+
+    // Answered: back without a recovery, and the cache stays.
+    fs::remove_file(w.sandbox.join("volume-hangs")).unwrap();
+    let back = w.ok(&["agent"]);
+    assert_eq!(s(&back, &["switch", "outcome"]), "flipped");
+    assert_eq!(
+        back.get("switch").unwrap().get("recovery"),
+        Some(&Json::Null)
+    );
+    assert_eq!(files_under(&cache), built);
+
+    // Any other command that holds the lock fails, in its output format.
+    let hung = hang_mid_run(&w);
+    let before = shown();
+    let (code, out) = w.dc(&["eject"]);
+    hung.join().unwrap();
+    assert_eq!(code, 1);
+    assert!(
+        s(&out, &["error"]).contains("stopped answering"),
+        "{}",
+        out.to_pretty()
+    );
+    // Nothing tells the user to unplug a disk that is still attached.
+    assert!(
+        !shown()[before.len()..].contains("is ejected"),
+        "{}",
+        shown()
+    );
+    assert!(mount.join(".dev-cache-volume").exists());
+    assert_eq!(w.link(), w.local());
+    // The lock is free again.
+    fs::remove_file(w.sandbox.join("volume-hangs")).unwrap();
+    w.ok(&["agent"]);
+    assert_eq!(w.link(), mount.join("dev-cache"));
+}
+
+#[test]
+fn a_probe_that_outlives_its_kill_is_not_joined_by_another() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    let probes = || {
+        fs::read_to_string(w.sandbox.join("probes"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    fs::write(w.sandbox.join("probe-survives"), "").unwrap();
+    fs::write(w.sandbox.join("volume-hangs"), "").unwrap();
+    let left = w.ok(&["agent"]);
+    assert_eq!(s(&left, &["switch", "volume", "state"]), "hung");
+    let pid = events(&w)
+        .get("hang")
+        .unwrap()
+        .get("probe")
+        .unwrap()
+        .as_i64()
+        .unwrap()
+        .to_string();
+    let alive = || {
+        Command::new("/bin/ps")
+            .args(["-p", &pid])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(alive());
+
+    // The next runs find it waiting and start none.
+    let count = probes();
+    for _ in 0..2 {
+        let again = w.ok(&["agent"]);
+        assert_eq!(s(&again, &["switch", "volume", "state"]), "hung");
+    }
+    assert_eq!(probes(), count);
+
+    // Answered: it ends, and the next run probes afresh.
+    fs::remove_file(w.sandbox.join("volume-hangs")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while alive() && Instant::now() < deadline {
+        sleep(Duration::from_millis(50));
+    }
+    assert!(!alive());
+    let back = w.ok(&["agent"]);
+    assert_eq!(s(&back, &["switch", "outcome"]), "flipped");
+    assert_eq!(probes(), count + 1);
     assert_eq!(w.link(), mount.join("dev-cache"));
 }
 

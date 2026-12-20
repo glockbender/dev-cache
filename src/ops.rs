@@ -11,6 +11,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use crate::agent;
 use crate::app::Ctx;
 use crate::error::{Error, Result};
+use crate::events::{self, Events};
 use crate::json::Json;
 use crate::lock;
 use crate::paths::MARKER_NAME;
@@ -430,6 +431,17 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
     for tool in &options.disable {
         changes.push((tool.id, disable(ctx, &mut state, tool.id)?));
     }
+    if matches!(volume, Volume::Ready { .. }) {
+        // Under the lock, so that the run that loading the agent starts,
+        // which waits for it, sees the question.
+        crate::watch::guarded(|| {
+            let mut ev = Events::load(ctx.fs, &ctx.paths);
+            ev.access_asked = Some(events::secs(ctx.sys.now()));
+            if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
+                ctx.log(&format!("could not ask for the LaunchAgent's access: {e}"));
+            }
+        });
+    }
     let agent_changed = agent::install(ctx)?;
     Ok(InitReport {
         volume,
@@ -445,9 +457,30 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
 /// # Errors
 /// When a step fails; re-running finishes the job.
 pub fn uninstall(ctx: &Ctx<'_>) -> Result<Vec<(&'static str, Change)>> {
+    uninstall_with(ctx, |expected| {
+        volume::probe(ctx.fs, ctx.sys, &ctx.paths, expected)
+    })
+}
+
+/// [`uninstall`], finding the volume with `probe`, given the UUID the state
+/// file names.
+fn uninstall_with(
+    ctx: &Ctx<'_>,
+    probe: impl FnOnce(Option<&str>) -> Volume,
+) -> Result<Vec<(&'static str, Change)>> {
     let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
     let mut changes = Vec::new();
-    if let Some(mut state) = State::load(ctx.fs, &ctx.paths)? {
+    let state = State::load(ctx.fs, &ctx.paths)?;
+    // The flag an eject cut off before its unmount cleared goes back on its
+    // volume, if ready. Otherwise it stays saved: it names its volume, which
+    // takes it back once used again, and no other volume ever takes it.
+    if ctx.fs.symlink_metadata(&ctx.paths.cleared_flag()).is_ok() {
+        let expected = state.as_ref().and_then(|s| s.volume_uuid.as_deref());
+        if let Volume::Ready { mount, uuid } = probe(expected) {
+            switch::put_back_cleared_flag(ctx, &mount, &uuid)?;
+        }
+    }
+    if let Some(mut state) = state {
         let ids: Vec<String> = state.tools.keys().cloned().collect();
         for id in ids {
             let change = disable(ctx, &mut state, &id)?;
@@ -456,13 +489,18 @@ pub fn uninstall(ctx: &Ctx<'_>) -> Result<Vec<(&'static str, Change)>> {
         }
     }
     agent::remove(ctx)?;
-    if switch::current_link(ctx)?.is_some() {
-        let link = ctx.paths.link();
-        ctx.fs
-            .remove_file(&link)
-            .map_err(|e| Error::io("remove", &link, &e))?;
-    }
-    State::remove(ctx.fs, &ctx.paths)?;
+    // In one guarded section: a takeover in between would point the link to
+    // the local folder again and record that, as the state still says set up.
+    crate::watch::guarded(|| {
+        if switch::current_link(ctx)?.is_some() {
+            let link = ctx.paths.link();
+            ctx.fs
+                .remove_file(&link)
+                .map_err(|e| Error::io("remove", &link, &e))?;
+        }
+        State::remove(ctx.fs, &ctx.paths)?;
+        Events::remove(ctx.fs, &ctx.paths)
+    })?;
     ctx.log("uninstalled; data left in place");
     Ok(changes)
 }

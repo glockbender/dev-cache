@@ -3,15 +3,93 @@
 
 use std::io::ErrorKind;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::app::Ctx;
 use crate::error::{Error, Result};
+use crate::events::Events;
 use crate::paths::{AGENT_LABEL, Paths, VOLUMES_DIR_ENV};
 use crate::state::{State, Status};
 use crate::tools::{self, Mechanism};
 
 /// Seconds between periodic runs.
 pub const INTERVAL_SECS: u32 = 60;
+
+/// How long `init` waits for the LaunchAgent's first access to the volume.
+pub const FIRST_ACCESS_WAIT: Duration = Duration::from_secs(120);
+
+/// Starts the LaunchAgent and waits until it has reached the volume at
+/// `mount`, which `init` asked for.
+///
+/// macOS asks once per program whether it
+/// may access a removable volume, and an unanswered question holds up every
+/// program's access, so it should be asked now, while someone is at the
+/// Mac: `init` itself runs under the terminal's permission. `say` tells
+/// what to do meanwhile. Returns what came of it.
+pub fn first_access(ctx: &Ctx<'_>, mount: &Path, say: &dyn Fn(&str)) -> String {
+    let asked = Events::load(ctx.fs, &ctx.paths).access_asked;
+    // `init` could not record the question (an event file from a newer
+    // dev-cache): no answer could be told either.
+    if asked.is_none() {
+        return format!(
+            "cannot tell when the LaunchAgent reaches {}: the event file could not be written; \
+             `dev-cache doctor` shows the state",
+            mount.display()
+        );
+    }
+    let reached = || {
+        let ev = Events::load(ctx.fs, &ctx.paths);
+        asked.is_some_and(|a| ev.access_answered.is_some_and(|b| b >= a))
+    };
+    // A run may be under way already, started by loading the agent.
+    let running = |ctx: &Ctx<'_>| {
+        ctx.sys.agent_kickstart().unwrap_or(false) || ctx.sys.agent_run().ok().flatten().is_some()
+    };
+    // A probe still waiting for an answer keeps the question up; a new run
+    // would only find it waiting.
+    let asking = |ctx: &Ctx<'_>| {
+        Events::load(ctx.fs, &ctx.paths)
+            .hang
+            .is_some_and(|h| ctx.sys.probe_waiting(h.probe))
+    };
+    if !reached() && !running(ctx) {
+        return format!(
+            "the LaunchAgent did not start; it reaches {} on its next run",
+            mount.display()
+        );
+    }
+    say(&format!(
+        "waiting for the LaunchAgent to reach {}: if macOS asks whether dev-cache may access \
+         files on a removable volume, click Allow",
+        mount.display()
+    ));
+    let start = ctx.sys.now();
+    let deadline = start + FIRST_ACCESS_WAIT;
+    let mut next_start = start + Duration::from_secs(15);
+    loop {
+        if reached() {
+            return format!("the LaunchAgent reached {}", mount.display());
+        }
+        let now = ctx.sys.now();
+        if now >= deadline {
+            return format!(
+                "the LaunchAgent has not reached {} within {} s: if macOS shows a dialog \
+                 about access to a removable volume, answer it; `dev-cache doctor` shows the state",
+                mount.display(),
+                FIRST_ACCESS_WAIT.as_secs()
+            );
+        }
+        // After a question is answered the next run reaches it; launchd's
+        // own next run may be a minute away.
+        if now >= next_start {
+            if !asking(ctx) {
+                running(ctx);
+            }
+            next_start = now + Duration::from_secs(15);
+        }
+        ctx.sys.sleep(Duration::from_millis(500));
+    }
+}
 
 fn xml(text: &str) -> String {
     text.replace('&', "&amp;")
@@ -151,6 +229,83 @@ mod tests {
     use crate::state::{Previous, ToolRecord};
     use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
     use std::path::PathBuf;
+
+    fn setup(dir: &TempDir) -> (Paths, FakeSys) {
+        let paths = test_paths(dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        (paths, sys)
+    }
+
+    fn ctx<'a>(paths: &Paths, sys: &'a FakeSys) -> Ctx<'a> {
+        Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys,
+            exe: PathBuf::from("/a/dev-cache"),
+        }
+    }
+
+    fn ask(ctx: &Ctx<'_>) {
+        let ev = Events {
+            access_asked: Some(crate::events::secs(ctx.sys.now())),
+            ..Events::default()
+        };
+        ev.save(ctx.fs, &ctx.paths).unwrap();
+    }
+
+    #[test]
+    fn the_first_access_is_waited_for_while_the_agent_runs() {
+        let dir = TempDir::new();
+        let (paths, sys) = setup(&dir);
+        let ctx = ctx(&paths, &sys);
+        let mount = Path::new("/V/devcache");
+        let said = std::cell::RefCell::new(Vec::new());
+        let say = |t: &str| said.borrow_mut().push(t.to_owned());
+        // The question could not be recorded: no answer could be told, so
+        // nothing is waited for.
+        sys.kickstart.set(true);
+        let r = first_access(&ctx, mount, &say);
+        assert!(r.contains("cannot tell"), "{r}");
+        assert!(said.borrow().is_empty());
+        assert_eq!(sys.kickstarts.get(), 0);
+        sys.kickstart.set(false);
+        ask(&ctx);
+        // No run started: nothing to wait for.
+        let r = first_access(&ctx, mount, &say);
+        assert!(r.contains("did not start"), "{r}");
+        assert!(said.borrow().is_empty());
+        // Started, but never got through: says what to do.
+        sys.kickstart.set(true);
+        let r = first_access(&ctx, mount, &say);
+        assert!(r.contains("has not reached"), "{r}");
+        assert!(said.borrow()[0].contains("click Allow"));
+        assert!(sys.kickstarts.get() > 2, "started again while waiting");
+        // A probe still waits for an answer: no new run would get further,
+        // and none is started after the first.
+        let mut ev = Events::load(&RealFs, &paths);
+        ev.hang = Some(crate::events::Hang {
+            since: 1,
+            mount: mount.to_path_buf(),
+            probe: sys.hung_probe(),
+            left_volume: false,
+        });
+        ev.save(&RealFs, &paths).unwrap();
+        sys.probe_still_waiting.set(true);
+        let before = sys.kickstarts.get();
+        let r = first_access(&ctx, mount, &say);
+        assert!(r.contains("has not reached"), "{r}");
+        assert_eq!(sys.kickstarts.get(), before + 1);
+        sys.probe_still_waiting.set(false);
+        // Got through.
+        crate::events::access_reached(&ctx);
+        let answered = Events::load(&RealFs, &paths).access_answered;
+        assert!(answered.is_some());
+        crate::events::access_reached(&ctx);
+        assert_eq!(Events::load(&RealFs, &paths).access_answered, answered);
+        sys.kickstart.set(false);
+        let r = first_access(&ctx, mount, &say);
+        assert_eq!(r, "the LaunchAgent reached /V/devcache");
+    }
 
     #[test]
     fn plist_names_the_binary_and_watches_volumes() {

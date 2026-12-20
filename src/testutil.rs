@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 use crate::error::{Error, Result};
 use crate::fs::{Fs, RealFs};
 use crate::paths::Paths;
-use crate::sys::{AgentRun, Attachment, Proc, Signature, Sys, Toolchain};
+use crate::sys::{AgentRun, Attachment, Probe, Proc, Signature, Sys, Toolchain};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -195,6 +195,8 @@ pub struct FakeSys {
     pub unmount_error: RefCell<Option<String>>,
     /// Mount points unmounted.
     pub unmounted: RefCell<Vec<PathBuf>>,
+    /// A `test_pause` point that panics: the process ends there.
+    pub panic_at: RefCell<Option<&'static str>>,
     /// The clock; `sleep` advances it.
     pub now: Cell<SystemTime>,
     /// What `program_version` prints per program; a missing one cannot run.
@@ -211,9 +213,31 @@ pub struct FakeSys {
     /// default is attached at the start of 1970, before any write a test
     /// makes, so it bounds no recovery window.
     pub attachment: RefCell<Option<Attachment>>,
+    /// Mounts whose probe hangs; its pid is 4242.
+    pub hung: RefCell<Vec<PathBuf>>,
+    /// Whether the last hung probe is still waiting.
+    pub probe_still_waiting: Cell<bool>,
+    /// How many probes were started.
+    pub probes: Cell<usize>,
+    /// How long every process has run, as `ps` tells.
+    pub age: Cell<Option<Duration>>,
+    /// Notifications posted: (title, text).
+    pub notifications: RefCell<Vec<(String, String)>>,
+    /// What `agent_kickstart` returns.
+    pub kickstart: Cell<bool>,
+    /// How often the agent was kickstarted.
+    pub kickstarts: Cell<usize>,
 }
 
 impl FakeSys {
+    /// The probe a hung mount leaves, started now.
+    pub fn hung_probe(&self) -> Probe {
+        Probe {
+            pid: 4242,
+            started: crate::events::secs(self.now.get()),
+        }
+    }
+
     /// A fake with Go defaults under `home`.
     pub fn new(home: &Path, steps: Rc<Steps>) -> Self {
         let mut go_defaults = BTreeMap::new();
@@ -244,6 +268,7 @@ impl FakeSys {
             verify_error: RefCell::default(),
             unmount_error: RefCell::default(),
             unmounted: RefCell::default(),
+            panic_at: RefCell::default(),
             now: Cell::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007)),
             versions: RefCell::default(),
             toolchains: RefCell::default(),
@@ -258,6 +283,13 @@ impl FakeSys {
                 device: "disk9s1".to_owned(),
                 since: 1,
             })),
+            hung: RefCell::default(),
+            probe_still_waiting: Cell::new(false),
+            probes: Cell::new(0),
+            age: Cell::new(None),
+            notifications: RefCell::default(),
+            kickstart: Cell::new(false),
+            kickstarts: Cell::new(0),
         }
     }
 
@@ -342,6 +374,10 @@ impl Sys for FakeSys {
     fn agent_run(&self) -> Result<Option<AgentRun>> {
         self.agent_run.borrow().clone().map_err(Error::new)
     }
+    fn agent_kickstart(&self) -> Result<bool> {
+        self.kickstarts.set(self.kickstarts.get() + 1);
+        Ok(self.kickstart.get())
+    }
     fn signature(&self, _program: &Path) -> Result<Signature> {
         self.signature.borrow().clone().map_err(Error::new)
     }
@@ -397,6 +433,13 @@ impl Sys for FakeSys {
             .clone()
             .map_or(Ok(()), |e| Err(Error::new(e)))
     }
+    fn test_pause(&self, point: &str) {
+        assert_ne!(
+            *self.panic_at.borrow(),
+            Some(point),
+            "the process ends here"
+        );
+    }
     fn unmount_volume(&self, mount: &Path) -> Result<()> {
         self.step("unmount")?;
         if let Some(e) = self.unmount_error.borrow().clone() {
@@ -410,6 +453,27 @@ impl Sys for FakeSys {
             .borrow()
             .clone()
             .ok_or_else(|| Error::new("diskutil info failed"))
+    }
+    fn probe_volume(&self, mount: &Path, _timeout: Duration) -> Result<Option<Probe>> {
+        self.probes.set(self.probes.get() + 1);
+        Ok(self
+            .hung
+            .borrow()
+            .iter()
+            .any(|m| m == mount)
+            .then(|| self.hung_probe()))
+    }
+    fn probe_waiting(&self, probe: Probe) -> bool {
+        probe.pid == 4242 && self.probe_still_waiting.get()
+    }
+    fn process_age(&self, _pid: u32) -> Option<Duration> {
+        self.age.get()
+    }
+    fn notify(&self, title: &str, text: &str) -> Result<()> {
+        self.notifications
+            .borrow_mut()
+            .push((title.to_owned(), text.to_owned()));
+        Ok(())
     }
     fn now(&self) -> SystemTime {
         self.now.get()

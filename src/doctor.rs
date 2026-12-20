@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::agent;
 use crate::app::Ctx;
 use crate::error::Result;
+use crate::events::Events;
 use crate::json::Json;
 use crate::lock;
 use crate::ops;
@@ -302,8 +303,19 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
     out.push(match &volume {
         Volume::Ready { .. } => check("volume", Level::Ok, volume.describe()),
         Volume::Absent => check("volume", Level::Ok, "not attached; using the local folder"),
+        Volume::Hung { .. } => check(
+            "volume",
+            Level::Warn,
+            format!(
+                "{}; answer it, and until then ~/dev-cache points to the local folder",
+                volume.describe()
+            ),
+        ),
         _ => check("volume", Level::Warn, volume.describe()),
     });
+    if let Some(text) = status::last_detach_text(ctx.sys.now(), &Events::load(ctx.fs, &ctx.paths)) {
+        out.push(check("detach", Level::Ok, text));
+    }
     if let (Volume::Ready { mount, .. }, Ok(link)) = (&volume, &link) {
         out.extend(recovery_check(ctx, state, mount, link.as_deref()));
     }
@@ -632,7 +644,7 @@ fn tree_size(root: &Path, budget: &mut Budget) -> (u64, bool) {
 }
 
 /// How long before `now` a moment was, in words.
-fn ago(now: SystemTime, then: SystemTime) -> String {
+pub(crate) fn ago(now: SystemTime, then: SystemTime) -> String {
     match now.duration_since(then).map_or(0, |d| d.as_secs()) {
         s if s < 60 => "just now".to_owned(),
         s if s < 2 * 3600 => format!("{} min ago", s / 60),

@@ -219,9 +219,14 @@ pub fn run(ctx: &Ctx<'_>, older_than_days: u64, dry_run: bool) -> Result<Prune> 
     }
     let mut roots = vec![ctx.paths.local_target().join(TOOL)];
     let mut skipped = Vec::new();
-    if let Volume::Ready { mount, .. } =
+    if let Volume::Ready { mount, uuid } =
         volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref())
     {
+        // A flag an eject removed before an unmount it did not see through
+        // comes back first, if the disk left meanwhile.
+        if !dry_run {
+            switch::settle_cleared_flag(ctx, &mount, &uuid)?;
+        }
         if owes_recovery(ctx, &mount)? {
             skipped.push(format!(
                 "{} was not ejected cleanly and is not recovered yet; \

@@ -219,7 +219,13 @@ fn requirements(get: &dyn Fn(&str) -> Option<String>, fs: &dyn Fs, paths: &Paths
         get("CARGO_HOME").as_deref(),
     );
     let link = paths.link();
-    let avoid = [link.as_path(), paths.volumes_dir()];
+    // The real volumes folder too: a sandbox moves only the one dev-cache
+    // uses, and a program on a real volume may still be in `PATH`.
+    let avoid = [
+        link.as_path(),
+        paths.volumes_dir(),
+        std::path::Path::new("/Volumes"),
+    ];
     let ids = |keep: &dyn Fn(&crate::tools::Tool) -> bool| -> Vec<Json> {
         TOOLS
             .iter()

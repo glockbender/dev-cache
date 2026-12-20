@@ -939,6 +939,22 @@ fn eject_force_unmounts_under_a_working_folder_and_never_stops_its_caller() {
         "{}",
         held_back.to_pretty()
     );
+    // In the form of Agent Watch's adapter contract.
+    assert_eq!(s(&held_back, &["code"]), "held");
+    let holders = held_back.get("holders").unwrap().as_array().unwrap();
+    let mine = holders
+        .iter()
+        .find(|h| h.get("pid").unwrap().as_i64() == Some(me))
+        .unwrap();
+    assert_eq!(s(mine, &["mode"]), "write");
+    assert_eq!(mine.get("stoppable").unwrap().as_bool(), Some(false));
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .cast_signed();
+    let started = mine.get("started_at").unwrap().as_i64().unwrap();
+    assert!(now - 3_600 < started && started <= now, "{started} {now}");
     assert_eq!(w.link(), mount.join("dev-cache"));
     drop(held);
     // A process working in the volume, with nothing open there, is left

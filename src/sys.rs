@@ -109,9 +109,12 @@ pub struct Proc {
 pub enum Hold {
     /// Only its working folder.
     Cwd,
-    /// A file open for reading, a mapped file or the program itself: a
-    /// forced unmount would make its next access fail, or crash it.
+    /// A file open for reading, or an entry of a kind not known here: a
+    /// forced unmount would make its next access fail.
     Read,
+    /// A file mapped into memory, the program itself among them: a forced
+    /// unmount would crash it (SIGBUS) at its next access.
+    Mapped,
     /// A file open for writing.
     Write,
 }
@@ -123,6 +126,8 @@ pub struct Holder {
     pub proc: Proc,
     /// How it holds the volume.
     pub hold: Hold,
+    /// The first file held that way.
+    pub path: PathBuf,
 }
 
 /// What holds a volume, from one `lsof` run.
@@ -143,9 +148,9 @@ pub struct ProcInfo {
     pub ppid: u32,
     /// Its user's.
     pub uid: u32,
-    /// When it started, as `ps` prints it: with the pid, it tells this
+    /// When it started, in seconds since 1970: with the pid, it tells this
     /// process from a later one that got the same pid.
-    pub start: String,
+    pub started_at: i64,
     /// Its program, a full path when `ps` knows one.
     pub path: String,
 }
@@ -733,12 +738,13 @@ pub fn parse_ps(output: &str, names: &[&str]) -> Vec<Proc> {
         .collect()
 }
 
-/// Parses `ps -axo pid=,ppid=,uid=,lstart=,comm=` output.
+/// Parses `ps -axo pid=,ppid=,uid=,lstart=,comm=` output, run with
+/// `LC_ALL=C TZ=UTC`.
 ///
-/// The start time is five words (`Sun Dec 20 17:16:04 2026`); the program,
-/// the rest of the line, may hold spaces. A process that ended and was not
-/// reaped yet keeps its pid and start time, shown as `<defunct>`: it is
-/// left out.
+/// The start time is five words (`Sun Dec 20 17:16:04 2026`), in UTC; the
+/// program, the rest of the line, may hold spaces. A process that ended and
+/// was not reaped yet keeps its pid and start time, shown as `<defunct>`:
+/// it is left out.
 #[must_use]
 pub fn parse_process_table(output: &str) -> Vec<ProcInfo> {
     output
@@ -748,17 +754,41 @@ pub fn parse_process_table(output: &str) -> Vec<ProcInfo> {
             let pid = words.next()?.parse().ok()?;
             let parent = words.next()?.parse().ok()?;
             let uid = words.next()?.parse().ok()?;
-            let start: Vec<&str> = words.by_ref().take(5).collect();
+            let started_at = lstart_secs(&words.by_ref().take(5).collect::<Vec<_>>())?;
             let path = words.collect::<Vec<_>>().join(" ");
-            (start.len() == 5 && !path.is_empty() && path != "<defunct>").then(|| ProcInfo {
+            (!path.is_empty() && path != "<defunct>").then_some(ProcInfo {
                 pid,
                 ppid: parent,
                 uid,
-                start: start.join(" "),
+                started_at,
                 path,
             })
         })
         .collect()
+}
+
+/// Seconds since 1970 of a UTC time `ps` shows as `Sun Dec 20 17:16:04
+/// 2026`, split in words.
+fn lstart_secs(words: &[&str]) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let [_, month, day, time, year] = words else {
+        return None;
+    };
+    let month = i64::try_from(MONTHS.iter().position(|m| m == month)? + 1).ok()?;
+    let day: i64 = day.parse().ok()?;
+    let year: i64 = year.parse().ok()?;
+    let mut hms = time.split(':').map(|n| n.parse::<i64>().ok());
+    let (h, m, s) = (hms.next()??, hms.next()??, hms.next()??);
+    // Days from 1970-01-01 to the date (Howard Hinnant's days_from_civil).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3_600 + m * 60 + s)
 }
 
 /// Parses `lsof -F pcfan` output into what holds `mount` and every
@@ -766,8 +796,8 @@ pub fn parse_process_table(output: &str) -> Vec<ProcInfo> {
 ///
 /// A working folder (`cwd`, or a thread's, `twd`) holds the volume least;
 /// a file open for writing (`w`, or `u` for reading and writing) the most.
-/// Anything else under `mount`, the program, a mapped file or a kind of
-/// entry not known here, counts as reading.
+/// The program and mapped files (`txt`) are mapped; anything else under
+/// `mount`, a kind of entry not known here too, counts as reading.
 #[must_use]
 pub fn parse_holders(output: &str, mount: &Path) -> Holders {
     let mut found = Holders::default();
@@ -797,16 +827,22 @@ pub fn parse_holders(output: &str, mount: &Path) -> Holders {
                 let hold = match access.as_str() {
                     "w" | "u" => Hold::Write,
                     _ if cwd => Hold::Cwd,
+                    _ if fd == "txt" => Hold::Mapped,
                     _ => Hold::Read,
                 };
                 match found.list.iter_mut().find(|h| h.proc.pid == pid) {
-                    Some(h) => h.hold = h.hold.max(hold),
+                    Some(h) if hold > h.hold => {
+                        h.hold = hold;
+                        path.clone_into(&mut h.path);
+                    }
+                    Some(_) => {}
                     None => found.list.push(Holder {
                         proc: Proc {
                             pid,
                             name: name.clone(),
                         },
                         hold,
+                        path: path.to_path_buf(),
                     }),
                 }
             }
@@ -1253,10 +1289,12 @@ impl Sys for RealSys {
     }
 
     fn process_table(&self) -> Result<Vec<ProcInfo>> {
-        // The C locale keeps the start time to the five words parsed.
+        // The C locale keeps the start time to the five words parsed, and
+        // UTC makes it a time without a zone.
         let out = Command::new("/bin/ps")
             .args(["-axo", "pid=,ppid=,uid=,lstart=,comm="])
             .env("LC_ALL", "C")
+            .env("TZ", "UTC")
             .output()
             .map_err(|e| Error::new(format!("cannot run /bin/ps: {e}")))?;
         if !out.status.success() {
@@ -1595,24 +1633,34 @@ mod tests {
                    p600\ncthreads\nftwd\na \nn/Volumes/devcache/t\n\
                    p700\ncother\nfcwd\na \nn/tmp\nf4\nau\nn/Volumes/devcache2/x\n";
         let found = parse_holders(out, Path::new("/Volumes/devcache"));
-        let hold = |pid, name: &str, hold| Holder {
+        let hold = |pid, name: &str, hold, path: &str| Holder {
             proc: Proc {
                 pid,
                 name: name.into(),
             },
             hold,
+            path: PathBuf::from(path),
         };
         assert_eq!(
             found.list,
             vec![
-                hold(100, "vim", Hold::Read),
-                hold(200, "zsh", Hold::Cwd),
-                hold(300, "rustc", Hold::Write),
-                // A mapped file.
-                hold(400, "go", Hold::Read),
+                hold(100, "vim", Hold::Read, "/Volumes/devcache/x/read"),
+                hold(200, "zsh", Hold::Cwd, "/Volumes/devcache/dev-cache/a"),
+                hold(
+                    300,
+                    "rustc",
+                    Hold::Write,
+                    "/Volumes/devcache/dev-cache/cargo-build/x"
+                ),
+                hold(
+                    400,
+                    "go",
+                    Hold::Mapped,
+                    "/Volumes/devcache/dev-cache/go-mod/index"
+                ),
                 // A kind of entry not known here is no working folder.
-                hold(500, "odd", Hold::Read),
-                hold(600, "threads", Hold::Cwd),
+                hold(500, "odd", Hold::Read, "/Volumes/devcache/z"),
+                hold(600, "threads", Hold::Cwd, "/Volumes/devcache/t"),
             ]
         );
         assert_eq!(found.cwd[&300], PathBuf::from("/Users/me/proj"));
@@ -1632,7 +1680,24 @@ mod tests {
         assert_eq!(table.len(), 3, "{table:?}");
         assert_eq!(table[0].name(), "launchd");
         assert_eq!(table[1].uid, 501);
-        assert_eq!(table[1].start, "Sun Dec 6 17:16:04 2026");
+        assert_eq!(
+            table[0].started_at, 1_797_498_001,
+            "2026-12-17 09:00:01 UTC"
+        );
+        assert_eq!(
+            table[1].started_at, 1_796_577_364,
+            "2026-12-06 17:16:04 UTC"
+        );
+        assert_eq!(
+            lstart_secs(&["Thu", "Jan", "1", "00:00:00", "1970"]),
+            Some(0)
+        );
+        assert_eq!(
+            lstart_secs(&["Thu", "Feb", "29", "12:00:00", "2024"]),
+            Some(1_709_208_000)
+        );
+        assert_eq!(lstart_secs(&["Thu", "Foo", "29", "12:00:00", "2024"]), None);
+        assert_eq!(lstart_secs(&["Thu", "Feb", "29", "12:00", "2024"]), None);
         assert_eq!(table[1].name(), "Electron");
         assert!(
             table[1]
@@ -1673,6 +1738,8 @@ mod tests {
         assert_eq!(me.uid.to_string(), uid().unwrap());
         let child = table.iter().find(|p| p.pid == worker.id()).unwrap();
         assert_eq!((child.ppid, child.name()), (std::process::id(), "sleep"));
+        let now = epoch_secs(SystemTime::now());
+        assert!((now - child.started_at).abs() < 30, "{now} {child:?}");
         assert_eq!(sys.own_pid(), std::process::id());
         worker.kill().unwrap();
         worker.wait().unwrap();

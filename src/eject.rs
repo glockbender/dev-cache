@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use crate::app::Ctx;
 use crate::error::{Error, Result};
 use crate::events::{self, Events, Kind};
-use crate::force::{self, Plan, Target, targets_json};
+use crate::force::{self, Holding, Survey, Target, holdings_json, targets_json};
 use crate::json::Json;
 use crate::lock;
 use crate::paths::Paths;
@@ -25,28 +25,32 @@ const POLL: Duration = Duration::from_secs(1);
 pub enum Eject {
     /// Unmounted; safe to unplug once the disk's other partitions are
     /// ejected. The second field says what `--force` did to get there.
-    Ejected(PathBuf, Forced),
+    Ejected(PathBuf, Detail),
     /// Files stayed open; nothing was unmounted. The third field says where
     /// the link was left; the last, here and below, what `--force` stopped
     /// before.
-    Refused(PathBuf, Vec<Proc>, Left, Forced),
+    Refused(PathBuf, Vec<Proc>, Left, Detail),
     /// `--force` does not stop these, or they outlived it; nothing was
     /// unmounted.
-    Held(PathBuf, Vec<Proc>, Left, Forced),
+    Held(PathBuf, Vec<Proc>, Left, Detail),
     /// Builds were running, so the link was left alone: Cargo's build folder
     /// is not content-addressed, and a build that changes folders halfway
     /// can link outputs from both.
-    Busy(PathBuf, Vec<Proc>, Forced),
+    Busy(PathBuf, Vec<Proc>, Detail),
 }
 
-/// Asks whether to stop the processes listed; `eject --force` asks a person
-/// unless `--yes` was given.
-pub type Confirm<'a> = &'a dyn Fn(&[Target]) -> Result<bool>;
+/// Asks whether to stop the processes listed as stoppable; `eject --force`
+/// asks a person unless `--yes` was given. Only those are signalled, with
+/// what each started, as Ctrl-C would.
+pub type Confirm<'a> = &'a dyn Fn(&[Holding]) -> Result<bool>;
 
-/// What `eject --force` did.
+/// Who held the volume when an eject stopped short, and what `--force` did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Forced {
-    /// The processes it stopped.
+pub struct Detail {
+    /// Who held the volume at a refusal, in the form of Agent Watch's
+    /// adapter contract.
+    pub holders: Vec<Holding>,
+    /// The processes `--force` stopped.
     pub stopped: Vec<Target>,
     /// The processes left working in the volume, which it unmounted with
     /// force under them.
@@ -56,7 +60,7 @@ pub struct Forced {
     followed: Vec<u32>,
 }
 
-impl Forced {
+impl Detail {
     /// Whether it stopped a process that wrote to the volume.
     fn wrote(&self) -> bool {
         self.stopped.iter().any(|t| t.wrote)
@@ -146,9 +150,9 @@ impl Eject {
         matches!(self, Self::Ejected(..))
     }
 
-    /// What `--force` did.
+    /// Who held the volume at a refusal, and what `--force` did.
     #[must_use]
-    pub const fn forced(&self) -> &Forced {
+    pub const fn detail(&self) -> &Detail {
         match self {
             Self::Ejected(_, f) | Self::Refused(.., f) | Self::Held(.., f) | Self::Busy(.., f) => f,
         }
@@ -181,9 +185,16 @@ impl Eject {
             ),
             Self::Busy(m, busy, _) => ("busy", m, &[], busy, "volume", &[][..], &[]),
         };
-        let forced = self.forced();
+        let forced = self.detail();
         Json::obj([
             ("outcome", Json::str(outcome)),
+            // Agent Watch's adapter contract calls a refusal for holders
+            // `held`, with its `holders`.
+            (
+                "code",
+                Json::opt_str((!self.succeeded()).then(|| "held".to_owned())),
+            ),
+            ("holders", holdings_json(&forced.holders)),
             ("mount", Json::str(mount.display().to_string())),
             ("open_by", procs_json(open)),
             ("busy", procs_json(busy)),
@@ -246,7 +257,7 @@ impl Eject {
                 m.display()
             )],
         };
-        lines.extend(self.forced().line());
+        lines.extend(self.detail().line());
         lines
     }
 }
@@ -318,19 +329,18 @@ pub fn eject_with(
     // Only a flip can mix outputs, and there is none when the link is
     // already elsewhere (a switch still waiting for builds, say).
     let names = switch::unmixable_writers(state);
-    let mut forced = Forced::default();
+    let mut forced = Detail::default();
     if on_volume && !names.is_empty() {
         let mut builds = switch::wait_for_builds(ctx, &names, &external, deadline)?;
         // Stopped, the builds no longer mix outputs; the link then moves.
         // What else holds the volume is stopped with them, in one list to
         // confirm: the wait for open files that follows is over by then.
         if let (switch::Builds::Running(busy), Some(confirm)) = (&builds, force) {
-            let holders = ctx.sys.holders(mount)?;
-            let mut seeds: Vec<(Proc, bool)> = busy.iter().map(|p| (p.clone(), true)).collect();
-            seeds.extend(held_files(&holders.list));
-            match stop_holders(ctx, confirm, &seeds, &holders.cwd, &mut forced)? {
+            let found = survey(ctx, mount, busy)?;
+            match stop_holders(ctx, confirm, &found, &mut forced)? {
                 Stop::Declined => {}
                 Stop::Protected(kept) => {
+                    forced.holders = found.holders;
                     return Ok(Eject::Held(mount.to_path_buf(), kept, Left::Volume, forced));
                 }
                 Stop::Done => {
@@ -345,6 +355,7 @@ pub fn eject_with(
             switch::Builds::Running(busy) => {
                 ctx.log(&format!("eject refused: busy {}", describe_procs(&busy)));
                 note_stopped(ctx, &forced.stopped);
+                forced.holders = holders_at_refusal(ctx, mount, &busy);
                 return Ok(Eject::Busy(mount.to_path_buf(), busy, forced));
             }
             // As `switch` does when the volume is gone, without waiting for
@@ -456,13 +467,27 @@ fn point_back(
     Ok(Left::Volume)
 }
 
-/// The holders with files open, not only their working folder, each with
-/// whether it writes.
-fn held_files(list: &[crate::sys::Holder]) -> Vec<(Proc, bool)> {
-    list.iter()
-        .filter(|h| h.hold > Hold::Cwd)
-        .map(|h| (h.proc.clone(), h.hold == Hold::Write))
-        .collect()
+/// Who holds `mount`, `running` (builds eject waits for) first.
+///
+/// # Errors
+/// When `lsof` or `ps` fails.
+fn survey(ctx: &Ctx<'_>, mount: &Path, running: &[Proc]) -> Result<Survey> {
+    force::survey(ctx, &ctx.sys.holders(mount)?, running)
+}
+
+/// The holders a refusal names besides the processes it refuses for: only
+/// a detail, so a failure to list them is logged and leaves none.
+fn holders_at_refusal(ctx: &Ctx<'_>, mount: &Path, running: &[Proc]) -> Vec<Holding> {
+    survey(ctx, mount, running).map_or_else(
+        |e| {
+            ctx.log(&format!(
+                "eject could not list the holders of {}: {e}",
+                mount.display()
+            ));
+            Vec::new()
+        },
+        |s| s.holders,
+    )
 }
 
 /// How a forced stop ended.
@@ -475,38 +500,36 @@ enum Stop {
     Protected(Vec<Proc>),
 }
 
-/// Stops `seeds`, the processes that hold the volume (each with whether it
-/// writes there), once `confirm` agrees to the list.
+/// Stops what `found` lists as stoppable, once `confirm` agrees to the
+/// list; nothing when it lists a holder that is never stopped.
 ///
 /// # Errors
 /// When `ps` fails, or the confirmation cannot be read.
 fn stop_holders(
     ctx: &Ctx<'_>,
     confirm: Confirm<'_>,
-    seeds: &[(Proc, bool)],
-    cwd: &std::collections::BTreeMap<u32, PathBuf>,
-    forced: &mut Forced,
+    found: &Survey,
+    forced: &mut Detail,
 ) -> Result<Stop> {
-    match force::plan(ctx, seeds, cwd)? {
-        Plan::Protected(kept) => {
-            ctx.log(&format!(
-                "eject --force does not stop {}",
-                describe_procs(&kept)
-            ));
-            Ok(Stop::Protected(kept))
-        }
-        Plan::Stop(targets) if targets.is_empty() => Ok(Stop::Done),
-        Plan::Stop(targets) => {
-            if !confirm(&targets)? {
-                ctx.log("eject --force: stopping the processes was not confirmed");
-                return Ok(Stop::Declined);
-            }
-            let followed = force::stop(ctx, &targets)?;
-            forced.followed.extend(followed.iter().map(|p| p.pid));
-            forced.stopped.extend(targets);
-            Ok(Stop::Done)
-        }
+    let kept = found.protected();
+    if !kept.is_empty() {
+        ctx.log(&format!(
+            "eject --force does not stop {}",
+            describe_procs(&kept)
+        ));
+        return Ok(Stop::Protected(kept));
     }
+    if found.targets().is_empty() {
+        return Ok(Stop::Done);
+    }
+    if !confirm(&found.holders)? {
+        ctx.log("eject --force: stopping the processes was not confirmed");
+        return Ok(Stop::Declined);
+    }
+    let followed = force::stop(ctx, found.targets())?;
+    forced.followed.extend(followed.iter().map(|p| p.pid));
+    forced.stopped.extend(found.targets().iter().cloned());
+    Ok(Stop::Done)
 }
 
 /// How a forced stop after the flip left the volume.
@@ -527,49 +550,48 @@ fn force_open(
     ctx: &Ctx<'_>,
     mount: &Path,
     confirm: Confirm<'_>,
-    forced: &mut Forced,
+    forced: &mut Detail,
 ) -> Result<Cleared> {
-    let held = |procs, forced: &Forced| {
-        Cleared::Held(Eject::Held(
-            mount.to_path_buf(),
-            procs,
-            Left::Local,
-            forced.clone(),
-        ))
+    let held = |procs, holders, forced: &Detail| {
+        let mut detail = forced.clone();
+        detail.holders = holders;
+        Cleared::Held(Eject::Held(mount.to_path_buf(), procs, Left::Local, detail))
     };
-    let holders = ctx.sys.holders(mount)?;
-    let seeds = held_files(&holders.list);
+    // What holds the volume is judged from `lsof` itself: the survey
+    // leaves out a holder `ps` does not show, and the volume is unmounted
+    // under none but working folders.
+    let listed = ctx.sys.holders(mount)?;
+    let found = force::survey(ctx, &listed, &[])?;
     // What outlived a stop before the flip gets no second one.
-    let outlived: Vec<Proc> = seeds
+    let outlived: Vec<Proc> = listed
+        .list
         .iter()
-        .filter(|(p, _)| forced.followed.contains(&p.pid))
-        .map(|(p, _)| p.clone())
+        .filter(|h| h.hold > Hold::Cwd && forced.followed.contains(&h.proc.pid))
+        .map(|h| h.proc.clone())
         .collect();
     if !outlived.is_empty() {
-        return Ok(held(outlived, forced));
+        return Ok(held(outlived, found.holders, forced));
     }
-    match stop_holders(ctx, confirm, &seeds, &holders.cwd, forced)? {
+    match stop_holders(ctx, confirm, &found, forced)? {
         Stop::Declined => Ok(Cleared::Declined),
-        Stop::Protected(kept) => Ok(held(kept, forced)),
+        Stop::Protected(kept) => Ok(held(kept, found.holders, forced)),
         Stop::Done => {
             // Done means only working folders hold it now, whatever ended:
             // a holder not in the list, or one that outlived SIGKILL, keeps
             // it.
-            let (cwd, still): (Vec<_>, Vec<_>) = ctx
-                .sys
-                .holders(mount)?
-                .list
-                .into_iter()
-                .partition(|h| h.hold == Hold::Cwd);
-            let still: Vec<Proc> = still.into_iter().map(|h| h.proc).collect();
+            let now = ctx.sys.holders(mount)?;
+            let (cwd, still): (Vec<_>, Vec<_>) = now.list.iter().partition(|h| h.hold == Hold::Cwd);
+            let still: Vec<Proc> = still.into_iter().map(|h| h.proc.clone()).collect();
             if still.is_empty() {
-                return Ok(Cleared::Working(cwd.into_iter().map(|h| h.proc).collect()));
+                return Ok(Cleared::Working(
+                    cwd.into_iter().map(|h| h.proc.clone()).collect(),
+                ));
             }
             ctx.log(&format!(
                 "eject refused: {} still hold files after eject --force",
                 describe_procs(&still)
             ));
-            Ok(held(still, forced))
+            Ok(held(still, force::survey(ctx, &now, &[])?.holders, forced))
         }
     }
 }
@@ -585,7 +607,7 @@ fn unmount_when_closed(
     on_volume: bool,
     deadline: SystemTime,
     force: Option<Confirm<'_>>,
-    forced: &mut Forced,
+    forced: &mut Detail,
 ) -> Result<Eject> {
     let mut open = loop {
         let open = ctx.sys.open_files_under(&[mount], &[])?;
@@ -610,6 +632,7 @@ fn unmount_when_closed(
             "eject refused: open files by {}",
             describe_procs(&open)
         ));
+        forced.holders = holders_at_refusal(ctx, mount, &[]);
         return Ok(Eject::Refused(
             mount.to_path_buf(),
             open,
@@ -846,10 +869,10 @@ mod tests {
         assert_eq!(w.link(), Some(w.paths.local_target()));
         assert!(!switch::dirty_flag(&w.mount()).exists());
         assert_eq!(*w.sys.unmounted.borrow(), vec![w.mount()]);
-        assert_eq!(
-            e.to_json().get("outcome").unwrap().as_str(),
-            Some("ejected")
-        );
+        let json = e.to_json();
+        assert_eq!(json.get("outcome").unwrap().as_str(), Some("ejected"));
+        assert_eq!(json.get("code"), Some(&Json::Null));
+        assert_eq!(json.get("holders").unwrap().as_array(), Some(&[][..]));
         assert_eq!(e.lines().len(), 2);
         let ev = Events::load(&RealFs, &w.paths);
         assert_eq!(ev.last(Kind::Ejected).unwrap().id, ev.next_id - 1);
@@ -914,7 +937,7 @@ mod tests {
             false,
             deadline,
             None,
-            &mut Forced::default(),
+            &mut Detail::default(),
         )
         .unwrap();
         assert!(e.succeeded());
@@ -948,9 +971,18 @@ mod tests {
         w.attach();
         let external = w.link();
         w.sys.procs.borrow_mut().push(proc(7, "cargo-nextest"));
+        w.sys.run_proc(7, 1, "/Users/me/.cargo/bin/cargo-nextest");
         let start = w.sys.now.get();
         let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(3)).unwrap();
         assert!(matches!(e, Eject::Busy(..)));
+        // For Agent Watch: held by a running build, which has no path.
+        let json = e.to_json();
+        assert_eq!(json.get("code").unwrap().as_str(), Some("held"));
+        let holders = json.get("holders").unwrap().as_array().unwrap();
+        assert_eq!(holders.len(), 1);
+        assert_eq!(holders[0].get("mode").unwrap().as_str(), Some("running"));
+        assert_eq!(holders[0].get("path"), Some(&Json::Null));
+        assert_eq!(holders[0].get("stoppable").unwrap().as_bool(), Some(true));
         assert!(w.sys.now.get() >= start + Duration::from_secs(3));
         assert!(!e.succeeded());
         assert_eq!(w.link(), external);
@@ -1082,26 +1114,41 @@ mod tests {
     fn refuses_with_open_files_and_points_back() {
         let w = World::new();
         w.attach();
-        w.sys.open.borrow_mut().push((
-            w.mount().join("dev-cache/go-build/x"),
-            Proc {
-                pid: 3,
-                name: "go".into(),
-            },
-        ));
+        let file = w.mount().join("dev-cache/go-build/x");
+        w.sys.open.borrow_mut().push((file.clone(), proc(3, "go")));
+        w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
         let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(3)).unwrap();
+        let Eject::Refused(_, open, Left::Volume, detail) = &e else {
+            panic!("{e:?}")
+        };
+        assert_eq!(open, &vec![proc(3, "go")]);
+        assert!(detail.stopped.is_empty() && detail.working.is_empty());
+        // For Agent Watch: `refused` with code `held` and its holders.
+        let json = e.to_json();
+        assert_eq!(json.get("outcome").unwrap().as_str(), Some("refused"));
+        assert_eq!(json.get("code").unwrap().as_str(), Some("held"));
+        let holder = &json.get("holders").unwrap().as_array().unwrap()[0];
+        assert_eq!(holder.get("pid").unwrap().as_i64(), Some(3));
+        assert_eq!(holder.get("started_at").unwrap().as_i64(), Some(1_000_003));
+        assert_eq!(holder.get("name").unwrap().as_str(), Some("go"));
+        assert_eq!(holder.get("mode").unwrap().as_str(), Some("write"));
         assert_eq!(
-            e,
-            Eject::Refused(
-                w.mount(),
-                vec![Proc {
-                    pid: 3,
-                    name: "go".into()
-                }],
-                Left::Volume,
-                Forced::default()
-            )
+            holder.get("path").unwrap().as_str(),
+            Some(file.display().to_string().as_str())
         );
+        assert_eq!(holder.get("stoppable").unwrap().as_bool(), Some(true));
+        // One that ended before `ps` ran is not listed.
+        w.sys.table.borrow_mut().retain(|p| p.pid != 3);
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(matches!(&e, Eject::Refused(_, open, ..) if open.len() == 1));
+        assert!(e.detail().holders.is_empty());
+        // The list is a detail: when `ps` fails, the refusal stands without it.
+        *w.sys.table_error.borrow_mut() = Some("ps failed".into());
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(matches!(&e, Eject::Refused(_, open, ..) if open.len() == 1));
+        assert!(e.detail().holders.is_empty());
+        let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
+        assert!(log.contains("could not list the holders"), "{log}");
         assert!(!e.succeeded());
         assert!(e.lines()[0].contains("go (3)"));
         assert_eq!(
@@ -1215,7 +1262,7 @@ mod tests {
                 w.mount(),
                 vec![proc(3, "vim")],
                 Left::Building(vec![proc(7, "cargo")]),
-                Forced::default()
+                Detail::default()
             )
         );
         let json = e.to_json();
@@ -1338,7 +1385,7 @@ mod tests {
     }
 
     /// Confirms every list, counting the lists.
-    fn yes_to_all(asked: &std::cell::Cell<usize>) -> impl Fn(&[Target]) -> Result<bool> + '_ {
+    fn yes_to_all(asked: &std::cell::Cell<usize>) -> impl Fn(&[Holding]) -> Result<bool> + '_ {
         move |_| {
             asked.set(asked.get() + 1);
             Ok(true)
@@ -1428,7 +1475,7 @@ mod tests {
         assert!(w.sys.signals.borrow().is_empty());
         assert_eq!(*w.sys.forced.borrow(), vec![w.mount()]);
         assert!(!switch::dirty_flag(&w.mount()).exists(), "nobody wrote");
-        assert_eq!(e.forced().working, vec![proc(4, "zsh")]);
+        assert_eq!(e.detail().working, vec![proc(4, "zsh")]);
         assert!(
             e.lines()[1].contains("unmounted with force: zsh (4)"),
             "{e:?}"
@@ -1439,6 +1486,32 @@ mod tests {
         );
         // Nothing was stopped: no record.
         assert!(Events::load(&RealFs, &w.paths).stopped.is_none());
+    }
+
+    #[test]
+    fn a_holder_ps_does_not_show_keeps_the_volume_from_a_forced_unmount() {
+        let w = World::new();
+        w.attach();
+        w.sys.run_proc(4, 1, "/bin/zsh");
+        w.sys
+            .working
+            .borrow_mut()
+            .push((w.mount().join("dev-cache/go-mod"), proc(4, "zsh")));
+        // lsof lists it, ps does not: nothing to stop, and no unmount under it.
+        w.sys
+            .open_reading
+            .borrow_mut()
+            .push((w.mount().join("dev-cache/go-mod/x"), proc(6, "ghost")));
+        let asked = std::cell::Cell::new(0);
+        let e = forced_eject(&w, &yes_to_all(&asked));
+        assert!(
+            matches!(&e, Eject::Held(_, kept, Left::Volume, _) if kept == &vec![proc(6, "ghost")]),
+            "{e:?}"
+        );
+        assert!(w.sys.forced.borrow().is_empty());
+        assert!(w.sys.unmounted.borrow().is_empty());
+        assert!(w.sys.signals.borrow().is_empty());
+        assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
     }
 
     #[test]
@@ -1462,7 +1535,7 @@ mod tests {
         let w = World::new();
         w.attach();
         go_writing(&w);
-        let no = |_: &[Target]| Ok(false);
+        let no = |_: &[Holding]| Ok(false);
         let e = forced_eject(&w, &no);
         assert!(matches!(e, Eject::Refused(_, _, Left::Volume, _)), "{e:?}");
         assert!(w.sys.signals.borrow().is_empty());
@@ -1477,15 +1550,14 @@ mod tests {
         w.sys.table.borrow_mut().last_mut().unwrap().uid = 0;
         let asked = std::cell::Cell::new(0);
         let e = forced_eject(&w, &yes_to_all(&asked));
-        assert_eq!(
-            e,
-            Eject::Held(
-                w.mount(),
-                vec![proc(3, "go")],
-                Left::Volume,
-                Forced::default()
-            )
-        );
+        let Eject::Held(_, kept, Left::Volume, detail) = &e else {
+            panic!("{e:?}")
+        };
+        assert_eq!(kept, &vec![proc(3, "go")]);
+        assert!(detail.stopped.is_empty());
+        assert_eq!(detail.holders.len(), 1);
+        let h = &detail.holders[0];
+        assert_eq!((h.mode, h.stoppable), (force::Mode::Write, false));
         assert_eq!(asked.get(), 0);
         assert!(w.sys.signals.borrow().is_empty());
         assert!(e.lines()[0].contains("does not stop"), "{e:?}");
@@ -1583,7 +1655,7 @@ mod tests {
             signals,
             vec![(7, crate::sys::Signal::Int), (8, crate::sys::Signal::Int)]
         );
-        assert_eq!(e.forced().stopped[0].proc, proc(7, "cargo"));
+        assert_eq!(e.detail().stopped[0].proc, proc(7, "cargo"));
         assert!(switch::dirty_flag(&w.mount()).exists());
         assert_eq!(w.link(), Some(w.paths.local_target()));
     }
@@ -1645,7 +1717,7 @@ mod tests {
         let w = World::with_tools(&["cargo-build"]);
         w.attach();
         cargo_building(&w);
-        let no = |_: &[Target]| Ok(false);
+        let no = |_: &[Holding]| Ok(false);
         let e = forced_eject(&w, &no);
         assert!(matches!(e, Eject::Busy(..)), "{e:?}");
         assert!(w.sys.signals.borrow().is_empty());

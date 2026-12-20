@@ -203,8 +203,12 @@ pub struct FakeSys {
     /// Running processes, for `process_table`, this one (pid 10) among
     /// them; `signal` ends them.
     pub table: RefCell<Vec<ProcInfo>>,
+    /// Error of `process_table` (`ps` failing to run).
+    pub table_error: RefCell<Option<String>>,
     /// Working folders with nothing else open in them: (folder, process).
     pub working: RefCell<Vec<(PathBuf, Proc)>>,
+    /// Mapped files: (path, process).
+    pub mapped: RefCell<Vec<(PathBuf, Proc)>>,
     /// Working folders, for `holders`.
     pub cwds: RefCell<BTreeMap<u32, PathBuf>>,
     /// The signal a process ends at; `None`: none ends it. A process not
@@ -294,10 +298,12 @@ impl FakeSys {
                 pid: 10,
                 ppid: 9,
                 uid: 501,
-                start: "start of 10".to_owned(),
+                started_at: 1_000_010,
                 path: "/usr/local/bin/dev-cache".to_owned(),
             }]),
+            table_error: RefCell::default(),
             working: RefCell::default(),
+            mapped: RefCell::default(),
             cwds: RefCell::default(),
             ends_at: RefCell::default(),
             signals: RefCell::default(),
@@ -338,7 +344,7 @@ impl FakeSys {
             pid,
             ppid: parent,
             uid: 501,
-            start: format!("start of {pid}"),
+            started_at: 1_000_000 + i64::from(pid),
             path: path.to_owned(),
         });
     }
@@ -358,6 +364,7 @@ impl FakeSys {
         self.open.borrow_mut().retain(|(_, p)| p.pid != pid);
         self.open_reading.borrow_mut().retain(|(_, p)| p.pid != pid);
         self.working.borrow_mut().retain(|(_, p)| p.pid != pid);
+        self.mapped.borrow_mut().retain(|(_, p)| p.pid != pid);
         for child in children {
             self.end(child);
         }
@@ -485,11 +492,13 @@ impl Sys for FakeSys {
         let writing = self.open.borrow();
         let reading = self.open_reading.borrow();
         let working = self.working.borrow();
+        let mapped = self.mapped.borrow();
         let mut found: Vec<Proc> = writing
             .iter()
             .filter(|(p, _)| under(p, dirs) || under(p, written))
             .chain(reading.iter().filter(|(p, _)| under(p, dirs)))
             .chain(working.iter().filter(|(p, _)| under(p, dirs)))
+            .chain(mapped.iter().filter(|(p, _)| under(p, dirs)))
             .map(|(_, p)| p.clone())
             .collect();
         found.dedup();
@@ -524,18 +533,20 @@ impl Sys for FakeSys {
             return Err(Error::new(e));
         }
         let mut list: Vec<Holder> = Vec::new();
+        // Strongest first: the first path of a process is the one it keeps.
         for (files, hold) in [
             (&self.open, Hold::Write),
+            (&self.mapped, Hold::Mapped),
             (&self.open_reading, Hold::Read),
             (&self.working, Hold::Cwd),
         ] {
-            for (_, proc) in files.borrow().iter().filter(|(p, _)| p.starts_with(mount)) {
-                match list.iter_mut().find(|h| h.proc.pid == proc.pid) {
-                    Some(h) => h.hold = h.hold.max(hold),
-                    None => list.push(Holder {
+            for (path, proc) in files.borrow().iter().filter(|(p, _)| p.starts_with(mount)) {
+                if !list.iter().any(|h| h.proc.pid == proc.pid) {
+                    list.push(Holder {
                         proc: proc.clone(),
                         hold,
-                    }),
+                        path: path.clone(),
+                    });
                 }
             }
         }
@@ -546,6 +557,9 @@ impl Sys for FakeSys {
         })
     }
     fn process_table(&self) -> Result<Vec<ProcInfo>> {
+        if let Some(e) = self.table_error.borrow().clone() {
+            return Err(Error::new(e));
+        }
         Ok(self.table.borrow().clone())
     }
     fn signal(&self, pid: u32, signal: Signal) -> Result<()> {

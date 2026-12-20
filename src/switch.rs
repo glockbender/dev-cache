@@ -940,10 +940,10 @@ fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) 
     }
     match &s.outcome {
         Outcome::Deferred(busy) => {
-            // A deferral that a failed lsof starts holding is news: the
-            // processes it named may have ended since, and nothing else
-            // would tell why it still waits.
-            if !was_deferred || (s.lsof_failed.is_some() && !lsof_was_failing) {
+            // A deferral that a failed lsof starts or stops holding is
+            // news: what the last event named may be over, and nothing
+            // else would tell why it still waits.
+            if !was_deferred || s.lsof_failed.is_some() != lsof_was_failing {
                 let mut until = Vec::new();
                 if !busy.is_empty() {
                     until.push(format!("these end: {}", holders(ctx, busy)));
@@ -1670,7 +1670,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_for_a_build_that_lsof_starts_holding_is_told_again() {
+    fn a_wait_that_lsof_starts_or_stops_holding_is_told_again() {
         let w = World::new();
         let t0 = w.sys.now.get();
         w.noted(t0, Volume::Absent);
@@ -1698,9 +1698,23 @@ mod tests {
             "{:?}",
             w.shown()
         );
+        // lsof works again while another build runs.
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 8,
+            name: "go".into(),
+        });
         *w.sys.open_error.borrow_mut() = None;
         w.noted(t0 + 4 * MIN, w.ready());
-        assert_eq!(w.kinds()[2], Kind::Attached);
+        w.noted(t0 + 5 * MIN, w.ready());
+        assert_eq!(w.kinds().len(), 3, "told once: {:?}", w.shown());
+        assert!(
+            w.shown()[2].ends_with("once these end: go (8)."),
+            "{:?}",
+            w.shown()
+        );
+        w.sys.procs.borrow_mut().clear();
+        w.noted(t0 + 6 * MIN, w.ready());
+        assert_eq!(w.kinds()[3], Kind::Attached);
     }
 
     #[test]

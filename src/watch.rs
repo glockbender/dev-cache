@@ -291,6 +291,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
     use std::time::Instant;
 
     fn v() -> &'static Path {
@@ -375,29 +376,36 @@ mod tests {
 
     /// Whether `f`, run on its own thread, is still under way after a while:
     /// a thread parked for the end of the process never returns.
-    fn parks(f: impl FnOnce() + Send + 'static) -> bool {
+    /// Runs `f` on a thread: `Ok` once it returned, a timeout while it is
+    /// parked, a disconnect when it panicked.
+    fn parks(f: impl FnOnce() + Send + 'static) -> Result<(), RecvTimeoutError> {
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
             f();
             let _ = tx.send(());
         });
-        matches!(
-            rx.recv_timeout(Duration::from_millis(300)),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-        )
+        rx.recv_timeout(Duration::from_millis(300))
     }
 
     #[test]
     fn once_taken_over_the_other_threads_wait_for_the_end() {
         let watch: &'static Watch = Box::leak(Box::new(Watch::new()));
         watch.hold(None);
-        assert!(!parks(|| watch.release()), "not taken over: released");
+        assert_eq!(
+            parks(|| watch.release()),
+            Ok(()),
+            "not taken over: released"
+        );
         watch.hold(None);
         assert!(watch.take_over(v()));
-        assert!(parks(|| watch.release()));
-        assert!(parks(|| {
-            watch.try_guarded(|| ()).unwrap_or_else(|| wait_for_exit());
-        }));
+        let parked = Err(RecvTimeoutError::Timeout);
+        assert_eq!(parks(|| watch.release()), parked);
+        assert_eq!(
+            parks(|| {
+                watch.try_guarded(|| ()).unwrap_or_else(|| wait_for_exit());
+            }),
+            parked
+        );
         assert_eq!(watch.watched(), Some(Vec::new()), "still held");
         // The taker itself goes on, and releases.
         watch.release();

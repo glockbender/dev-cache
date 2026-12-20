@@ -459,7 +459,18 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
 pub fn uninstall(ctx: &Ctx<'_>) -> Result<Vec<(&'static str, Change)>> {
     let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
     let mut changes = Vec::new();
-    if let Some(mut state) = State::load(ctx.fs, &ctx.paths)? {
+    let state = State::load(ctx.fs, &ctx.paths)?;
+    // The flag an eject cut off before its unmount cleared goes back on its
+    // volume, if ready. Otherwise it stays saved: it names its volume, which
+    // takes it back once used again, and no other volume ever takes it.
+    if ctx.fs.symlink_metadata(&ctx.paths.cleared_flag()).is_ok() {
+        let expected = state.as_ref().and_then(|s| s.volume_uuid.as_deref());
+        if let Volume::Ready { mount, uuid } = volume::probe(ctx.fs, ctx.sys, &ctx.paths, expected)
+        {
+            switch::put_back_cleared_flag(ctx, &mount, &uuid)?;
+        }
+    }
+    if let Some(mut state) = state {
         let ids: Vec<String> = state.tools.keys().cloned().collect();
         for id in ids {
             let change = disable(ctx, &mut state, &id)?;

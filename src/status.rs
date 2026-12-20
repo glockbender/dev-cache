@@ -34,6 +34,9 @@ pub struct Status {
     pub reattached: Option<bool>,
     /// The Cargo builds that owed recovery waits for.
     pub recovery_waits: Vec<Proc>,
+    /// The dirty flag an eject ended before its unmount cleared, while it
+    /// is not back.
+    pub cleared: Option<Cleared>,
     /// Tools and their settings.
     pub tools: Vec<ToolView>,
     /// Whether the LaunchAgent is loaded (`None`: cannot tell).
@@ -44,6 +47,93 @@ pub struct Status {
     pub hung_since: Option<i64>,
     /// The time of this status, in seconds since 1970.
     pub now: i64,
+}
+
+/// A dirty flag an eject cleared before an unmount it did not see through,
+/// saved on the internal disk (see `switch::settle_cleared_flag`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cleared {
+    /// The UUID of the volume it is of; `None`: the file cannot be read,
+    /// and counts as the flag of the volume found ready next.
+    pub volume: Option<String>,
+    /// Whether it is the ready volume's.
+    pub here: bool,
+    /// Whether a recovery is owed: the disk is not in the attachment the
+    /// flag names, or that cannot be told. Otherwise the flag comes back as
+    /// it was at the next switch.
+    pub owed: bool,
+}
+
+impl Cleared {
+    fn to_json(&self) -> Json {
+        Json::obj([
+            ("volume", Json::opt_str(self.volume.clone())),
+            ("ready", Json::Bool(self.here)),
+            ("recovery_owed", Json::Bool(self.owed)),
+        ])
+    }
+
+    fn line(&self, waits: &[Proc]) -> String {
+        let cut = "cleared by an eject that ended before its unmount";
+        match (&self.volume, self.here, self.owed) {
+            (_, true, true) => format!(
+                "dirty flag: {cut}, and the disk was attached again since, or that cannot be \
+                 told: it comes back, and {}",
+                owed_text(waits)
+            ),
+            (_, true, false) => {
+                format!("dirty flag: {cut}; it comes back as it was at the next switch")
+            }
+            (Some(uuid), false, _) => format!(
+                "dirty flag of volume {uuid}: {cut}; that volume is recovered once attached again"
+            ),
+            (None, false, _) => {
+                "the dirty flag an eject cleared cannot be read: the volume found ready next is \
+                 recovered"
+                    .to_owned()
+            }
+        }
+    }
+}
+
+/// What an eject cut off before its unmount left of the dirty flag, read
+/// without a line in the log: `None` when nothing, or when the flag is back
+/// on the ready `volume`.
+pub(crate) fn cleared(ctx: &Ctx<'_>, volume: &Volume) -> Option<Cleared> {
+    let (mount, uuid) = match volume {
+        Volume::Ready { mount, uuid } => (Some(mount), uuid.as_str()),
+        _ => (None, ""),
+    };
+    let flag_back = |m: &Path| ctx.fs.symlink_metadata(&switch::dirty_flag(m)).is_ok();
+    let here = |owed| {
+        let back = mount.is_some_and(|m| flag_back(m));
+        (!back).then(|| Cleared {
+            volume: Some(uuid.to_owned()),
+            here: true,
+            owed,
+        })
+    };
+    match switch::saved_flag(ctx, uuid) {
+        switch::Saved::None => None,
+        switch::Saved::Other(other) => Some(Cleared {
+            volume: Some(other),
+            here: false,
+            owed: true,
+        }),
+        switch::Saved::Mine(text) => {
+            here(!mount.is_some_and(|m| {
+                switch::stayed_attached(&text, ctx.sys.attachment(m).ok().as_ref())
+            }))
+        }
+        switch::Saved::Damaged(_) if mount.is_some() => {
+            here(true).map(|c| Cleared { volume: None, ..c })
+        }
+        switch::Saved::Damaged(_) => Some(Cleared {
+            volume: None,
+            here: false,
+            owed: true,
+        }),
+    }
 }
 
 /// When `secs` seconds since 1970 was, in words.
@@ -88,6 +178,10 @@ impl Status {
                 switch::procs_json(&self.recovery_waits),
             ),
             (
+                "cleared_flag",
+                self.cleared.as_ref().map_or(Json::Null, Cleared::to_json),
+            ),
+            (
                 "agent_loaded",
                 self.agent_loaded.map_or(Json::Null, Json::Bool),
             ),
@@ -127,7 +221,11 @@ impl Status {
         if let Some(e) = &self.last_detach {
             lines.push(detach_line(self.now, e.at));
         }
-        if let Some(dirty) = self.dirty {
+        let cleared_here = self.cleared.as_ref().filter(|c| c.here);
+        if let Some(c) = &self.cleared {
+            lines.push(c.line(&self.recovery_waits));
+        }
+        if let (Some(dirty), None) = (self.dirty, cleared_here) {
             lines.push(format!(
                 "dirty flag: {}",
                 match (dirty, self.reattached) {
@@ -217,7 +315,9 @@ pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
         ),
         _ => (None, None),
     };
-    let recovery_waits = if reattached == Some(true) {
+    let cleared = cleared(ctx, &volume);
+    let owed_here = cleared.as_ref().is_some_and(|c| c.here && c.owed);
+    let recovery_waits = if reattached == Some(true) || owed_here {
         match &volume {
             Volume::Ready { mount, .. } => recovery_waits(ctx, state.as_ref(), mount),
             _ => Vec::new(),
@@ -247,6 +347,7 @@ pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
         dirty,
         reattached,
         recovery_waits,
+        cleared,
         volume,
     })
 }
@@ -370,6 +471,7 @@ mod tests {
             dirty: Some(true),
             reattached: Some(false),
             recovery_waits: Vec::new(),
+            cleared: None,
             tools: Vec::new(),
             agent_loaded: None,
             last_detach: None,
@@ -392,6 +494,81 @@ mod tests {
                 .any(|l| l.contains("dirty flag: clear"))
         );
         assert!(clean.lines().iter().any(|l| l.contains("not loaded")));
+    }
+
+    #[test]
+    fn shows_a_flag_an_eject_cleared_until_it_is_back() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let mount = dir.path().join("vol");
+        std::fs::create_dir_all(&mount).unwrap();
+        std::fs::create_dir_all(paths.state_dir()).unwrap();
+        let ready = Volume::Ready {
+            mount: mount.clone(),
+            uuid: "U".into(),
+        };
+        let gone = Volume::NotMounted {
+            path: mount.clone(),
+        };
+        assert_eq!(cleared(&ctx, &ready), None);
+        let current = sys.attachment.borrow().clone().unwrap().id();
+        let save = |text: &str| std::fs::write(paths.cleared_flag(), text).unwrap();
+        save(&format!("U\nin use since 1; seen 2; attach {current}\n"));
+        let stayed = cleared(&ctx, &ready).unwrap();
+        assert!(stayed.here && !stayed.owed);
+        *sys.attachment.borrow_mut() = None;
+        let owed = cleared(&ctx, &ready).unwrap();
+        assert!(owed.here && owed.owed);
+        let elsewhere = cleared(&ctx, &gone).unwrap();
+        assert_eq!(elsewhere.volume.as_deref(), Some("U"));
+        assert!(!elsewhere.here && elsewhere.owed);
+        save("damaged");
+        let damaged = cleared(&ctx, &ready).unwrap();
+        assert_eq!((damaged.volume, damaged.here), (None, true));
+        assert!(!cleared(&ctx, &gone).unwrap().here);
+        // Back on the volume, it is moot.
+        std::fs::write(switch::dirty_flag(&mount), "x").unwrap();
+        assert_eq!(cleared(&ctx, &ready), None);
+        assert!(!paths.log_file().exists(), "status writes no log");
+
+        let with = |c: Cleared| Status {
+            set_up: true,
+            link: Some(paths.local_target()),
+            desired: Paths::external_target(&mount),
+            volume: ready.clone(),
+            dirty: Some(false),
+            reattached: Some(false),
+            recovery_waits: Vec::new(),
+            cleared: Some(c),
+            tools: Vec::new(),
+            agent_loaded: Some(true),
+            last_detach: None,
+            hung_since: None,
+            now: 0,
+        };
+        let lines = |c: Cleared| with(c).lines().join("\n");
+        let owed = lines(owed);
+        assert!(owed.contains("attached again since, or that cannot be told: it comes back, and the next switch recovers it"), "{owed}");
+        assert!(!owed.lines().any(|l| l == "dirty flag: clear"), "{owed}");
+        assert!(lines(stayed).contains("it comes back as it was at the next switch"));
+        assert!(lines(elsewhere.clone()).contains("dirty flag of volume U: cleared by an eject"));
+        let unread = Cleared {
+            volume: None,
+            here: false,
+            owed: true,
+        };
+        assert!(lines(unread).contains("cannot be read: the volume found ready next is recovered"));
+        let json = with(elsewhere).to_json();
+        let c = json.get("cleared_flag").unwrap();
+        assert_eq!(c.get("volume").unwrap().as_str(), Some("U"));
+        assert_eq!(c.get("recovery_owed").unwrap().as_bool(), Some(true));
     }
 
     #[test]
@@ -452,6 +629,7 @@ mod tests {
             dirty: Some(true),
             reattached: Some(true),
             recovery_waits: Vec::new(),
+            cleared: None,
             tools: Vec::new(),
             agent_loaded: Some(true),
             last_detach: None,

@@ -388,7 +388,11 @@ fn uninstall_leaves_data_and_works_without_state() {
     enable(&ctx, &mut state, tool("go-build")).unwrap();
     fs::write(w.paths.local_target().join("go-build/data"), "x").unwrap();
     assert!(w.paths.events_file().exists());
+    // What an eject cut off before its unmount saved of a volume not
+    // attached stays, for when that volume is used again.
+    fs::write(w.paths.cleared_flag(), "U\nin use since 1\n").unwrap();
     let changes = uninstall(&ctx).unwrap();
+    assert!(w.paths.cleared_flag().exists());
     assert!(!w.paths.events_file().exists());
     assert_eq!(changes, vec![("go-build", Change::Disabled)]);
     assert!(w.paths.local_target().join("go-build/data").exists());

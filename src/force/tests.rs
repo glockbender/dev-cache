@@ -4,7 +4,7 @@ use super::*;
 use crate::fs::RealFs;
 use crate::paths::Paths;
 use crate::sys::Holder;
-use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
+use crate::testutil::{FakeSys, Steps, TableChange, TempDir, test_paths};
 
 struct World {
     _dir: TempDir,
@@ -55,7 +55,7 @@ impl World {
             cwd: [(300, PathBuf::from("/Users/me/proj"))].into(),
         };
         let running: Vec<Proc> = running.iter().map(|pid| named(*pid)).collect();
-        survey(&self.ctx(), &holders, &running).unwrap()
+        survey(&self.ctx(), &table, &holders, &running)
     }
     fn plan(&self, seeds: &[(u32, bool)]) -> Survey {
         let held: Vec<(u32, Hold)> = seeds
@@ -130,18 +130,93 @@ fn never_plans_to_stop_dev_cache_its_callers_other_users_or_the_system() {
     );
     w.sys.run_proc(502, 1, "/usr/bin/vim");
     w.sys.table.borrow_mut().last_mut().unwrap().uid = 502;
-    for pid in [1, 9, 10, 500, 501, 502] {
-        if pid == 1 {
-            w.sys.run_proc(1, 0, "/sbin/launchd");
-        }
+    // One program in each of the system's folders.
+    w.sys.run_proc(503, 1, "/usr/libexec/trustd");
+    w.sys.run_proc(504, 1, "/usr/sbin/cfprefsd");
+    w.sys.run_proc(505, 1, "/sbin/mount_apfs");
+    w.sys
+        .run_proc(506, 1, "/Library/Apple/System/Library/helper");
+    // pid 1 at a path no folder rule covers: only its pid protects it.
+    w.sys.run_proc(1, 0, "/usr/local/bin/init");
+    for pid in [1, 9, 10, 500, 501, 502, 503, 504, 505, 506] {
         let s = w.plan(&[(pid, false)]);
         assert_eq!(s.protected().len(), 1, "{pid}: {s:?}");
         assert!(s.targets().is_empty(), "{pid}");
     }
     // When this process is not in the table, its user is not known.
     build(&w);
-    w.sys.table.borrow_mut().retain(|p| p.pid != 10);
+    assert!(w.plan(&[(400, false)]).protected().is_empty());
+    let me = w
+        .sys
+        .table
+        .borrow()
+        .iter()
+        .position(|p| p.pid == 10)
+        .unwrap();
+    let mine = w.sys.table.borrow_mut().remove(me);
     assert!(!w.plan(&[(400, false)]).protected().is_empty());
+    // Run as root (`sudo`), it lets nothing through, root's own processes
+    // included.
+    w.sys.table.borrow_mut().push(ProcInfo { uid: 0, ..mine });
+    for p in w.sys.table.borrow_mut().iter_mut().filter(|p| p.pid == 400) {
+        p.uid = 0;
+    }
+    assert!(!w.plan(&[(400, false)]).protected().is_empty());
+}
+
+#[test]
+fn a_build_script_left_behind_by_cargo_is_stopped_with_it() {
+    let w = World::new();
+    build(&w);
+    // The build script, holding nothing, outlives cargo at SIGINT,
+    // orphaned, until it gets a SIGINT of its own.
+    w.sys.run_proc(
+        302,
+        300,
+        "/Users/me/proj/target/debug/build/a/build-script-build",
+    );
+    w.ends_at(302, Some(Signal::Int));
+    let t = w.targets(&[(301, true)]);
+    let stopped = stop(&w.ctx(), &t);
+    assert!(
+        w.signals().contains(&(302, Signal::Int)),
+        "{:?}",
+        w.signals()
+    );
+    assert!(stopped.followed.iter().any(|p| p.pid == 302));
+    assert!(!w.sys.table.borrow().iter().any(|p| p.pid == 302));
+}
+
+#[test]
+fn a_process_started_by_a_build_that_then_ends_is_stopped() {
+    let w = World::new();
+    build(&w);
+    // cargo outlives SIGINT, starts 303 while it winds down, and ends on
+    // its own, leaving 303 orphaned: only the wait between signals sees
+    // whose it was.
+    w.ends_at(300, None);
+    w.ends_at(303, Some(Signal::Term));
+    let t = w.targets(&[(301, true)]);
+    let reads = w.sys.table_reads.get();
+    w.sys.table_changes.borrow_mut().extend([
+        (
+            reads + 2,
+            TableChange::Start(ProcInfo {
+                pid: 303,
+                ppid: 300,
+                uid: 501,
+                started_at: 1_000_303,
+                path: "/Users/me/.cargo/bin/cargo-cleanup".into(),
+            }),
+        ),
+        (reads + 3, TableChange::End(300)),
+    ]);
+    let _ = stop(&w.ctx(), &t);
+    assert!(
+        w.signals().contains(&(303, Signal::Term)),
+        "{:?}",
+        w.signals()
+    );
 }
 
 #[test]
@@ -222,10 +297,11 @@ fn a_build_that_ends_at_sigint_gets_nothing_more() {
     build(&w);
     let t = w.targets(&[(301, true)]);
     let before = w.sys.now.get();
-    let followed = stop(&w.ctx(), &t).unwrap();
+    let stopped = stop(&w.ctx(), &t);
+    assert!(stopped.signalled && stopped.error.is_none());
     assert_eq!(w.signals(), vec![(300, Signal::Int), (301, Signal::Int)]);
     assert!(w.sys.now.get().duration_since(before).unwrap() < GRACE);
-    let pids: Vec<u32> = followed.iter().map(|p| p.pid).collect();
+    let pids: Vec<u32> = stopped.followed.iter().map(|p| p.pid).collect();
     assert_eq!(pids, vec![300, 301]);
 }
 
@@ -239,7 +315,7 @@ fn the_ladder_waits_before_each_stronger_signal() {
     w.ends_at(301, Some(Signal::Term));
     let t = w.targets(&[(301, true)]);
     let before = w.sys.now.get();
-    stop(&w.ctx(), &t).unwrap();
+    let _ = stop(&w.ctx(), &t);
     assert_eq!(
         w.signals(),
         vec![
@@ -261,7 +337,7 @@ fn what_a_build_started_is_stopped_after_it() {
     // The compiler outlives cargo, and every signal.
     w.ends_at(301, None);
     let t = w.targets(&[(301, true), (400, false)]);
-    stop(&w.ctx(), &t).unwrap();
+    let _ = stop(&w.ctx(), &t);
     assert_eq!(
         w.signals(),
         vec![
@@ -283,7 +359,7 @@ fn only_what_the_guard_allows_is_followed() {
     w.sys.table.borrow_mut().last_mut().unwrap().uid = 0;
     w.ends_at(302, None);
     let t = w.targets(&[(301, true)]);
-    stop(&w.ctx(), &t).unwrap();
+    let _ = stop(&w.ctx(), &t);
     assert!(w.signals().iter().all(|(pid, _)| *pid != 302));
 }
 
@@ -295,7 +371,7 @@ fn a_process_that_got_a_stopped_ones_pid_is_left_alone() {
     w.sys.table.borrow_mut().retain(|p| p.pid != 400);
     w.sys.run_proc(400, 1, "/usr/bin/vim");
     w.sys.table.borrow_mut().last_mut().unwrap().started_at = 1;
-    stop(&w.ctx(), &t).unwrap();
+    let _ = stop(&w.ctx(), &t);
     assert!(w.signals().is_empty());
 }
 
@@ -305,7 +381,7 @@ fn a_failed_signal_is_logged_and_the_ladder_goes_on() {
     build(&w);
     let t = w.targets(&[(400, false)]);
     *w.sys.signal_error.borrow_mut() = Some("Operation not permitted".into());
-    stop(&w.ctx(), &t).unwrap();
+    let _ = stop(&w.ctx(), &t);
     assert_eq!(w.signals().len(), 3);
     let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
     assert!(

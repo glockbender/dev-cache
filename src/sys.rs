@@ -581,6 +581,11 @@ fn run(program: &str, args: &[&str]) -> Result<Output> {
         .map_err(|e| Error::new(format!("cannot run {program}: {e}")))
 }
 
+/// `go`, as [`crate::programs::locate`] finds it.
+fn go() -> String {
+    crate::programs::locate("go").to_string_lossy().into_owned()
+}
+
 fn run_ok(program: &str, args: &[&str]) -> Result<String> {
     let out = run(program, args)?;
     if out.status.success() {
@@ -981,7 +986,7 @@ impl Sys for RealSys {
     fn program_version(&self, program: &str, dir: &Path) -> Result<String> {
         // rustup sets RUSTUP_TOOLCHAIN for everything a toolchain binary
         // starts, and it beats both the default and toolchain files.
-        let out = Command::new(program)
+        let out = Command::new(crate::programs::locate(program))
             .arg("--version")
             .current_dir(dir)
             .env_remove("RUSTUP_TOOLCHAIN")
@@ -1003,7 +1008,7 @@ impl Sys for RealSys {
     fn rustup_toolchains(&self) -> Result<Option<Vec<Toolchain>>> {
         // RUSTUP_TOOLCHAIN would only mark another toolchain active; drop
         // it like `program_version` does.
-        let out = match Command::new("rustup")
+        let out = match Command::new(crate::programs::locate("rustup"))
             .args(["toolchain", "list", "-v"])
             .env_remove("RUSTUP_TOOLCHAIN")
             .output()
@@ -1022,7 +1027,7 @@ impl Sys for RealSys {
     }
 
     fn go_env(&self, var: &str) -> Result<String> {
-        Ok(run_ok("go", &["env", var])?
+        Ok(run_ok(&go(), &["env", var])?
             .trim_end_matches('\n')
             .to_owned())
     }
@@ -1043,11 +1048,11 @@ impl Sys for RealSys {
     }
 
     fn go_env_set(&self, var: &str, value: &str) -> Result<()> {
-        run_ok("go", &["env", "-w", &format!("{var}={value}")]).map(drop)
+        run_ok(&go(), &["env", "-w", &format!("{var}={value}")]).map(drop)
     }
 
     fn go_env_unset(&self, var: &str) -> Result<()> {
-        run_ok("go", &["env", "-u", var]).map(drop)
+        run_ok(&go(), &["env", "-u", var]).map(drop)
     }
 
     fn launchctl_getenv(&self, var: &str) -> Result<Option<String>> {

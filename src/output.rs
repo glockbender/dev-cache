@@ -45,6 +45,19 @@ pub fn emit(report: &Report, json: bool) {
     }
 }
 
+/// Prints one JSON object per line. A closed output (the reader quit) is
+/// no reason to panic: the command has done its work, and what it would
+/// have printed is lost.
+pub fn emit_lines(lines: &[Json]) {
+    let mut out = io::stdout().lock();
+    for line in lines {
+        if writeln!(out, "{}", line.to_line()).is_err() {
+            return;
+        }
+    }
+    let _ = out.flush();
+}
+
 /// Prints an error: on stderr for people, as JSON on stdout with `--json`.
 pub fn emit_error(err: &Error, json: bool) {
     if json {

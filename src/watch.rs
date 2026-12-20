@@ -18,6 +18,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
 use std::time::Duration;
 
+use crate::adapter::state as adapter;
 use crate::app::Ctx;
 use crate::error::Error;
 use crate::fs::RealFs;
@@ -277,13 +278,26 @@ pub fn hand_over(ctx: &Ctx<'_>, hung: Volume) {
             return;
         }
     };
-    match switch::apply(ctx, &state, hung, Duration::ZERO) {
+    let (held, switch_error) = match switch::apply(ctx, &state, hung, Duration::ZERO) {
         Ok(s) => {
             ctx.log(&format!("left the volume: {}", s.lines().join("; ")));
             switch::note(ctx, &s);
+            (adapter::held_after(ctx, &state, &s), None)
         }
-        Err(e) => ctx.log(&format!("could not leave the volume: {e}")),
-    }
+        Err(e) => {
+            ctx.log(&format!("could not leave the volume: {e}"));
+            (adapter::held_now(ctx, &state), Some(e.message().to_owned()))
+        }
+    };
+    // Also ends the action taken over, which never writes its end.
+    adapter::write(
+        ctx,
+        &adapter::Update {
+            held_by: Some(held),
+            switch_error,
+            ..adapter::Update::default()
+        },
+    );
 }
 
 #[cfg(test)]
@@ -436,6 +450,14 @@ mod tests {
         std::fs::create_dir_all(Paths::external_target(&mount)).unwrap();
         std::os::unix::fs::symlink(Paths::external_target(&mount), paths.link()).unwrap();
         assert_eq!(link_mount(&ctx), Some(mount));
+        // Agent Watch's file, as an eject taken over left it.
+        let file = paths.adapter_state_file();
+        std::fs::write(
+            &file,
+            r#"{"held_by": {"reason": "in_use", "since": 1, "list": [{"pid": 7}]},
+                "last_action": {"id": "eject", "started_at": 1}}"#,
+        )
+        .unwrap();
         hand_over(&ctx, hung);
         assert_eq!(
             std::fs::read_link(paths.link()).unwrap(),
@@ -444,9 +466,49 @@ mod tests {
         assert_eq!(link_mount(&ctx), None);
         let ev = Events::load(&RealFs, &paths);
         assert!(ev.hang.unwrap().left_volume);
+        let doc = crate::json::Json::parse(&std::fs::read_to_string(file).unwrap()).unwrap();
+        assert_eq!(doc.get("held_by"), Some(&crate::json::Json::Null));
+        let action = doc.get("last_action").unwrap();
+        assert_eq!(
+            action.get("outcome").and_then(crate::json::Json::as_str),
+            Some("failed")
+        );
         assert_eq!(sys.notifications.borrow().len(), 1);
         let log = std::fs::read_to_string(paths.log_file()).unwrap();
         assert!(log.contains("while a command held the lock"), "{log}");
+    }
+
+    #[test]
+    fn a_takeover_that_cannot_leave_the_volume_says_so() {
+        use crate::testutil::{FailFs, FakeSys, Steps, TempDir, test_paths};
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let mount = paths.volumes_dir().join("devcache");
+        State::new("devcache".into()).save(&RealFs, &paths).unwrap();
+        std::fs::create_dir_all(Paths::external_target(&mount)).unwrap();
+        std::os::unix::fs::symlink(Paths::external_target(&mount), paths.link()).unwrap();
+        // Its first step fails.
+        let failing = FailFs(Steps::failing_at(0));
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &failing,
+            sys: &sys,
+            exe: PathBuf::from("/a/dev-cache"),
+        };
+        let hung = Volume::Hung {
+            mount: mount.clone(),
+            probe: sys.hung_probe(),
+        };
+        hand_over(&ctx, hung);
+        assert_eq!(link_mount(&ctx), Some(mount), "still there");
+        let text = std::fs::read_to_string(paths.adapter_state_file()).unwrap();
+        let doc = crate::json::Json::parse(&text).unwrap();
+        let line = doc.get("status").and_then(|s| s.get("line"));
+        assert_eq!(
+            line.and_then(crate::json::Json::as_str),
+            Some("Caches: devcache — switch failed")
+        );
     }
 
     #[test]

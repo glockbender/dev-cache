@@ -15,6 +15,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::adapter::state as adapter;
 use crate::app::Ctx;
 use crate::error::{Error, Result};
 use crate::events::{self, Events, Hang, Kind};
@@ -64,6 +65,9 @@ pub struct Switch {
     pub reattached: bool,
     /// Deferred because `lsof` failed: what has files open is not known.
     pub lsof_failed: Option<String>,
+    /// Deferred with a recovery owed: of a volume not ejected cleanly, which
+    /// the flip waits to recover, or of a disk attached again unnoticed.
+    pub recovery_waits: bool,
 }
 
 impl Switch {
@@ -730,6 +734,7 @@ fn leave_volume(
                     describe_procs(&busy)
                 ));
                 result.outcome = Outcome::Deferred(busy);
+                result.recovery_waits = true;
                 return Ok(false);
             }
             Builds::VolumeGone => {
@@ -812,9 +817,25 @@ pub fn run(ctx: &Ctx<'_>, wait: Duration) -> Result<Switch> {
 /// When a step fails; recovery failure leaves the link on the local target.
 pub fn run_locked(ctx: &Ctx<'_>, state: &State, wait: Duration) -> Result<Switch> {
     let volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
-    let s = apply(ctx, state, volume, wait)?;
-    note(ctx, &s);
-    Ok(s)
+    let switched = apply(ctx, state, volume, wait);
+    if let Ok(s) = &switched {
+        note(ctx, s);
+    }
+    // What holds the volume now, in Agent Watch's state file, whoever
+    // switched: the LaunchAgent, `switch`, `init` or `doctor --fix`.
+    let held = switched.as_ref().map_or_else(
+        |_| adapter::held_now(ctx, state),
+        |s| adapter::held_after(ctx, state, s),
+    );
+    adapter::write(
+        ctx,
+        &adapter::Update {
+            held_by: Some(held),
+            switch_error: switched.as_ref().err().map(|e| e.message().to_owned()),
+            ..adapter::Update::default()
+        },
+    );
+    switched
 }
 
 /// Processes with how long each has run, for notifications.
@@ -904,6 +925,12 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool) {
         }
         _ => "unusable",
     };
+    // After the events above: a detach noticed now was last seen before.
+    if let Volume::Ready { mount, .. } = &s.volume
+        && s.to == Paths::external_target(mount)
+    {
+        ev.seen_in_use = Some(now);
+    }
     ev.situation = Some(situation.to_owned());
     ev.notify(ctx);
     if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
@@ -1013,6 +1040,7 @@ pub fn apply(ctx: &Ctx<'_>, state: &State, volume: Volume, wait: Duration) -> Re
         recovery: None,
         reattached: false,
         lsof_failed: None,
+        recovery_waits: false,
     };
 
     let Volume::Ready { mount, uuid } = &result.volume else {
@@ -1113,6 +1141,7 @@ fn wait_until_idle(
             result.to = local;
             result.outcome = Outcome::Deferred(busy.procs);
             result.lsof_failed = busy.lsof_failed;
+            result.recovery_waits = recovering.is_some();
             return Ok(false);
         }
         ctx.sys.sleep(POLL);

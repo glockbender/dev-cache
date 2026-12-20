@@ -103,6 +103,39 @@ pub struct Hang {
     pub left_volume: bool,
 }
 
+/// The latest detach without eject, as Agent Watch's state file gives it
+/// (`unclean_detach`): kept apart from the events, which roll over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unclean {
+    /// When a run last found `~/dev-cache` on the volume before it went.
+    pub seen_at: Option<i64>,
+    /// When a run noticed it gone.
+    pub noticed_at: i64,
+    /// When a run recovered it.
+    pub recovered_at: Option<i64>,
+}
+
+impl Unclean {
+    /// The JSON form.
+    #[must_use]
+    pub fn to_json(&self) -> Json {
+        let opt_int = |v: Option<i64>| v.map_or(Json::Null, Json::Int);
+        Json::obj([
+            ("seen_at", opt_int(self.seen_at)),
+            ("noticed_at", Json::Int(self.noticed_at)),
+            ("recovered_at", opt_int(self.recovered_at)),
+        ])
+    }
+
+    fn from_json(json: &Json) -> Option<Self> {
+        Some(Self {
+            seen_at: json.get("seen_at").and_then(Json::as_i64),
+            noticed_at: json.get("noticed_at")?.as_i64()?,
+            recovered_at: json.get("recovered_at").and_then(Json::as_i64),
+        })
+    }
+}
+
 /// The whole file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Events {
@@ -123,6 +156,11 @@ pub struct Events {
     /// older dev-cache reads a file with a kind it does not know as
     /// unreadable.
     pub stopped: Option<Json>,
+    /// When a run last found `~/dev-cache` on the volume, ready.
+    pub seen_in_use: Option<i64>,
+    /// The latest detach without eject. Like `stopped`, a field an older
+    /// dev-cache drops when it saves the file.
+    pub unclean: Option<Unclean>,
     /// The latest events, oldest first.
     pub events: Vec<Event>,
     /// What was found on disk.
@@ -150,6 +188,8 @@ impl Default for Events {
             access_asked: None,
             access_answered: None,
             stopped: None,
+            seen_in_use: None,
+            unclean: None,
             events: Vec::new(),
             found: Found::Current,
         }
@@ -249,6 +289,21 @@ impl Events {
 
     /// Adds an event, dropping the oldest beyond the ones kept.
     pub fn record(&mut self, at: i64, kind: Kind, text: impl Into<String>) {
+        match kind {
+            Kind::Detached => {
+                self.unclean = Some(Unclean {
+                    seen_at: self.seen_in_use,
+                    noticed_at: at,
+                    recovered_at: None,
+                });
+            }
+            Kind::Recovered => {
+                if let Some(u) = self.unclean.as_mut().filter(|u| u.recovered_at.is_none()) {
+                    u.recovered_at = Some(at);
+                }
+            }
+            _ => {}
+        }
         self.events.push(Event {
             id: self.next_id,
             at,
@@ -308,6 +363,11 @@ impl Events {
             ("access_asked", opt_int(self.access_asked)),
             ("access_answered", opt_int(self.access_answered)),
             ("stopped", self.stopped.clone().unwrap_or(Json::Null)),
+            ("seen_in_use", opt_int(self.seen_in_use)),
+            (
+                "unclean_detach",
+                self.unclean.as_ref().map_or(Json::Null, Unclean::to_json),
+            ),
             (
                 "events",
                 Json::Arr(self.events.iter().map(Event::to_json).collect()),
@@ -355,6 +415,8 @@ impl Events {
             access_asked: opt_int("access_asked"),
             access_answered: opt_int("access_answered"),
             stopped: json.get("stopped").filter(|s| **s != Json::Null).cloned(),
+            seen_in_use: opt_int("seen_in_use"),
+            unclean: json.get("unclean_detach").and_then(Unclean::from_json),
             events,
             found: Found::Current,
         })

@@ -12,7 +12,9 @@
     reason = "test code"
 )]
 
+use std::ffi::OsString;
 use std::fs;
+use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -750,7 +752,8 @@ fn a_probe_that_outlives_its_kill_is_not_joined_by_another() {
     };
     assert!(alive());
 
-    // The next runs find it waiting and start none.
+    // The next runs find it waiting and start none. Exact however long
+    // they take: with the link local, their watcher has no volume to probe.
     let count = probes();
     for _ in 0..2 {
         let again = w.ok(&["agent"]);
@@ -767,7 +770,9 @@ fn a_probe_that_outlives_its_kill_is_not_joined_by_another() {
     assert!(!alive());
     let back = w.ok(&["agent"]);
     assert_eq!(s(&back, &["switch", "outcome"]), "flipped");
-    assert_eq!(probes(), count + 1);
+    // At least the run's own: a run slower than 5 s, on a loaded machine,
+    // also has its watcher probe the volume it reached.
+    assert!(probes() > count, "{} probes, {count} before", probes());
     assert_eq!(w.link(), mount.join("dev-cache"));
 }
 
@@ -1002,6 +1007,172 @@ fn errors_are_json_and_usage_has_its_own_exit_code() {
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains("not set up"));
+}
+
+impl World {
+    /// Runs `dev-cache adapter <args>` as Agent Watch does; returns the exit
+    /// code and the JSON lines.
+    fn adapter(&self, args: &[&str], sandbox: Option<&Path>) -> (i32, Vec<Json>) {
+        let mut cmd = self.command(env!("CARGO_BIN_EXE_dev-cache"));
+        if let Some(dir) = sandbox {
+            cmd.env("AGENT_WATCH_ADAPTER_SANDBOX", dir);
+        }
+        let out = cmd.arg("adapter").args(args).output().unwrap();
+        let lines = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| Json::parse(l).unwrap_or_else(|e| panic!("{args:?}: {e}: {l}")))
+            .collect();
+        (out.status.code().unwrap(), lines)
+    }
+}
+
+#[test]
+fn adapter_commands_answer_in_json_lines_with_the_contracts_exit_codes() {
+    let w = World::new();
+    let (code, lines) = w.adapter(&["describe", "--json", "--contract", "1"], None);
+    assert_eq!(code, 0);
+    assert_eq!(s(&lines[0], &["type"]), "describe");
+    let go = lines[0].get("requirements").unwrap().as_array().unwrap()[0]
+        .get("found")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(Path::new(&go), w.go_dir.join("go"));
+    assert_eq!(s(&lines[1], &["outcome"]), "done");
+    let (code, lines) = w.adapter(&["describe", "--json", "--contract", "2"], None);
+    assert_eq!((code, s(&lines[0], &["code"])), (64, "contract"));
+    let (code, lines) = w.adapter(&["describe"], None);
+    assert_eq!((code, s(&lines[0], &["code"])), (2, "arguments"));
+    let (code, lines) = w.adapter(&["status", "--json", "--contract", "1"], None);
+    assert_eq!((code, s(&lines[0], &["code"])), (1, "not_set_up"));
+    let (code, lines) = w.adapter(
+        &["status", "--json", "--contract", "1"],
+        Some(Path::new("relative")),
+    );
+    assert_eq!((code, s(&lines[0], &["code"])), (1, "sandbox"));
+}
+
+#[test]
+fn agent_watchs_sandbox_takes_the_session_and_the_volumes_away_from_any_other() {
+    let mut w = World::new();
+    let aw = w.root.join("aw");
+    fs::create_dir_all(aw.join("Volumes")).unwrap();
+    let img = w.image("devcache");
+    let mount = w.images[img].attach(&aw.join("Volumes"));
+    let mut init = w.command(env!("CARGO_BIN_EXE_dev-cache"));
+    // Over the test's own sandbox, which keeps this test contained even if
+    // the variable were ignored.
+    init.env("AGENT_WATCH_ADAPTER_SANDBOX", &aw)
+        .args(["--json", "init", "--enable", "tart", "--yes"]);
+    let out = init.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(aw.join("launchctl/loaded").exists());
+    assert!(aw.join("launchctl/env/TART_HOME").exists());
+    assert!(!w.sandbox.join("launchctl/loaded").exists());
+    let json = Json::parse(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(
+        s(&json, &["switch", "to"]),
+        mount.join("dev-cache").to_str().unwrap(),
+        "the volume in the sandbox's volumes folder"
+    );
+    let mut status = w.command(env!("CARGO_BIN_EXE_dev-cache"));
+    status.env("AGENT_WATCH_ADAPTER_SANDBOX", "");
+    let out = status.args(["--json", "status"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "an empty sandbox is refused");
+    // One that is not UTF-8 is refused too, never read as not set.
+    let mut bytes = aw.clone().into_os_string().into_vec();
+    bytes.push(0xff);
+    let mut status = w.command(env!("CARGO_BIN_EXE_dev-cache"));
+    status.env("AGENT_WATCH_ADAPTER_SANDBOX", OsString::from_vec(bytes));
+    let out = status.args(["--json", "status"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "a sandbox not in UTF-8");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("UTF-8"));
+}
+
+#[test]
+fn agent_watchs_state_file_follows_runs_ejects_and_uninstall() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    let file = w
+        .home
+        .join("Library/Application Support/dev-cache/agentwatch-state.json");
+    let read = || Json::parse(&fs::read_to_string(&file).unwrap()).unwrap();
+    w.ok(&["agent"]);
+    let doc = read();
+    assert_eq!(s(&doc, &["status", "line"]), "Caches: devcache");
+    assert_eq!(s(&doc, &["service", "state"]), "enabled");
+    assert_eq!(
+        doc.get("service")
+            .unwrap()
+            .get("last_run")
+            .unwrap()
+            .get("exit"),
+        Some(&Json::Int(0))
+    );
+    assert_eq!(doc.get("held_by"), Some(&Json::Null));
+    let (code, lines) = w.adapter(&["status", "--json", "--contract", "1"], None);
+    assert_eq!(code, 0);
+    assert_eq!(
+        s(&lines[0], &["state", "status", "line"]),
+        "Caches: devcache"
+    );
+
+    // Seen by `ps` alone: this test's own process, named as Go.
+    w.set_busy(&format!("{} /usr/local/go/bin/go\n", std::process::id()));
+    w.ok(&["agent"]);
+    let doc = read();
+    assert_eq!(s(&doc, &["held_by", "reason"]), "in_use");
+    assert_eq!(
+        s(
+            &doc.get("held_by")
+                .unwrap()
+                .get("list")
+                .unwrap()
+                .as_array()
+                .unwrap()[0],
+            &["name"]
+        ),
+        "go"
+    );
+    w.set_busy("");
+    w.ok(&["eject", "--timeout", "10"]);
+    let doc = read();
+    assert_eq!(
+        doc.get("held_by"),
+        Some(&Json::Null),
+        "cleared by the eject"
+    );
+    assert_eq!(s(&doc, &["last_action", "id"]), "eject");
+    assert_eq!(s(&doc, &["last_action", "outcome"]), "done");
+    assert_eq!(
+        s(&doc, &["status", "line"]),
+        "Caches: local — disk not attached"
+    );
+    w.images[img].detach(false);
+
+    // A file that cannot be written fails neither a run nor an eject.
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    let mount = w.attach(img);
+    w.ok(&["agent"]);
+    assert_eq!(w.link(), mount.join("dev-cache"));
+    w.ok(&["eject", "--timeout", "10"]);
+    w.images[img].detach(false);
+    fs::remove_dir(&file).unwrap();
+
+    w.ok(&["agent"]);
+    assert!(file.exists());
+    w.ok(&["uninstall", "--yes"]);
+    assert!(!file.exists());
+    w.ok(&["agent"]);
+    assert!(!file.exists(), "not written again once uninstalled");
 }
 
 #[test]

@@ -1,0 +1,241 @@
+//! Tests of the forced stop. Every signal goes to the fake system.
+
+use super::*;
+use crate::fs::RealFs;
+use crate::paths::Paths;
+use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
+
+struct World {
+    _dir: TempDir,
+    sys: FakeSys,
+    paths: Paths,
+}
+
+impl World {
+    /// This process (pid 10) was started by a shell, 9.
+    fn new() -> Self {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        sys.run_proc(9, 1, "/bin/zsh");
+        Self {
+            _dir: dir,
+            sys,
+            paths,
+        }
+    }
+    fn ctx(&self) -> Ctx<'_> {
+        Ctx {
+            paths: self.paths.clone(),
+            fs: &RealFs,
+            sys: &self.sys,
+            exe: PathBuf::from("/x"),
+        }
+    }
+    fn plan(&self, seeds: &[(u32, bool)]) -> Plan {
+        let table = self.sys.table.borrow().clone();
+        let seeds: Vec<(Proc, bool)> = seeds
+            .iter()
+            .map(|(pid, wrote)| {
+                let name = table
+                    .iter()
+                    .find(|p| p.pid == *pid)
+                    .map_or("gone", ProcInfo::name);
+                (proc(*pid, name), *wrote)
+            })
+            .collect();
+        let cwd = [(300, PathBuf::from("/Users/me/proj"))].into();
+        plan(&self.ctx(), &seeds, &cwd).unwrap()
+    }
+    fn targets(&self, seeds: &[(u32, bool)]) -> Vec<Target> {
+        match self.plan(seeds) {
+            Plan::Stop(t) => t,
+            Plan::Protected(p) => panic!("protected: {p:?}"),
+        }
+    }
+    fn signals(&self) -> Vec<(u32, Signal)> {
+        self.sys.signals.borrow().clone()
+    }
+    fn ends_at(&self, pid: u32, at: Option<Signal>) {
+        self.sys.ends_at.borrow_mut().insert(pid, at);
+    }
+}
+
+fn proc(pid: u32, name: &str) -> Proc {
+    Proc {
+        pid,
+        name: name.into(),
+    }
+}
+
+/// A Cargo build in a terminal: cargo 300 and its compiler 301, and an
+/// editor 400 started by launchd.
+fn build(w: &World) {
+    w.sys.run_proc(200, 1, "/bin/zsh");
+    w.sys.run_proc(300, 200, "/Users/me/.cargo/bin/cargo");
+    w.sys
+        .run_proc(301, 300, "/Users/me/.rustup/toolchains/x/bin/rustc");
+    w.sys.run_proc(400, 1, "/usr/bin/vim");
+}
+
+#[test]
+fn a_compiler_is_stopped_through_its_build() {
+    let w = World::new();
+    build(&w);
+    let t = w.targets(&[(301, false), (400, false)]);
+    assert_eq!(t.len(), 2);
+    assert_eq!(t[0].proc, proc(300, "cargo"));
+    assert!(t[0].wrote, "a build counts as a writer");
+    assert_eq!(t[0].folder, Some(PathBuf::from("/Users/me/proj")));
+    assert_eq!(t[0].line(), "cargo (300) in /Users/me/proj, writing");
+    assert_eq!(t[1].proc, proc(400, "vim"));
+    assert!(!t[1].wrote);
+    assert_eq!(t[1].line(), "vim (400)");
+    let json = targets_json(&t);
+    let Json::Arr(items) = &json else {
+        panic!("{json:?}")
+    };
+    assert_eq!(items[1].get("folder"), Some(&Json::Null));
+    assert_eq!(items[0].get("wrote").unwrap().as_bool(), Some(true));
+    // Two compilers of one build make one target.
+    w.sys
+        .run_proc(302, 300, "/Users/me/.rustup/toolchains/x/bin/rustc");
+    assert_eq!(w.targets(&[(301, false), (302, true)]).len(), 1);
+}
+
+#[test]
+fn never_plans_to_stop_dev_cache_its_callers_other_users_or_the_system() {
+    let w = World::new();
+    w.sys.run_proc(500, 1, "/usr/local/bin/dev-cache");
+    w.sys.run_proc(
+        501,
+        1,
+        "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",
+    );
+    w.sys.run_proc(502, 1, "/usr/bin/vim");
+    w.sys.table.borrow_mut().last_mut().unwrap().uid = 502;
+    for pid in [1, 9, 10, 500, 501, 502] {
+        if pid == 1 {
+            w.sys.run_proc(1, 0, "/sbin/launchd");
+        }
+        match w.plan(&[(pid, false)]) {
+            Plan::Protected(p) => assert_eq!(p.len(), 1, "{pid}"),
+            Plan::Stop(t) => panic!("{pid} would be stopped: {t:?}"),
+        }
+    }
+    // When this process is not in the table, its user is not known.
+    build(&w);
+    w.sys.table.borrow_mut().retain(|p| p.pid != 10);
+    assert!(matches!(w.plan(&[(400, false)]), Plan::Protected(_)));
+}
+
+#[test]
+fn a_build_that_runs_dev_cache_is_not_its_target() {
+    let w = World::new();
+    // `go run ./cmd/dev-cache eject --force`: go is this process's caller.
+    w.sys.table.borrow_mut()[0].ppid = 8;
+    w.sys.run_proc(8, 9, "/usr/local/go/bin/go");
+    w.sys.run_proc(600, 8, "/usr/local/go/pkg/tool/compile");
+    let t = w.targets(&[(600, true)]);
+    assert_eq!(t[0].proc, proc(600, "compile"));
+    // A process that ended before the plan is left out.
+    assert!(w.targets(&[(999, true)]).is_empty());
+}
+
+#[test]
+fn a_build_that_ends_at_sigint_gets_nothing_more() {
+    let w = World::new();
+    build(&w);
+    let t = w.targets(&[(301, true)]);
+    let before = w.sys.now.get();
+    let followed = stop(&w.ctx(), &t).unwrap();
+    assert_eq!(w.signals(), vec![(300, Signal::Int), (301, Signal::Int)]);
+    assert!(w.sys.now.get().duration_since(before).unwrap() < GRACE);
+    let pids: Vec<u32> = followed.iter().map(|p| p.pid).collect();
+    assert_eq!(pids, vec![300, 301]);
+}
+
+#[test]
+fn the_ladder_waits_before_each_stronger_signal() {
+    let w = World::new();
+    build(&w);
+    // A cargo and a compiler that ignore SIGINT, as in a background job of
+    // a script.
+    w.ends_at(300, Some(Signal::Kill));
+    w.ends_at(301, Some(Signal::Term));
+    let t = w.targets(&[(301, true)]);
+    let before = w.sys.now.get();
+    stop(&w.ctx(), &t).unwrap();
+    assert_eq!(
+        w.signals(),
+        vec![
+            (300, Signal::Int),
+            (301, Signal::Int),
+            (300, Signal::Term),
+            (301, Signal::Term),
+            (300, Signal::Kill),
+        ]
+    );
+    assert!(w.sys.now.get().duration_since(before).unwrap() >= GRACE * 2);
+    assert!(w.sys.table.borrow().iter().all(|p| p.pid != 300));
+}
+
+#[test]
+fn what_a_build_started_is_stopped_after_it() {
+    let w = World::new();
+    build(&w);
+    // The compiler outlives cargo, and every signal.
+    w.ends_at(301, None);
+    let t = w.targets(&[(301, true), (400, false)]);
+    stop(&w.ctx(), &t).unwrap();
+    assert_eq!(
+        w.signals(),
+        vec![
+            (300, Signal::Int),
+            (301, Signal::Int),
+            (400, Signal::Int),
+            (301, Signal::Term),
+            (301, Signal::Kill),
+        ]
+    );
+}
+
+#[test]
+fn only_what_the_guard_allows_is_followed() {
+    let w = World::new();
+    build(&w);
+    // A helper of another user under the build.
+    w.sys.run_proc(302, 300, "/usr/local/bin/helper");
+    w.sys.table.borrow_mut().last_mut().unwrap().uid = 0;
+    w.ends_at(302, None);
+    let t = w.targets(&[(301, true)]);
+    stop(&w.ctx(), &t).unwrap();
+    assert!(w.signals().iter().all(|(pid, _)| *pid != 302));
+}
+
+#[test]
+fn a_process_that_got_a_stopped_ones_pid_is_left_alone() {
+    let w = World::new();
+    build(&w);
+    let t = w.targets(&[(400, false)]);
+    w.sys.table.borrow_mut().retain(|p| p.pid != 400);
+    w.sys.run_proc(400, 1, "/usr/bin/vim");
+    w.sys.table.borrow_mut().last_mut().unwrap().start = "later".into();
+    stop(&w.ctx(), &t).unwrap();
+    assert!(w.signals().is_empty());
+}
+
+#[test]
+fn a_failed_signal_is_logged_and_the_ladder_goes_on() {
+    let w = World::new();
+    build(&w);
+    let t = w.targets(&[(400, false)]);
+    *w.sys.signal_error.borrow_mut() = Some("Operation not permitted".into());
+    stop(&w.ctx(), &t).unwrap();
+    assert_eq!(w.signals().len(), 3);
+    let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
+    assert!(
+        log.contains("could not send SIGKILL to vim (400): Operation not permitted"),
+        "{log}"
+    );
+}

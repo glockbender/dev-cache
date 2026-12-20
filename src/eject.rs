@@ -7,6 +7,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::adapter::state as adapter;
 use crate::app::Ctx;
 use crate::error::{Error, Result};
 use crate::events::{self, Events, Kind};
@@ -284,13 +285,46 @@ fn refused(mount: &Path, open: &[Proc]) -> String {
 pub fn run(ctx: &Ctx<'_>, timeout: Duration, force: Option<Confirm<'_>>) -> Result<Eject> {
     let state = ctx.require_state()?;
     let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
-    match volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref()) {
-        Volume::Ready { mount, uuid } => eject_with(ctx, &state, &mount, &uuid, timeout, force),
-        other => Err(Error::new(format!(
-            "nothing to eject: {}",
-            other.describe()
-        ))),
+    // In Agent Watch's state file as its actions, whoever runs it.
+    let id = if force.is_some() {
+        "eject-force"
+    } else {
+        "eject"
+    };
+    let started_at = events::secs(ctx.sys.now());
+    let action = |ended| adapter::Update {
+        action: Some(adapter::Action {
+            id,
+            started_at,
+            ended,
+        }),
+        ..adapter::Update::default()
+    };
+    // Nothing to eject changes nothing, and leaves the last action standing.
+    let (mount, uuid) =
+        match volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref()) {
+            Volume::Ready { mount, uuid } => (mount, uuid),
+            other => {
+                return Err(Error::new(format!(
+                    "nothing to eject: {}",
+                    other.describe()
+                )));
+            }
+        };
+    adapter::write(ctx, &action(None));
+    let result = eject_with(ctx, &state, &mount, &uuid, timeout, force);
+    let ended_at = events::secs(ctx.sys.now());
+    let (outcome, text) = match &result {
+        Ok(e) if e.succeeded() => ("done", e.lines().join("; ")),
+        Ok(e) => ("refused", e.lines().join("; ")),
+        Err(e) => ("failed", e.message().to_owned()),
+    };
+    let mut update = action(Some((ended_at, outcome, text)));
+    if result.as_ref().is_ok_and(Eject::succeeded) {
+        update.held_by = Some(adapter::Held::Nothing);
     }
+    adapter::write(ctx, &update);
+    result
 }
 
 /// Ejects the volume `uuid` at `mount`, with the lock held.

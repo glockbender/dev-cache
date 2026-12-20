@@ -6,8 +6,10 @@
 //! its `outcome` and `code`.
 //!
 //! So far `describe`, and `status`, which is dev-cache's own: Agent Watch
-//! reads the state file itself, and `status` only prints it. Neither takes
-//! the lock, runs a program or touches the volume.
+//! reads the state file ([`state`]) itself, and `status` only prints it.
+//! Neither takes the lock, runs a program or touches the volume.
+
+pub mod state;
 
 use crate::error::Error;
 use crate::fs::Fs;

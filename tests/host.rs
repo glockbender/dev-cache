@@ -1082,6 +1082,87 @@ fn agent_watchs_sandbox_takes_the_session_and_the_volumes_away_from_any_other() 
 }
 
 #[test]
+fn agent_watchs_state_file_follows_runs_ejects_and_uninstall() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    let file = w
+        .home
+        .join("Library/Application Support/dev-cache/agentwatch-state.json");
+    let read = || Json::parse(&fs::read_to_string(&file).unwrap()).unwrap();
+    w.ok(&["agent"]);
+    let doc = read();
+    assert_eq!(s(&doc, &["status", "line"]), "Caches: devcache");
+    assert_eq!(s(&doc, &["service", "state"]), "enabled");
+    assert_eq!(
+        doc.get("service")
+            .unwrap()
+            .get("last_run")
+            .unwrap()
+            .get("exit"),
+        Some(&Json::Int(0))
+    );
+    assert_eq!(doc.get("held_by"), Some(&Json::Null));
+    let (code, lines) = w.adapter(&["status", "--json", "--contract", "1"], None);
+    assert_eq!(code, 0);
+    assert_eq!(
+        s(&lines[0], &["state", "status", "line"]),
+        "Caches: devcache"
+    );
+
+    // Seen by `ps` alone: this test's own process, named as Go.
+    w.set_busy(&format!("{} /usr/local/go/bin/go\n", std::process::id()));
+    w.ok(&["agent"]);
+    let doc = read();
+    assert_eq!(s(&doc, &["held_by", "reason"]), "in_use");
+    assert_eq!(
+        s(
+            &doc.get("held_by")
+                .unwrap()
+                .get("list")
+                .unwrap()
+                .as_array()
+                .unwrap()[0],
+            &["name"]
+        ),
+        "go"
+    );
+    w.set_busy("");
+    w.ok(&["eject", "--timeout", "10"]);
+    let doc = read();
+    assert_eq!(
+        doc.get("held_by"),
+        Some(&Json::Null),
+        "cleared by the eject"
+    );
+    assert_eq!(s(&doc, &["last_action", "id"]), "eject");
+    assert_eq!(s(&doc, &["last_action", "outcome"]), "done");
+    assert_eq!(
+        s(&doc, &["status", "line"]),
+        "Caches: local — disk not attached"
+    );
+    w.images[img].detach(false);
+
+    // A file that cannot be written fails neither a run nor an eject.
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    let mount = w.attach(img);
+    w.ok(&["agent"]);
+    assert_eq!(w.link(), mount.join("dev-cache"));
+    w.ok(&["eject", "--timeout", "10"]);
+    w.images[img].detach(false);
+    fs::remove_dir(&file).unwrap();
+
+    w.ok(&["agent"]);
+    assert!(file.exists());
+    w.ok(&["uninstall", "--yes"]);
+    assert!(!file.exists());
+    w.ok(&["agent"]);
+    assert!(!file.exists(), "not written again once uninstalled");
+}
+
+#[test]
 fn concurrent_inits_keep_the_original_previous_values() {
     // Two inits at once must not record each other's settings as the
     // "previous" ones; otherwise uninstall restores dev-cache's own paths.

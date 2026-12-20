@@ -124,7 +124,7 @@ impl Mode {
         }
     }
 
-    const fn of(hold: Hold) -> Self {
+    pub(crate) const fn of(hold: Hold) -> Self {
         match hold {
             Hold::Write => Self::Write,
             Hold::Mapped => Self::Mapped,

@@ -1297,7 +1297,7 @@ mod tests {
         // A child of this test, not a probe: its arguments only look like
         // one's.
         let mut child = Command::new("/bin/sh")
-            .args(["-c", "sleep 30", PROBE_ARG])
+            .args(["-c", "sleep 30; :", PROBE_ARG])
             .stdin(Stdio::null())
             .spawn()
             .unwrap();

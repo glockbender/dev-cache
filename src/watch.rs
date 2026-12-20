@@ -4,10 +4,10 @@
 //! While macOS waits for an answer to a disk access prompt, every access to
 //! the volume waits, and a command holding the lock holds up every other
 //! command, the LaunchAgent's runs included. So while this process holds the
-//! lock, a thread probes the volumes it reached every few seconds. When one
-//! does not answer, the thread takes the process over: it points the link to
-//! the local folder, records and shows that, releases the lock and ends the
-//! process. The link and the event file change only in [`guarded`] sections,
+//! lock, a thread probes every few seconds the volume it found ready and the
+//! mount the link points into. When one does not answer, the thread takes
+//! the process over: it points the link to the local folder, records and
+//! shows that, releases the lock and ends the process. The link and the event file change only in [`guarded`] sections,
 //! so the two threads never act on them at the same time, and the process
 //! stops before it releases the lock once it is taken over.
 
@@ -41,7 +41,7 @@ struct Shared {
     holding: bool,
     /// The lock file, to release the lock before the process ends.
     lock_file: Option<File>,
-    /// The mounts this process reached while it held the lock.
+    /// The volumes this process found ready while it held the lock.
     mounts: Vec<PathBuf>,
     /// The thread that took the process over.
     taker: Option<ThreadId>,
@@ -101,7 +101,7 @@ impl Watch {
         s.mounts.clear();
     }
 
-    /// The process reached the volume at `mount`.
+    /// The process found the volume at `mount` ready.
     pub fn reached(&self, mount: &Path) {
         let mut s = self.lock();
         if s.holding && !s.mounts.iter().any(|m| m == mount) {

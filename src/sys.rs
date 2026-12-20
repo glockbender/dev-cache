@@ -767,11 +767,11 @@ pub fn parse_process_table(output: &str) -> Vec<ProcInfo> {
         .collect()
 }
 
-/// What holds `mount`, from a system-wide `lsof` run. That always lists
-/// something (lsof itself), so any status but success means it failed,
-/// and what it printed may be only part of the list: a refusal, never "the
-/// rest holds nothing".
-fn holders_from(out: &Output, mount: &Path) -> Result<Holders> {
+/// What a system-wide `lsof` run printed. That always lists something
+/// (lsof itself), so any status but success means it failed, and what it
+/// printed may be only part of the list: an error, never "the rest holds
+/// nothing".
+fn lsof_listing(out: &Output) -> Result<std::borrow::Cow<'_, str>> {
     if !out.status.success() {
         return Err(Error::new(format!(
             "lsof failed ({}): {}",
@@ -779,7 +779,17 @@ fn holders_from(out: &Output, mount: &Path) -> Result<Holders> {
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    Ok(parse_holders(&String::from_utf8_lossy(&out.stdout), mount))
+    Ok(String::from_utf8_lossy(&out.stdout))
+}
+
+/// What holds `mount`, from a system-wide `lsof` run.
+fn holders_from(out: &Output, mount: &Path) -> Result<Holders> {
+    Ok(parse_holders(&lsof_listing(out)?, mount))
+}
+
+/// [`parse_lsof`] of a system-wide `lsof` run.
+fn open_files_from(out: &Output, dirs: &[PathBuf], written: &[PathBuf]) -> Result<Vec<Proc>> {
+    Ok(parse_lsof(&lsof_listing(out)?, dirs, written))
 }
 
 /// Seconds since 1970 of a UTC time `ps` shows as `Sun Dec 20 17:16:04
@@ -1248,17 +1258,12 @@ impl Sys for RealSys {
                 .map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()))
                 .collect()
         };
-        // `-w` silences warnings. The status is not checked (unlike in
-        // `holders`): a run that failed reads as fewer open files. For eject
-        // that leads at most to a plain unmount, which macOS refuses while
-        // the volume is busy; for switch, to a flip or a recovery that does
-        // not wait for a writer it missed.
-        let out = run("/usr/sbin/lsof", &["-n", "-P", "-w", "-F", "pcfan"])?;
-        Ok(parse_lsof(
-            &String::from_utf8_lossy(&out.stdout),
+        // `-w` silences warnings.
+        open_files_from(
+            &run("/usr/sbin/lsof", &["-n", "-P", "-w", "-F", "pcfan"])?,
             &real(dirs),
             &real(written),
-        ))
+        )
     }
 
     fn verify_volume(&self, mount: &Path) -> Result<()> {
@@ -1650,10 +1655,14 @@ mod tests {
         let mount = Path::new("/Volumes/devcache");
         let listed = holders_from(&output(0), mount).unwrap();
         assert_eq!(listed.list.len(), 1);
+        let dirs = [mount.to_path_buf()];
+        assert_eq!(open_files_from(&output(0), &dirs, &[]).unwrap().len(), 1);
         // Killed (SIGKILL) after printing a working folder alone, or ended
         // with status 1: the rest may be missing.
         for status in [9, 1 << 8] {
             let err = holders_from(&output(status), mount).unwrap_err();
+            assert!(err.message().contains("lsof failed"), "{err}");
+            let err = open_files_from(&output(status), &dirs, &[]).unwrap_err();
             assert!(err.message().contains("lsof failed"), "{err}");
         }
     }

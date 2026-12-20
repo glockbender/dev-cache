@@ -278,11 +278,13 @@ pub(crate) fn reattached(ctx: &Ctx<'_>, mount: &Path, link: Option<&Path>) -> Op
 /// What an owed recovery of the disk mounted at `mount` waits for: what
 /// the switch's own wait finds (see [`switch::busy`]), writers of set-up
 /// tools, files open in the local folder and files open for writing in the
-/// volume's dev-cache folder. Empty when not set up, or when `ps` or `lsof`
-/// fails.
+/// volume's dev-cache folder. Empty when not set up, or when `ps` fails;
+/// without what `lsof` lists when it fails.
 pub(crate) fn recovery_waits(ctx: &Ctx<'_>, state: Option<&State>, mount: &Path) -> Vec<Proc> {
     state.map_or_else(Vec::new, |state| {
-        switch::busy(ctx, state, &ctx.paths.local_target(), Some(mount)).unwrap_or_default()
+        switch::busy(ctx, state, &ctx.paths.local_target(), Some(mount))
+            .map(|b| b.procs)
+            .unwrap_or_default()
     })
 }
 

@@ -62,6 +62,8 @@ pub struct Switch {
     /// The link was on the volume, but its disk had been detached and
     /// attached again before any run noticed.
     pub reattached: bool,
+    /// Deferred because `lsof` failed: what has files open is not known.
+    pub lsof_failed: Option<String>,
 }
 
 impl Switch {
@@ -89,6 +91,7 @@ impl Switch {
                     .map_or(Json::Null, recovery::Report::to_json),
             ),
             ("reattached_unnoticed", Json::Bool(self.reattached)),
+            ("lsof_failed", Json::opt_str(self.lsof_failed.clone())),
         ])
     }
 
@@ -121,11 +124,20 @@ impl Switch {
             Outcome::Deferred(_) if held_on_volume => {
                 format!("~/dev-cache still points to {}", self.to.display())
             }
-            Outcome::Deferred(busy) => format!(
-                "volume is back, but waiting for {} before switching; still using {}",
-                describe_procs(busy),
-                self.to.display()
-            ),
+            Outcome::Deferred(busy) => {
+                let mut what = Vec::new();
+                if !busy.is_empty() {
+                    what.push(describe_procs(busy));
+                }
+                if let Some(e) = &self.lsof_failed {
+                    what.push(format!("a list of open files ({e})"));
+                }
+                format!(
+                    "volume is back, but waiting for {} before switching; still using {}",
+                    what.join(" and "),
+                    self.to.display()
+                )
+            }
         });
         lines.push(format!("volume: {}", self.volume.describe()));
         lines
@@ -732,7 +744,26 @@ fn leave_volume(
     Ok(true)
 }
 
-/// Processes that keep a flip to the volume waiting.
+/// What keeps a flip to the volume waiting: processes, or an `lsof` that
+/// failed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Busy {
+    /// Processes that may write where the flip or a recovery would harm.
+    pub procs: Vec<Proc>,
+    /// Why `lsof` failed. What it would have listed is not known, so it
+    /// holds the flip as a process would, until a run where it works.
+    pub lsof_failed: Option<String>,
+}
+
+impl Busy {
+    /// Nothing keeps the flip waiting.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.procs.is_empty() && self.lsof_failed.is_none()
+    }
+}
+
+/// What keeps a flip to the volume waiting.
 ///
 /// These are writers of set-up tools, files open under the local target and,
 /// when the volume at `recovering` is about to be recovered, files open for
@@ -742,24 +773,27 @@ fn leave_volume(
 /// dirty flag's temporary files at the volume root are written only by
 /// dev-cache itself, under the lock that this switch holds.
 ///
+/// A failed `lsof` is one of them, never "nothing open".
+///
 /// # Errors
-/// When `ps` or `lsof` fails.
-pub fn busy(
-    ctx: &Ctx<'_>,
-    state: &State,
-    local: &Path,
-    recovering: Option<&Path>,
-) -> Result<Vec<Proc>> {
+/// When `ps` fails.
+pub fn busy(ctx: &Ctx<'_>, state: &State, local: &Path, recovering: Option<&Path>) -> Result<Busy> {
     let mut procs = ctx.sys.processes_named(&writers(state))?;
     let written = recovering.map(Paths::external_target);
     let written: Vec<&Path> = written.iter().map(PathBuf::as_path).collect();
-    for p in ctx.sys.open_files_under(&[local], &written)? {
-        if !procs.contains(&p) {
-            procs.push(p);
+    let lsof_failed = match ctx.sys.open_files_under(&[local], &written) {
+        Ok(open) => {
+            for p in open {
+                if !procs.contains(&p) {
+                    procs.push(p);
+                }
+            }
+            None
         }
-    }
+        Err(e) => Some(e.message().to_owned()),
+    };
     procs.sort();
-    Ok(procs)
+    Ok(Busy { procs, lsof_failed })
 }
 
 /// Takes the lock and switches.
@@ -903,19 +937,21 @@ fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) 
     match &s.outcome {
         Outcome::Deferred(busy) => {
             if !was_deferred {
+                let mut until = Vec::new();
+                if !busy.is_empty() {
+                    until.push(format!("these end: {}", holders(ctx, busy)));
+                }
+                if let Some(e) = &s.lsof_failed {
+                    until.push(format!("dev-cache can list open files ({e})"));
+                }
+                let until = until.join(", and ");
                 ev.record(
                     now,
                     Kind::Deferred,
                     if s.to == ctx.paths.local_target() {
-                        format!(
-                            "{name} is attached; ~/dev-cache moves to it once these end: {}.",
-                            holders(ctx, busy)
-                        )
+                        format!("{name} is attached; ~/dev-cache moves to it once {until}.")
                     } else {
-                        format!(
-                            "The recovery of {name} waits until these end: {}.",
-                            holders(ctx, busy)
-                        )
+                        format!("The recovery of {name} waits until {until}.")
                     },
                 );
             }
@@ -965,6 +1001,7 @@ pub fn apply(ctx: &Ctx<'_>, state: &State, volume: Volume, wait: Duration) -> Re
         volume,
         recovery: None,
         reattached: false,
+        lsof_failed: None,
     };
 
     let Volume::Ready { mount, uuid } = &result.volume else {
@@ -1048,14 +1085,23 @@ fn wait_until_idle(
 ) -> Result<bool> {
     let local = ctx.paths.local_target();
     loop {
-        let procs = busy(ctx, state, &local, recovering)?;
-        if procs.is_empty() {
+        let busy = busy(ctx, state, &local, recovering)?;
+        if busy.is_empty() {
             return Ok(true);
         }
         if ctx.sys.now() >= deadline {
-            ctx.log(&format!("switch deferred: busy {}", describe_procs(&procs)));
+            if !busy.procs.is_empty() {
+                ctx.log(&format!(
+                    "switch deferred: busy {}",
+                    describe_procs(&busy.procs)
+                ));
+            }
+            if let Some(e) = &busy.lsof_failed {
+                ctx.log(&format!("switch deferred: {e}"));
+            }
             result.to = local;
-            result.outcome = Outcome::Deferred(procs);
+            result.outcome = Outcome::Deferred(busy.procs);
+            result.lsof_failed = busy.lsof_failed;
             return Ok(false);
         }
         ctx.sys.sleep(POLL);
@@ -1566,6 +1612,50 @@ mod tests {
         assert!(!w.events().hang.unwrap().left_volume);
         w.noted(t0 + 4 * MIN, Volume::Absent);
         assert_eq!(w.kinds().last(), Some(&Kind::Hung));
+    }
+
+    #[test]
+    fn a_failed_lsof_holds_the_flip_and_the_recovery_as_a_writer_would() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.noted(t0, w.ready());
+        let cut = w.cache_file("cut-d", t0 + MIN);
+        w.noted(t0 + 2 * MIN, Volume::Absent);
+        let failed = "lsof failed (exit status: 1): out of memory";
+        *w.sys.open_error.borrow_mut() = Some(failed.into());
+        let s = w.noted(t0 + 3 * MIN, w.ready());
+        assert!(
+            matches!(&s.outcome, Outcome::Deferred(b) if b.is_empty()),
+            "{s:?}"
+        );
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert!(s.recovery.is_none() && cut.exists());
+        assert!(dirty_flag(&w.mount()).exists());
+        assert_eq!(
+            s.to_json().get("lsof_failed").unwrap().as_str(),
+            Some(failed)
+        );
+        assert!(
+            s.lines()
+                .iter()
+                .any(|l| l.contains(&format!("waiting for a list of open files ({failed})"))),
+            "{:?}",
+            s.lines()
+        );
+        assert_eq!(w.kinds().last(), Some(&Kind::Deferred));
+        assert!(
+            w.shown().last().unwrap().ends_with(&format!(
+                "moves to it once dev-cache can list open files ({failed})."
+            )),
+            "{:?}",
+            w.shown()
+        );
+        // A run where lsof works recovers and flips.
+        *w.sys.open_error.borrow_mut() = None;
+        let s = w.noted(t0 + 4 * MIN, w.ready());
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert!(s.recovery.is_some() && !cut.exists());
+        assert_eq!(s.to_json().get("lsof_failed").unwrap(), &Json::Null);
     }
 
     #[test]

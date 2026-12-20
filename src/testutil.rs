@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 use crate::error::{Error, Result};
 use crate::fs::{Fs, RealFs};
 use crate::paths::Paths;
-use crate::sys::{AgentRun, Proc, Signature, Sys, Toolchain};
+use crate::sys::{AgentRun, Attachment, Proc, Signature, Sys, Toolchain};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -181,8 +181,10 @@ pub struct FakeSys {
     pub procs_start_after: Cell<usize>,
     /// `ps` fails with this message after the given number of calls.
     pub procs_error: RefCell<Option<(usize, String)>>,
-    /// Open files: (path, process).
+    /// Files open for writing: (path, process).
     pub open: RefCell<Vec<(PathBuf, Proc)>>,
+    /// Files open with no writing (read, mapped, a working folder).
+    pub open_reading: RefCell<Vec<(PathBuf, Proc)>>,
     /// How many more `open_files_under` calls still see the open files.
     pub open_for_calls: Cell<usize>,
     /// Result of `open_files_under` (`lsof` failing to run).
@@ -205,6 +207,10 @@ pub struct FakeSys {
     pub agent_run: RefCell<std::result::Result<Option<AgentRun>, String>>,
     /// Result of `signature`.
     pub signature: RefCell<std::result::Result<Signature, String>>,
+    /// Result of `attachment`, for every mount; `None` cannot be read. The
+    /// default is attached at the start of 1970, before any write a test
+    /// makes, so it bounds no recovery window.
+    pub attachment: RefCell<Option<Attachment>>,
 }
 
 impl FakeSys {
@@ -229,6 +235,7 @@ impl FakeSys {
             loaded: Cell::new(false),
             procs: RefCell::default(),
             open: RefCell::default(),
+            open_reading: RefCell::default(),
             open_for_calls: Cell::new(usize::MAX),
             open_error: RefCell::default(),
             procs_for_calls: Cell::new(usize::MAX),
@@ -245,6 +252,11 @@ impl FakeSys {
             signature: RefCell::new(Ok(Signature::Signed {
                 identifier: "io.github.glockbender.dev-cache".to_owned(),
                 authority: "dev-cache local signing".to_owned(),
+            })),
+            attachment: RefCell::new(Some(Attachment {
+                boot: "boot-1".to_owned(),
+                device: "disk9s1".to_owned(),
+                since: 1,
             })),
         }
     }
@@ -358,7 +370,7 @@ impl Sys for FakeSys {
             .cloned()
             .collect())
     }
-    fn open_files_under(&self, dir: &Path) -> Result<Vec<Proc>> {
+    fn open_files_under(&self, dirs: &[&Path], written: &[&Path]) -> Result<Vec<Proc>> {
         if let Some(e) = self.open_error.borrow().clone() {
             return Err(Error::new(e));
         }
@@ -367,13 +379,17 @@ impl Sys for FakeSys {
             return Ok(Vec::new());
         }
         self.open_for_calls.set(left.saturating_sub(1));
-        Ok(self
-            .open
-            .borrow()
+        let under = |p: &Path, list: &[&Path]| list.iter().any(|d| p.starts_with(d));
+        let writing = self.open.borrow();
+        let reading = self.open_reading.borrow();
+        let mut found: Vec<Proc> = writing
             .iter()
-            .filter(|(p, _)| p.starts_with(dir))
+            .filter(|(p, _)| under(p, dirs) || under(p, written))
+            .chain(reading.iter().filter(|(p, _)| under(p, dirs)))
             .map(|(_, p)| p.clone())
-            .collect())
+            .collect();
+        found.dedup();
+        Ok(found)
     }
     fn verify_volume(&self, _mount: &Path) -> Result<()> {
         self.verify_error
@@ -388,6 +404,12 @@ impl Sys for FakeSys {
         }
         self.unmounted.borrow_mut().push(mount.to_path_buf());
         Ok(())
+    }
+    fn attachment(&self, _mount: &Path) -> Result<Attachment> {
+        self.attachment
+            .borrow()
+            .clone()
+            .ok_or_else(|| Error::new("diskutil info failed"))
     }
     fn now(&self) -> SystemTime {
         self.now.get()

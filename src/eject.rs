@@ -156,42 +156,6 @@ pub fn run(ctx: &Ctx<'_>, timeout: Duration) -> Result<Eject> {
     }
 }
 
-/// How a wait for builds ended.
-enum Builds {
-    /// None runs.
-    Done,
-    /// These still run at the deadline.
-    Running(Vec<Proc>),
-    /// The volume disappeared meanwhile.
-    VolumeGone,
-}
-
-/// Waits until `deadline` for the processes `names` to end, watching that
-/// the volume (its `external` target) stays.
-fn wait_for_builds(
-    ctx: &Ctx<'_>,
-    names: &[&str],
-    external: &Path,
-    deadline: SystemTime,
-) -> Result<Builds> {
-    loop {
-        // A pulled disk takes the folder with it. Only "not found" counts:
-        // a flip to local on a passing error would leave the flag behind
-        // as if the volume had been lost.
-        if matches!(ctx.fs.symlink_metadata(external), Err(e) if e.kind() == ErrorKind::NotFound) {
-            return Ok(Builds::VolumeGone);
-        }
-        let busy = ctx.sys.processes_named(names)?;
-        if busy.is_empty() {
-            return Ok(Builds::Done);
-        }
-        if ctx.sys.now() >= deadline {
-            return Ok(Builds::Running(busy));
-        }
-        ctx.sys.sleep(POLL);
-    }
-}
-
 /// Ejects the volume at `mount`, with the lock held.
 ///
 /// # Errors
@@ -211,15 +175,15 @@ pub fn eject_mount(ctx: &Ctx<'_>, state: &State, mount: &Path, timeout: Duration
     // already elsewhere (a switch still waiting for builds, say).
     let names = switch::unmixable_writers(state);
     if on_volume && !names.is_empty() {
-        match wait_for_builds(ctx, &names, &external, deadline)? {
-            Builds::Done => {}
-            Builds::Running(busy) => {
+        match switch::wait_for_builds(ctx, &names, &external, deadline)? {
+            switch::Builds::Done => {}
+            switch::Builds::Running(busy) => {
                 ctx.log(&format!("eject refused: busy {}", describe_procs(&busy)));
                 return Ok(Eject::Busy(mount.to_path_buf(), busy));
             }
             // As `switch` does when the volume is gone, without waiting for
             // the LaunchAgent, which this lock holds up.
-            Builds::VolumeGone => {
+            switch::Builds::VolumeGone => {
                 switch::ensure_target(ctx, &local, state)?;
                 switch::flip(ctx, &local)?;
                 return Err(Error::new(format!(
@@ -286,10 +250,10 @@ fn point_back(
     let names = switch::unmixable_writers(state);
     if !names.is_empty() {
         let deadline = ctx.sys.now() + timeout;
-        match wait_for_builds(ctx, &names, &external, deadline).map_err(not_back)? {
-            Builds::Done => {}
-            Builds::VolumeGone => return Ok(Left::Gone),
-            Builds::Running(busy) => {
+        match switch::wait_for_builds(ctx, &names, &external, deadline).map_err(not_back)? {
+            switch::Builds::Done => {}
+            switch::Builds::VolumeGone => return Ok(Left::Gone),
+            switch::Builds::Running(busy) => {
                 // Do not move the link under the builds. The flag stays:
                 // eject got here because the volume was in use (files open,
                 // an unmount refused, `lsof` failing), so whatever holds
@@ -316,7 +280,7 @@ fn unmount_when_closed(
     deadline: SystemTime,
 ) -> Result<Eject> {
     let open = loop {
-        let open = ctx.sys.open_files_under(mount)?;
+        let open = ctx.sys.open_files_under(&[mount], &[])?;
         if open.is_empty() || ctx.sys.now() >= deadline {
             break open;
         }
@@ -331,14 +295,36 @@ fn unmount_when_closed(
     }
 
     // A flag found while the link points elsewhere is from an unclean
-    // disconnect whose recovery has not run yet; it must survive.
+    // disconnect whose recovery has not run yet; it must survive. So must
+    // one that names another attachment of the disk, or records when a run
+    // found one: it was detached and attached again before any run noticed,
+    // and its recovery is owed too. An attachment that cannot be read keeps
+    // it as well; that costs at most a needless recovery.
     if on_volume {
+        let current = switch::recorded_attachment(ctx, mount)
+            .is_some()
+            .then(|| switch::attachment(ctx, mount));
+        let owed = current
+            .as_ref()
+            .is_some_and(|c| switch::reattached_since_flag(ctx, mount, c.as_ref()) != Some(false));
         let flag = switch::dirty_flag(mount);
-        match ctx.fs.remove_file(&flag) {
-            Err(e) if e.kind() != ErrorKind::NotFound => {
-                return Err(Error::io("remove", &flag, &e));
+        if owed {
+            // Eject may be the first to see the other attachment (a long
+            // prune held the lock meanwhile): what it was found as must
+            // bound the recovery, or writes made since end its window.
+            switch::record_reattached(ctx, mount, current.flatten().as_ref());
+            ctx.log(&format!(
+                "eject keeps the dirty flag on {}: the disk was attached again since it was \
+                 last seen in use, and it is recovered on the next attach",
+                mount.display()
+            ));
+        } else {
+            match ctx.fs.remove_file(&flag) {
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    return Err(Error::io("remove", &flag, &e));
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     ctx.sys.unmount_volume(mount)?;
@@ -500,6 +486,59 @@ mod tests {
         assert!(e.succeeded());
         assert_eq!(w.link(), Some(w.paths.local_target()));
         assert!(switch::dirty_flag(&w.mount()).exists());
+    }
+
+    #[test]
+    fn keeps_the_flag_of_a_disk_attached_again_unnoticed() {
+        // The disk was pulled and put back before any run noticed, then
+        // ejected: its recovery is still owed.
+        let w = World::new();
+        w.attach();
+        let first = w.sys.attachment.borrow().clone().unwrap();
+        *w.sys.attachment.borrow_mut() = Some(crate::sys::Attachment {
+            since: first.since + 60,
+            ..first.clone()
+        });
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap();
+        assert!(e.succeeded());
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        let flag = std::fs::read_to_string(switch::dirty_flag(&w.mount())).unwrap();
+        assert!(flag.contains(&first.id()), "{flag}");
+        // Eject was the first to see the other attachment, so it records
+        // when that was made: a later attach must not bound the recovery.
+        let reattached = format!("reattached {}", first.since + 60);
+        assert!(flag.contains(&reattached), "{flag}");
+        let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
+        assert!(log.contains("eject keeps the dirty flag"), "{log}");
+        // Attached once more and ejected again: the first time stays.
+        w.attach();
+        std::fs::write(switch::dirty_flag(&w.mount()), &flag).unwrap();
+        *w.sys.attachment.borrow_mut() = Some(crate::sys::Attachment {
+            since: first.since + 600,
+            ..first
+        });
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap();
+        assert!(e.succeeded());
+        assert_eq!(
+            std::fs::read_to_string(switch::dirty_flag(&w.mount())).unwrap(),
+            flag
+        );
+        // So does one whose attachment cannot be read, with nothing to add.
+        let w = World::new();
+        w.attach();
+        *w.sys.attachment.borrow_mut() = None;
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap();
+        assert!(e.succeeded());
+        let kept = std::fs::read_to_string(switch::dirty_flag(&w.mount())).unwrap();
+        assert!(!kept.contains("reattached"), "{kept}");
+        // A flag from an older version, without an attachment, is cleared.
+        let w = World::new();
+        w.attach();
+        std::fs::write(switch::dirty_flag(&w.mount()), "in use since 1; x\n").unwrap();
+        *w.sys.attachment.borrow_mut() = None;
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap();
+        assert!(e.succeeded());
+        assert!(!switch::dirty_flag(&w.mount()).exists());
     }
 
     #[test]

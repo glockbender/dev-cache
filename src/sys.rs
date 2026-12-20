@@ -6,6 +6,7 @@
 //! probe inside `<dir>`, so host integration tests never reach the real
 //! session. Volume commands stay real: tests use their own disk images.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::MetadataExt as _;
@@ -101,6 +102,91 @@ pub struct Proc {
     pub pid: u32,
     /// Command name.
     pub name: String,
+}
+
+/// How a process holds files on a volume; a later kind is the stronger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Hold {
+    /// Only its working folder.
+    Cwd,
+    /// A file open for reading, or an entry of a kind not known here: a
+    /// forced unmount would make its next access fail.
+    Read,
+    /// A file mapped into memory, the program itself among them: a forced
+    /// unmount would crash it (SIGBUS) at its next access.
+    Mapped,
+    /// A file open for writing.
+    Write,
+}
+
+/// A process with something on a volume, and the strongest way it holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    /// The process.
+    pub proc: Proc,
+    /// How it holds the volume.
+    pub hold: Hold,
+    /// The first file held that way.
+    pub path: PathBuf,
+}
+
+/// What holds a volume, from one `lsof` run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Holders {
+    /// The processes with something on it.
+    pub list: Vec<Holder>,
+    /// The working folder of every process `lsof` listed.
+    pub cwd: BTreeMap<u32, PathBuf>,
+}
+
+/// One running process, as `ps` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcInfo {
+    /// Process id.
+    pub pid: u32,
+    /// Its parent's.
+    pub ppid: u32,
+    /// Its user's.
+    pub uid: u32,
+    /// When it started, in seconds since 1970: with the pid, it tells this
+    /// process from a later one that got the same pid.
+    pub started_at: i64,
+    /// Its program, a full path when `ps` knows one.
+    pub path: String,
+}
+
+impl ProcInfo {
+    /// The program's file name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        Path::new(&self.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&self.path)
+    }
+}
+
+/// A signal `eject --force` sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Signal {
+    /// What Ctrl-C sends: a build stops cleanly.
+    Int,
+    /// A request to end.
+    Term,
+    /// The end, which cannot be caught.
+    Kill,
+}
+
+impl Signal {
+    /// The name `kill -s` takes.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Int => "INT",
+            Self::Term => "TERM",
+            Self::Kill => "KILL",
+        }
+    }
 }
 
 /// One attachment of a disk.
@@ -339,11 +425,37 @@ pub trait Sys {
     /// When verification fails; the message carries `diskutil`'s output.
     fn verify_volume(&self, mount: &Path) -> Result<()>;
 
-    /// `diskutil unmount` of one volume (never the whole disk).
+    /// `diskutil unmount` of one volume (never the whole disk); `force`
+    /// unmounts it even with processes working in it.
     ///
     /// # Errors
     /// When `diskutil` refuses.
-    fn unmount_volume(&self, mount: &Path) -> Result<()>;
+    fn unmount_volume(&self, mount: &Path, force: bool) -> Result<()>;
+
+    /// What holds `mount`, and every process's working folder, from one
+    /// `lsof` run.
+    ///
+    /// # Errors
+    /// When `lsof` fails.
+    fn holders(&self, mount: &Path) -> Result<Holders>;
+
+    /// Every running process, from one `ps` run.
+    ///
+    /// # Errors
+    /// When `ps` fails.
+    fn process_table(&self) -> Result<Vec<ProcInfo>>;
+
+    /// Sends `signal` to the process `pid`. In a sandbox it is only
+    /// recorded, in the file `signals`.
+    ///
+    /// # Errors
+    /// When `kill` fails (the process ended, say).
+    fn signal(&self, pid: u32, signal: Signal) -> Result<()>;
+
+    /// This process's id.
+    fn own_pid(&self) -> u32 {
+        std::process::id()
+    }
 
     /// Which attachment of its disk the volume mounted at `mount` is.
     ///
@@ -624,6 +736,136 @@ pub fn parse_ps(output: &str, names: &[&str]) -> Vec<Proc> {
                 .flatten()
         })
         .collect()
+}
+
+/// Parses `ps -axo pid=,ppid=,uid=,lstart=,comm=` output, run with
+/// `LC_ALL=C TZ=UTC`.
+///
+/// The start time is five words (`Sun Dec 20 17:16:04 2026`), in UTC; the
+/// program, the rest of the line, may hold spaces. A process that ended and
+/// was not reaped yet keeps its pid and start time, shown as `<defunct>`:
+/// it is left out.
+#[must_use]
+pub fn parse_process_table(output: &str) -> Vec<ProcInfo> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let pid = words.next()?.parse().ok()?;
+            let parent = words.next()?.parse().ok()?;
+            let uid = words.next()?.parse().ok()?;
+            let started_at = lstart_secs(&words.by_ref().take(5).collect::<Vec<_>>())?;
+            let path = words.collect::<Vec<_>>().join(" ");
+            (!path.is_empty() && path != "<defunct>").then_some(ProcInfo {
+                pid,
+                ppid: parent,
+                uid,
+                started_at,
+                path,
+            })
+        })
+        .collect()
+}
+
+/// What holds `mount`, from a system-wide `lsof` run. That always lists
+/// something (lsof itself), so any status but success means it failed,
+/// and what it printed may be only part of the list: a refusal, never "the
+/// rest holds nothing".
+fn holders_from(out: &Output, mount: &Path) -> Result<Holders> {
+    if !out.status.success() {
+        return Err(Error::new(format!(
+            "lsof failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(parse_holders(&String::from_utf8_lossy(&out.stdout), mount))
+}
+
+/// Seconds since 1970 of a UTC time `ps` shows as `Sun Dec 20 17:16:04
+/// 2026`, split in words.
+fn lstart_secs(words: &[&str]) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let [_, month, day, time, year] = words else {
+        return None;
+    };
+    let month = i64::try_from(MONTHS.iter().position(|m| m == month)? + 1).ok()?;
+    let day: i64 = day.parse().ok()?;
+    let year: i64 = year.parse().ok()?;
+    let mut hms = time.split(':').map(|n| n.parse::<i64>().ok());
+    let (h, m, s) = (hms.next()??, hms.next()??, hms.next()??);
+    // Days from 1970-01-01 to the date (Howard Hinnant's days_from_civil).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3_600 + m * 60 + s)
+}
+
+/// Parses `lsof -F pcfan` output into what holds `mount` and every
+/// process's working folder.
+///
+/// A working folder (`cwd`, or a thread's, `twd`) holds the volume least;
+/// a file open for writing (`w`, or `u` for reading and writing) the most.
+/// The program and mapped files (`txt`) are mapped; anything else under
+/// `mount`, a kind of entry not known here too, counts as reading.
+#[must_use]
+pub fn parse_holders(output: &str, mount: &Path) -> Holders {
+    let mut found = Holders::default();
+    let mut pid = 0;
+    let mut name = String::new();
+    let mut fd = String::new();
+    let mut access = String::new();
+    for line in output.lines() {
+        let mut chars = line.chars();
+        match chars.next() {
+            Some('p') => pid = chars.as_str().parse().unwrap_or(0),
+            Some('c') => chars.as_str().clone_into(&mut name),
+            Some('f') => {
+                chars.as_str().clone_into(&mut fd);
+                access.clear();
+            }
+            Some('a') => chars.as_str().trim().clone_into(&mut access),
+            Some('n') => {
+                let path = Path::new(chars.as_str());
+                let cwd = matches!(fd.as_str(), "cwd" | "twd");
+                if fd == "cwd" {
+                    found.cwd.insert(pid, path.to_path_buf());
+                }
+                if !path.starts_with(mount) {
+                    continue;
+                }
+                let hold = match access.as_str() {
+                    "w" | "u" => Hold::Write,
+                    _ if cwd => Hold::Cwd,
+                    _ if fd == "txt" => Hold::Mapped,
+                    _ => Hold::Read,
+                };
+                match found.list.iter_mut().find(|h| h.proc.pid == pid) {
+                    Some(h) if hold > h.hold => {
+                        h.hold = hold;
+                        path.clone_into(&mut h.path);
+                    }
+                    Some(_) => {}
+                    None => found.list.push(Holder {
+                        proc: Proc {
+                            pid,
+                            name: name.clone(),
+                        },
+                        hold,
+                        path: path.to_path_buf(),
+                    }),
+                }
+            }
+            _ => {}
+        }
+    }
+    found.list.sort_by(|a, b| a.proc.cmp(&b.proc));
+    found
 }
 
 /// Parses `lsof -F pcfan` output, keeping processes with a file under any
@@ -1006,7 +1248,11 @@ impl Sys for RealSys {
                 .map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()))
                 .collect()
         };
-        // `-w` silences warnings; exit status 1 only means "nothing listed".
+        // `-w` silences warnings. The status is not checked (unlike in
+        // `holders`): a run that failed reads as fewer open files. For eject
+        // that leads at most to a plain unmount, which macOS refuses while
+        // the volume is busy; for switch, to a flip or a recovery that does
+        // not wait for a writer it missed.
         let out = run("/usr/sbin/lsof", &["-n", "-P", "-w", "-F", "pcfan"])?;
         Ok(parse_lsof(
             &String::from_utf8_lossy(&out.stdout),
@@ -1044,8 +1290,54 @@ impl Sys for RealSys {
         verified.map(drop)
     }
 
-    fn unmount_volume(&self, mount: &Path) -> Result<()> {
-        run_ok("/usr/sbin/diskutil", &["unmount", path_arg(mount)?]).map(drop)
+    fn unmount_volume(&self, mount: &Path, force: bool) -> Result<()> {
+        let mount = path_arg(mount)?;
+        let args: &[&str] = if force {
+            &["unmount", "force", mount]
+        } else {
+            &["unmount", mount]
+        };
+        run_ok("/usr/sbin/diskutil", args).map(drop)
+    }
+
+    fn holders(&self, mount: &Path) -> Result<Holders> {
+        // lsof prints real paths (`/tmp` → `/private/tmp`).
+        let real = fs::canonicalize(mount).unwrap_or_else(|_| mount.to_path_buf());
+        holders_from(
+            &run("/usr/sbin/lsof", &["-n", "-P", "-w", "-F", "pcfan"])?,
+            &real,
+        )
+    }
+
+    fn process_table(&self) -> Result<Vec<ProcInfo>> {
+        // The C locale keeps the start time to the five words parsed, and
+        // UTC makes it a time without a zone.
+        let out = Command::new("/bin/ps")
+            .args(["-axo", "pid=,ppid=,uid=,lstart=,comm="])
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .output()
+            .map_err(|e| Error::new(format!("cannot run /bin/ps: {e}")))?;
+        if !out.status.success() {
+            return Err(Error::new(format!(
+                "ps failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(parse_process_table(&String::from_utf8_lossy(&out.stdout)))
+    }
+
+    fn signal(&self, pid: u32, signal: Signal) -> Result<()> {
+        if let Some(sandbox) = &self.sandbox {
+            let file = sandbox.join("signals");
+            return OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&file)
+                .and_then(|mut f| writeln!(f, "{pid} {}", signal.as_str()))
+                .map_err(|e| Error::io("write", &file, &e));
+        }
+        run_ok("/bin/kill", &["-s", signal.as_str(), &pid.to_string()]).map(drop)
     }
 
     fn attachment(&self, mount: &Path) -> Result<Attachment> {
@@ -1345,6 +1637,167 @@ mod tests {
         assert!(holds(&[], &[written.path()]));
         assert!(!holds(&[], &[read.path()]), "a reader is not a writer");
         assert!(holds(&[], &[locked.path()]), "a lock open for both is");
+    }
+
+    #[test]
+    fn a_failed_lsof_is_an_error_not_a_shorter_list() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let output = |status| Output {
+            status: std::process::ExitStatus::from_raw(status),
+            stdout: b"p200\nczsh\nfcwd\na \nn/Volumes/devcache/a\n".to_vec(),
+            stderr: Vec::new(),
+        };
+        let mount = Path::new("/Volumes/devcache");
+        let listed = holders_from(&output(0), mount).unwrap();
+        assert_eq!(listed.list.len(), 1);
+        // Killed (SIGKILL) after printing a working folder alone, or ended
+        // with status 1: the rest may be missing.
+        for status in [9, 1 << 8] {
+            let err = holders_from(&output(status), mount).unwrap_err();
+            assert!(err.message().contains("lsof failed"), "{err}");
+        }
+    }
+
+    #[test]
+    fn parses_holders_by_how_they_hold_the_volume() {
+        // As `lsof -F pcfan` prints it (`t` lines are not asked for, and are
+        // ignored all the same).
+        let out = "p100\ncvim\nfcwd\na \ntDIR\nn/Volumes/devcache/dev-cache/proj\n\
+                   ftxt\na \nn/usr/bin/vim\nf3\nar\nn/Volumes/devcache/x/read\n\
+                   p200\nczsh\nfcwd\na \nn/Volumes/devcache/dev-cache/a\n\
+                   p300\ncrustc\nfcwd\na \nn/Users/me/proj\n\
+                   f5\naw\nn/Volumes/devcache/dev-cache/cargo-build/x\n\
+                   f6\nar\nn/Volumes/devcache/dev-cache/cargo-build/y\n\
+                   p400\ncgo\nftxt\na \nn/Volumes/devcache/dev-cache/go-mod/index\n\
+                   p500\ncodd\nfNOFD\na \nn/Volumes/devcache/z\n\
+                   p600\ncthreads\nftwd\na \nn/Volumes/devcache/t\n\
+                   p700\ncother\nfcwd\na \nn/tmp\nf4\nau\nn/Volumes/devcache2/x\n";
+        let found = parse_holders(out, Path::new("/Volumes/devcache"));
+        let hold = |pid, name: &str, hold, path: &str| Holder {
+            proc: Proc {
+                pid,
+                name: name.into(),
+            },
+            hold,
+            path: PathBuf::from(path),
+        };
+        assert_eq!(
+            found.list,
+            vec![
+                hold(100, "vim", Hold::Read, "/Volumes/devcache/x/read"),
+                hold(200, "zsh", Hold::Cwd, "/Volumes/devcache/dev-cache/a"),
+                hold(
+                    300,
+                    "rustc",
+                    Hold::Write,
+                    "/Volumes/devcache/dev-cache/cargo-build/x"
+                ),
+                hold(
+                    400,
+                    "go",
+                    Hold::Mapped,
+                    "/Volumes/devcache/dev-cache/go-mod/index"
+                ),
+                // A kind of entry not known here is no working folder.
+                hold(500, "odd", Hold::Read, "/Volumes/devcache/z"),
+                hold(600, "threads", Hold::Cwd, "/Volumes/devcache/t"),
+            ]
+        );
+        assert_eq!(found.cwd[&300], PathBuf::from("/Users/me/proj"));
+        assert_eq!(found.cwd[&700], PathBuf::from("/tmp"));
+        assert!(!found.cwd.contains_key(&600));
+    }
+
+    #[test]
+    fn parses_the_process_table() {
+        let out = "    1     0     0 Thu Dec 17 09:00:01 2026     /sbin/launchd\n\
+                   \x20 420     1   501 Sun Dec  6 17:16:04 2026     /Applications/Visual Studio Code.app/Contents/MacOS/Electron\n\
+                   \x20 421   420   501 Sun Dec 20 17:16:04 2026     cargo\n\
+                   \x20 423   421   501 Sun Dec 20 17:16:05 2026     <defunct>\n\
+                   not a process\n\
+                   \x20 422   421   501 Sun Dec 20 17:16\n";
+        let table = parse_process_table(out);
+        assert_eq!(table.len(), 3, "{table:?}");
+        assert_eq!(table[0].name(), "launchd");
+        assert_eq!(table[1].uid, 501);
+        assert_eq!(
+            table[0].started_at, 1_797_498_001,
+            "2026-12-17 09:00:01 UTC"
+        );
+        assert_eq!(
+            table[1].started_at, 1_796_577_364,
+            "2026-12-06 17:16:04 UTC"
+        );
+        assert_eq!(
+            lstart_secs(&["Thu", "Jan", "1", "00:00:00", "1970"]),
+            Some(0)
+        );
+        assert_eq!(
+            lstart_secs(&["Thu", "Feb", "29", "12:00:00", "2024"]),
+            Some(1_709_208_000)
+        );
+        assert_eq!(lstart_secs(&["Thu", "Foo", "29", "12:00:00", "2024"]), None);
+        assert_eq!(lstart_secs(&["Thu", "Feb", "29", "12:00", "2024"]), None);
+        assert_eq!(table[1].name(), "Electron");
+        assert!(
+            table[1]
+                .path
+                .starts_with("/Applications/Visual Studio Code.app/")
+        );
+        assert_eq!((table[2].pid, table[2].ppid), (421, 420));
+        assert_eq!(table[2].name(), "cargo");
+    }
+
+    #[test]
+    fn reads_real_holders_and_processes() {
+        let dir = TempDir::new();
+        let _writer = fs::File::create(dir.path().join("held")).unwrap();
+        let mut worker = Command::new("/bin/sleep")
+            .arg("30")
+            .current_dir(dir.path())
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let sys = RealSys::new(None);
+        let found = sys.holders(dir.path()).unwrap();
+        let hold_of = |pid| {
+            found
+                .list
+                .iter()
+                .find(|h| h.proc.pid == pid)
+                .map(|h| h.hold)
+        };
+        assert_eq!(hold_of(std::process::id()), Some(Hold::Write));
+        assert_eq!(hold_of(worker.id()), Some(Hold::Cwd));
+        assert_eq!(
+            found.cwd.get(&worker.id()),
+            Some(&fs::canonicalize(dir.path()).unwrap())
+        );
+        let table = sys.process_table().unwrap();
+        let me = table.iter().find(|p| p.pid == std::process::id()).unwrap();
+        assert_eq!(me.uid.to_string(), uid().unwrap());
+        let child = table.iter().find(|p| p.pid == worker.id()).unwrap();
+        assert_eq!((child.ppid, child.name()), (std::process::id(), "sleep"));
+        let now = epoch_secs(SystemTime::now());
+        assert!((now - child.started_at).abs() < 30, "{now} {child:?}");
+        assert_eq!(sys.own_pid(), std::process::id());
+        worker.kill().unwrap();
+        worker.wait().unwrap();
+    }
+
+    #[test]
+    fn a_sandbox_records_signals_instead_of_sending_them() {
+        let dir = TempDir::new();
+        let sys = RealSys::new(Some(dir.path().to_path_buf()));
+        for signal in [Signal::Int, Signal::Term, Signal::Kill] {
+            sys.signal(4_000_000, signal).unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(dir.path().join("signals")).unwrap(),
+            "4000000 INT\n4000000 TERM\n4000000 KILL\n"
+        );
+        let gone = RealSys::new(Some(dir.path().join("missing")));
+        assert!(gone.signal(1, Signal::Int).is_err());
     }
 
     #[test]

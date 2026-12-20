@@ -22,6 +22,7 @@ struct Script {
     interactive: bool,
     answers: RefCell<VecDeque<&'static str>>,
     asked: RefCell<Vec<String>>,
+    said: RefCell<Vec<String>>,
 }
 
 impl Script {
@@ -30,6 +31,7 @@ impl Script {
             interactive,
             answers: RefCell::new(answers.iter().copied().collect()),
             asked: RefCell::default(),
+            said: RefCell::default(),
         }
     }
 }
@@ -45,6 +47,9 @@ impl Prompt for Script {
             .pop_front()
             .map(str::to_owned)
             .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "script ended"))
+    }
+    fn say(&self, text: &str) {
+        self.said.borrow_mut().push(text.to_owned());
     }
 }
 
@@ -70,16 +75,31 @@ fn parses_every_command() {
         parsed("switch --wait 9"),
         Command::Switch(Duration::from_secs(9))
     );
-    assert_eq!(parsed("eject"), Command::Eject(Duration::from_secs(30)));
+    let eject = |secs, force, yes| Command::Eject {
+        timeout: Duration::from_secs(secs),
+        force,
+        yes,
+    };
+    assert_eq!(parsed("eject"), eject(30, false, false));
+    assert_eq!(parsed("eject --timeout=2"), eject(2, false, false));
+    assert_eq!(parsed("eject --force"), eject(30, true, false));
+    assert_eq!(parsed("eject --force --yes"), eject(30, true, true));
     assert_eq!(
-        parsed("eject --timeout=2"),
-        Command::Eject(Duration::from_secs(2))
+        parse(&args("--json eject --force --yes")).unwrap().command,
+        eject(30, true, true)
     );
+    for bad in ["eject --yes", "--json eject --force"] {
+        assert_eq!(parse(&args(bad)).unwrap_err().exit_code(), 2, "{bad}");
+    }
     // A wait too long for the clock is cut to a year.
     let year = Duration::from_hours(365 * 24);
     assert_eq!(
         parsed("eject --timeout 18446744073709551615"),
-        Command::Eject(year)
+        Command::Eject {
+            timeout: year,
+            force: false,
+            yes: false
+        }
     );
     assert_eq!(
         parsed("switch --wait 18446744073709551615"),
@@ -318,4 +338,127 @@ fn volume_name_comes_from_init_or_state() {
     );
     assert_eq!(volume_name(&parsed("status"), None), None);
     assert!(own_exe().is_absolute());
+}
+
+#[test]
+fn eject_force_needs_a_terminal_or_yes() {
+    let w = World::new();
+    let err = w
+        .run("eject --force", &Script::new(false, &[]))
+        .unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(err.message().contains("--yes"), "{err}");
+    for (text, interactive) in [("eject --force --yes", false), ("eject --force", true)] {
+        let err = w.run(text, &Script::new(interactive, &[])).unwrap_err();
+        assert!(err.message().contains("not set up"), "{text}: {err}");
+    }
+}
+
+#[test]
+fn eject_force_lists_what_it_stops_and_asks() {
+    use crate::sys::{Hold, Holder, Holders, Proc};
+    let w = World::new();
+    w.sys.run_proc(3, 1, "/usr/bin/vim");
+    w.sys.run_proc(4, 1, "/bin/zsh");
+    let holder = |pid, name: &str, hold| Holder {
+        proc: Proc {
+            pid,
+            name: name.into(),
+        },
+        hold,
+        path: PathBuf::from("/v/x"),
+    };
+    let holders = Holders {
+        list: vec![holder(3, "vim", Hold::Read), holder(4, "zsh", Hold::Cwd)],
+        cwd: [(3, PathBuf::from("/Users/me/notes"))].into(),
+    };
+    let table = w.sys.table.borrow().clone();
+    let found = crate::force::survey(&w.ctx(), &table, &holders, &[]);
+    for (answer, go) in [("y", true), ("", false)] {
+        let script = Script::new(true, &[answer]);
+        assert_eq!(confirm_stop(&script, &found.holders).unwrap(), go);
+        let said = script.said.borrow();
+        assert_eq!(said[1], "  vim (3) reading, in /Users/me/notes");
+        assert_eq!(said[3], "  zsh (4) working in it");
+        assert!(script.asked.borrow()[0].contains("SIGINT"));
+    }
+    assert!(confirm_stop(&Script::new(true, &[]), &found.holders).is_err());
+}
+
+#[test]
+fn eject_force_asks_whether_to_unmount_under_working_processes_alone() {
+    use crate::sys::{Hold, Holder, Holders, Proc};
+    let w = World::new();
+    w.sys.run_proc(4, 1, "/bin/zsh");
+    let holders = Holders {
+        list: vec![Holder {
+            proc: Proc {
+                pid: 4,
+                name: "zsh".into(),
+            },
+            hold: Hold::Cwd,
+            path: PathBuf::from("/v/a"),
+        }],
+        cwd: std::collections::BTreeMap::new(),
+    };
+    let table = w.sys.table.borrow().clone();
+    let found = crate::force::survey(&w.ctx(), &table, &holders, &[]);
+    for (answer, go) in [("", false), ("y", true)] {
+        let script = Script::new(true, &[answer]);
+        assert_eq!(confirm_stop(&script, &found.holders).unwrap(), go);
+        let said = script.said.borrow();
+        assert!(said[0].starts_with("Left running"), "{said:?}");
+        assert_eq!(said[1], "  zsh (4) working in it");
+        let asked = script.asked.borrow();
+        assert!(
+            asked[0].starts_with("Unmount the volume under them?"),
+            "{asked:?}"
+        );
+        assert!(!asked[0].contains("SIGINT"));
+    }
+}
+
+#[test]
+fn eject_force_asks_through_the_prompt_unless_yes() {
+    use crate::eject::{Detail, Eject};
+    use crate::sys::{Hold, Holder, Holders, Proc};
+    let w = World::new();
+    w.sys.run_proc(3, 1, "/usr/bin/vim");
+    let holders = Holders {
+        list: vec![Holder {
+            proc: Proc {
+                pid: 3,
+                name: "vim".into(),
+            },
+            hold: Hold::Read,
+            path: PathBuf::from("/v/x"),
+        }],
+        cwd: std::collections::BTreeMap::new(),
+    };
+    let table = w.sys.table.borrow().clone();
+    let found = crate::force::survey(&w.ctx(), &table, &holders, &[]);
+    // An eject that asks once, and reports what the answer was.
+    let answered = std::cell::Cell::new(None);
+    let eject = |confirm: Option<eject::Confirm<'_>>| {
+        answered.set(confirm.map(|c| c(&found.holders).unwrap()));
+        Ok(Eject::Ejected(PathBuf::from("/v"), Detail::default()))
+    };
+    let cases = [
+        // (force, --yes, interactive, answer, what the eject was told)
+        (true, false, true, "n", Some(false)),
+        (true, false, true, "y", Some(true)),
+        (true, true, false, "", Some(true)),
+        (false, false, false, "", None),
+    ];
+    for (force, yes, interactive, answer, told) in cases {
+        let script = Script::new(interactive, &[answer]);
+        let r = eject_asking(force, yes, &script, eject).unwrap();
+        assert_eq!(r.exit_code, 0);
+        assert_eq!(answered.get(), told, "{force} {yes} {answer}");
+        assert_eq!(
+            script.asked.borrow().len(),
+            usize::from(force && !yes),
+            "asked only without --yes"
+        );
+    }
 }

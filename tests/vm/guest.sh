@@ -512,11 +512,90 @@ sleep 1
 out=$(dc eject --timeout 2 2>&1)
 code=$?
 if ((code == 1)) && [[ $out == *"sleep"* ]] && link_is "$external"; then pass "eject refused with an open file"; else fail "eject refused" "code $code: $out"; fi
+# The same refusal in JSON, as AgentWatch's adapter contract gives holders.
+dc --json eject --timeout 0 >"$work/held.json" 2>&1
+held_field() { plutil -extract "$1" raw -o - "$work/held.json" 2>/dev/null; }
+now=$(date +%s)
+started=$(held_field holders.0.started_at)
+if [[ $(held_field code) == held && $(held_field holders.0.pid) == "$holder" &&
+    $(held_field holders.0.mode) == write && $(held_field holders.0.stoppable) == true &&
+    $started =~ ^[0-9]+$ ]] && ((now - 60 < started && started <= now)); then
+    pass "a refusal names its holders for AgentWatch"
+else
+    fail "a refusal names its holders for AgentWatch" "$(cat "$work/held.json")"
+fi
 kill "$holder" 2>/dev/null
 wait "$holder" 2>/dev/null
 if dc eject >/dev/null && ! [[ -e /Volumes/devcache ]] && link_is "$local_target"; then pass "eject after close"; else fail "eject after close" "$(link)"; fi
 detach
 attach "$work/main"
+wait_for 150 link_is "$external" >/dev/null
+
+# 7b. eject --force stops a running Cargo build, its compiler with it, and
+#     keeps the dirty flag: the next attach recovers, and the build then
+#     succeeds. Job control gives the build SIGINT at its default, as in a
+#     terminal; a script's background job ignores it.
+rs_value 5
+set -m
+zcargo >/dev/null 2>&1 &
+cargo_job=$!
+set +m
+for _ in $(seq 1 600); do
+    pgrep -f 'rustc.*--crate-name a ' >/dev/null && break
+    sleep 0.1
+done
+seen=$(recoveries)
+out=$(dc --json eject --timeout 0 --force --yes 2>&1)
+code=$?
+wait "$cargo_job"
+cargo_exit=$?
+if ((code == 0)) && [[ $out == *'"outcome": "ejected"'* && $out == *'"name": "cargo"'* ]] &&
+    ! [[ -e /Volumes/devcache ]] && link_is "$local_target" && ((cargo_exit != 0)) &&
+    ! pgrep -f 'rustc.*--crate-name a ' >/dev/null &&
+    [[ $(event_field stopped.processes.0.name) == cargo ]]; then
+    pass "eject --force stops a Cargo build (build exit $cargo_exit)"
+else
+    fail "eject --force stops a Cargo build" "code $code, build exit $cargo_exit, link $(link): $out"
+fi
+detach
+attach "$work/main"
+if wait_for 150 link_is "$external" >/dev/null && (($(recoveries) > seen)) && out=$(zcargo 2>&1); then
+    pass "the volume a forced eject stopped a build on is recovered, and the build succeeds"
+else
+    fail "recovery after eject --force" "link $(link), recoveries $(recoveries) (was $seen): ${out:-}"
+fi
+
+# 7c. eject --force leaves a shell working in the volume running and
+#     unmounts under it; a reader that ignores SIGINT and SIGTERM gets
+#     SIGKILL. No writer was stopped, so the flag is cleared.
+echo x >"$external/go-build/read-held"
+(cd "$external/go-mod" && exec sleep 300) &
+worker=$!
+(trap '' INT TERM; exec 3<"$external/go-build/read-held"; exec sleep 300) &
+reader=$!
+sleep 1
+seen=$(recoveries)
+start=$SECONDS
+out=$(dc --json eject --timeout 1 --force --yes 2>&1)
+code=$?
+took=$((SECONDS - start))
+if ((code == 0)) && [[ $out == *'"forced_unmount": true'* ]] && ! [[ -e /Volumes/devcache ]] &&
+    kill -0 "$worker" 2>/dev/null && ! kill -0 "$reader" 2>/dev/null && ((took >= 20)) &&
+    grep -q "eject --force sent SIGKILL to sleep ($reader)" "$log_file"; then
+    pass "eject --force unmounts under a working folder and ends a reader with SIGKILL (${took}s)"
+else
+    fail "eject --force with a working folder and a stubborn reader" "code $code, ${took}s, worker $(kill -0 "$worker" 2>&1 && echo alive), reader $(kill -0 "$reader" 2>&1 && echo alive): $out"
+fi
+kill "$worker" "$reader" 2>/dev/null
+wait "$worker" "$reader" 2>/dev/null
+detach
+attach "$work/main"
+if wait_for 150 link_is "$external" >/dev/null && (($(recoveries) == seen)); then
+    pass "a forced eject that stopped only a reader owes no recovery"
+else
+    fail "no recovery after stopping a reader" "link $(link), recoveries $(recoveries) (was $seen)"
+fi
+rm -f "$external/go-build/read-held"
 
 # rollback <label>: uninstall, then compare with the state before any test.
 # A leftover here is recorded as "previous" by the next init, so check every

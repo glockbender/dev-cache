@@ -752,7 +752,8 @@ fn a_probe_that_outlives_its_kill_is_not_joined_by_another() {
     };
     assert!(alive());
 
-    // The next runs find it waiting and start none.
+    // The next runs find it waiting and start none. Exact however long
+    // they take: with the link local, their watcher has no volume to probe.
     let count = probes();
     for _ in 0..2 {
         let again = w.ok(&["agent"]);
@@ -769,7 +770,9 @@ fn a_probe_that_outlives_its_kill_is_not_joined_by_another() {
     assert!(!alive());
     let back = w.ok(&["agent"]);
     assert_eq!(s(&back, &["switch", "outcome"]), "flipped");
-    assert_eq!(probes(), count + 1);
+    // At least the run's own: a run slower than 5 s, on a loaded machine,
+    // also has its watcher probe the volume it reached.
+    assert!(probes() > count, "{} probes, {count} before", probes());
     assert_eq!(w.link(), mount.join("dev-cache"));
 }
 

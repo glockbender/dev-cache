@@ -18,6 +18,7 @@ make install                      # build, sign with your local certificate, put
 dev-cache init                    # checklist of tools; asks before adopting the volume
 dev-cache status                  # where ~/dev-cache points and why
 dev-cache eject                   # before unplugging: wait for Cargo builds and open files, unmount
+dev-cache eject --force           # then stop what still holds the volume (lists it and asks; --yes skips)
 dev-cache doctor --fix            # check and repair the whole setup
 dev-cache prune --dry-run         # Cargo build folders with no build for 30 days (drop --dry-run to remove)
 dev-cache uninstall               # restore every previous setting; the data stays

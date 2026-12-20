@@ -118,6 +118,11 @@ pub struct Events {
     pub access_asked: Option<i64>,
     /// When the LaunchAgent last reached it after being asked.
     pub access_answered: Option<i64>,
+    /// What the latest `eject --force` stopped: `{at, processes: [{pid,
+    /// name, folder, wrote}]}`. A field rather than an event kind: an
+    /// older dev-cache reads a file with a kind it does not know as
+    /// unreadable.
+    pub stopped: Option<Json>,
     /// The latest events, oldest first.
     pub events: Vec<Event>,
     /// What was found on disk.
@@ -144,6 +149,7 @@ impl Default for Events {
             hang: None,
             access_asked: None,
             access_answered: None,
+            stopped: None,
             events: Vec::new(),
             found: Found::Current,
         }
@@ -301,6 +307,7 @@ impl Events {
             ),
             ("access_asked", opt_int(self.access_asked)),
             ("access_answered", opt_int(self.access_answered)),
+            ("stopped", self.stopped.clone().unwrap_or(Json::Null)),
             (
                 "events",
                 Json::Arr(self.events.iter().map(Event::to_json).collect()),
@@ -347,6 +354,7 @@ impl Events {
             hang,
             access_asked: opt_int("access_asked"),
             access_answered: opt_int("access_answered"),
+            stopped: json.get("stopped").filter(|s| **s != Json::Null).cloned(),
             events,
             found: Found::Current,
         })

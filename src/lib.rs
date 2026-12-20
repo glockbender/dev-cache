@@ -11,6 +11,7 @@ pub mod doctor;
 pub mod eject;
 pub mod error;
 pub mod events;
+pub mod force;
 pub mod fs;
 pub mod goenv;
 pub mod json;

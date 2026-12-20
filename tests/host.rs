@@ -529,17 +529,110 @@ fn a_volume_that_does_not_answer_is_left_and_taken_back_without_recovery() {
 /// Pauses the next run once its probe found the volume, and makes the
 /// volume stop answering then; returns the time it did.
 fn hang_mid_run(w: &World) -> std::thread::JoinHandle<Instant> {
-    let (sandbox, paused) = (w.sandbox.clone(), w.sandbox.join("paused-after-probe"));
+    hang_at(w, "after-probe")
+}
+
+/// Pauses the next run at its test point `point`, and makes the volume stop
+/// answering then; returns the time it did.
+fn hang_at(w: &World, point: &str) -> std::thread::JoinHandle<Instant> {
+    let sandbox = w.sandbox.clone();
+    let (pause, paused) = (
+        sandbox.join(format!("pause-{point}")),
+        sandbox.join(format!("paused-{point}")),
+    );
     let _ = fs::remove_file(&paused);
-    fs::write(sandbox.join("pause-after-probe"), "30").unwrap();
+    fs::write(&pause, "30").unwrap();
     std::thread::spawn(move || {
         while !paused.exists() {
             sleep(Duration::from_millis(50));
         }
-        fs::remove_file(sandbox.join("pause-after-probe")).unwrap();
+        fs::remove_file(&pause).unwrap();
         fs::write(sandbox.join("volume-hangs"), "").unwrap();
         Instant::now()
     })
+}
+
+#[test]
+fn an_eject_taken_over_before_its_unmount_owes_a_recovery_only_once_the_disk_left() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    let flag = mount.join(".dev-cache-dirty");
+    assert!(flag.exists());
+    let eject_cut_off = |w: &World| {
+        let hung = hang_at(w, "before-unmount");
+        let (code, out) = w.dc(&["eject"]);
+        hung.join().unwrap();
+        assert_eq!(code, 1, "{}", out.to_pretty());
+        assert!(s(&out, &["error"]).contains("stopped answering"));
+        assert!(!flag.exists());
+        assert!(mount.join(".dev-cache-volume").exists(), "still attached");
+        let ev = events(w);
+        assert_eq!(s(&ev, &["unflagged", "mount"]), mount.to_str().unwrap());
+        // Eject had pointed the link to the local folder first.
+        assert_eq!(
+            ev.get("hang").unwrap().get("left_volume"),
+            Some(&Json::Bool(true))
+        );
+        fs::remove_file(w.sandbox.join("volume-hangs")).unwrap();
+    };
+
+    // Answered, and the disk stayed: nothing was cut, and the flag is back
+    // with the link.
+    eject_cut_off(&w);
+    let kept = mount.join("dev-cache/go-build/00/kept-d");
+    fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    fs::write(&kept, "written while no flag was set").unwrap();
+    let back = w.ok(&["agent"]);
+    assert_eq!(s(&back, &["switch", "outcome"]), "flipped");
+    assert_eq!(
+        back.get("switch").unwrap().get("recovery"),
+        Some(&Json::Null)
+    );
+    assert!(kept.exists());
+    assert!(flag.exists());
+    assert_eq!(events(&w).get("unflagged"), Some(&Json::Null));
+
+    // Cut off again, then pulled out and back before any run: the flag
+    // comes back, and the recovery runs.
+    eject_cut_off(&w);
+    let cut = mount.join("dev-cache/go-build/00/cut-d");
+    fs::write(&cut, "partial").unwrap();
+    w.images[img].detach(true);
+    sleep(Duration::from_millis(1100));
+    assert_eq!(w.attach(img), mount, "back at the same place");
+    let back = w.ok(&["agent"]);
+    assert_eq!(s(&back, &["switch", "outcome"]), "flipped");
+    assert_ne!(
+        back.get("switch").unwrap().get("recovery"),
+        Some(&Json::Null)
+    );
+    assert!(!cut.exists());
+    assert_eq!(events(&w).get("unflagged"), Some(&Json::Null));
+}
+
+#[test]
+fn every_command_holding_the_lock_stops_when_the_volume_stops_answering() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    for args in [&["switch"][..], &["prune"], &["doctor", "--fix"]] {
+        let hung = hang_mid_run(&w);
+        let (code, out) = w.dc(args);
+        hung.join().unwrap();
+        assert_eq!(code, 1, "{args:?}: {}", out.to_pretty());
+        assert!(
+            s(&out, &["error"]).contains("stopped answering"),
+            "{args:?}: {}",
+            out.to_pretty()
+        );
+        assert_eq!(w.link(), w.local(), "{args:?}");
+        fs::remove_file(w.sandbox.join("volume-hangs")).unwrap();
+        w.ok(&["agent"]);
+        assert_eq!(w.link(), mount.join("dev-cache"), "{args:?}");
+    }
 }
 
 fn events(w: &World) -> Json {

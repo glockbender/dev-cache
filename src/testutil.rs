@@ -195,6 +195,8 @@ pub struct FakeSys {
     pub unmount_error: RefCell<Option<String>>,
     /// Mount points unmounted.
     pub unmounted: RefCell<Vec<PathBuf>>,
+    /// A `test_pause` point that panics: the process ends there.
+    pub panic_at: RefCell<Option<&'static str>>,
     /// The clock; `sleep` advances it.
     pub now: Cell<SystemTime>,
     /// What `program_version` prints per program; a missing one cannot run.
@@ -266,6 +268,7 @@ impl FakeSys {
             verify_error: RefCell::default(),
             unmount_error: RefCell::default(),
             unmounted: RefCell::default(),
+            panic_at: RefCell::default(),
             now: Cell::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007)),
             versions: RefCell::default(),
             toolchains: RefCell::default(),
@@ -429,6 +432,13 @@ impl Sys for FakeSys {
             .borrow()
             .clone()
             .map_or(Ok(()), |e| Err(Error::new(e)))
+    }
+    fn test_pause(&self, point: &str) {
+        assert_ne!(
+            *self.panic_at.borrow(),
+            Some(point),
+            "the process ends here"
+        );
     }
     fn unmount_volume(&self, mount: &Path) -> Result<()> {
         self.step("unmount")?;

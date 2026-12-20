@@ -222,6 +222,11 @@ pub fn run(ctx: &Ctx<'_>, older_than_days: u64, dry_run: bool) -> Result<Prune> 
     if let Volume::Ready { mount, .. } =
         volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref())
     {
+        // A flag an eject removed before an unmount it did not see through
+        // comes back first, if the disk left meanwhile.
+        if !dry_run {
+            switch::settle_unflagged(ctx, &mount)?;
+        }
         if owes_recovery(ctx, &mount)? {
             skipped.push(format!(
                 "{} was not ejected cleanly and is not recovered yet; \

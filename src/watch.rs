@@ -7,9 +7,10 @@
 //! lock, a thread probes every few seconds the volume it found ready and the
 //! mount the link points into. When one does not answer, the thread takes
 //! the process over: it points the link to the local folder, records and
-//! shows that, releases the lock and ends the process. The link and the event file change only in [`guarded`] sections,
-//! so the two threads never act on them at the same time, and the process
-//! stops before it releases the lock once it is taken over.
+//! shows that, releases the lock and ends the process. The link and the
+//! event file change only in [`guarded`] sections, so the two threads never
+//! act on them at the same time, and the process stops before it releases
+//! the lock once it is taken over.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -43,6 +44,11 @@ struct Shared {
     lock_file: Option<File>,
     /// The volumes this process found ready while it held the lock.
     mounts: Vec<PathBuf>,
+    /// The volumes this process moved the link off while it held the lock.
+    left: Vec<PathBuf>,
+    /// The volumes this process unmounted: a probe of one that ran into the
+    /// unmount is no hang.
+    unmounted: Vec<PathBuf>,
     /// The thread that took the process over.
     taker: Option<ThreadId>,
 }
@@ -71,6 +77,8 @@ impl Watch {
                 holding: false,
                 lock_file: None,
                 mounts: Vec::new(),
+                left: Vec::new(),
+                unmounted: Vec::new(),
                 taker: None,
             }),
         }
@@ -99,6 +107,8 @@ impl Watch {
         s.holding = false;
         s.lock_file = None;
         s.mounts.clear();
+        s.left.clear();
+        s.unmounted.clear();
     }
 
     /// The process found the volume at `mount` ready.
@@ -109,17 +119,44 @@ impl Watch {
         }
     }
 
+    /// The process is moving the link off the volume at `mount`. A takeover
+    /// then records the volume as left, as one that pointed there: a link
+    /// eject or a switch moved first is no sign that the volume owes a
+    /// recovery (see [`crate::events::Hang::left_volume`]).
+    pub fn leaving(&self, mount: &Path) {
+        let mut s = self.lock();
+        if s.holding && !s.left.iter().any(|m| m == mount) {
+            s.left.push(mount.to_path_buf());
+        }
+    }
+
+    /// Whether the process moved the link off the volume at `mount`.
+    #[must_use]
+    pub fn has_left(&self, mount: &Path) -> bool {
+        self.lock().left.iter().any(|m| m == mount)
+    }
+
+    /// The process unmounted the volume at `mount`: no longer watched, and
+    /// a probe that ran into the unmount takes nothing over.
+    pub fn unmounted(&self, mount: &Path) {
+        let mut s = self.lock();
+        s.mounts.retain(|m| m != mount);
+        s.unmounted.push(mount.to_path_buf());
+    }
+
     /// The mounts to watch; `None` while the lock is not held.
     fn watched(&self) -> Option<Vec<PathBuf>> {
         let s = self.lock();
         s.holding.then(|| s.mounts.clone())
     }
 
-    /// Takes the process over, unless it no longer holds the lock or is
-    /// taken over already. Waits for a [`guarded`] section under way.
-    pub fn take_over(&self) -> bool {
+    /// Takes the process over for `mount`, which does not answer, unless
+    /// the process no longer holds the lock, is taken over already, or
+    /// unmounted that volume itself. Waits for a [`guarded`] section under
+    /// way.
+    pub fn take_over(&self, mount: &Path) -> bool {
         let mut s = self.lock();
-        if !s.holding || s.taker.is_some() {
+        if !s.holding || s.taker.is_some() || s.unmounted.iter().any(|m| m == mount) {
             return false;
         }
         s.taker = Some(thread::current().id());
@@ -189,17 +226,37 @@ pub fn start(paths: Paths, sys: RealSys, exe: PathBuf, json: bool, agent: bool) 
             let Some(hung) = volume::unanswered_among(ctx.fs, ctx.sys, &ctx.paths, &mounts) else {
                 continue;
             };
-            if !WATCH.take_over() {
+            let Volume::Hung { mount, .. } = &hung else {
+                continue;
+            };
+            if !WATCH.take_over(mount) {
                 continue;
             }
+            let end = End {
+                code: i32::from(!agent),
+            };
             hand_over(&ctx, hung);
             WATCH.unlock_early();
             if !agent {
                 output::emit_error(&Error::new(STOPPED), json);
             }
-            std::process::exit(i32::from(!agent));
+            drop(end);
         }
     });
+}
+
+/// Ends a process taken over, when dropped. Every other thread waits for
+/// that end, so it comes also when a step of the takeover panics: then
+/// with a failure, and the lock released.
+struct End {
+    code: i32,
+}
+
+impl Drop for End {
+    fn drop(&mut self) {
+        WATCH.unlock_early();
+        std::process::exit(if thread::panicking() { 1 } else { self.code });
+    }
 }
 
 /// The mount the link points into, if it points to a volume.
@@ -236,11 +293,15 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
+    fn v() -> &'static Path {
+        Path::new("/V/a")
+    }
+
     #[test]
     fn a_takeover_waits_for_a_guarded_section_and_shuts_the_others_out() {
         let watch = Arc::new(Watch::new());
         // Not holding the lock: nothing to take over.
-        assert!(!watch.take_over());
+        assert!(!watch.take_over(v()));
         watch.hold(None);
         let done = Arc::new(AtomicBool::new(false));
         let (w, d) = (Arc::clone(&watch), Arc::clone(&done));
@@ -254,14 +315,14 @@ mod tests {
         });
         entered.recv().unwrap();
         let start = Instant::now();
-        assert!(watch.take_over());
+        assert!(watch.take_over(v()));
         assert!(
             done.load(Ordering::SeqCst),
             "the section ran to its end first"
         );
         assert!(start.elapsed() >= Duration::from_millis(100));
         assert_eq!(section.join().unwrap(), Some(()));
-        assert!(!watch.take_over(), "taken over once");
+        assert!(!watch.take_over(v()), "taken over once");
         // The taker goes on; every other thread is shut out.
         assert_eq!(watch.try_guarded(|| 1), Some(1));
         let w = Arc::clone(&watch);
@@ -282,7 +343,62 @@ mod tests {
         assert_eq!(watch.watched(), Some(vec![PathBuf::from("/V/a")]));
         watch.release();
         assert_eq!(watch.watched(), None);
-        assert!(!watch.take_over());
+        assert!(!watch.take_over(v()));
+    }
+
+    #[test]
+    fn a_volume_the_process_unmounted_or_left_is_told_apart() {
+        let watch = Watch::new();
+        watch.leaving(v());
+        assert!(!watch.has_left(v()), "only while the lock is held");
+        watch.hold(None);
+        watch.reached(v());
+        watch.reached(Path::new("/V/b"));
+        watch.leaving(v());
+        watch.leaving(v());
+        assert!(watch.has_left(v()));
+        assert!(!watch.has_left(Path::new("/V/b")));
+        // A probe that ran into the process's own unmount takes nothing over.
+        watch.unmounted(v());
+        assert_eq!(watch.watched(), Some(vec![PathBuf::from("/V/b")]));
+        assert!(!watch.take_over(v()));
+        assert!(watch.take_over(Path::new("/V/b")));
+        let fresh = Watch::new();
+        fresh.hold(None);
+        fresh.leaving(v());
+        fresh.unmounted(v());
+        fresh.release();
+        fresh.hold(None);
+        assert!(!fresh.has_left(v()), "a new holder starts afresh");
+        assert!(fresh.take_over(v()));
+    }
+
+    /// Whether `f`, run on its own thread, is still under way after a while:
+    /// a thread parked for the end of the process never returns.
+    fn parks(f: impl FnOnce() + Send + 'static) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_millis(300)).is_err()
+    }
+
+    #[test]
+    fn once_taken_over_the_other_threads_wait_for_the_end() {
+        let watch: &'static Watch = Box::leak(Box::new(Watch::new()));
+        watch.hold(None);
+        assert!(!parks(|| watch.release()), "not taken over: released");
+        watch.hold(None);
+        assert!(watch.take_over(v()));
+        assert!(parks(|| watch.release()));
+        assert!(parks(|| {
+            watch.try_guarded(|| ()).unwrap_or_else(|| wait_for_exit());
+        }));
+        assert_eq!(watch.watched(), Some(Vec::new()), "still held");
+        // The taker itself goes on, and releases.
+        watch.release();
+        assert_eq!(watch.watched(), None);
     }
 
     #[test]
@@ -331,7 +447,7 @@ mod tests {
         file.lock().unwrap();
         let watch = Watch::new();
         watch.hold(Some(file.try_clone().unwrap()));
-        assert!(watch.take_over());
+        assert!(watch.take_over(v()));
         let other = File::open(&path).unwrap();
         assert!(other.try_lock().is_err());
         watch.unlock_early();

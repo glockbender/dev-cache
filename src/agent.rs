@@ -28,6 +28,15 @@ pub const FIRST_ACCESS_WAIT: Duration = Duration::from_secs(120);
 /// what to do meanwhile. Returns what came of it.
 pub fn first_access(ctx: &Ctx<'_>, mount: &Path, say: &dyn Fn(&str)) -> String {
     let asked = Events::load(ctx.fs, &ctx.paths).access_asked;
+    // `init` could not record the question (an event file from a newer
+    // dev-cache): no answer could be told either.
+    if asked.is_none() {
+        return format!(
+            "cannot tell when the LaunchAgent reaches {}: the event file could not be written; \
+             `dev-cache doctor` shows the state",
+            mount.display()
+        );
+    }
     let reached = || {
         let ev = Events::load(ctx.fs, &ctx.paths);
         asked.is_some_and(|a| ev.access_answered.is_some_and(|b| b >= a))
@@ -252,6 +261,14 @@ mod tests {
         let mount = Path::new("/V/devcache");
         let said = std::cell::RefCell::new(Vec::new());
         let say = |t: &str| said.borrow_mut().push(t.to_owned());
+        // The question could not be recorded: no answer could be told, so
+        // nothing is waited for.
+        sys.kickstart.set(true);
+        let r = first_access(&ctx, mount, &say);
+        assert!(r.contains("cannot tell"), "{r}");
+        assert!(said.borrow().is_empty());
+        assert_eq!(sys.kickstarts.get(), 0);
+        sys.kickstart.set(false);
         ask(&ctx);
         // No run started: nothing to wait for.
         let r = first_access(&ctx, mount, &say);

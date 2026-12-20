@@ -23,12 +23,14 @@ use crate::state::{State, Status};
 use crate::switch::{self, Outcome, Switch};
 use crate::sys::{Holder, Proc};
 use crate::volume::Volume;
+use crate::watch;
 
 /// The most holders a list keeps: the file must stay far below the 64 KB
 /// Agent Watch reads.
 const MAX_HOLDERS: usize = 50;
 
-/// How long a status line holds while the LaunchAgent runs every minute.
+/// How long a status line holds: a loaded LaunchAgent rewrites it every
+/// minute.
 const VALID_FOR: i64 = 180;
 
 /// The longest text Agent Watch shows whole.
@@ -93,6 +95,12 @@ pub enum Held {
 
 /// Writes the file. Call it with the lock held.
 pub fn write(ctx: &Ctx<'_>, update: &Update) {
+    // Never after the watcher took the process over and gave the lock up:
+    // another run may hold it by then.
+    watch::guarded(|| write_now(ctx, update));
+}
+
+fn write_now(ctx: &Ctx<'_>, update: &Update) {
     let state = match State::load(ctx.fs, &ctx.paths) {
         Ok(Some(state)) => state,
         Ok(None) => return,
@@ -117,17 +125,15 @@ pub fn write(ctx: &Ctx<'_>, update: &Update) {
     }
 }
 
-/// Removes the file, for `uninstall`.
-///
-/// # Errors
-/// When it exists and cannot be removed.
-pub fn remove(ctx: &Ctx<'_>) -> crate::error::Result<()> {
+/// Removes the file, for `uninstall`. One that cannot be removed is
+/// logged and left: the rollback goes on, and with the state gone no run
+/// writes it again.
+pub fn remove(ctx: &Ctx<'_>) {
     let file = ctx.paths.adapter_state_file();
-    match ctx.fs.remove_file(&file) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(crate::error::Error::io("remove", &file, &e))
-        }
-        _ => Ok(()),
+    if let Err(e) = ctx.fs.remove_file(&file)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        ctx.log(&format!("could not remove {}: {e}", file.display()));
     }
 }
 
@@ -156,13 +162,37 @@ pub fn held_after(ctx: &Ctx<'_>, state: &State, s: &Switch) -> Held {
     }
     let on_volume =
         matches!(&s.volume, Volume::Ready { mount, .. } if s.to == Paths::external_target(mount));
-    if !on_volume {
-        return Held::Nothing;
+    if on_volume {
+        in_use(ctx, &names)
+    } else {
+        Held::Nothing
     }
-    match ctx.sys.processes_named(&names) {
+}
+
+/// What holds the volume when no switch tells: after one that failed, or
+/// before it ran. Only what is known without it: while the link is on a
+/// volume, the running processes of set-up tools.
+#[must_use]
+pub fn held_now(ctx: &Ctx<'_>, state: &State) -> Held {
+    let on_volume = ctx
+        .fs
+        .read_link(&ctx.paths.link())
+        .ok()
+        .and_then(|t| ctx.paths.mount_of(&t))
+        .is_some();
+    if on_volume {
+        in_use(ctx, &switch::writers(state))
+    } else {
+        Held::Nothing
+    }
+}
+
+/// The running processes of set-up tools, from `ps`, as `in_use`.
+fn in_use(ctx: &Ctx<'_>, names: &[&str]) -> Held {
+    match ctx.sys.processes_named(names) {
         Ok(running) => {
             // Those gone by the time the table was read ended: none holds.
-            let list = holdings(ctx, &names, &running, &[]);
+            let list = holdings(ctx, names, &running, &[]);
             if list.is_empty() {
                 Held::Nothing
             } else {
@@ -261,14 +291,7 @@ fn document(ctx: &Ctx<'_>, state: &State, last: Option<&Json>, update: &Update) 
         ),
     };
     let run_error = run_error.filter(|e| *e != Json::Null);
-    let (service, last_error) = match ctx.sys.agent_loaded() {
-        Ok(true) => run_error.map_or(("enabled", Json::Null), |e| ("failed", e)),
-        Ok(false) => (
-            "failed",
-            Json::str("the LaunchAgent is not loaded; `dev-cache doctor --fix` loads it again"),
-        ),
-        Err(e) => ("failed", Json::str(clip(e.message()))),
-    };
+    let (service, last_error, advice) = service(ctx, run_error);
     let last_held = last.and_then(|l| l.get("held_by"));
     let held_by = update.held_by.as_ref().map_or_else(
         || last_held.cloned().unwrap_or(Json::Null),
@@ -280,15 +303,11 @@ fn document(ctx: &Ctx<'_>, state: &State, last: Option<&Json>, update: &Update) 
         ("level".to_owned(), Json::str(level)),
         ("line".to_owned(), Json::str(text)),
     ];
-    if service == "enabled" {
-        status.push(("valid_for".to_owned(), Json::Int(VALID_FOR)));
-    }
+    // A loaded LaunchAgent rewrites the line every minute, failing or
+    // not. One not loaded does not, and the line goes stale too.
+    status.push(("valid_for".to_owned(), Json::Int(VALID_FOR)));
     let last_action = update.action.as_ref().map_or_else(
-        || {
-            last.and_then(|l| l.get("last_action"))
-                .cloned()
-                .unwrap_or(Json::Null)
-        },
+        || closed(last.and_then(|l| l.get("last_action")), now),
         action_json,
     );
     let partial = state
@@ -316,7 +335,7 @@ fn document(ctx: &Ctx<'_>, state: &State, last: Option<&Json>, update: &Update) 
             ]),
         ),
         ("status", Json::Obj(status)),
-        ("advice", Json::Null),
+        ("advice", advice),
         ("repair_reason", Json::Null),
         // None until `adapter run` exists.
         ("actions", Json::Arr(Vec::new())),
@@ -367,6 +386,49 @@ fn status_line(
         ("ok", "disk not attached")
     };
     (level, format!("Caches: local — {what}"))
+}
+
+/// `service.state`, its `last_error` and `advice`.
+fn service(ctx: &Ctx<'_>, run_error: Option<Json>) -> (&'static str, Json, Json) {
+    let loaded = ctx.sys.agent_loaded().unwrap_or_else(|e| {
+        ctx.log(&format!("Agent Watch's state file: {e}"));
+        true
+    });
+    // Not loaded, it does not run: `stopped`, though not by a `stop`.
+    let (state, advice) = match (loaded, &run_error) {
+        (false, _) => (
+            "stopped",
+            Json::str("The LaunchAgent is not loaded: run `dev-cache doctor --fix`."),
+        ),
+        (true, None) => ("enabled", Json::Null),
+        (true, Some(_)) => ("failed", Json::Null),
+    };
+    (state, run_error.unwrap_or(Json::Null), advice)
+}
+
+/// The last action, ended now as `failed` if it never wrote its end: with
+/// the lock held, no other command runs, so it was stopped (Ctrl-C) or
+/// taken over by the hang watcher.
+fn closed(last: Option<&Json>, now: i64) -> Json {
+    let Some(Json::Obj(pairs)) = last else {
+        return last.cloned().unwrap_or(Json::Null);
+    };
+    if last.and_then(|l| l.get("ended_at")).is_some() {
+        return Json::Obj(pairs.clone());
+    }
+    let mut pairs = pairs.clone();
+    pairs.extend([
+        ("ended_at".to_owned(), Json::Int(now)),
+        ("outcome".to_owned(), Json::str("failed")),
+        (
+            "text".to_owned(),
+            Json::str(
+                "It ended before it could record its end: it was stopped, or the disk stopped \
+                 answering.",
+            ),
+        ),
+    ]);
+    Json::Obj(pairs)
 }
 
 /// `held_by`: since when is kept while the reason stays.

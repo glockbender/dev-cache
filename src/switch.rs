@@ -15,6 +15,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::adapter::state as adapter;
 use crate::app::Ctx;
 use crate::error::{Error, Result};
 use crate::events::{self, Events, Hang, Kind};
@@ -816,9 +817,24 @@ pub fn run(ctx: &Ctx<'_>, wait: Duration) -> Result<Switch> {
 /// When a step fails; recovery failure leaves the link on the local target.
 pub fn run_locked(ctx: &Ctx<'_>, state: &State, wait: Duration) -> Result<Switch> {
     let volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
-    let s = apply(ctx, state, volume, wait)?;
-    note(ctx, &s);
-    Ok(s)
+    let switched = apply(ctx, state, volume, wait);
+    if let Ok(s) = &switched {
+        note(ctx, s);
+    }
+    // What holds the volume now, in Agent Watch's state file, whoever
+    // switched: the LaunchAgent, `switch`, init, enable or doctor --fix.
+    let held = switched.as_ref().map_or_else(
+        |_| adapter::held_now(ctx, state),
+        |s| adapter::held_after(ctx, state, s),
+    );
+    adapter::write(
+        ctx,
+        &adapter::Update {
+            held_by: Some(held),
+            ..adapter::Update::default()
+        },
+    );
+    switched
 }
 
 /// Processes with how long each has run, for notifications.

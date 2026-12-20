@@ -13,10 +13,13 @@
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::thread::{self, ThreadId};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::app::Ctx;
 use crate::error::{Error, Result};
+use crate::events::{self, Events, Hang, Kind};
 use crate::json::Json;
 use crate::lock;
 use crate::paths::{DIRTY_NAME, Paths};
@@ -204,6 +207,7 @@ pub fn ensure_target(ctx: &Ctx<'_>, target: &Path, state: &State) -> Result<()> 
 /// # Errors
 /// When the symlink cannot be replaced.
 pub fn flip(ctx: &Ctx<'_>, target: &Path) -> Result<()> {
+    yield_if_taken_over();
     let link = ctx.paths.link();
     ctx.fs
         .replace_symlink(target, &link)
@@ -611,13 +615,190 @@ pub fn run(ctx: &Ctx<'_>, wait: Duration) -> Result<Switch> {
     run_locked(ctx, &state, wait)
 }
 
-/// Switches with the lock already held.
+/// Switches with the lock already held, and records and shows what changed.
 ///
 /// # Errors
 /// When a step fails; recovery failure leaves the link on the local target.
 pub fn run_locked(ctx: &Ctx<'_>, state: &State, wait: Duration) -> Result<Switch> {
     let volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
-    apply(ctx, state, volume, wait)
+    let s = apply(ctx, state, volume, wait)?;
+    note(ctx, &s);
+    Ok(s)
+}
+
+/// The thread that took a run over when the volume stopped answering
+/// during it (see [`crate::agent::watch`]). From then on only that thread
+/// changes the link or the event file: the run's own thread may wake up
+/// from a blocked access before the process exits.
+static TAKEN_OVER: OnceLock<ThreadId> = OnceLock::new();
+
+/// Hands the link and the event file to the calling thread for the rest of
+/// the process. Returns whether it got them.
+pub fn take_over() -> bool {
+    TAKEN_OVER.set(thread::current().id()).is_ok()
+}
+
+/// Waits for the end of the process when another thread took the run
+/// over: that thread changes the link and ends the process.
+pub(crate) fn yield_if_taken_over() {
+    while overruled(TAKEN_OVER.get(), thread::current().id()) {
+        thread::park();
+    }
+}
+
+fn overruled(taken: Option<&ThreadId>, me: ThreadId) -> bool {
+    taken.is_some_and(|t| *t != me)
+}
+
+/// Processes with how long each has run, for notifications.
+fn holders(ctx: &Ctx<'_>, procs: &[Proc]) -> String {
+    procs
+        .iter()
+        .map(|p| match ctx.sys.process_age(p.pid) {
+            Some(age) if age.as_secs() >= 2 * 3600 => {
+                format!("{} ({}, running {} h)", p.name, p.pid, age.as_secs() / 3600)
+            }
+            Some(age) => format!("{} ({}, running {} min)", p.name, p.pid, age.as_secs() / 60),
+            None => format!("{} ({})", p.name, p.pid),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Records in the event file what the switch `s` changed, and shows it as
+/// a notification.
+///
+/// A repeat of the last situation (a switch still deferred
+/// a minute later, a volume still not answering) is not an event. Failures
+/// are logged: the switch itself is done.
+pub fn note(ctx: &Ctx<'_>, s: &Switch) {
+    yield_if_taken_over();
+    let mut ev = Events::load(ctx.fs, &ctx.paths);
+    let now = events::secs(ctx.sys.now());
+    let name = ctx.paths.volume_name().to_owned();
+    let situation = match &s.volume {
+        Volume::Hung { mount, probe } => {
+            if let Some(h) = &mut ev.hang {
+                h.probe = *probe;
+            } else {
+                ev.hang = Some(Hang {
+                    since: now,
+                    mount: mount.clone(),
+                    probe: *probe,
+                    left_volume: s.from.as_deref() == Some(Paths::external_target(mount).as_path()),
+                });
+                ev.record(
+                    now,
+                    Kind::Hung,
+                    format!(
+                        "{name} does not answer: macOS is likely waiting for an answer to a disk \
+                         access prompt, which may be behind other windows. Until it is \
+                         answered, ~/dev-cache points to the local folder."
+                    ),
+                );
+            }
+            "hung"
+        }
+        Volume::Ready { .. } => note_ready(ctx, s, &mut ev, now, &name),
+        Volume::Absent | Volume::NotMounted { .. } => {
+            // A volume left because it did not answer still had its flag.
+            let left_hung = ev.hang.take().is_some_and(|h| h.left_volume);
+            let left_now = s.outcome == Outcome::Flipped
+                && s.from
+                    .as_deref()
+                    .is_some_and(|p| p != ctx.paths.local_target());
+            if left_hung || left_now {
+                ev.record(
+                    now,
+                    Kind::Detached,
+                    format!(
+                        "{name} was detached without eject. Builds running then may fail with \
+                         odd errors (SIGBUS, missing files): rerun them. It is recovered when \
+                         attached again."
+                    ),
+                );
+            }
+            "absent"
+        }
+        _ => "unusable",
+    };
+    ev.situation = Some(situation.to_owned());
+    ev.notify(ctx);
+    if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
+        ctx.log(&format!("could not record the switch: {e}"));
+    }
+}
+
+/// [`note`] for a volume that is ready; returns the situation.
+fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) -> &'static str {
+    let was_deferred = ev.situation.as_deref() == Some("deferred");
+    if s.reattached && !was_deferred {
+        ev.record(
+            now,
+            Kind::Detached,
+            format!(
+                "{name} was detached and attached again without eject; what was written just \
+                 before is deleted."
+            ),
+        );
+    }
+    if let Some(r) = &s.recovery {
+        ev.record(
+            now,
+            Kind::Recovered,
+            format!(
+                "{name} was not ejected cleanly: {} recently written files deleted.",
+                r.recent
+            ),
+        );
+    }
+    match &s.outcome {
+        Outcome::Deferred(busy) => {
+            if !was_deferred {
+                ev.record(
+                    now,
+                    Kind::Deferred,
+                    if s.to == ctx.paths.local_target() {
+                        format!(
+                            "{name} is attached; ~/dev-cache moves to it once these end: {}.",
+                            holders(ctx, busy)
+                        )
+                    } else {
+                        format!(
+                            "The recovery of {name} waits until these end: {}.",
+                            holders(ctx, busy)
+                        )
+                    },
+                );
+            }
+            "deferred"
+        }
+        Outcome::Flipped => {
+            let again = if ev.hang.take().is_some() {
+                " answers again, and"
+            } else {
+                " is attached, and"
+            };
+            ev.record(
+                now,
+                Kind::Attached,
+                format!("{name}{again} ~/dev-cache points to it."),
+            );
+            "attached"
+        }
+        Outcome::Unchanged => "attached",
+    }
+}
+
+/// Whether the volume at `mount` was left only because it stopped
+/// answering, and its disk has stayed attached since: then nothing was cut
+/// off, everything only waited, and no recovery is owed. An attachment that
+/// cannot be read is taken as a new one.
+fn left_only_hung(ctx: &Ctx<'_>, mount: &Path) -> bool {
+    Events::load(ctx.fs, &ctx.paths)
+        .hang
+        .is_some_and(|h| h.left_volume && h.mount == mount)
+        && reattached_since_flag(ctx, mount, attachment(ctx, mount).as_ref()) == Some(false)
 }
 
 /// Switches for an already probed `volume`, with the lock held.
@@ -661,8 +842,16 @@ pub fn apply(ctx: &Ctx<'_>, state: &State, volume: Volume, wait: Duration) -> Re
     // Moving onto the volume: only wait if tools may be writing locally now,
     // or on the volume where a recovery would delete what they write.
     let flag = dirty_flag(&mount);
-    let dirty = ctx.fs.symlink_metadata(&flag).is_ok();
     let waits = from.as_deref() == Some(local.as_path());
+    let mut dirty = ctx.fs.symlink_metadata(&flag).is_ok();
+    if dirty && waits && left_only_hung(ctx, &mount) {
+        ctx.log(&format!(
+            "{} was left only because it did not answer, and its disk stayed attached; \
+             nothing to recover",
+            mount.display()
+        ));
+        dirty = false;
+    }
     let deadline = ctx.sys.now() + wait;
     if waits && !wait_until_idle(ctx, state, &mut result, dirty.then_some(&mount), deadline)? {
         return Ok(result);
@@ -853,6 +1042,223 @@ mod tests {
         fn log(&self) -> String {
             fs::read_to_string(self.paths.log_file()).unwrap_or_default()
         }
+    }
+
+    impl World {
+        /// A switch at `at` that records and shows its events.
+        fn noted(&self, at: SystemTime, volume: Volume) -> Switch {
+            self.sys.now.set(at);
+            let ctx = self.ctx(&MtimeOnly);
+            let s = apply(&ctx, &self.state, volume, Duration::ZERO).unwrap();
+            note(&ctx, &s);
+            s
+        }
+
+        fn hung(&self) -> Volume {
+            Volume::Hung {
+                mount: self.mount(),
+                probe: 4242,
+            }
+        }
+
+        fn events(&self) -> Events {
+            Events::load(&RealFs, &self.paths)
+        }
+
+        fn kinds(&self) -> Vec<Kind> {
+            self.events().events.iter().map(|e| e.kind).collect()
+        }
+
+        fn shown(&self) -> Vec<String> {
+            self.sys
+                .notifications
+                .borrow()
+                .iter()
+                .map(|(_, text)| text.clone())
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_volume_that_stops_answering_is_left_and_taken_back_without_recovery() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        let written = w.cache_file("written-d", t0 + MIN);
+        // macOS waits for an answer to a prompt: the link goes local.
+        let s = w.noted(t0 + 2 * MIN, w.hung());
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        let hang = w.events().hang.unwrap();
+        assert!(hang.left_volume);
+        assert_eq!(hang.since, events::secs(t0 + 2 * MIN));
+        assert_eq!(w.kinds(), [Kind::Attached, Kind::Hung]);
+        assert!(
+            w.shown()[1].contains("disk access prompt"),
+            "{:?}",
+            w.shown()
+        );
+        // Still waiting a minute later: nothing new to tell.
+        w.noted(t0 + 3 * MIN, w.hung());
+        assert_eq!(w.kinds(), [Kind::Attached, Kind::Hung]);
+        assert_eq!(w.shown().len(), 2);
+        // Answered, and the disk never left: everything only waited.
+        let s = w.noted(t0 + 10 * MIN, w.ready());
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert!(s.recovery.is_none());
+        assert!(written.exists());
+        assert_eq!(w.link(), Some(w.external()));
+        assert!(w.events().hang.is_none());
+        assert!(w.shown()[2].contains("answers again"), "{:?}", w.shown());
+        assert!(w.log().contains("nothing to recover"), "{}", w.log());
+    }
+
+    #[test]
+    fn a_volume_attached_again_after_it_stopped_answering_is_recovered() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        let written = w.cache_file("written-d", t0 + MIN);
+        w.noted(t0 + 2 * MIN, w.hung());
+        w.attach_at("B-1", t0 + 5 * MIN);
+        let s = w.noted(t0 + 10 * MIN, w.ready());
+        assert_eq!(s.recovery.as_ref().unwrap().recent, 1);
+        assert!(!written.exists());
+        assert_eq!(
+            w.kinds(),
+            [Kind::Attached, Kind::Hung, Kind::Recovered, Kind::Attached]
+        );
+    }
+
+    #[test]
+    fn a_volume_that_stopped_answering_and_went_away_was_detached() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.noted(t0, w.ready());
+        w.noted(t0 + MIN, w.hung());
+        let s = w.noted(t0 + 2 * MIN, Volume::Absent);
+        assert_eq!(s.outcome, Outcome::Unchanged);
+        assert_eq!(w.kinds(), [Kind::Attached, Kind::Hung, Kind::Detached]);
+        assert!(w.events().hang.is_none());
+        // While the link was local, a hang put nothing at risk.
+        w.noted(t0 + 3 * MIN, w.hung());
+        assert!(!w.events().hang.unwrap().left_volume);
+        w.noted(t0 + 4 * MIN, Volume::Absent);
+        assert_eq!(w.kinds().last(), Some(&Kind::Hung));
+    }
+
+    #[test]
+    fn each_change_is_told_once() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.noted(t0, w.ready());
+        w.cache_file("cut-d", t0 + MIN);
+        let s = w.noted(t0 + 2 * MIN, Volume::Absent);
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert!(w.shown()[1].contains("detached without eject"));
+        // Back, but a build holds the local folder.
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 7,
+            name: "go".into(),
+        });
+        w.sys.age.set(Some(47 * MIN));
+        w.noted(t0 + 3 * MIN, w.ready());
+        w.noted(t0 + 4 * MIN, w.ready());
+        assert_eq!(w.kinds(), [Kind::Attached, Kind::Detached, Kind::Deferred]);
+        assert!(
+            w.shown()[2].ends_with("moves to it once these end: go (7, running 47 min)."),
+            "{:?}",
+            w.shown()
+        );
+        w.sys.procs.borrow_mut().clear();
+        w.noted(t0 + 5 * MIN, w.ready());
+        w.noted(t0 + 6 * MIN, w.ready());
+        assert_eq!(
+            w.kinds(),
+            [
+                Kind::Attached,
+                Kind::Detached,
+                Kind::Deferred,
+                Kind::Recovered,
+                Kind::Attached
+            ]
+        );
+        assert_eq!(w.shown().len(), 4, "one notification per run");
+        assert!(w.shown()[3].contains("1 recently written files deleted"));
+        assert!(w.shown()[3].ends_with("~/dev-cache points to it."));
+    }
+
+    #[test]
+    fn an_unnoticed_reattach_is_told_as_a_detach() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        w.attach_at("B-1", t0 + MIN);
+        let s = w.noted(t0 + 2 * MIN, w.ready());
+        assert!(s.reattached);
+        assert_eq!(
+            w.kinds(),
+            [
+                Kind::Attached,
+                Kind::Detached,
+                Kind::Recovered,
+                Kind::Attached
+            ]
+        );
+        assert!(w.shown()[1].contains("attached again without eject"));
+    }
+
+    #[test]
+    fn a_recovery_held_by_cargo_builds_is_told_once() {
+        let w = World::new().with_cargo();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        w.attach_at("B-1", t0 + MIN);
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 7,
+            name: "cargo".into(),
+        });
+        w.noted(t0 + 2 * MIN, w.ready());
+        w.noted(t0 + 3 * MIN, w.ready());
+        assert_eq!(w.kinds(), [Kind::Attached, Kind::Detached, Kind::Deferred]);
+        assert!(
+            w.shown()[1].ends_with("The recovery of devcache waits until these end: cargo (7)."),
+            "{:?}",
+            w.shown()
+        );
+        w.sys.procs.borrow_mut().clear();
+        w.noted(t0 + 4 * MIN, w.ready());
+        assert_eq!(
+            w.kinds()[3..],
+            [Kind::Recovered, Kind::Attached],
+            "no second detach"
+        );
+    }
+
+    #[test]
+    fn holders_tell_how_long_they_run() {
+        let w = World::new();
+        let ctx = w.ctx(&RealFs);
+        let go = Proc {
+            pid: 7,
+            name: "go".into(),
+        };
+        assert_eq!(holders(&ctx, std::slice::from_ref(&go)), "go (7)");
+        w.sys.age.set(Some(3 * HOUR));
+        assert_eq!(holders(&ctx, &[go]), "go (7, running 3 h)");
+    }
+
+    #[test]
+    fn only_the_thread_that_took_over_goes_on() {
+        let me = thread::current().id();
+        let other = thread::spawn(|| thread::current().id()).join().unwrap();
+        assert!(!overruled(None, me));
+        assert!(!overruled(Some(&me), me));
+        assert!(overruled(Some(&other), me));
     }
 
     #[test]

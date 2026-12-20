@@ -114,6 +114,12 @@ impl Paths {
         self.state_dir().join("state.json")
     }
 
+    /// The event file (see [`crate::events`]).
+    #[must_use]
+    pub fn events_file(&self) -> PathBuf {
+        self.state_dir().join("events.json")
+    }
+
     /// The step log.
     #[must_use]
     pub fn log_file(&self) -> PathBuf {

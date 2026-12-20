@@ -67,6 +67,9 @@ pub trait Prompt {
     /// # Errors
     /// When the terminal cannot be read.
     fn ask(&self, text: &str) -> io::Result<String>;
+
+    /// Tells a person what to do while a command waits.
+    fn say(&self, _text: &str) {}
 }
 
 /// The terminal.
@@ -76,6 +79,11 @@ pub struct Terminal;
 impl Prompt for Terminal {
     fn interactive(&self) -> bool {
         io::stdin().is_terminal() && io::stdout().is_terminal()
+    }
+
+    fn say(&self, text: &str) {
+        // Standard error, so that `--json` output stays one document.
+        eprintln!("{text}");
     }
 
     fn ask(&self, text: &str) -> io::Result<String> {

@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::app::Ctx;
 use crate::error::{Error, Result};
+use crate::events::{self, Events, Kind};
 use crate::json::Json;
 use crate::lock;
 use crate::paths::Paths;
@@ -329,7 +330,28 @@ fn unmount_when_closed(
     }
     ctx.sys.unmount_volume(mount)?;
     ctx.log(&format!("ejected {}", mount.display()));
+    note_ejected(ctx);
     Ok(Eject::Ejected(mount.to_path_buf()))
+}
+
+/// Records the eject in the event file and shows it, for whoever started
+/// the eject from a menu and does not see its output.
+fn note_ejected(ctx: &Ctx<'_>) {
+    let mut ev = Events::load(ctx.fs, &ctx.paths);
+    ev.record(
+        events::secs(ctx.sys.now()),
+        Kind::Ejected,
+        format!(
+            "{} is ejected: eject the disk in Finder and unplug it.",
+            ctx.paths.volume_name()
+        ),
+    );
+    ev.hang = None;
+    ev.situation = Some("absent".to_owned());
+    ev.notify(ctx);
+    if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
+        ctx.log(&format!("could not record the eject: {e}"));
+    }
 }
 
 #[cfg(test)]
@@ -412,6 +434,14 @@ mod tests {
             Some("ejected")
         );
         assert_eq!(e.lines().len(), 2);
+        let ev = Events::load(&RealFs, &w.paths);
+        assert_eq!(ev.last(Kind::Ejected).unwrap().id, ev.next_id - 1);
+        assert_eq!(ev.situation.as_deref(), Some("absent"));
+        let shown = w.sys.notifications.borrow();
+        assert!(
+            shown.last().unwrap().1.contains("eject the disk in Finder"),
+            "{shown:?}"
+        );
     }
 
     fn proc(pid: u32, name: &str) -> Proc {

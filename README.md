@@ -51,12 +51,23 @@ dev-cache` deletes the copy `make install` put there. To remove dev-cache,
 delete the file.
 
 The first run after a signed install still asks once, so install while you
-are at the Mac and answer. Until someone answers, the agent waits, and other
-programs' access to the volume may wait behind the same question: on
-2026-12-19, `go` and Cargo builds using the volume hung for almost two hours.
-The same holds for any script launchd runs against the volume.
-`dev-cache doctor` warns when the program the LaunchAgent runs is signed ad
-hoc, and when an agent run has lasted over a minute.
+are at the Mac and answer. `dev-cache init` starts the LaunchAgent and waits
+for that run when the volume is attached: click Allow if macOS asks. Until
+someone answers, other programs' access to the volume waits behind the same
+question: on 2026-12-19, `go` and Cargo builds using the volume hung for
+almost two hours. The same holds for any script launchd runs against the
+volume. dev-cache itself no longer waits: when the volume does not answer
+within 3 s, `~/dev-cache` points to the local folder, a notification says
+that macOS is waiting for an answer, and the link moves back without a
+recovery once it is answered. `dev-cache doctor` warns when the program the
+LaunchAgent runs is signed ad hoc, when an agent run has lasted over a
+minute, and when the volume does not answer.
+
+The LaunchAgent shows a notification when the volume is attached (or the
+switch to it waits for running builds), recovered, ejected, detached without
+eject, or does not answer. The latest events are in
+`~/Library/Application Support/dev-cache/events.json`; `dev-cache status`
+shows the last detach without eject.
 
 ### Signing identity
 

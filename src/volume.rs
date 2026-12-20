@@ -7,11 +7,13 @@
 use std::fs::OpenOptions;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use crate::events::Events;
 use crate::fs::Fs;
 use crate::json::Json;
 use crate::paths::{MARKER_NAME, Paths};
-use crate::sys::Sys;
+use crate::sys::{HANG_SWITCH, PROBE_TIMEOUT, SANDBOX_ENV, Sys};
 
 /// What was found where the volume should be.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +50,14 @@ pub enum Volume {
         /// Mount point.
         mount: PathBuf,
     },
+    /// Mounted but does not answer: macOS is likely waiting for an answer to
+    /// a disk access prompt, which holds up every program's access to it.
+    Hung {
+        /// Mount point.
+        mount: PathBuf,
+        /// The probe left waiting.
+        probe: u32,
+    },
 }
 
 impl Volume {
@@ -61,6 +71,7 @@ impl Volume {
             Self::Unmarked { .. } => "unmarked",
             Self::Foreign { .. } => "foreign",
             Self::ReadOnly { .. } => "read-only",
+            Self::Hung { .. } => "hung",
         }
     }
 
@@ -84,6 +95,11 @@ impl Volume {
             }
             Self::Foreign { mount, reason } => format!("{} is ignored: {reason}", mount.display()),
             Self::ReadOnly { mount } => format!("{} is mounted read-only", mount.display()),
+            Self::Hung { mount, .. } => format!(
+                "{} does not answer: macOS is likely waiting for an answer to a disk access \
+                 prompt (it may be behind other windows)",
+                mount.display()
+            ),
         }
     }
 
@@ -95,7 +111,8 @@ impl Volume {
             Self::NotMounted { path: mount }
             | Self::Unmarked { mount }
             | Self::Foreign { mount, .. }
-            | Self::ReadOnly { mount } => (Some(mount), None),
+            | Self::ReadOnly { mount }
+            | Self::Hung { mount, .. } => (Some(mount), None),
             Self::Absent => (None, None),
         };
         Json::obj([
@@ -200,21 +217,66 @@ fn check_marked(fs: &dyn Fs, sys: &dyn Sys, mount: PathBuf, expected: Option<&st
     }
 }
 
-/// Looks for the volume. Checks `<name>` and `<name> N` mounts; the first
-/// that is ready wins, otherwise the first one found explains why not.
+/// What a probe child does (see [`Sys::probe_volume`]).
+///
+/// The accesses a switch starts with: reading the marker and looking at the
+/// dev-cache folder. In a sandbox with the hang switch on, it waits instead, as a
+/// probe does while macOS waits for an answer to a disk access prompt.
+pub fn answer_probe(mount: &Path) {
+    if std::env::var_os(SANDBOX_ENV).is_some_and(|s| Path::new(&s).join(HANG_SWITCH).exists()) {
+        std::thread::sleep(Duration::from_hours(24));
+    }
+    let _ = std::fs::read(mount.join(MARKER_NAME));
+    let _ = std::fs::metadata(Paths::external_target(mount));
+}
+
+/// The candidate mount points: `<name>` and `<name> N` under the volumes
+/// folder, which is on the internal disk.
+fn candidates(fs: &dyn Fs, paths: &Paths) -> Vec<PathBuf> {
+    fs.read_dir(paths.volumes_dir())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| {
+            m.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| paths.is_candidate_mount_name(n))
+        })
+        .collect()
+}
+
+/// The probe left waiting at `mount` by an earlier run, if it still waits:
+/// no second one is started meanwhile.
+fn waiting_probe(fs: &dyn Fs, sys: &dyn Sys, paths: &Paths, mount: &Path) -> Option<u32> {
+    Events::load(fs, paths)
+        .hang
+        .filter(|h| h.mount == mount && sys.probe_waiting(h.probe))
+        .map(|h| h.probe)
+}
+
+/// The first candidate mount that does not answer a probe, with the probe
+/// left waiting. Touches no volume itself. A probe that cannot be started
+/// tells nothing, and the volume counts as answering.
+#[must_use]
+pub fn hung(fs: &dyn Fs, sys: &dyn Sys, paths: &Paths) -> Option<Volume> {
+    candidates(fs, paths).into_iter().find_map(|mount| {
+        let probe = waiting_probe(fs, sys, paths, &mount)
+            .or_else(|| sys.probe_volume(&mount, PROBE_TIMEOUT).ok().flatten())?;
+        Some(Volume::Hung { mount, probe })
+    })
+}
+
+/// Looks for the volume.
+///
+/// Checks `<name>` and `<name> N` mounts; the first that is ready wins,
+/// otherwise the first one found explains why not. A mount that does not
+/// answer a probe is [`Volume::Hung`] and is not touched.
 #[must_use]
 pub fn probe(fs: &dyn Fs, sys: &dyn Sys, paths: &Paths, expected_uuid: Option<&str>) -> Volume {
-    let Ok(entries) = fs.read_dir(paths.volumes_dir()) else {
-        return Volume::Absent;
-    };
+    if let Some(hung) = hung(fs, sys, paths) {
+        return hung;
+    }
     let mut first = None;
-    for mount in entries {
-        let Some(name) = mount.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !paths.is_candidate_mount_name(name) {
-            continue;
-        }
+    for mount in candidates(fs, paths) {
         let found = check(fs, sys, paths, mount, expected_uuid);
         if matches!(found, Volume::Ready { .. }) {
             return found;
@@ -230,6 +292,55 @@ mod tests {
     use crate::fs::RealFs;
     use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
     use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn a_volume_that_does_not_answer_is_left_untouched() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let mount = paths.volumes_dir().join("devcache");
+        std::fs::create_dir(&mount).unwrap();
+        std::fs::create_dir(paths.volumes_dir().join("prvz")).unwrap();
+        sys.hung.borrow_mut().push(mount.clone());
+        let hung = Volume::Hung {
+            mount: mount.clone(),
+            probe: 4242,
+        };
+        // Not even its marker is read: a plain folder would be NotMounted.
+        assert_eq!(probe(&RealFs, &sys, &paths, None), hung);
+        assert_eq!(sys.probes.get(), 1, "only the candidate is probed");
+        assert!(hung.describe().contains("disk access prompt"));
+
+        // A probe an earlier run left waiting is not joined by another.
+        let ev = Events {
+            hang: Some(crate::events::Hang {
+                since: 1,
+                mount: mount.clone(),
+                probe: 4242,
+                left_volume: true,
+            }),
+            ..Events::default()
+        };
+        ev.save(&RealFs, &paths).unwrap();
+        sys.probe_still_waiting.set(true);
+        sys.hung.borrow_mut().clear();
+        assert_eq!(probe(&RealFs, &sys, &paths, None), hung);
+        assert_eq!(sys.probes.get(), 1);
+        // Once it is gone, a new probe decides.
+        sys.probe_still_waiting.set(false);
+        assert_eq!(
+            probe(&RealFs, &sys, &paths, None),
+            Volume::NotMounted { path: mount }
+        );
+        assert_eq!(sys.probes.get(), 2);
+    }
+
+    #[test]
+    fn the_probe_child_reads_the_volume() {
+        let dir = TempDir::new();
+        // Nothing there: it answers all the same.
+        answer_probe(dir.path());
+    }
 
     #[test]
     fn marker_round_trip() {
@@ -344,7 +455,8 @@ mod tests {
                 mount: m.clone(),
                 reason: "r".into(),
             },
-            Volume::ReadOnly { mount: m },
+            Volume::ReadOnly { mount: m.clone() },
+            Volume::Hung { mount: m, probe: 1 },
         ];
         let kinds: Vec<&str> = all.iter().map(Volume::kind).collect();
         assert_eq!(
@@ -355,7 +467,8 @@ mod tests {
                 "not-mounted",
                 "unmarked",
                 "foreign",
-                "read-only"
+                "read-only",
+                "hung"
             ]
         );
         for v in &all {

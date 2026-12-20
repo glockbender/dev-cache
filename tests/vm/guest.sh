@@ -179,6 +179,27 @@ if [[ $kinds == "attached detached recovered attached" ]] &&
 else
     fail "events and notifications" "kinds: $kinds; notified $(event_field notified) of next $(event_field next_id); status detach: $detach_kind; shown: $shown; $(grep 'notification' "$log_file" | tail -2)"
 fi
+# 2d. The LaunchAgent's runs leave Agent Watch's state file, which tells the
+#     detach and its recovery; `adapter describe` answers at once and finds
+#     Go by its file. A run may be writing its start: wait for its end.
+aw_file="$HOME/Library/Application Support/dev-cache/agentwatch-state.json"
+aw() { plutil -extract "$1" raw -o - "$aw_file" 2>/dev/null; }
+aw_ran() { [[ $(aw service.last_run.exit) == 0 ]]; }
+wait_for 10 aw_ran >/dev/null
+t0=$(date +%s)
+dc adapter describe --json --contract 1 >"$work/describe.jsonl" 2>&1
+took=$(($(date +%s) - t0))
+head -1 "$work/describe.jsonl" >"$work/describe.json"
+go_found=$(plutil -extract requirements.0.found raw -o - "$work/describe.json" 2>/dev/null)
+if [[ $(aw status.line) == "Caches: devcache" ]] &&
+    [[ $(aw service.state) == enabled ]] && aw_ran &&
+    [[ -n $(aw unclean_detach.noticed_at) && -n $(aw unclean_detach.recovered_at) ]] &&
+    ((took <= 5)) && [[ $go_found == "$(command -v go)" ]] &&
+    dc adapter status --json --contract 1 | grep -q 'Caches: devcache'; then
+    pass "Agent Watch's state file and adapter describe (${took}s)"
+else
+    fail "Agent Watch's state file" "$(cat "$aw_file" "$work/describe.jsonl" 2>&1 | head -60); took ${took}s; go $(command -v go)"
+fi
 dc eject >/dev/null
 detach
 attach "$work/main"
@@ -605,11 +626,12 @@ rollback() {
     out=$(dc uninstall --yes 2>&1)
     code=$?
     after=$(snapshot)
-    if ((code == 0)) && [[ $before == "$after" ]]; then
+    if ((code == 0)) && [[ $before == "$after" && ! -e $aw_file ]]; then
         pass "rollback $1"
     else
         fail "rollback $1" "uninstall exit $code: $out
 $(diff <(echo "$before") <(echo "$after"))
+Agent Watch's state file: $(ls "$aw_file" 2>&1)
 log:
 $(tail -15 "$log_file")"
     fi

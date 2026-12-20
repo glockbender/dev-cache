@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::adapter::state as adapter;
 use crate::agent;
 use crate::app::Ctx;
 use crate::doctor;
@@ -648,8 +649,35 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
             Json::obj([("set_up", Json::Bool(false))]),
         ));
     };
-    let set = agent::reapply_env(ctx, &state)?;
-    let s = switch::run_locked(ctx, &state, Duration::ZERO)?;
+    let started_at = events::secs(ctx.sys.now());
+    adapter::write(
+        ctx,
+        &adapter::Update {
+            run: Some(adapter::Run::Started(started_at)),
+            ..adapter::Update::default()
+        },
+    );
+    let ran = agent::reapply_env(ctx, &state)
+        .and_then(|set| Ok((set, switch::run_locked(ctx, &state, Duration::ZERO)?)));
+    adapter::write(
+        ctx,
+        &adapter::Update {
+            run: Some(adapter::Run::Ended {
+                started_at,
+                ended_at: events::secs(ctx.sys.now()),
+                error: ran
+                    .as_ref()
+                    .err()
+                    .map(|e| (e.exit_code(), e.message().to_owned())),
+            }),
+            held_by: ran
+                .as_ref()
+                .ok()
+                .map(|(_, s)| adapter::held_after(ctx, &state, s)),
+            ..adapter::Update::default()
+        },
+    );
+    let (set, s) = ran?;
     if matches!(s.volume, Volume::Ready { .. }) {
         events::access_reached(ctx);
     }

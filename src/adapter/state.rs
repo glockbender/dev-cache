@@ -1,0 +1,457 @@
+//! Agent Watch's state file, `agentwatch-state.json` beside dev-cache's own
+//! state: what Agent Watch shows without running dev-cache.
+//!
+//! Its format is the contract's, version 1. It is written whole, atomically
+//! and only under the lock: by the LaunchAgent at the start and the end of
+//! each run, and by `eject` at the start and the end of each eject. Each
+//! write reads the last one for what it does not know itself: the last
+//! run, the last action and since when the LaunchAgent waits. A write that
+//! fails is logged and never fails the command. Nothing is written while
+//! dev-cache is not set up, and `uninstall` removes the file.
+//!
+//! Building it reads no file on the volume or behind the link: the link
+//! itself, the internal state and event files and `launchctl`.
+
+use std::path::{Path, PathBuf};
+
+use crate::app::Ctx;
+use crate::events::{self, Events};
+use crate::force::{Holding, Mode};
+use crate::json::Json;
+use crate::paths::Paths;
+use crate::state::{State, Status};
+use crate::switch::{self, Outcome, Switch};
+use crate::sys::{Holder, Proc};
+use crate::volume::Volume;
+
+/// The most holders a list keeps: the file must stay far below the 64 KB
+/// Agent Watch reads.
+const MAX_HOLDERS: usize = 50;
+
+/// How long a status line holds while the LaunchAgent runs every minute.
+const VALID_FOR: i64 = 180;
+
+/// The longest text Agent Watch shows whole.
+const MAX_TEXT: usize = 200;
+
+/// What a write knows beyond what it reads afresh.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Update {
+    /// A LaunchAgent run started or ended.
+    pub run: Option<Run>,
+    /// An action started or ended.
+    pub action: Option<Action>,
+    /// What the LaunchAgent waits for now; `None` keeps the last.
+    pub held_by: Option<Held>,
+}
+
+/// A LaunchAgent run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Run {
+    /// Started at, in seconds since 1970.
+    Started(i64),
+    /// Ended.
+    Ended {
+        /// When it started.
+        started_at: i64,
+        /// When it ended.
+        ended_at: i64,
+        /// Its exit code and why, if it failed.
+        error: Option<(u8, String)>,
+    },
+}
+
+/// An action of the contract's (`eject`, `eject-force`), run by hand or by
+/// Agent Watch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Action {
+    /// Its id.
+    pub id: &'static str,
+    /// When it started.
+    pub started_at: i64,
+    /// When it ended, with the contract's `outcome` and a text; none while
+    /// it runs.
+    pub ended: Option<(i64, &'static str, String)>,
+}
+
+/// What keeps processes from the LaunchAgent or the volume, by the
+/// contract's `held_by`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Held {
+    /// Nothing.
+    Nothing,
+    /// `reason` (`in_use`, `switch`, `recovery`) and the processes.
+    By {
+        /// The contract's reason.
+        reason: &'static str,
+        /// The processes, at most 50.
+        list: Vec<Holding>,
+        /// Why `lsof` failed, when that holds the switch too.
+        lsof_failed: Option<String>,
+    },
+}
+
+/// Writes the file. Call it with the lock held.
+pub fn write(ctx: &Ctx<'_>, update: &Update) {
+    let state = match State::load(ctx.fs, &ctx.paths) {
+        Ok(Some(state)) => state,
+        Ok(None) => return,
+        Err(e) => {
+            ctx.log(&format!("Agent Watch's state file is not written: {e}"));
+            return;
+        }
+    };
+    let file = ctx.paths.adapter_state_file();
+    let last = ctx
+        .fs
+        .read_to_string(&file)
+        .ok()
+        .and_then(|text| Json::parse(&text).ok());
+    let doc = document(ctx, &state, last.as_ref(), update);
+    let written = ctx
+        .fs
+        .create_dir_all(&ctx.paths.state_dir())
+        .and_then(|()| ctx.fs.write_atomic(&file, doc.to_pretty().as_bytes()));
+    if let Err(e) = written {
+        ctx.log(&format!("could not write {}: {e}", file.display()));
+    }
+}
+
+/// Removes the file, for `uninstall`.
+///
+/// # Errors
+/// When it exists and cannot be removed.
+pub fn remove(ctx: &Ctx<'_>) -> crate::error::Result<()> {
+    let file = ctx.paths.adapter_state_file();
+    match ctx.fs.remove_file(&file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(crate::error::Error::io("remove", &file, &e))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// What the LaunchAgent waits for after the switch `s`.
+///
+/// The processes that hold its flip or a recovery, else, while the link is
+/// on the volume, the running processes of set-up tools that may write
+/// through it (from `ps`, never the volume), else nothing.
+#[must_use]
+pub fn held_after(ctx: &Ctx<'_>, state: &State, s: &Switch) -> Held {
+    let names = switch::writers(state);
+    if let Outcome::Deferred(busy) = &s.outcome {
+        let mut looked = vec![ctx.paths.local_target()];
+        if let (true, Volume::Ready { mount, .. }) = (s.recovery_waits, &s.volume) {
+            looked.push(Paths::external_target(mount));
+        }
+        return Held::By {
+            reason: if s.recovery_waits {
+                "recovery"
+            } else {
+                "switch"
+            },
+            list: holdings(ctx, &names, busy, &looked),
+            lsof_failed: s.lsof_failed.clone(),
+        };
+    }
+    let on_volume =
+        matches!(&s.volume, Volume::Ready { mount, .. } if s.to == Paths::external_target(mount));
+    if !on_volume {
+        return Held::Nothing;
+    }
+    match ctx.sys.processes_named(&names) {
+        Ok(running) => {
+            // Those gone by the time the table was read ended: none holds.
+            let list = holdings(ctx, &names, &running, &[]);
+            if list.is_empty() {
+                Held::Nothing
+            } else {
+                Held::By {
+                    reason: "in_use",
+                    list,
+                    lsof_failed: None,
+                }
+            }
+        }
+        Err(e) => {
+            ctx.log(&format!("in use: {e}"));
+            Held::Nothing
+        }
+    }
+}
+
+/// `procs` as the contract's holders: a process of a set-up tool as
+/// `running`, any other as `lsof` finds it under one of `looked`. One no
+/// longer running, or whose hold is not found, is left out. Nothing is
+/// stopped for these: none is `stoppable`.
+fn holdings(ctx: &Ctx<'_>, names: &[&str], procs: &[Proc], looked: &[PathBuf]) -> Vec<Holding> {
+    let tool = |p: &Proc| names.contains(&p.name.as_str());
+    let table = ctx.sys.process_table().unwrap_or_else(|e| {
+        ctx.log(&format!("held by: {e}"));
+        Vec::new()
+    });
+    let mut held: Vec<Holder> = Vec::new();
+    // Only lsof finds the others: after it failed, there are none to ask
+    // it about again.
+    if procs.iter().any(|p| !tool(p)) {
+        for path in looked {
+            match ctx.sys.holders(path) {
+                Ok(h) => held.extend(h.list),
+                Err(e) => ctx.log(&format!("held by: {e}")),
+            }
+        }
+    }
+    procs
+        .iter()
+        .filter_map(|p| {
+            let started_at = table.iter().find(|t| t.pid == p.pid)?.started_at;
+            let (mode, path) = if tool(p) {
+                (Mode::Running, None)
+            } else {
+                let h = held
+                    .iter()
+                    .filter(|h| h.proc.pid == p.pid)
+                    .max_by_key(|h| h.hold)?;
+                (Mode::of(h.hold), Some(h.path.clone()))
+            };
+            Some(Holding {
+                proc: p.clone(),
+                started_at,
+                mode,
+                path,
+                stoppable: false,
+                folder: None,
+            })
+        })
+        .take(MAX_HOLDERS)
+        .collect()
+}
+
+/// The whole file, from what `ctx` reads, the last file and `update`.
+fn document(ctx: &Ctx<'_>, state: &State, last: Option<&Json>, update: &Update) -> Json {
+    let now = events::secs(ctx.sys.now());
+    let ev = Events::load(ctx.fs, &ctx.paths);
+    let last_service = last.and_then(|l| l.get("service"));
+    let (last_run, run_error) = match &update.run {
+        Some(Run::Started(at)) => (
+            Json::obj([("started_at", Json::Int(*at))]),
+            last_service.and_then(|s| s.get("last_error")).cloned(),
+        ),
+        Some(Run::Ended {
+            started_at,
+            ended_at,
+            error,
+        }) => (
+            Json::obj([
+                ("started_at", Json::Int(*started_at)),
+                ("ended_at", Json::Int(*ended_at)),
+                (
+                    "exit",
+                    Json::Int(error.as_ref().map_or(0, |(code, _)| i64::from(*code))),
+                ),
+            ]),
+            error.as_ref().map(|(_, e)| Json::str(clip(e))),
+        ),
+        None => (
+            last_service
+                .and_then(|s| s.get("last_run"))
+                .cloned()
+                .unwrap_or(Json::Null),
+            last_service.and_then(|s| s.get("last_error")).cloned(),
+        ),
+    };
+    let run_error = run_error.filter(|e| *e != Json::Null);
+    let (service, last_error) = match ctx.sys.agent_loaded() {
+        Ok(true) => run_error.map_or(("enabled", Json::Null), |e| ("failed", e)),
+        Ok(false) => (
+            "failed",
+            Json::str("the LaunchAgent is not loaded; `dev-cache doctor --fix` loads it again"),
+        ),
+        Err(e) => ("failed", Json::str(clip(e.message()))),
+    };
+    let last_held = last.and_then(|l| l.get("held_by"));
+    let held_by = update.held_by.as_ref().map_or_else(
+        || last_held.cloned().unwrap_or(Json::Null),
+        |h| held_json(h, last_held, now),
+    );
+    let target = ctx.fs.read_link(&ctx.paths.link()).ok();
+    let (level, text) = status_line(ctx, state, target.as_deref(), &ev, &held_by);
+    let mut status = vec![
+        ("level".to_owned(), Json::str(level)),
+        ("line".to_owned(), Json::str(text)),
+    ];
+    if service == "enabled" {
+        status.push(("valid_for".to_owned(), Json::Int(VALID_FOR)));
+    }
+    let last_action = update.action.as_ref().map_or_else(
+        || {
+            last.and_then(|l| l.get("last_action"))
+                .cloned()
+                .unwrap_or(Json::Null)
+        },
+        action_json,
+    );
+    let partial = state
+        .tools
+        .values()
+        .any(|t| matches!(t.status, Status::Applying | Status::Restoring));
+    Json::obj([
+        ("contract", Json::Int(super::CONTRACT)),
+        (
+            "tool",
+            Json::obj([
+                ("id", Json::str("dev-cache")),
+                ("version", Json::str(env!("CARGO_PKG_VERSION"))),
+            ]),
+        ),
+        ("program", Json::str(ctx.exe.display().to_string())),
+        ("written_at", Json::Int(now)),
+        ("setup", Json::str(if partial { "partial" } else { "done" })),
+        (
+            "service",
+            Json::obj([
+                ("state", Json::str(service)),
+                ("last_error", last_error),
+                ("last_run", last_run),
+            ]),
+        ),
+        ("status", Json::Obj(status)),
+        ("advice", Json::Null),
+        ("repair_reason", Json::Null),
+        // None until `adapter run` exists.
+        ("actions", Json::Arr(Vec::new())),
+        ("last_action", last_action),
+        ("held_by", held_by.clone()),
+        (
+            "unclean_detach",
+            ev.unclean
+                .as_ref()
+                .map_or(Json::Null, events::Unclean::to_json),
+        ),
+        ("facts", facts(state, target.as_deref(), &held_by)),
+    ])
+}
+
+/// The contract's `status` level and line.
+fn status_line(
+    ctx: &Ctx<'_>,
+    state: &State,
+    link: Option<&Path>,
+    ev: &Events,
+    held_by: &Json,
+) -> (&'static str, String) {
+    let name = &state.volume_name;
+    let reason = held_by.get("reason").and_then(Json::as_str);
+    let Some(link) = link else {
+        return ("problem", "Caches: ~/dev-cache is missing".to_owned());
+    };
+    if ctx.paths.mount_of(link).is_some() {
+        return if reason == Some("recovery") {
+            (
+                "attention",
+                format!("Caches: {name} — waiting for recovery"),
+            )
+        } else {
+            ("ok", format!("Caches: {name}"))
+        };
+    }
+    let (level, what) = if ev.hang.is_some() {
+        ("problem", "disk not answering")
+    } else if reason == Some("recovery") {
+        ("attention", "waiting for recovery")
+    } else if reason == Some("switch") {
+        ("attention", "waiting to switch")
+    } else if ev.situation.as_deref() == Some("unusable") {
+        ("problem", "disk not usable")
+    } else {
+        ("ok", "disk not attached")
+    };
+    (level, format!("Caches: local — {what}"))
+}
+
+/// `held_by`: since when is kept while the reason stays.
+fn held_json(held: &Held, last: Option<&Json>, now: i64) -> Json {
+    let Held::By {
+        reason,
+        list,
+        lsof_failed,
+    } = held
+    else {
+        return Json::Null;
+    };
+    let since = last
+        .filter(|l| l.get("reason").and_then(Json::as_str) == Some(*reason))
+        .and_then(|l| l.get("since"))
+        .and_then(Json::as_i64)
+        .unwrap_or(now);
+    let mut pairs = vec![
+        ("reason".to_owned(), Json::str(*reason)),
+        ("since".to_owned(), Json::Int(since)),
+        (
+            "list".to_owned(),
+            Json::Arr(list.iter().map(Holding::to_json).collect()),
+        ),
+    ];
+    if let Some(e) = lsof_failed {
+        pairs.push(("lsof_failed".to_owned(), Json::str(clip(e))));
+    }
+    Json::Obj(pairs)
+}
+
+fn action_json(action: &Action) -> Json {
+    let mut pairs = vec![
+        ("id".to_owned(), Json::str(action.id)),
+        ("started_at".to_owned(), Json::Int(action.started_at)),
+    ];
+    if let Some((ended_at, outcome, text)) = &action.ended {
+        pairs.extend([
+            ("ended_at".to_owned(), Json::Int(*ended_at)),
+            ("outcome".to_owned(), Json::str(*outcome)),
+            ("text".to_owned(), Json::str(clip(text))),
+        ]);
+    }
+    Json::Obj(pairs)
+}
+
+/// Pairs for the page, which Agent Watch shows as they are.
+fn facts(state: &State, link: Option<&Path>, held_by: &Json) -> Json {
+    let fact = |label: &str, value: String| {
+        Json::obj([
+            ("label", Json::str(label)),
+            ("value", Json::str(clip(&value))),
+        ])
+    };
+    let tools: Vec<&str> = state.tools.keys().map(String::as_str).collect();
+    let mut list = vec![
+        fact(
+            "Link",
+            link.map_or_else(|| "missing".to_owned(), |l| l.display().to_string()),
+        ),
+        fact("Volume", state.volume_name.clone()),
+        fact(
+            "Tools",
+            if tools.is_empty() {
+                "none".to_owned()
+            } else {
+                tools.join(", ")
+            },
+        ),
+    ];
+    if let Some(e) = held_by.get("lsof_failed").and_then(Json::as_str) {
+        list.push(fact("Waiting for", format!("a list of open files ({e})")));
+    }
+    Json::Arr(list)
+}
+
+/// `text` cut to [`MAX_TEXT`] characters, with an ellipsis.
+fn clip(text: &str) -> String {
+    if text.chars().count() <= MAX_TEXT {
+        return text.to_owned();
+    }
+    let mut cut: String = text.chars().take(MAX_TEXT - 1).collect();
+    cut.push('…');
+    cut
+}
+
+#[cfg(test)]
+mod tests;

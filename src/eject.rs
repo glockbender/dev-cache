@@ -362,7 +362,10 @@ fn unmount_when_closed(
 fn unflag(ctx: &Ctx<'_>, mount: &Path, uuid: &str, text: &str) -> Result<()> {
     let file = ctx.paths.cleared_flag();
     let saved = match switch::saved_flag(ctx, uuid) {
-        switch::Saved::Other(other) => Err(format!("it holds the flag of volume {other}")),
+        switch::Saved::Other(other) => Err(format!(
+            "it holds the flag of volume {other}, which an eject cleared before its unmount; \
+             remove that file if volume {other} is gone for good"
+        )),
         _ => ctx
             .fs
             .create_dir_all(&ctx.paths.state_dir())

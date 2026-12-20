@@ -85,7 +85,10 @@ impl Cleared {
                 format!("dirty flag: {cut}; it comes back as it was at the next switch")
             }
             (Some(uuid), false, _) => format!(
-                "dirty flag of volume {uuid}: {cut}; that volume is recovered once attached again"
+                "dirty flag of volume {uuid}: {cut}; that volume is recovered once ready again. \
+                 Until then an eject of another volume keeps that one's flag, so it is recovered \
+                 at its next attach; if volume {uuid} is gone for good, remove \
+                 ~/Library/Application Support/dev-cache/cleared-flag"
             ),
             (None, false, _) => {
                 "the dirty flag an eject cleared cannot be read: the volume found ready next is \
@@ -533,6 +536,10 @@ mod tests {
         let damaged = cleared(&ctx, &ready).unwrap();
         assert_eq!((damaged.volume, damaged.here), (None, true));
         assert!(!cleared(&ctx, &gone).unwrap().here);
+        // A first line that names no volume is not the one of no volume.
+        save("\nin use since 1\n");
+        let nameless = cleared(&ctx, &gone).unwrap();
+        assert_eq!((nameless.volume, nameless.here), (None, false));
         // Back on the volume, it is moot.
         std::fs::write(switch::dirty_flag(&mount), "x").unwrap();
         assert_eq!(cleared(&ctx, &ready), None);
@@ -558,7 +565,9 @@ mod tests {
         assert!(owed.contains("attached again since, or that cannot be told: it comes back, and the next switch recovers it"), "{owed}");
         assert!(!owed.lines().any(|l| l == "dirty flag: clear"), "{owed}");
         assert!(lines(stayed).contains("it comes back as it was at the next switch"));
-        assert!(lines(elsewhere.clone()).contains("dirty flag of volume U: cleared by an eject"));
+        let other = lines(elsewhere.clone());
+        assert!(other.contains("dirty flag of volume U: cleared by an eject"));
+        assert!(other.contains("remove ~/Library/Application Support/dev-cache/cleared-flag"));
         let unread = Cleared {
             volume: None,
             here: false,

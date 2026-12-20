@@ -360,7 +360,9 @@ pub(crate) fn saved_flag(ctx: &Ctx<'_>, uuid: &str) -> Saved {
         Err(e) if e.kind() == ErrorKind::NotFound => Saved::None,
         Err(e) => Saved::Damaged(e.to_string()),
         Ok(text) => match text.split_once('\n') {
-            Some((saved, flag)) if saved == uuid => Saved::Mine(flag.to_owned()),
+            Some((saved, flag)) if !saved.is_empty() && saved == uuid => {
+                Saved::Mine(flag.to_owned())
+            }
             Some((saved, _)) if !saved.is_empty() => Saved::Other(saved.to_owned()),
             _ => Saved::Damaged("it names no volume".to_owned()),
         },
@@ -413,7 +415,8 @@ fn restore_cleared_flag(ctx: &Ctx<'_>, mount: &Path, uuid: &str, text: &str) -> 
 
 /// Puts the flag eject cleared on the volume `uuid`, ready at `mount`, back
 /// as it was, whatever the attachment: for `uninstall`, after which no run
-/// compares it, and the flag's own attachment tells the next one.
+/// tells whether the disk left. The next `init` finds the link off the
+/// volume and the flag on it, and recovers it once.
 ///
 /// # Errors
 /// When the flag cannot be written back.

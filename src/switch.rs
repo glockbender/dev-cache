@@ -337,56 +337,100 @@ pub(crate) fn reattached_since_flag(
     current.map(|c| c.id() != recorded)
 }
 
-/// Puts back the dirty flag an eject removed from the volume at `mount`
-/// before an unmount it did not see through (see [`events::Unflagged`]),
-/// when the disk was attached again since, or that cannot be told: writes
-/// may have been cut, and the recovery is owed. While the disk stays
-/// attached the record stays, until a run sets the flag again (see
-/// [`note`]) or an eject sees the unmount through; a flag in place makes
-/// it moot.
+/// The dirty flag eject cleared before an unmount it has not seen through,
+/// as it saved it (see [`settle_cleared_flag`]); `None` when it saved none.
+/// A file that cannot be read counts as a flag that records nothing, so a
+/// recovery runs: nothing tells it is not owed.
+pub(crate) fn cleared_flag(ctx: &Ctx<'_>) -> Option<String> {
+    let file = ctx.paths.cleared_flag();
+    match ctx.fs.read_to_string(&file) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => {
+            ctx.log(&format!(
+                "cannot read {}: {e}; taken as a dirty flag that records nothing",
+                file.display()
+            ));
+            Some(String::new())
+        }
+    }
+}
+
+/// Drops what eject saved of the flag it cleared. A failure only logs: the
+/// next run with the volume ready drops it again (see
+/// [`settle_cleared_flag`]).
+pub(crate) fn drop_cleared_flag(ctx: &Ctx<'_>) {
+    let file = ctx.paths.cleared_flag();
+    match ctx.fs.remove_file(&file) {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            ctx.log(&format!("could not remove {}: {e}", file.display()));
+        }
+        _ => {}
+    }
+}
+
+/// Writes `text`, the flag eject cleared, back on the volume at `mount`;
+/// from then on that flag carries whatever recovery is owed.
+fn restore_cleared_flag(ctx: &Ctx<'_>, mount: &Path, text: &str) -> Result<()> {
+    let flag = dirty_flag(mount);
+    ctx.fs
+        .write_atomic(&flag, text.as_bytes())
+        .map_err(|e| Error::io("write", &flag, &e))?;
+    drop_cleared_flag(ctx);
+    Ok(())
+}
+
+/// Deals with the dirty flag an eject cleared before an unmount it did not
+/// see through (taken over or killed in between), for the volume, ready at
+/// `mount`. Something `lsof` missed may have written there since, and the
+/// disk may have been pulled.
+///
+/// The flag comes back at once when the disk was attached again since, or
+/// that cannot be told, so that this run recovers it. While the disk stays
+/// attached nothing was cut, and it comes back when a run sets the flag
+/// again (see [`set_flag`]), naming the attachment it named: a disk pulled
+/// in between is then still found attached again. A flag in place makes
+/// what eject saved moot.
+///
+/// Only the volume that `state.json` names is ever ready, so what eject
+/// saved is the volume's, wherever the volume is mounted now. It is kept
+/// apart from the event file, whose damage would lose it.
 ///
 /// # Errors
 /// When the flag cannot be written back.
-pub(crate) fn settle_unflagged(ctx: &Ctx<'_>, mount: &Path) -> Result<()> {
-    let Some(record) = Events::load(ctx.fs, &ctx.paths)
-        .unflagged
-        .filter(|u| u.mount == mount)
-    else {
+pub(crate) fn settle_cleared_flag(ctx: &Ctx<'_>, mount: &Path) -> Result<()> {
+    let Some(text) = cleared_flag(ctx) else {
         return Ok(());
     };
-    let flag = dirty_flag(mount);
-    if ctx.fs.symlink_metadata(&flag).is_err() {
-        let current = attachment(ctx, mount);
-        let stayed = flag_field(&record.flag, "attach")
-            .zip(current.as_ref())
-            .is_some_and(|(recorded, current)| current.id() == recorded);
-        if stayed {
-            return Ok(());
-        }
-        ctx.fs
-            .write_atomic(&flag, record.flag.as_bytes())
-            .map_err(|e| Error::io("write", &flag, &e))?;
-        ctx.log(&format!(
-            "an eject of {} ended before its unmount, and the disk was attached again since: \
-             its dirty flag is back",
-            mount.display()
-        ));
+    if ctx.fs.symlink_metadata(&dirty_flag(mount)).is_ok() {
+        drop_cleared_flag(ctx);
+        return Ok(());
     }
-    watch::guarded(|| {
-        let mut ev = Events::load(ctx.fs, &ctx.paths);
-        if ev.unflagged.as_ref().is_some_and(|u| u.mount == mount) {
-            ev.unflagged = None;
-            if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
-                ctx.log(&format!("could not record the flag as back: {e}"));
-            }
-        }
-    });
+    let current = attachment(ctx, mount);
+    let stayed = flag_field(&text, "attach")
+        .zip(current.as_ref())
+        .is_some_and(|(recorded, current)| current.id() == recorded);
+    if stayed {
+        return Ok(());
+    }
+    restore_cleared_flag(ctx, mount, &text)?;
+    ctx.log(&format!(
+        "an eject of {} ended before its unmount, and the disk was attached again since \
+         (or that cannot be told): its dirty flag is back",
+        mount.display()
+    ));
     Ok(())
 }
 
 /// Writes a new dirty flag: in use from now, in this attachment of the disk.
 /// An attachment that cannot be read is left out; the next sighting adds it.
+///
+/// The flag an eject cleared comes back instead (see
+/// [`settle_cleared_flag`]).
 fn set_flag(ctx: &Ctx<'_>, mount: &Path) -> Result<()> {
+    if let Some(text) = cleared_flag(ctx) {
+        return restore_cleared_flag(ctx, mount, &text);
+    }
     let now = secs(ctx.sys.now());
     let attach = attachment(ctx, mount).map(|a| a.id());
     write_flag(ctx, &dirty_flag(mount), now, now, attach.as_deref())
@@ -781,13 +825,6 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool) {
 /// [`note`] for a volume that is ready; returns the situation.
 fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) -> &'static str {
     let was_deferred = ev.situation.as_deref() == Some("deferred");
-    // Unless deferred, the switch set the flag again.
-    if !matches!(s.outcome, Outcome::Deferred(_))
-        && let Volume::Ready { mount, .. } = &s.volume
-        && ev.unflagged.as_ref().is_some_and(|u| &u.mount == mount)
-    {
-        ev.unflagged = None;
-    }
     if s.reattached && !was_deferred {
         ev.record(
             now,
@@ -883,7 +920,7 @@ pub fn apply(ctx: &Ctx<'_>, state: &State, volume: Volume, wait: Duration) -> Re
         return Ok(result);
     };
     let mount = mount.clone();
-    settle_unflagged(ctx, &mount)?;
+    settle_cleared_flag(ctx, &mount)?;
     if from.as_deref() == Some(desired.as_path()) {
         ensure_target(ctx, &desired, state)?;
         if !mark_seen(ctx, &mount)? {
@@ -1173,19 +1210,19 @@ mod tests {
 
     impl World {
         /// What eject does up to its unmount, which it then does not see
-        /// through: the link local, the flag removed and its text recorded.
+        /// through: the link local, the flag saved and removed.
         fn unflag(&self) -> String {
             let ctx = self.ctx(&RealFs);
             flip(&ctx, &self.paths.local_target()).unwrap();
             let text = self.flag();
-            let mut ev = self.events();
-            ev.unflagged = Some(events::Unflagged {
-                mount: self.mount(),
-                flag: text.clone(),
-            });
-            ev.save(&RealFs, &self.paths).unwrap();
+            fs::create_dir_all(self.paths.state_dir()).unwrap();
+            fs::write(self.paths.cleared_flag(), &text).unwrap();
             fs::remove_file(dirty_flag(&self.mount())).unwrap();
             text
+        }
+
+        fn saved(&self) -> bool {
+            self.paths.cleared_flag().exists()
         }
     }
 
@@ -1196,8 +1233,8 @@ mod tests {
         w.attach_at("B-1", t0);
         w.noted(t0, w.ready());
         let kept = w.cache_file("kept-d", t0 + MIN);
-        w.unflag();
-        // A run held up by a build sets no flag: the record stays.
+        let text = w.unflag();
+        // A run held up by a build sets no flag: what eject saved stays.
         w.sys.procs.borrow_mut().push(Proc {
             pid: 7,
             name: "go".into(),
@@ -1205,50 +1242,110 @@ mod tests {
         let s = w.noted(t0 + 2 * MIN, w.ready());
         assert!(matches!(s.outcome, Outcome::Deferred(_)));
         assert!(!dirty_flag(&w.mount()).exists());
-        assert!(w.events().unflagged.is_some());
-        // The disk stayed attached: nothing was cut, and the flag is set again.
+        assert!(w.saved());
+        // The disk stayed attached: nothing was cut, and the flag eject
+        // cleared is back, as it was.
         w.sys.procs.borrow_mut().clear();
         let s = w.noted(t0 + 3 * MIN, w.ready());
         assert_eq!(s.outcome, Outcome::Flipped);
         assert!(s.recovery.is_none());
         assert!(kept.exists());
-        assert!(dirty_flag(&w.mount()).exists());
-        assert!(w.events().unflagged.is_none());
+        assert_eq!(w.flag(), text);
+        assert!(!w.saved());
 
         // Cut off again, and the disk pulled and attached again before any
         // run: the flag comes back, and the recovery runs.
         w.noted(t0 + DAY, w.ready());
         let cut = w.cache_file("cut-d", t0 + DAY + MIN);
-        let text = w.unflag();
+        w.unflag();
         w.attach_at("B-1", t0 + DAY + 2 * MIN);
         let s = w.noted(t0 + DAY + 3 * MIN, w.ready());
         assert_eq!(s.recovery.as_ref().unwrap().recent, 1, "{}", w.log());
         assert!(!cut.exists());
         assert!(kept.exists());
-        assert!(w.events().unflagged.is_none());
+        assert!(!w.saved());
         assert!(w.log().contains("its dirty flag is back"), "{}", w.log());
-        assert!(text.contains("attach "), "{text}");
 
-        // A record found beside a flag is moot: it goes, and nothing else.
-        let mut ev = w.events();
-        ev.unflagged = Some(events::Unflagged {
-            mount: w.mount(),
-            flag: String::new(),
-        });
-        ev.save(&RealFs, &w.paths).unwrap();
+        // What eject saved, found beside a flag, is moot.
+        fs::write(w.paths.cleared_flag(), "").unwrap();
         let flag = w.flag();
-        settle_unflagged(&w.ctx(&RealFs), &w.mount()).unwrap();
-        assert!(w.events().unflagged.is_none());
+        settle_cleared_flag(&w.ctx(&RealFs), &w.mount()).unwrap();
+        assert!(!w.saved());
         assert_eq!(w.flag(), flag);
-        // A record of another volume is left alone.
-        let mut ev = w.events();
-        ev.unflagged = Some(events::Unflagged {
-            mount: "/elsewhere".into(),
-            flag: String::new(),
-        });
-        ev.save(&RealFs, &w.paths).unwrap();
-        settle_unflagged(&w.ctx(&RealFs), &w.mount()).unwrap();
-        assert!(w.events().unflagged.is_some());
+    }
+
+    #[test]
+    fn a_cleared_flag_is_the_volumes_wherever_it_is_mounted_again() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        let cut = w.cache_file("cut-d", t0 + MIN);
+        w.unflag();
+        // Pulled and attached again under another name.
+        let moved = w.dir.path().join("vol 1");
+        fs::rename(w.mount(), &moved).unwrap();
+        w.attach_at("B-1", t0 + 2 * MIN);
+        let s = w.noted(
+            t0 + 3 * MIN,
+            Volume::Ready {
+                mount: moved.clone(),
+                uuid: "U".into(),
+            },
+        );
+        assert_eq!(s.recovery.as_ref().unwrap().recent, 1, "{}", w.log());
+        assert!(!moved.join("dev-cache/go-build/00/cut-d").exists());
+        assert!(!cut.exists());
+        assert!(!w.saved());
+    }
+
+    #[test]
+    fn a_disk_attached_again_while_a_run_waits_still_owes_its_recovery() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        let cut = w.cache_file("cut-d", t0 + MIN);
+        let text = w.unflag();
+        // The run found the disk as it was, waited, and the disk was pulled
+        // and attached again meanwhile: the flag it then sets is the one
+        // eject cleared, naming the old attachment.
+        w.attach_at("B-1", t0 + 2 * MIN);
+        let ctx = w.ctx(&RealFs);
+        mark_dirty(&ctx, &w.mount()).unwrap();
+        assert_eq!(w.flag(), text);
+        assert!(!w.saved());
+        flip(&ctx, &w.external()).unwrap();
+        // So the next run finds the reattach, and recovers.
+        let s = w.noted(t0 + 3 * MIN, w.ready());
+        assert!(s.reattached);
+        assert!(s.recovery.is_some(), "{}", w.log());
+        assert!(!cut.exists());
+    }
+
+    #[test]
+    fn a_cleared_flag_that_cannot_be_read_owes_a_recovery() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        let cut = w.cache_file("cut-d", t0 + MIN);
+        w.unflag();
+        // A damaged event file loses nothing: the flag is kept apart.
+        fs::write(w.paths.events_file(), "{ damaged").unwrap();
+        // And one that cannot be read counts as a flag that records nothing,
+        // even with the disk never gone.
+        fs::remove_file(w.paths.cleared_flag()).unwrap();
+        fs::create_dir(w.paths.cleared_flag()).unwrap();
+        fs::write(w.paths.cleared_flag().join("x"), "").unwrap();
+        let ctx = w.ctx(&RealFs);
+        settle_cleared_flag(&ctx, &w.mount()).unwrap();
+        assert_eq!(w.flag(), "");
+        assert!(w.log().contains("records nothing"), "{}", w.log());
+        fs::remove_dir_all(w.paths.cleared_flag()).unwrap();
+        let s = w.noted(t0 + 2 * MIN, w.ready());
+        assert!(s.recovery.is_some(), "{}", w.log());
+        assert!(!cut.exists());
     }
 
     #[test]
@@ -1263,12 +1360,12 @@ mod tests {
         let s = w.noted(t0 + 2 * MIN, w.ready());
         assert!(s.recovery.is_some(), "{}", w.log());
         assert!(!cut.exists());
-        // The flag cannot be put back: the run fails, and the record stays.
+        // The flag cannot be put back: the run fails, and nothing is lost.
         w.unflag();
         let failing = FailFs(Steps::failing_at(0));
         let ctx = w.ctx(&failing);
-        assert!(settle_unflagged(&ctx, &w.mount()).is_err());
-        assert!(w.events().unflagged.is_some());
+        assert!(settle_cleared_flag(&ctx, &w.mount()).is_err());
+        assert!(w.saved());
     }
 
     #[test]

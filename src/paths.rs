@@ -129,6 +129,13 @@ impl Paths {
         self.state_dir().join("events.json")
     }
 
+    /// The dirty flag eject cleared before an unmount it has not seen
+    /// through; see `switch::settle_cleared_flag`.
+    #[must_use]
+    pub fn cleared_flag(&self) -> PathBuf {
+        self.state_dir().join("cleared-flag")
+    }
+
     /// The step log.
     #[must_use]
     pub fn log_file(&self) -> PathBuf {

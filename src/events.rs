@@ -7,10 +7,8 @@
 //! A file that cannot be read reads as empty, and the next save first moves
 //! it aside: it only tells what happened, and nothing that keeps data safe
 //! depends on it, except that a volume left only because it did not answer
-//! is not recovered when it answers again (see [`Hang`]), and the dirty flag
-//! an eject removed before an unmount it did not see through (see
-//! [`Unflagged`]). A file from a newer version reads as empty too, and is
-//! never written over; eject then keeps the flag.
+//! is not recovered when it answers again (see [`Hang`]). A file from a
+//! newer version reads as empty too, and is never written over.
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -105,21 +103,6 @@ pub struct Hang {
     pub left_volume: bool,
 }
 
-/// A dirty flag eject removed before an unmount it did not see through.
-///
-/// The eject was taken over or killed in between. Until a run sets the flag
-/// again, or an eject sees an unmount through, the volume may still be
-/// written to (by something `lsof` missed) and pulled; a run that then finds
-/// it attached again puts the flag back (see `switch::settle_unflagged`),
-/// so that it is recovered.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Unflagged {
-    /// The volume's mount point.
-    pub mount: PathBuf,
-    /// The flag's text, with the attachment it was last seen in use in.
-    pub flag: String,
-}
-
 /// The whole file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Events {
@@ -131,8 +114,6 @@ pub struct Events {
     pub situation: Option<String>,
     /// The volume does not answer.
     pub hang: Option<Hang>,
-    /// Eject removed the dirty flag and has not unmounted the volume yet.
-    pub unflagged: Option<Unflagged>,
     /// When `init` asked the LaunchAgent to reach the volume.
     pub access_asked: Option<i64>,
     /// When the LaunchAgent last reached it after being asked.
@@ -161,7 +142,6 @@ impl Default for Events {
             notified: 0,
             situation: None,
             hang: None,
-            unflagged: None,
             access_asked: None,
             access_answered: None,
             events: Vec::new(),
@@ -319,15 +299,6 @@ impl Events {
                     ])
                 }),
             ),
-            (
-                "unflagged",
-                self.unflagged.as_ref().map_or(Json::Null, |u| {
-                    Json::obj([
-                        ("mount", Json::str(u.mount.display().to_string())),
-                        ("flag", Json::str(u.flag.clone())),
-                    ])
-                }),
-            ),
             ("access_asked", opt_int(self.access_asked)),
             ("access_answered", opt_int(self.access_answered)),
             (
@@ -356,14 +327,6 @@ impl Events {
                 left_volume: h.get("left_volume")?.as_bool()?,
             }),
         };
-        // Absent from older files.
-        let unflagged = match json.get("unflagged") {
-            None | Some(Json::Null) => None,
-            Some(u) => Some(Unflagged {
-                mount: PathBuf::from(u.get("mount")?.as_str()?),
-                flag: u.get("flag")?.as_str()?.to_owned(),
-            }),
-        };
         let events = json
             .get("events")?
             .as_array()?
@@ -382,7 +345,6 @@ impl Events {
             notified: json.get("notified")?.as_i64()?,
             situation: json.get("situation")?.as_str().map(str::to_owned),
             hang,
-            unflagged,
             access_asked: opt_int("access_asked"),
             access_answered: opt_int("access_answered"),
             events,
@@ -446,10 +408,6 @@ mod tests {
             left_volume: true,
         });
         ev.access_asked = Some(9);
-        ev.unflagged = Some(Unflagged {
-            mount: "/Volumes/devcache".into(),
-            flag: "in use since 1; seen 2\n".into(),
-        });
         ev.save(&RealFs, &paths).unwrap();
         let back = Events::load(&RealFs, &paths);
         assert_eq!(back, ev);
@@ -473,7 +431,6 @@ mod tests {
         assert_eq!(ev.found, Found::Current);
         // A probe with no start time is never taken for one still waiting.
         assert_eq!(ev.hang.unwrap().probe, Probe { pid: 7, started: 0 });
-        assert!(ev.unflagged.is_none());
     }
 
     #[test]

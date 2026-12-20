@@ -381,7 +381,10 @@ mod tests {
             f();
             let _ = tx.send(());
         });
-        rx.recv_timeout(Duration::from_millis(300)).is_err()
+        matches!(
+            rx.recv_timeout(Duration::from_millis(300)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        )
     }
 
     #[test]

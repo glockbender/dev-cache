@@ -206,8 +206,33 @@ if [[ $(aw status.line) == "Caches: devcache" ]] &&
 else
     fail "Agent Watch's state file" "$(cat "$aw_file" "$work/describe.jsonl" 2>&1 | head -60); took ${took}s; go $(command -v go); found $go_found, outside $go_outside"
 fi
+# 2e. grant-access touches the volume only through a one-off launchd job
+#     running this binary, then removes the job and its files. This VM
+#     raises no question, so access is granted at once.
+probe_job="gui/$(id -u)/$label.access-probe"
+state_dir="$HOME/Library/Application Support/dev-cache"
+dc adapter grant-access --json --contract 1 >"$work/grant.jsonl" 2>&1
+grant_code=$?
+probe_left=$(compgen -G "$state_dir/access-probe*")
+if ((grant_code == 0)) && grep -q '"outcome":"done"' "$work/grant.jsonl" &&
+    ! launchctl print "$probe_job" >/dev/null 2>&1 && [[ -z $probe_left ]] &&
+    [[ $(aw access.state) == granted ]] &&
+    [[ $(plutil -extract state raw -o - "$state_dir/access.json" 2>/dev/null) == granted ]]; then
+    pass "grant-access through a one-off launchd job"
+else
+    fail "grant-access" "exit $grant_code: $(cat "$work/grant.jsonl"); left: $probe_left; job: $(launchctl print "$probe_job" 2>&1 | head -2); state file: $(aw access.state); record: $(cat "$state_dir/access.json" 2>&1)"
+fi
 dc eject >/dev/null
 detach
+# Without the disk the job finds nothing: no answer to record.
+dc adapter grant-access --json --contract 1 >"$work/grant-none.jsonl" 2>&1
+grant_code=$?
+if ((grant_code == 1)) && grep -q '"code":"no_volume"' "$work/grant-none.jsonl" &&
+    ! launchctl print "$probe_job" >/dev/null 2>&1; then
+    pass "grant-access without the disk"
+else
+    fail "grant-access without the disk" "exit $grant_code: $(cat "$work/grant-none.jsonl")"
+fi
 attach "$work/main"
 if t=$(wait_for 90 link_is "$external"); then
     if ((t <= 15)); then pass "agent flips on mount (${t}s)"; else fail "WatchPaths on mount" "only after ${t}s (StartInterval)"; fi

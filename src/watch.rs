@@ -203,6 +203,15 @@ pub fn guarded<T>(f: impl FnOnce() -> T) -> T {
     WATCH.try_guarded(f).unwrap_or_else(|| wait_for_exit())
 }
 
+/// Whether the watcher may probe the volume now. Without access for the
+/// certificate dev-cache is signed with, a LaunchAgent run touches nothing
+/// of it, and nor may this thread, which may look before the run's switch:
+/// macOS would ask in dev-cache's own name, maybe with nobody at the Mac.
+/// A command run from a terminal is asked about in the terminal's name.
+fn may_probe(ctx: &Ctx<'_>, agent: bool) -> bool {
+    !agent || crate::access::closed(ctx).is_none()
+}
+
 /// Starts the watcher. It probes only while the process holds the lock.
 /// `agent`: a LaunchAgent run, which ends quietly; another command reports
 /// [`STOPPED`] and fails.
@@ -219,6 +228,9 @@ pub fn start(paths: Paths, sys: RealSys, exe: PathBuf, json: bool, agent: bool) 
                 sys: &sys,
                 exe: exe.clone(),
             };
+            if !may_probe(&ctx, agent) {
+                continue;
+            }
             if let Some(m) = link_mount(&ctx)
                 && !mounts.contains(&m)
             {
@@ -310,6 +322,29 @@ mod tests {
 
     fn v() -> &'static Path {
         Path::new("/V/a")
+    }
+
+    #[test]
+    fn without_access_a_launchagent_run_is_not_probed() {
+        use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/a/dev-cache"),
+        };
+        assert!(may_probe(&ctx, true));
+        std::fs::create_dir_all(paths.state_dir()).unwrap();
+        std::fs::write(
+            paths.access_file(),
+            r#"{"version": 1, "state": "denied", "certificate_sha1": null, "changed_at": 1}"#,
+        )
+        .unwrap();
+        assert!(!may_probe(&ctx, true));
+        assert!(may_probe(&ctx, false));
     }
 
     #[test]

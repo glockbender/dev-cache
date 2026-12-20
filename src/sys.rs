@@ -36,6 +36,9 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// `doctor` run it without the hang watcher.
 pub const LSOF_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long `launchctl bootout` of a job may take.
+const JOB_STOP_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// The hidden subcommand that shows a notification (see [`Sys::notify`]).
 pub const NOTIFY_ARG: &str = "__notify";
 
@@ -408,6 +411,29 @@ pub trait Sys {
     /// When `codesign` cannot be run or cannot read the program.
     fn signature(&self, program: &Path) -> Result<Signature>;
 
+    /// The SHA-1 of the certificate `program` is signed with, as its
+    /// designated requirement names it (`certificate leaf = H"…"` in
+    /// `codesign -d -r-`), in capitals; `None` when it names none: signed
+    /// ad hoc, or not signed at all.
+    ///
+    /// # Errors
+    /// When `codesign` cannot be run or cannot read the program.
+    fn certificate(&self, program: &Path) -> Result<Option<String>>;
+
+    /// Loads the launchd job in `plist` into the login session; it starts
+    /// at once.
+    ///
+    /// # Errors
+    /// When `launchctl bootstrap` fails, and always in a sandbox.
+    fn job_start(&self, plist: &Path) -> Result<()>;
+
+    /// Removes the launchd job `label`, ending its process; succeeds when it
+    /// is not loaded, and does nothing in a sandbox.
+    ///
+    /// # Errors
+    /// When `launchctl bootout` fails for another reason or does not end.
+    fn job_stop(&self, label: &str) -> Result<()>;
+
     /// Running processes whose command name is one of `names`.
     ///
     /// # Errors
@@ -686,6 +712,22 @@ pub fn parse_signature(text: &str) -> Signature {
         identifier: field("Identifier="),
         authority: field("Authority="),
     }
+}
+
+/// The certificate SHA-1 a designated requirement names, in capitals.
+///
+/// `codesign -d -r-` prints it as `certificate leaf = H"…"`; an ad-hoc
+/// signature prints its requirement as a comment, `# designated => cdhash
+/// H"…"`.
+#[must_use]
+pub fn parse_certificate(text: &str) -> Option<String> {
+    let requirement = text
+        .lines()
+        .find_map(|l| l.strip_prefix("designated => "))?;
+    let (_, rest) = requirement.split_once("certificate leaf = H\"")?;
+    let (hex, _) = rest.split_once('"')?;
+    (hex.len() == 40 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_uppercase())
 }
 
 /// A field of `diskutil info` output, such as `Volume UUID`.
@@ -1295,6 +1337,70 @@ impl Sys for RealSys {
         }
     }
 
+    fn certificate(&self, program: &Path) -> Result<Option<String>> {
+        let out = run("/usr/bin/codesign", &["-d", "-r-", path_arg(program)?])?;
+        if out.status.success() {
+            return Ok(parse_certificate(&String::from_utf8_lossy(&out.stdout)));
+        }
+        let text = String::from_utf8_lossy(&out.stderr);
+        if text.contains("code object is not signed at all") {
+            Ok(None)
+        } else {
+            Err(Error::new(format!(
+                "cannot read the signature of {}: {}",
+                program.display(),
+                text.trim()
+            )))
+        }
+    }
+
+    fn job_start(&self, plist: &Path) -> Result<()> {
+        if self.sandbox.is_some() {
+            return Err(Error::new("a sandbox starts no launchd job"));
+        }
+        run_ok(
+            "/bin/launchctl",
+            &["bootstrap", &format!("gui/{}", uid()?), path_arg(plist)?],
+        )
+        .map(drop)
+    }
+
+    fn job_stop(&self, label: &str) -> Result<()> {
+        if self.sandbox.is_some() {
+            return Ok(());
+        }
+        let target = format!("gui/{}/{label}", uid()?);
+        let loaded = || run("/bin/launchctl", &["print", &target]).map(|o| o.status.success());
+        if !loaded()? {
+            return Ok(());
+        }
+        // launchd may wait for the job's process to end, and one blocked
+        // by macOS may not end until the question is answered.
+        let mut child = Command::new("/bin/launchctl")
+            .args(["bootout", &target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| Error::new(format!("cannot run launchctl: {e}")))?;
+        if !wait_up_to(&mut child, JOB_STOP_TIMEOUT) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::new(format!(
+                "launchctl bootout {target} did not end within {JOB_STOP_TIMEOUT:?}"
+            )));
+        }
+        // As for the LaunchAgent: the job goes after the command returns,
+        // and a bootstrap before that fails.
+        for _ in 0..50 {
+            if !loaded()? {
+                return Ok(());
+            }
+            self.sleep(Duration::from_millis(100));
+        }
+        Err(Error::new(format!("launchd still has {target}")))
+    }
+
     fn processes_named(&self, names: &[&str]) -> Result<Vec<Proc>> {
         let listing = if let Some(sandbox) = &self.sandbox {
             let file = sandbox.join("processes");
@@ -1496,6 +1602,25 @@ mod tests {
     }
 
     #[test]
+    fn parses_the_certificate_a_requirement_names() {
+        // `codesign -d -r-` output as for `make install`'s self-signed
+        // certificate (a made-up hash), and the linker's ad-hoc signature.
+        let signed = "designated => identifier \"io.github.glockbender.dev-cache\" and certificate leaf = H\"0123456789abcdef0123456789abcdef01234567\"\n";
+        assert_eq!(
+            parse_certificate(signed).as_deref(),
+            Some("0123456789ABCDEF0123456789ABCDEF01234567")
+        );
+        let adhoc = "# designated => cdhash H\"35cf4c2676058398cf84f195b7ceb0fd2a63092e\"\n";
+        assert_eq!(parse_certificate(adhoc), None);
+        // A Developer ID requirement names the team, not the certificate.
+        let team = "designated => identifier \"x\" and anchor apple generic and certificate leaf[subject.OU] = ABCDE12345\n";
+        assert_eq!(parse_certificate(team), None);
+        let short = "designated => certificate leaf = H\"01234567\"\n";
+        assert_eq!(parse_certificate(short), None);
+        assert_eq!(parse_certificate(""), None);
+    }
+
+    #[test]
     fn reads_the_attachment_of_a_real_volume() {
         let sys = RealSys::new(None);
         let a = sys.attachment(Path::new("/")).unwrap();
@@ -1538,6 +1663,33 @@ mod tests {
             err.message().contains("cannot read the signature"),
             "{err:?}"
         );
+        // No certificate for an ad-hoc signature, none for no signature,
+        // and Apple's own requirement names none either.
+        assert_eq!(sys.certificate(&me).unwrap(), None);
+        assert_eq!(sys.certificate(&script).unwrap(), None);
+        assert_eq!(sys.certificate(Path::new("/bin/ls")).unwrap(), None);
+        let err = sys.certificate(&dir.path().join("missing")).unwrap_err();
+        assert!(
+            err.message().contains("cannot read the signature"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_sandbox_starts_no_job_and_stops_none() {
+        let dir = TempDir::new();
+        let sys = RealSys::new(Some(dir.path().to_path_buf()));
+        let err = sys.job_start(&dir.path().join("job.plist")).unwrap_err();
+        assert!(err.message().contains("sandbox"), "{err:?}");
+        sys.job_stop("io.github.glockbender.dev-cache.access-probe")
+            .unwrap();
+    }
+
+    #[test]
+    fn stopping_a_job_that_is_not_loaded_succeeds() {
+        RealSys::new(None)
+            .job_stop("io.github.glockbender.dev-cache.no-such-job")
+            .unwrap();
     }
 
     #[test]

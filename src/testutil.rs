@@ -170,6 +170,9 @@ pub enum TableChange {
     End(u32),
 }
 
+/// The certificate a [`FakeSys`] program is signed with.
+pub const CERT: &str = "0123456789ABCDEF0123456789ABCDEF01234567";
+
 /// A scripted operating system.
 #[derive(Debug)]
 pub struct FakeSys {
@@ -251,6 +254,18 @@ pub struct FakeSys {
     pub agent_run: RefCell<std::result::Result<Option<AgentRun>, String>>,
     /// Result of `signature`.
     pub signature: RefCell<std::result::Result<Signature, String>>,
+    /// Result of `certificate`.
+    pub certificate: RefCell<std::result::Result<Option<String>, String>>,
+    /// The property lists of the launchd jobs started, as they were then.
+    pub jobs: RefCell<Vec<String>>,
+    /// What a job writes when it starts: (file, text).
+    pub job_writes: RefCell<Option<(PathBuf, String)>>,
+    /// Makes `job_start` fail.
+    pub job_error: RefCell<Option<String>>,
+    /// The labels of the jobs stopped.
+    pub jobs_stopped: RefCell<Vec<String>>,
+    /// Why removing a launchd job fails, if it does.
+    pub job_stop_error: RefCell<Option<String>>,
     /// Result of `attachment`, for every mount; `None` cannot be read. The
     /// default is attached at the start of 1970, before any write a test
     /// makes, so it bounds no recovery window.
@@ -339,6 +354,12 @@ impl FakeSys {
                 identifier: "io.github.glockbender.dev-cache".to_owned(),
                 authority: "dev-cache local signing".to_owned(),
             })),
+            certificate: RefCell::new(Ok(Some(CERT.to_owned()))),
+            jobs: RefCell::default(),
+            job_writes: RefCell::default(),
+            job_error: RefCell::default(),
+            jobs_stopped: RefCell::default(),
+            job_stop_error: RefCell::default(),
             attachment: RefCell::new(Some(Attachment {
                 boot: "boot-1".to_owned(),
                 device: "disk9s1".to_owned(),
@@ -477,6 +498,27 @@ impl Sys for FakeSys {
     }
     fn signature(&self, _program: &Path) -> Result<Signature> {
         self.signature.borrow().clone().map_err(Error::new)
+    }
+    fn certificate(&self, _program: &Path) -> Result<Option<String>> {
+        self.certificate.borrow().clone().map_err(Error::new)
+    }
+    fn job_start(&self, plist: &Path) -> Result<()> {
+        if let Some(e) = self.job_error.borrow().clone() {
+            return Err(Error::new(e));
+        }
+        let text = std::fs::read_to_string(plist).map_err(|e| Error::new(e.to_string()))?;
+        self.jobs.borrow_mut().push(text);
+        if let Some((file, text)) = self.job_writes.borrow().clone() {
+            std::fs::write(file, text).map_err(|e| Error::new(e.to_string()))?;
+        }
+        Ok(())
+    }
+    fn job_stop(&self, label: &str) -> Result<()> {
+        self.jobs_stopped.borrow_mut().push(label.to_owned());
+        self.job_stop_error
+            .borrow()
+            .clone()
+            .map_or(Ok(()), |e| Err(Error::new(e)))
     }
     fn processes_named(&self, names: &[&str]) -> Result<Vec<Proc>> {
         if let Some((calls, e)) = self.procs_error.borrow_mut().as_mut() {

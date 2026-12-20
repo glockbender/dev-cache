@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 use crate::error::{Error, Result};
 use crate::fs::{Fs, RealFs};
 use crate::paths::Paths;
-use crate::sys::{AgentRun, Attachment, Proc, Signature, Sys, Toolchain};
+use crate::sys::{AgentRun, Attachment, Probe, Proc, Signature, Sys, Toolchain};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -228,6 +228,14 @@ pub struct FakeSys {
 }
 
 impl FakeSys {
+    /// The probe a hung mount leaves, started now.
+    pub fn hung_probe(&self) -> Probe {
+        Probe {
+            pid: 4242,
+            started: crate::events::secs(self.now.get()),
+        }
+    }
+
     /// A fake with Go defaults under `home`.
     pub fn new(home: &Path, steps: Rc<Steps>) -> Self {
         let mut go_defaults = BTreeMap::new();
@@ -436,17 +444,17 @@ impl Sys for FakeSys {
             .clone()
             .ok_or_else(|| Error::new("diskutil info failed"))
     }
-    fn probe_volume(&self, mount: &Path, _timeout: Duration) -> Result<Option<u32>> {
+    fn probe_volume(&self, mount: &Path, _timeout: Duration) -> Result<Option<Probe>> {
         self.probes.set(self.probes.get() + 1);
         Ok(self
             .hung
             .borrow()
             .iter()
             .any(|m| m == mount)
-            .then_some(4242))
+            .then(|| self.hung_probe()))
     }
-    fn probe_waiting(&self, pid: u32) -> bool {
-        pid == 4242 && self.probe_still_waiting.get()
+    fn probe_waiting(&self, probe: Probe) -> bool {
+        probe.pid == 4242 && self.probe_still_waiting.get()
     }
     fn process_age(&self, _pid: u32) -> Option<Duration> {
         self.age.get()

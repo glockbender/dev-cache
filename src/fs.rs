@@ -55,6 +55,14 @@ pub trait Fs {
         fs::remove_dir(path)
     }
 
+    /// Renames `from` to `to`, replacing a file there.
+    ///
+    /// # Errors
+    /// Any I/O error.
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
+    }
+
     /// Reads a whole file as UTF-8.
     ///
     /// # Errors

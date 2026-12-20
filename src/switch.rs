@@ -13,8 +13,6 @@
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::thread::{self, ThreadId};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::app::Ctx;
@@ -28,6 +26,7 @@ use crate::state::State;
 use crate::sys::{Attachment, Proc};
 use crate::tools::{self, Tool};
 use crate::volume::{self, Volume};
+use crate::watch;
 
 /// How long `switch` waits for the lock.
 pub const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -207,17 +206,18 @@ pub fn ensure_target(ctx: &Ctx<'_>, target: &Path, state: &State) -> Result<()> 
 /// # Errors
 /// When the symlink cannot be replaced.
 pub fn flip(ctx: &Ctx<'_>, target: &Path) -> Result<()> {
-    yield_if_taken_over();
-    let link = ctx.paths.link();
-    ctx.fs
-        .replace_symlink(target, &link)
-        .map_err(|e| Error::io("update", &link, &e))?;
-    ctx.log(&format!(
-        "flipped {} -> {}",
-        link.display(),
-        target.display()
-    ));
-    Ok(())
+    watch::guarded(|| {
+        let link = ctx.paths.link();
+        ctx.fs
+            .replace_symlink(target, &link)
+            .map_err(|e| Error::io("update", &link, &e))?;
+        ctx.log(&format!(
+            "flipped {} -> {}",
+            link.display(),
+            target.display()
+        ));
+        Ok(())
+    })
 }
 
 /// The dirty flag on a mounted volume.
@@ -626,30 +626,6 @@ pub fn run_locked(ctx: &Ctx<'_>, state: &State, wait: Duration) -> Result<Switch
     Ok(s)
 }
 
-/// The thread that took a run over when the volume stopped answering
-/// during it (see [`crate::agent::watch`]). From then on only that thread
-/// changes the link or the event file: the run's own thread may wake up
-/// from a blocked access before the process exits.
-static TAKEN_OVER: OnceLock<ThreadId> = OnceLock::new();
-
-/// Hands the link and the event file to the calling thread for the rest of
-/// the process. Returns whether it got them.
-pub fn take_over() -> bool {
-    TAKEN_OVER.set(thread::current().id()).is_ok()
-}
-
-/// Waits for the end of the process when another thread took the run
-/// over: that thread changes the link and ends the process.
-pub(crate) fn yield_if_taken_over() {
-    while overruled(TAKEN_OVER.get(), thread::current().id()) {
-        thread::park();
-    }
-}
-
-fn overruled(taken: Option<&ThreadId>, me: ThreadId) -> bool {
-    taken.is_some_and(|t| *t != me)
-}
-
 /// Processes with how long each has run, for notifications.
 fn holders(ctx: &Ctx<'_>, procs: &[Proc]) -> String {
     procs
@@ -672,8 +648,15 @@ fn holders(ctx: &Ctx<'_>, procs: &[Proc]) -> String {
 /// a minute later, a volume still not answering) is not an event. Failures
 /// are logged: the switch itself is done.
 pub fn note(ctx: &Ctx<'_>, s: &Switch) {
-    yield_if_taken_over();
+    watch::guarded(|| note_now(ctx, s));
+}
+
+fn note_now(ctx: &Ctx<'_>, s: &Switch) {
     let mut ev = Events::load(ctx.fs, &ctx.paths);
+    if ev.from_newer_version() {
+        ctx.log("the event file is from a newer dev-cache: this switch is not recorded");
+        return;
+    }
     let now = events::secs(ctx.sys.now());
     let name = ctx.paths.volume_name().to_owned();
     let situation = match &s.volume {
@@ -1057,7 +1040,7 @@ mod tests {
         fn hung(&self) -> Volume {
             Volume::Hung {
                 mount: self.mount(),
-                probe: 4242,
+                probe: self.sys.hung_probe(),
             }
         }
 
@@ -1250,15 +1233,6 @@ mod tests {
         assert_eq!(holders(&ctx, std::slice::from_ref(&go)), "go (7)");
         w.sys.age.set(Some(3 * HOUR));
         assert_eq!(holders(&ctx, &[go]), "go (7, running 3 h)");
-    }
-
-    #[test]
-    fn only_the_thread_that_took_over_goes_on() {
-        let me = thread::current().id();
-        let other = thread::spawn(|| thread::current().id()).join().unwrap();
-        assert!(!overruled(None, me));
-        assert!(!overruled(Some(&me), me));
-        assert!(overruled(Some(&other), me));
     }
 
     #[test]

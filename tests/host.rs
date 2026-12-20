@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dev_cache::json::Json;
 
@@ -524,6 +524,149 @@ fn a_volume_that_does_not_answer_is_left_and_taken_back_without_recovery() {
     let shown = fs::read_to_string(w.sandbox.join("notifications")).unwrap();
     assert!(shown.contains("does not answer"), "{shown}");
     assert!(shown.contains("answers again"), "{shown}");
+}
+
+/// Pauses the next run once its probe found the volume, and makes the
+/// volume stop answering then; returns the time it did.
+fn hang_mid_run(w: &World) -> std::thread::JoinHandle<Instant> {
+    let (sandbox, paused) = (w.sandbox.clone(), w.sandbox.join("paused-after-probe"));
+    let _ = fs::remove_file(&paused);
+    fs::write(sandbox.join("pause-after-probe"), "30").unwrap();
+    std::thread::spawn(move || {
+        while !paused.exists() {
+            sleep(Duration::from_millis(50));
+        }
+        fs::remove_file(sandbox.join("pause-after-probe")).unwrap();
+        fs::write(sandbox.join("volume-hangs"), "").unwrap();
+        Instant::now()
+    })
+}
+
+fn events(w: &World) -> Json {
+    let file = w
+        .home
+        .join("Library/Application Support/dev-cache/events.json");
+    Json::parse(&fs::read_to_string(file).unwrap()).unwrap()
+}
+
+#[test]
+fn a_volume_that_stops_answering_during_a_run_is_left_by_the_watcher() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    w.build();
+    let cache = mount.join("dev-cache/go-build");
+    let built = files_under(&cache);
+    let shown = || fs::read_to_string(w.sandbox.join("notifications")).unwrap_or_default();
+    let before = shown();
+
+    // The LaunchAgent: the watcher points the link to the local folder,
+    // records that and ends the run quietly.
+    let hung = hang_mid_run(&w);
+    let run = w
+        .command(env!("CARGO_BIN_EXE_dev-cache"))
+        .arg("agent")
+        .output()
+        .unwrap();
+    let hung = hung.join().unwrap();
+    assert_eq!(run.status.code(), Some(0));
+    assert!(run.stdout.is_empty());
+    assert!(
+        hung.elapsed() < Duration::from_secs(15),
+        "taken over {:?} after the volume stopped answering",
+        hung.elapsed()
+    );
+    assert_eq!(w.link(), w.local());
+    let record = events(&w).get("hang").unwrap().clone();
+    assert_eq!(record.get("left_volume"), Some(&Json::Bool(true)));
+    assert_eq!(s(&record, &["mount"]), mount.to_str().unwrap());
+    let new = shown()[before.len()..].to_owned();
+    assert_eq!(new.lines().count(), 1, "{new}");
+    assert!(new.contains("does not answer"), "{new}");
+    let log = fs::read_to_string(w.home.join("Library/Logs/dev-cache.log")).unwrap();
+    assert!(log.contains("while a command held the lock"), "{log}");
+
+    // Answered: back without a recovery, and the cache stays.
+    fs::remove_file(w.sandbox.join("volume-hangs")).unwrap();
+    let back = w.ok(&["agent"]);
+    assert_eq!(s(&back, &["switch", "outcome"]), "flipped");
+    assert_eq!(
+        back.get("switch").unwrap().get("recovery"),
+        Some(&Json::Null)
+    );
+    assert_eq!(files_under(&cache), built);
+
+    // Any other command that holds the lock fails, in its output format.
+    let hung = hang_mid_run(&w);
+    let (code, out) = w.dc(&["eject"]);
+    hung.join().unwrap();
+    assert_eq!(code, 1);
+    assert!(
+        s(&out, &["error"]).contains("stopped answering"),
+        "{}",
+        out.to_pretty()
+    );
+    assert_eq!(w.link(), w.local());
+    // The lock is free again.
+    fs::remove_file(w.sandbox.join("volume-hangs")).unwrap();
+    w.ok(&["agent"]);
+    assert_eq!(w.link(), mount.join("dev-cache"));
+}
+
+#[test]
+fn a_probe_that_outlives_its_kill_is_not_joined_by_another() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    let probes = || {
+        fs::read_to_string(w.sandbox.join("probes"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    fs::write(w.sandbox.join("probe-survives"), "").unwrap();
+    fs::write(w.sandbox.join("volume-hangs"), "").unwrap();
+    let left = w.ok(&["agent"]);
+    assert_eq!(s(&left, &["switch", "volume", "state"]), "hung");
+    let pid = events(&w)
+        .get("hang")
+        .unwrap()
+        .get("probe")
+        .unwrap()
+        .as_i64()
+        .unwrap()
+        .to_string();
+    let alive = || {
+        Command::new("/bin/ps")
+            .args(["-p", &pid])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(alive());
+
+    // The next runs find it waiting and start none.
+    let count = probes();
+    for _ in 0..2 {
+        let again = w.ok(&["agent"]);
+        assert_eq!(s(&again, &["switch", "volume", "state"]), "hung");
+    }
+    assert_eq!(probes(), count);
+
+    // Answered: it ends, and the next run probes afresh.
+    fs::remove_file(w.sandbox.join("volume-hangs")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while alive() && Instant::now() < deadline {
+        sleep(Duration::from_millis(50));
+    }
+    assert!(!alive());
+    let back = w.ok(&["agent"]);
+    assert_eq!(s(&back, &["switch", "outcome"]), "flipped");
+    assert_eq!(probes(), count + 1);
+    assert_eq!(w.link(), mount.join("dev-cache"));
 }
 
 #[test]

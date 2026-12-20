@@ -30,6 +30,70 @@ pub const HANG_SWITCH: &str = "volume-hangs";
 /// How long a volume has to answer a probe.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// The hidden subcommand that shows a notification (see [`Sys::notify`]).
+pub const NOTIFY_ARG: &str = "__notify";
+
+/// How long a notification may take to post before it is given up.
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A volume probe that did not answer in time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Probe {
+    /// Its process.
+    pub pid: u32,
+    /// When it started, in seconds since 1970: with the pid, it tells this
+    /// probe from a later process that got the same pid.
+    pub started: i64,
+}
+
+/// Seconds since 1970 of `t`.
+fn epoch_secs(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Waits up to `timeout` for `child` to exit; returns whether it did.
+fn wait_up_to(child: &mut std::process::Child, timeout: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return true;
+        }
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What a notifier child does (see [`Sys::notify`]): shows the notification
+/// with `osascript`, which gets 10 s.
+pub fn show_notification(title: &str, text: &str) {
+    // The text goes in as arguments, never into the script, since process
+    // names are part of it.
+    let child = Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "display notification (item 2 of argv) with title (item 1 of argv)",
+            "-e",
+            "end run",
+            title,
+            text,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Ok(mut child) = child
+        && !wait_up_to(&mut child, NOTIFY_TIMEOUT)
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 /// A process that blocks a switch or an eject.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Proc {
@@ -290,15 +354,15 @@ pub trait Sys {
     /// Whether the volume at `mount` answers within `timeout`. A child of
     /// this program reads it, so macOS asks for access in dev-cache's name,
     /// and no wait blocks this process. `None` when it answered, whatever
-    /// it found; otherwise the child's pid. That child was killed, but one
+    /// it found; otherwise the child. That child was killed, but one
     /// blocked by macOS may live on until its prompt is answered.
     ///
     /// # Errors
     /// When the child cannot be started.
-    fn probe_volume(&self, mount: &Path, timeout: Duration) -> Result<Option<u32>>;
+    fn probe_volume(&self, mount: &Path, timeout: Duration) -> Result<Option<Probe>>;
 
-    /// Whether `pid` is a volume probe still waiting for an answer.
-    fn probe_waiting(&self, pid: u32) -> bool;
+    /// Whether `probe` is still running and waiting for an answer.
+    fn probe_waiting(&self, probe: Probe) -> bool;
 
     /// How long process `pid` has run; `None` when it is gone or `ps`
     /// cannot tell.
@@ -309,6 +373,10 @@ pub trait Sys {
     /// # Errors
     /// When it cannot be posted.
     fn notify(&self, title: &str, text: &str) -> Result<()>;
+
+    /// Waits at the named point of a run when a test asks for it: the tests
+    /// make the volume stop answering in the middle of a run that way.
+    fn test_pause(&self, _point: &str) {}
 
     /// The current time.
     fn now(&self) -> SystemTime {
@@ -798,13 +866,14 @@ impl Sys for RealSys {
         Ok(out.status.success())
     }
 
-    fn probe_volume(&self, mount: &Path, timeout: Duration) -> Result<Option<u32>> {
+    fn probe_volume(&self, mount: &Path, timeout: Duration) -> Result<Option<Probe>> {
         let exe = std::env::current_exe().map_err(|e| {
             Error::new(format!(
                 "cannot find this program to probe {}: {e}",
                 mount.display()
             ))
         })?;
+        let started = epoch_secs(SystemTime::now());
         let mut child = Command::new(exe)
             .arg(PROBE_ARG)
             .arg(mount)
@@ -813,33 +882,49 @@ impl Sys for RealSys {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| Error::new(format!("cannot probe {}: {e}", mount.display())))?;
-        let exited = |child: &mut std::process::Child| matches!(child.try_wait(), Ok(Some(_)));
-        let start = Instant::now();
-        loop {
-            if exited(&mut child) {
-                return Ok(None);
-            }
-            if start.elapsed() >= timeout {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
+        let probe = Probe {
+            pid: child.id(),
+            started,
+        };
+        // A sandbox records each probe, and can stand in for one that
+        // survives its kill, as one blocked by macOS may.
+        let survives = self.sandbox.as_ref().is_some_and(|sandbox| {
+            let _ = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(sandbox.join("probes"))
+                .and_then(|mut f| writeln!(f, "{}", probe.pid));
+            sandbox.join("probe-survives").exists()
+        });
+        if wait_up_to(&mut child, timeout) {
+            return Ok(None);
         }
-        let _ = child.kill();
-        // Reaped when it dies now; one blocked by macOS stays until the
-        // prompt is answered, and `probe_waiting` finds it.
-        for _ in 0..25 {
-            if exited(&mut child) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
+        if !survives {
+            let _ = child.kill();
+            // Reaped when it dies now; one blocked by macOS stays until the
+            // prompt is answered, and `probe_waiting` finds it.
+            wait_up_to(&mut child, Duration::from_millis(500));
         }
-        Ok(Some(child.id()))
+        Ok(Some(probe))
     }
 
-    fn probe_waiting(&self, pid: u32) -> bool {
-        run("/bin/ps", &["-o", "command=", "-p", &pid.to_string()]).is_ok_and(|out| {
-            out.status.success() && String::from_utf8_lossy(&out.stdout).contains(PROBE_ARG)
-        })
+    fn probe_waiting(&self, probe: Probe) -> bool {
+        let Ok(out) = run(
+            "/bin/ps",
+            &["-o", "etime=,command=", "-p", &probe.pid.to_string()],
+        ) else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let Some((etime, command)) = text.trim().split_once(char::is_whitespace) else {
+            return false;
+        };
+        let Some(age) = parse_etime(etime) else {
+            return false;
+        };
+        let age = i64::try_from(age.as_secs()).unwrap_or(i64::MAX);
+        let started = epoch_secs(SystemTime::now()).saturating_sub(age);
+        out.status.success() && command.contains(PROBE_ARG) && started.abs_diff(probe.started) <= 2
     }
 
     fn process_age(&self, pid: u32) -> Option<Duration> {
@@ -856,27 +941,32 @@ impl Sys for RealSys {
                 .map_err(sandbox_io("open", &file))?;
             return writeln!(f, "{title}: {text}").map_err(sandbox_io("write", &file));
         }
-        // The text goes in as arguments, never into the script, since
-        // process names are part of it. In its own process group, so that
-        // it outlives a run that exits at once: launchd ends a job's group.
-        Command::new("/usr/bin/osascript")
-            .args([
-                "-e",
-                "on run argv",
-                "-e",
-                "display notification (item 2 of argv) with title (item 1 of argv)",
-                "-e",
-                "end run",
-                title,
-                text,
-            ])
+        // A child of this program posts it and bounds osascript's time. In
+        // its own process group, so that it outlives a run that exits at
+        // once: launchd ends a job's group.
+        let exe = std::env::current_exe()
+            .map_err(|e| Error::new(format!("cannot find this program: {e}")))?;
+        Command::new(exe)
+            .args([NOTIFY_ARG, title, text])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()
             .map(drop)
-            .map_err(|e| Error::new(format!("cannot run osascript: {e}")))
+            .map_err(|e| Error::new(format!("cannot post a notification: {e}")))
+    }
+
+    fn test_pause(&self, point: &str) {
+        let Some(sandbox) = &self.sandbox else {
+            return;
+        };
+        if let Ok(secs) = fs::read_to_string(sandbox.join(format!("pause-{point}")))
+            && let Ok(secs) = secs.trim().parse::<u64>()
+        {
+            let _ = fs::write(sandbox.join(format!("paused-{point}")), "");
+            std::thread::sleep(Duration::from_secs(secs));
+        }
     }
 
     fn signature(&self, program: &Path) -> Result<Signature> {
@@ -1200,6 +1290,31 @@ mod tests {
                 name: "go".into()
             }]
         );
+    }
+
+    #[test]
+    fn a_waiting_probe_is_told_from_a_process_that_got_its_pid() {
+        // A child of this test, not a probe: its arguments only look like
+        // one's.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "sleep 30", PROBE_ARG])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let sys = RealSys::new(None);
+        let started = epoch_secs(SystemTime::now());
+        let pid = child.id();
+        let probe = |started| Probe { pid, started };
+        assert!(sys.probe_waiting(probe(started)));
+        assert!(!sys.probe_waiting(probe(started - 100)), "a later process");
+        let other = Probe {
+            pid: std::process::id(),
+            started,
+        };
+        assert!(!sys.probe_waiting(other), "not a probe");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!sys.probe_waiting(probe(started)), "gone");
     }
 
     #[test]

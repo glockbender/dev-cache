@@ -57,9 +57,10 @@ someone answers, other programs' access to the volume waits behind the same
 question: on 2026-12-19, `go` and Cargo builds using the volume hung for
 almost two hours. The same holds for any script launchd runs against the
 volume. dev-cache itself no longer waits: when the volume does not answer
-within 3 s, `~/dev-cache` points to the local folder, a notification says
-that macOS is waiting for an answer, and the link moves back without a
-recovery once it is answered. `dev-cache doctor` warns when the program the
+within 3 s, before or during a command, `~/dev-cache` points to the local
+folder, a notification says that macOS is waiting for an answer, and the
+link moves back without a recovery once it is answered. A command that was
+running then stops with an error; run it again after answering. `dev-cache doctor` warns when the program the
 LaunchAgent runs is signed ad hoc, when an agent run has lasted over a
 minute, and when the volume does not answer.
 

@@ -2,90 +2,21 @@
 //! login and every minute (to finish a deferred switch).
 
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::path::Path;
 use std::time::Duration;
 
 use crate::app::Ctx;
 use crate::error::{Error, Result};
 use crate::events::Events;
-use crate::fs::RealFs;
 use crate::paths::{AGENT_LABEL, Paths, VOLUMES_DIR_ENV};
 use crate::state::{State, Status};
-use crate::switch;
-use crate::sys::RealSys;
 use crate::tools::{self, Mechanism};
-use crate::volume::{self, Volume};
 
 /// Seconds between periodic runs.
 pub const INTERVAL_SECS: u32 = 60;
 
-/// How often a running agent checks that the volume still answers.
-pub const WATCH_EVERY: Duration = Duration::from_secs(5);
-
 /// How long `init` waits for the LaunchAgent's first access to the volume.
 pub const FIRST_ACCESS_WAIT: Duration = Duration::from_secs(120);
-
-/// Whether the run holds the lock, so that the watcher may act for it.
-static ARMED: AtomicBool = AtomicBool::new(false);
-
-/// Lets the watcher act: the run holds the lock now.
-pub fn arm() {
-    ARMED.store(true, Ordering::SeqCst);
-}
-
-/// Watches an agent run from another thread.
-///
-/// Every few seconds while the run lasts it checks, in a child, that the
-/// volume still answers. When it
-/// does not, an access in the run may be blocked for as long as macOS waits
-/// for an answer to a disk access prompt, and launchd starts no new run
-/// meanwhile. So the watcher takes the run over, points the link to the
-/// local folder, records and shows that, and ends the process.
-pub fn watch(paths: Paths, sys: RealSys, exe: PathBuf) {
-    thread::spawn(move || {
-        loop {
-            thread::sleep(WATCH_EVERY);
-            if !ARMED.load(Ordering::SeqCst) {
-                continue;
-            }
-            let ctx = Ctx {
-                paths: paths.clone(),
-                fs: &RealFs,
-                sys: &sys,
-                exe: exe.clone(),
-            };
-            if let Some(hung) = volume::hung(ctx.fs, ctx.sys, &ctx.paths)
-                && switch::take_over()
-            {
-                hand_over(&ctx, hung);
-                std::process::exit(0);
-            }
-        }
-    });
-}
-
-/// What the watcher does once it has taken a run over: the switch a new
-/// run would make for the volume that does not answer.
-pub fn hand_over(ctx: &Ctx<'_>, hung: Volume) {
-    ctx.log("the volume stopped answering during this run; leaving it");
-    let state = match State::load(ctx.fs, &ctx.paths) {
-        Ok(Some(state)) => state,
-        Ok(None) => return,
-        Err(e) => {
-            ctx.log(&format!("could not leave the volume: {e}"));
-            return;
-        }
-    };
-    match switch::apply(ctx, &state, hung, Duration::ZERO) {
-        Ok(s) => {
-            ctx.log(&format!("agent: {}", s.lines().join("; ")));
-            switch::note(ctx, &s);
-        }
-        Err(e) => ctx.log(&format!("could not leave the volume: {e}")),
-    }
-}
 
 /// Starts the LaunchAgent and waits until it has reached the volume at
 /// `mount`, which `init` asked for.
@@ -104,6 +35,13 @@ pub fn first_access(ctx: &Ctx<'_>, mount: &Path, say: &dyn Fn(&str)) -> String {
     // A run may be under way already, started by loading the agent.
     let running = |ctx: &Ctx<'_>| {
         ctx.sys.agent_kickstart().unwrap_or(false) || ctx.sys.agent_run().ok().flatten().is_some()
+    };
+    // A probe still waiting for an answer keeps the question up; a new run
+    // would only find it waiting.
+    let asking = |ctx: &Ctx<'_>| {
+        Events::load(ctx.fs, &ctx.paths)
+            .hang
+            .is_some_and(|h| ctx.sys.probe_waiting(h.probe))
     };
     if !reached() && !running(ctx) {
         return format!(
@@ -135,7 +73,9 @@ pub fn first_access(ctx: &Ctx<'_>, mount: &Path, say: &dyn Fn(&str)) -> String {
         // After a question is answered the next run reaches it; launchd's
         // own next run may be a minute away.
         if now >= next_start {
-            running(ctx);
+            if !asking(ctx) {
+                running(ctx);
+            }
             next_start = now + Duration::from_secs(15);
         }
         ctx.sys.sleep(Duration::from_millis(500));
@@ -323,6 +263,22 @@ mod tests {
         assert!(r.contains("has not reached"), "{r}");
         assert!(said.borrow()[0].contains("click Allow"));
         assert!(sys.kickstarts.get() > 2, "started again while waiting");
+        // A probe still waits for an answer: no new run would get further,
+        // and none is started after the first.
+        let mut ev = Events::load(&RealFs, &paths);
+        ev.hang = Some(crate::events::Hang {
+            since: 1,
+            mount: mount.to_path_buf(),
+            probe: sys.hung_probe(),
+            left_volume: false,
+        });
+        ev.save(&RealFs, &paths).unwrap();
+        sys.probe_still_waiting.set(true);
+        let before = sys.kickstarts.get();
+        let r = first_access(&ctx, mount, &say);
+        assert!(r.contains("has not reached"), "{r}");
+        assert_eq!(sys.kickstarts.get(), before + 1);
+        sys.probe_still_waiting.set(false);
         // Got through.
         crate::events::access_reached(&ctx);
         let answered = Events::load(&RealFs, &paths).access_answered;
@@ -332,34 +288,6 @@ mod tests {
         sys.kickstart.set(false);
         let r = first_access(&ctx, mount, &say);
         assert_eq!(r, "the LaunchAgent reached /V/devcache");
-    }
-
-    #[test]
-    fn a_run_cut_short_by_a_volume_that_stops_answering_leaves_it() {
-        let dir = TempDir::new();
-        let (paths, sys) = setup(&dir);
-        let ctx = ctx(&paths, &sys);
-        let mount = paths.volumes_dir().join("devcache");
-        let hung = Volume::Hung {
-            mount: mount.clone(),
-            probe: 4242,
-        };
-        // Not set up: nothing to do.
-        hand_over(&ctx, hung.clone());
-        assert!(!paths.link().exists());
-        State::new("devcache".into()).save(&RealFs, &paths).unwrap();
-        std::fs::create_dir_all(Paths::external_target(&mount)).unwrap();
-        std::os::unix::fs::symlink(Paths::external_target(&mount), paths.link()).unwrap();
-        hand_over(&ctx, hung);
-        assert_eq!(
-            std::fs::read_link(paths.link()).unwrap(),
-            paths.local_target()
-        );
-        let ev = Events::load(&RealFs, &paths);
-        assert!(ev.hang.unwrap().left_volume);
-        assert_eq!(sys.notifications.borrow().len(), 1);
-        let log = std::fs::read_to_string(paths.log_file()).unwrap();
-        assert!(log.contains("stopped answering during this run"), "{log}");
     }
 
     #[test]

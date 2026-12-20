@@ -13,7 +13,7 @@ use crate::events::Events;
 use crate::fs::Fs;
 use crate::json::Json;
 use crate::paths::{MARKER_NAME, Paths};
-use crate::sys::{HANG_SWITCH, PROBE_TIMEOUT, SANDBOX_ENV, Sys};
+use crate::sys::{HANG_SWITCH, PROBE_TIMEOUT, Probe, SANDBOX_ENV, Sys};
 
 /// What was found where the volume should be.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,7 +56,7 @@ pub enum Volume {
         /// Mount point.
         mount: PathBuf,
         /// The probe left waiting.
-        probe: u32,
+        probe: Probe,
     },
 }
 
@@ -217,14 +217,16 @@ fn check_marked(fs: &dyn Fs, sys: &dyn Sys, mount: PathBuf, expected: Option<&st
     }
 }
 
-/// What a probe child does (see [`Sys::probe_volume`]).
+/// What the probe child does (see [`Sys::probe_volume`]).
 ///
-/// The accesses a switch starts with: reading the marker and looking at the
-/// dev-cache folder. In a sandbox with the hang switch on, it waits instead, as a
-/// probe does while macOS waits for an answer to a disk access prompt.
+/// Reads the marker and the dev-cache folder. In a sandbox it waits while
+/// the hang switch is on, as a probe does while macOS waits for an answer to
+/// a disk access prompt.
 pub fn answer_probe(mount: &Path) {
-    if std::env::var_os(SANDBOX_ENV).is_some_and(|s| Path::new(&s).join(HANG_SWITCH).exists()) {
-        std::thread::sleep(Duration::from_hours(24));
+    if let Some(sandbox) = std::env::var_os(SANDBOX_ENV) {
+        while Path::new(&sandbox).join(HANG_SWITCH).exists() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
     let _ = std::fs::read(mount.join(MARKER_NAME));
     let _ = std::fs::metadata(Paths::external_target(mount));
@@ -244,46 +246,77 @@ fn candidates(fs: &dyn Fs, paths: &Paths) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The probe left waiting at `mount` by an earlier run, if it still waits:
-/// no second one is started meanwhile.
-fn waiting_probe(fs: &dyn Fs, sys: &dyn Sys, paths: &Paths, mount: &Path) -> Option<u32> {
+/// The probe that finds `mount` not answering: the one an earlier run left
+/// waiting there, if it still waits (no second one is started meanwhile),
+/// or a new one. `None` when it answers. A probe that cannot be started
+/// tells nothing, and the volume counts as answering.
+fn unanswered(fs: &dyn Fs, sys: &dyn Sys, paths: &Paths, mount: &Path) -> Option<Probe> {
     Events::load(fs, paths)
         .hang
         .filter(|h| h.mount == mount && sys.probe_waiting(h.probe))
         .map(|h| h.probe)
+        .or_else(|| sys.probe_volume(mount, PROBE_TIMEOUT).ok().flatten())
 }
 
-/// The first candidate mount that does not answer a probe, with the probe
-/// left waiting. Touches no volume itself. A probe that cannot be started
-/// tells nothing, and the volume counts as answering.
+/// The first of `mounts` that does not answer a probe, with the probe left
+/// waiting. Touches no volume itself.
 #[must_use]
-pub fn hung(fs: &dyn Fs, sys: &dyn Sys, paths: &Paths) -> Option<Volume> {
-    candidates(fs, paths).into_iter().find_map(|mount| {
-        let probe = waiting_probe(fs, sys, paths, &mount)
-            .or_else(|| sys.probe_volume(&mount, PROBE_TIMEOUT).ok().flatten())?;
-        Some(Volume::Hung { mount, probe })
+pub fn unanswered_among(
+    fs: &dyn Fs,
+    sys: &dyn Sys,
+    paths: &Paths,
+    mounts: &[PathBuf],
+) -> Option<Volume> {
+    mounts.iter().find_map(|mount| {
+        unanswered(fs, sys, paths, mount).map(|probe| Volume::Hung {
+            mount: mount.clone(),
+            probe,
+        })
     })
 }
 
 /// Looks for the volume.
 ///
-/// Checks `<name>` and `<name> N` mounts; the first that is ready wins,
-/// otherwise the first one found explains why not. A mount that does not
-/// answer a probe is [`Volume::Hung`] and is not touched.
+/// Checks `<name>` and `<name> N` mounts. A mount that does not answer a
+/// probe is not touched. When it is the one `~/dev-cache` points into, the
+/// result is [`Volume::Hung`] at once: builds wait on it. Otherwise the
+/// first mount that is ready wins, then one that does not answer, then the
+/// first one found explains why not. Every mount that answered is watched
+/// while the lock is held (see [`crate::watch`]).
 #[must_use]
 pub fn probe(fs: &dyn Fs, sys: &dyn Sys, paths: &Paths, expected_uuid: Option<&str>) -> Volume {
-    if let Some(hung) = hung(fs, sys, paths) {
-        return hung;
+    let mounts = candidates(fs, paths);
+    let linked = fs
+        .read_link(&paths.link())
+        .ok()
+        .and_then(|t| paths.mount_of(&t))
+        .filter(|m| mounts.contains(m));
+    let mut hung = None;
+    if let Some(mount) = &linked
+        && let Some(probe) = unanswered(fs, sys, paths, mount)
+    {
+        return Volume::Hung {
+            mount: mount.clone(),
+            probe,
+        };
     }
     let mut first = None;
-    for mount in candidates(fs, paths) {
+    for mount in mounts {
+        if linked.as_ref() != Some(&mount)
+            && let Some(probe) = unanswered(fs, sys, paths, &mount)
+        {
+            hung.get_or_insert(Volume::Hung { mount, probe });
+            continue;
+        }
+        crate::watch::WATCH.reached(&mount);
         let found = check(fs, sys, paths, mount, expected_uuid);
         if matches!(found, Volume::Ready { .. }) {
+            sys.test_pause("after-probe");
             return found;
         }
         first.get_or_insert(found);
     }
-    first.unwrap_or(Volume::Absent)
+    hung.or(first).unwrap_or(Volume::Absent)
 }
 
 #[cfg(test)]
@@ -304,7 +337,7 @@ mod tests {
         sys.hung.borrow_mut().push(mount.clone());
         let hung = Volume::Hung {
             mount: mount.clone(),
-            probe: 4242,
+            probe: sys.hung_probe(),
         };
         // Not even its marker is read: a plain folder would be NotMounted.
         assert_eq!(probe(&RealFs, &sys, &paths, None), hung);
@@ -316,7 +349,7 @@ mod tests {
             hang: Some(crate::events::Hang {
                 since: 1,
                 mount: mount.clone(),
-                probe: 4242,
+                probe: sys.hung_probe(),
                 left_volume: true,
             }),
             ..Events::default()
@@ -335,11 +368,82 @@ mod tests {
         assert_eq!(sys.probes.get(), 2);
     }
 
+    /// The real file system, where `mount` looks like a mount point.
+    struct Mounted(PathBuf);
+
+    impl Fs for Mounted {
+        fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.create_dir_all(path)
+        }
+        fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+            RealFs.write_atomic(path, data)
+        }
+        fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+            RealFs.replace_symlink(target, link)
+        }
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.remove_file(path)
+        }
+        fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.remove_dir_all(path)
+        }
+        fn symlink_metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
+            // Another file system's folder.
+            RealFs.symlink_metadata(if path == self.0 {
+                Path::new("/dev")
+            } else {
+                path
+            })
+        }
+    }
+
     #[test]
-    fn the_probe_child_reads_the_volume() {
+    fn a_second_disk_that_does_not_answer_does_not_hide_the_volume() {
         let dir = TempDir::new();
-        // Nothing there: it answers all the same.
-        answer_probe(dir.path());
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let ours = paths.volumes_dir().join("devcache");
+        let other = paths.volumes_dir().join("devcache 1");
+        let fs = Mounted(ours.clone());
+        std::fs::create_dir_all(Paths::external_target(&ours)).unwrap();
+        std::fs::write(ours.join(MARKER_NAME), marker_text("U-1")).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        sys.uuids.borrow_mut().insert(ours.clone(), "U-1".into());
+        sys.hung.borrow_mut().push(other.clone());
+        assert_eq!(
+            probe(&fs, &sys, &paths, Some("U-1")),
+            Volume::Ready {
+                mount: ours.clone(),
+                uuid: "U-1".into()
+            }
+        );
+
+        // Without a ready one, the one that does not answer explains why.
+        std::fs::remove_file(ours.join(MARKER_NAME)).unwrap();
+        assert_eq!(
+            probe(&fs, &sys, &paths, Some("U-1")),
+            Volume::Hung {
+                mount: other.clone(),
+                probe: sys.hung_probe()
+            }
+        );
+
+        // The one the link points into is judged first, and alone.
+        std::os::unix::fs::symlink(Paths::external_target(&other), paths.link()).unwrap();
+        let probes = sys.probes.get();
+        assert!(matches!(
+            probe(&fs, &sys, &paths, Some("U-1")),
+            Volume::Hung { mount, .. } if mount == other
+        ));
+        assert_eq!(sys.probes.get(), probes + 1);
+        assert_eq!(
+            unanswered_among(&RealFs, &sys, &paths, &[ours.clone(), other.clone()]),
+            Some(Volume::Hung {
+                mount: other,
+                probe: sys.hung_probe()
+            })
+        );
+        assert_eq!(unanswered_among(&RealFs, &sys, &paths, &[ours]), None);
     }
 
     #[test]
@@ -456,7 +560,10 @@ mod tests {
                 reason: "r".into(),
             },
             Volume::ReadOnly { mount: m.clone() },
-            Volume::Hung { mount: m, probe: 1 },
+            Volume::Hung {
+                mount: m,
+                probe: Probe { pid: 1, started: 2 },
+            },
         ];
         let kinds: Vec<&str> = all.iter().map(Volume::kind).collect();
         assert_eq!(

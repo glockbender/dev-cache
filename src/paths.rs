@@ -3,7 +3,7 @@
 //! Tests build `Paths` on a temporary home and a temporary volumes folder, so
 //! nothing below can reach the real account by accident.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::tools::Tool;
@@ -22,19 +22,45 @@ pub const VOLUMES_DIR_ENV: &str = "DEV_CACHE_VOLUMES_DIR";
 /// sandbox of [`crate::sys::SANDBOX_ENV`] and the volumes folder at once.
 pub const ADAPTER_SANDBOX_ENV: &str = "AGENT_WATCH_ADAPTER_SANDBOX";
 
+/// A variable of this process's environment. A value that is not UTF-8
+/// is none, except [`ADAPTER_SANDBOX_ENV`]'s: that one comes with the
+/// bytes replaced, to be refused, not ignored.
+#[must_use]
+pub fn env_var(key: &str) -> Option<String> {
+    match std::env::var_os(key)?.into_string() {
+        Ok(value) => Some(value),
+        Err(value) if key == ADAPTER_SANDBOX_ENV => Some(value.to_string_lossy().into_owned()),
+        Err(_) => None,
+    }
+}
+
 /// The folder of [`ADAPTER_SANDBOX_ENV`], when it is set.
 ///
 /// # Errors
-/// When it is set but empty or relative: a test copy must never fall
-/// through to the real login session and volumes.
+/// When it is set but is not UTF-8, is relative, or names no folder below
+/// `/`: a test copy must never fall through to the real login session
+/// and volumes.
 pub fn adapter_sandbox(get: impl Fn(&str) -> Option<String>) -> Result<Option<PathBuf>> {
-    match get(ADAPTER_SANDBOX_ENV) {
-        None => Ok(None),
-        Some(dir) if Path::new(&dir).is_absolute() => Ok(Some(PathBuf::from(dir))),
-        Some(dir) => Err(Error::new(format!(
-            "{ADAPTER_SANDBOX_ENV} must be an absolute path, not `{dir}`"
-        ))),
+    let Some(dir) = get(ADAPTER_SANDBOX_ENV) else {
+        return Ok(None);
+    };
+    let path = Path::new(&dir);
+    let refused = |why: &str| {
+        Err(Error::new(format!(
+            "{ADAPTER_SANDBOX_ENV} must be {why}, not `{dir}`"
+        )))
+    };
+    if dir.contains(char::REPLACEMENT_CHARACTER) {
+        return refused("UTF-8");
     }
+    if !path.is_absolute() {
+        return refused("an absolute path");
+    }
+    let named = path.components().any(|c| matches!(c, Component::Normal(_)));
+    if !named || path.components().any(|c| c == Component::ParentDir) {
+        return refused("a folder below `/`, without `..`");
+    }
+    Ok(Some(PathBuf::from(dir)))
 }
 
 /// Roots and the derived locations.

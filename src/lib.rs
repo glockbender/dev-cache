@@ -50,7 +50,7 @@ pub fn run_main() -> ExitCode {
         }
         // Agent Watch's contract: its own output, exit codes and errors.
         [adapter, rest @ ..] if adapter == "adapter" => {
-            let out = adapter::run(rest, &|k| std::env::var(k).ok(), &fs::RealFs);
+            let out = adapter::run(rest, &paths::env_var, &fs::RealFs);
             output::emit_lines(&out.lines);
             return ExitCode::from(out.exit_code);
         }
@@ -88,13 +88,13 @@ pub fn run(args: &[String], prompt: &dyn output::Prompt) -> error::Result<output
         };
         return cli::execute(&ctx, &cli.command, prompt);
     }
-    let base = paths::Paths::from_env(|k| std::env::var(k).ok())?;
+    let base = paths::Paths::from_env(paths::env_var)?;
     let state = state::State::load(&fs::RealFs, &base)?;
     let paths = match cli::volume_name(&cli.command, state.as_ref()) {
         Some(name) => base.with_volume_name(&name),
         None => base,
     };
-    let sandbox = paths::adapter_sandbox(|k| std::env::var(k).ok())?
+    let sandbox = paths::adapter_sandbox(paths::env_var)?
         .or_else(|| std::env::var_os(sys::SANDBOX_ENV).map(std::path::PathBuf::from));
     let sys = sys::RealSys::new(sandbox);
     let ctx = app::Ctx {

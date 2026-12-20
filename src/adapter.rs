@@ -117,6 +117,9 @@ fn parse(args: &[String]) -> Result<Command, (End, String)> {
     };
     let mut json = false;
     let mut contract = None;
+    // Told after the version: a newer Agent Watch's arguments are not
+    // known here, and its version is what it must hear about.
+    let mut unknown = None;
     let mut rest = rest.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
@@ -130,7 +133,9 @@ fn parse(args: &[String]) -> Result<Command, (End, String)> {
                         .map_err(|_| usage(format!("`{n}` is not a contract version")))?,
                 );
             }
-            other => return Err(usage(format!("unknown argument `{other}`"))),
+            other => {
+                unknown.get_or_insert_with(|| other.to_owned());
+            }
         }
     }
     let Some(contract) = contract else {
@@ -142,15 +147,21 @@ fn parse(args: &[String]) -> Result<Command, (End, String)> {
             format!("this dev-cache speaks contract {CONTRACT}, not {contract}"),
         ));
     }
+    let command = match name.as_str() {
+        "describe" => Command::Describe,
+        "status" => Command::Status,
+        n if NOT_YET.contains(&n) => {
+            return Err(usage(format!("this dev-cache has no `adapter {n}` yet")));
+        }
+        n => return Err(usage(format!("unknown adapter command `{n}`"))),
+    };
+    if let Some(arg) = unknown {
+        return Err(usage(format!("unknown argument `{arg}`")));
+    }
     if !json {
         return Err(usage("adapter needs --json".to_owned()));
     }
-    match name.as_str() {
-        "describe" => Ok(Command::Describe),
-        "status" => Ok(Command::Status),
-        n if NOT_YET.contains(&n) => Err(usage(format!("this dev-cache has no `adapter {n}` yet"))),
-        n => Err(usage(format!("unknown adapter command `{n}`"))),
-    }
+    Ok(command)
 }
 
 /// The paths of this environment, or how the command ends without them.
@@ -190,6 +201,10 @@ fn describe(get: &dyn Fn(&str) -> Option<String>, fs: &dyn Fs) -> Ran {
         ("requirements", requirements(get, fs, &paths)),
         // None yet: an action listed here would be offered, and `adapter
         // run` does not exist.
+        // Neither step exists yet: no access step to take, no setup to
+        // offer.
+        ("access", Json::Null),
+        ("setup", Json::Null),
         ("actions", Json::Arr(Vec::new())),
         ("rollback_floor", Json::Null),
     ]);

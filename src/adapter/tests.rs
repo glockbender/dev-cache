@@ -125,7 +125,7 @@ fn field<'a>(json: &'a Json, key: &str) -> Option<&'a str> {
 #[test]
 fn each_way_to_end_pairs_its_exit_code_with_its_outcome_and_code() {
     let w = World::new();
-    let cases: [(&[&str], u8, &str, Option<&str>); 9] = [
+    let cases: [(&[&str], u8, &str, Option<&str>); 12] = [
         (&["describe", "--json", "--contract", "1"], 0, "done", None),
         (&[], 2, "refused", Some("arguments")),
         (&["describe", "--json"], 2, "refused", Some("arguments")),
@@ -159,9 +159,27 @@ fn each_way_to_end_pairs_its_exit_code_with_its_outcome_and_code() {
             "refused",
             Some("arguments"),
         ),
+        (
+            &["run", "eject", "--json", "--contract", "1"],
+            2,
+            "refused",
+            Some("arguments"),
+        ),
         // A version it does not speak wins over every other mistake.
         (
             &["nope", "--contract", "2"],
+            64,
+            "refused",
+            Some("contract"),
+        ),
+        (
+            &["run", "eject", "--json", "--contract", "2"],
+            64,
+            "refused",
+            Some("contract"),
+        ),
+        (
+            &["describe", "--x", "--contract", "2"],
             64,
             "refused",
             Some("contract"),
@@ -206,9 +224,11 @@ fn describe_names_the_programs_it_found_by_their_files() {
         d.get("actions").unwrap().as_array().map(<[Json]>::len),
         Some(0)
     );
-    // Not declared until dev-cache backs them.
-    assert!(d.get("access").is_none() && d.get("agent_hook").is_none());
-    assert!(d.get("setup").is_none());
+    // `null` until dev-cache backs them: no step to take. The hook is
+    // optional, and left out.
+    assert_eq!(d.get("access"), Some(&Json::Null));
+    assert_eq!(d.get("setup"), Some(&Json::Null));
+    assert!(d.get("agent_hook").is_none());
     let reqs = d.get("requirements").unwrap().as_array().unwrap();
     let by = |name: &str| {
         reqs.iter()
@@ -265,7 +285,14 @@ fn describe_never_looks_on_the_volume_or_behind_the_link() {
 
 #[test]
 fn a_sandbox_that_is_not_an_absolute_folder_is_refused() {
-    for value in ["", "relative/dir"] {
+    for value in [
+        "",
+        "relative/dir",
+        "/",
+        "//.",
+        "/tmp/../",
+        "/tmp/a\u{FFFD}b",
+    ] {
         let mut w = World::new();
         w.set(paths::ADAPTER_SANDBOX_ENV, value);
         for command in ["describe", "status"] {

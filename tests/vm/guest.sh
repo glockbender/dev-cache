@@ -168,26 +168,58 @@ else
     wait "$sleeper"
 fi
 
-# 4. Forced detach during a Go build, then recovery on reattach.
-(cd "$work/hello" && go build -a -o /dev/null std >/dev/null 2>&1) &
+# 4. Forced detach during a Go build, then recovery on reattach. The detach
+#    has to hit go while it compiles and writes its cache on the volume, and
+#    a fixed delay does not ensure that. For about its first second go loads
+#    packages, reading its module index from the cache, and a detach then
+#    stops it before it compiles anything. Once it compiles, it ignores
+#    failed cache writes and writes to the local cache after the link moves,
+#    so its exit status tells nothing. A -toolexec wrapper therefore holds
+#    the compile of net/http, which comes after many packages went to the
+#    cache, until the disk is gone: the build cannot end before the detach.
+gate="$work/gate"
+rm -rf "$gate" && mkdir -p "$gate"
+cat >"$work/hold" <<EOF
+#!/bin/bash
+# Holds the compile of net/http for up to two minutes, until released.
+prev=
+for a; do
+    if [[ \$prev == -p && \$a == net/http ]]; then
+        touch "$gate/reached"
+        for _ in \$(seq 1 1200); do [[ -e "$gate/release" ]] && break; sleep 0.1; done
+    fi
+    prev=\$a
+done
+exec "\$@"
+EOF
+chmod +x "$work/hold"
+touch "$gate/start"
+(cd "$work/hello" && go build -a -toolexec "$work/hold" -o /dev/null std >/dev/null 2>&1) &
 builder=$!
-sleep 1
+held=no written=0
+if wait_for 120 test -e "$gate/reached" >/dev/null; then
+    written=$(find "$external/go-build" -type f -newer "$gate/start" | wc -l)
+    kill -0 "$builder" 2>/dev/null && held=yes
+fi
 detach -force
+touch "$gate/release"
 wait "$builder"
 build_exit=$?
-if wait_for 90 link_is "$local_target" >/dev/null && (cd "$work/hello" && go build -o /dev/null .); then
+if [[ $held != yes ]] || ((written == 0)); then
+    fail "forced detach during a build" "the build was not held compiling at the detach (held: $held; $((written)) cache files written on the volume)"
+    wait_for 90 link_is "$local_target" >/dev/null
+    attach "$work/main"
+    wait_for 150 link_is "$external" >/dev/null
+elif wait_for 90 link_is "$local_target" >/dev/null && (cd "$work/hello" && go build -o /dev/null .); then
     seen=$(recoveries)
     attach "$work/main"
     if wait_for 150 link_is "$external" >/dev/null &&
         (($(recoveries) > seen)) &&
+        left=$(find "$external/go-build" -type f -newer "$gate/start" | wc -l) && ((left == 0)) &&
         (cd "$work/hello" && go build -a -o /dev/null std); then
-        if ((build_exit != 0)); then
-            pass "forced detach during a build recovers (build exit $build_exit)"
-        else
-            fail "forced detach during a build" "the build finished before the detach; nothing was interrupted"
-        fi
+        pass "forced detach during a build recovers (build exit $build_exit; $((written)) cache files written before the detach, all deleted)"
     else
-        fail "recovery after forced detach during a build" "$(tail -5 "$log_file")"
+        fail "recovery after forced detach during a build" "left ${left:-?}; $(tail -5 "$log_file")"
     fi
 else
     fail "forced detach during a build" "link $(link)"

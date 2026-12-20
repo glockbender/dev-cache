@@ -14,9 +14,13 @@ struct Guard {
 }
 
 impl Guard {
+    /// Fails on any look under its folders or the real `/Volumes`,
+    /// before it happens.
     fn check(&self, path: &Path) {
         assert!(
-            !path.starts_with(&self.volumes) && !path.starts_with(&self.link),
+            !path.starts_with(&self.volumes)
+                && !path.starts_with(&self.link)
+                && !path.starts_with("/Volumes"),
             "touched {}",
             path.display()
         );
@@ -311,10 +315,14 @@ fn a_sandbox_moves_the_volumes_folder_too() {
     let get = |k: &str| w.env.get(k).cloned();
     let paths = Paths::from_env(get).unwrap();
     assert_eq!(paths.volumes_dir(), sandbox.join("Volumes"));
-    // Its programs there are not looked at either.
+    // Its programs there are not looked at either, nor those on a real
+    // volume.
     let on_volume = sandbox.join("Volumes/devcache/bin");
     program(&on_volume, "go");
-    w.set("PATH", &on_volume.display().to_string());
+    w.set(
+        "PATH",
+        &format!("{}:/Volumes/devcache/bin", on_volume.display()),
+    );
     let guard = Guard {
         volumes: sandbox.join("Volumes"),
         link: w.home().join("dev-cache"),

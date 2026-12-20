@@ -767,6 +767,21 @@ pub fn parse_process_table(output: &str) -> Vec<ProcInfo> {
         .collect()
 }
 
+/// What holds `mount`, from a system-wide `lsof` run. That always lists
+/// something (lsof itself), so any status but success means it failed,
+/// and what it printed may be only part of the list: a refusal, never "the
+/// rest holds nothing".
+fn holders_from(out: &Output, mount: &Path) -> Result<Holders> {
+    if !out.status.success() {
+        return Err(Error::new(format!(
+            "lsof failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(parse_holders(&String::from_utf8_lossy(&out.stdout), mount))
+}
+
 /// Seconds since 1970 of a UTC time `ps` shows as `Sun Dec 20 17:16:04
 /// 2026`, split in words.
 fn lstart_secs(words: &[&str]) -> Option<i64> {
@@ -1284,8 +1299,10 @@ impl Sys for RealSys {
     fn holders(&self, mount: &Path) -> Result<Holders> {
         // lsof prints real paths (`/tmp` → `/private/tmp`).
         let real = fs::canonicalize(mount).unwrap_or_else(|_| mount.to_path_buf());
-        let out = run("/usr/sbin/lsof", &["-n", "-P", "-w", "-F", "pcfan"])?;
-        Ok(parse_holders(&String::from_utf8_lossy(&out.stdout), &real))
+        holders_from(
+            &run("/usr/sbin/lsof", &["-n", "-P", "-w", "-F", "pcfan"])?,
+            &real,
+        )
     }
 
     fn process_table(&self) -> Result<Vec<ProcInfo>> {
@@ -1616,6 +1633,25 @@ mod tests {
         assert!(holds(&[], &[written.path()]));
         assert!(!holds(&[], &[read.path()]), "a reader is not a writer");
         assert!(holds(&[], &[locked.path()]), "a lock open for both is");
+    }
+
+    #[test]
+    fn a_failed_lsof_is_an_error_not_a_shorter_list() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let output = |status| Output {
+            status: std::process::ExitStatus::from_raw(status),
+            stdout: b"p200\nczsh\nfcwd\na \nn/Volumes/devcache/a\n".to_vec(),
+            stderr: Vec::new(),
+        };
+        let mount = Path::new("/Volumes/devcache");
+        let listed = holders_from(&output(0), mount).unwrap();
+        assert_eq!(listed.list.len(), 1);
+        // Killed (SIGKILL) after printing a working folder alone, or ended
+        // with status 1: the rest may be missing.
+        for status in [9, 1 << 8] {
+            let err = holders_from(&output(status), mount).unwrap_err();
+            assert!(err.message().contains("lsof failed"), "{err}");
+        }
     }
 
     #[test]

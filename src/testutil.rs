@@ -161,6 +161,15 @@ impl Fs for MtimeOnly {
     }
 }
 
+/// A change to [`FakeSys::table`] at one of its reads.
+#[derive(Debug, Clone)]
+pub enum TableChange {
+    /// A process starts.
+    Start(ProcInfo),
+    /// A process ends on its own.
+    End(u32),
+}
+
 /// A scripted operating system.
 #[derive(Debug)]
 pub struct FakeSys {
@@ -205,6 +214,14 @@ pub struct FakeSys {
     pub table: RefCell<Vec<ProcInfo>>,
     /// Error of `process_table` (`ps` failing to run).
     pub table_error: RefCell<Option<String>>,
+    /// Changes to `table` that happen just before its read with this
+    /// number (the first read is 1): a process started, or one that ended
+    /// on its own.
+    pub table_changes: RefCell<Vec<(usize, TableChange)>>,
+    /// How many times `process_table` was read.
+    pub table_reads: Cell<usize>,
+    /// Whether `process_table` fails once a signal was sent.
+    pub ps_fails_after_a_signal: Cell<bool>,
     /// Working folders with nothing else open in them: (folder, process).
     pub working: RefCell<Vec<(PathBuf, Proc)>>,
     /// Mapped files: (path, process).
@@ -302,6 +319,9 @@ impl FakeSys {
                 path: "/usr/local/bin/dev-cache".to_owned(),
             }]),
             table_error: RefCell::default(),
+            table_changes: RefCell::default(),
+            table_reads: Cell::new(0),
+            ps_fails_after_a_signal: Cell::new(false),
             working: RefCell::default(),
             mapped: RefCell::default(),
             cwds: RefCell::default(),
@@ -350,7 +370,8 @@ impl FakeSys {
     }
 
     /// Ends `pid`, and its children that do not end at a signal of their
-    /// own.
+    /// own; those that do outlive it, orphaned: launchd (pid 1) becomes
+    /// their parent, as the build script `cargo` leaves at SIGINT.
     fn end(&self, pid: u32) {
         let children: Vec<u32> = self
             .table
@@ -359,6 +380,9 @@ impl FakeSys {
             .filter(|p| p.ppid == pid && !self.ends_at.borrow().contains_key(&p.pid))
             .map(|p| p.pid)
             .collect();
+        for p in self.table.borrow_mut().iter_mut().filter(|p| p.ppid == pid) {
+            p.ppid = 1;
+        }
         self.table.borrow_mut().retain(|p| p.pid != pid);
         self.procs.borrow_mut().retain(|p| p.pid != pid);
         self.open.borrow_mut().retain(|(_, p)| p.pid != pid);
@@ -557,8 +581,26 @@ impl Sys for FakeSys {
         })
     }
     fn process_table(&self) -> Result<Vec<ProcInfo>> {
+        let read = self.table_reads.get() + 1;
+        self.table_reads.set(read);
+        let due: Vec<TableChange> = self
+            .table_changes
+            .borrow()
+            .iter()
+            .filter(|(at, _)| *at == read)
+            .map(|(_, c)| c.clone())
+            .collect();
+        for change in due {
+            match change {
+                TableChange::Start(p) => self.table.borrow_mut().push(p),
+                TableChange::End(pid) => self.end(pid),
+            }
+        }
         if let Some(e) = self.table_error.borrow().clone() {
             return Err(Error::new(e));
+        }
+        if self.ps_fails_after_a_signal.get() && !self.signals.borrow().is_empty() {
+            return Err(Error::new("ps failed"));
         }
         Ok(self.table.borrow().clone())
     }

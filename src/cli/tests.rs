@@ -372,7 +372,8 @@ fn eject_force_lists_what_it_stops_and_asks() {
         list: vec![holder(3, "vim", Hold::Read), holder(4, "zsh", Hold::Cwd)],
         cwd: [(3, PathBuf::from("/Users/me/notes"))].into(),
     };
-    let found = crate::force::survey(&w.ctx(), &holders, &[]).unwrap();
+    let table = w.sys.table.borrow().clone();
+    let found = crate::force::survey(&w.ctx(), &table, &holders, &[]);
     for (answer, go) in [("y", true), ("", false)] {
         let script = Script::new(true, &[answer]);
         assert_eq!(confirm_stop(&script, &found.holders).unwrap(), go);
@@ -382,4 +383,82 @@ fn eject_force_lists_what_it_stops_and_asks() {
         assert!(script.asked.borrow()[0].contains("SIGINT"));
     }
     assert!(confirm_stop(&Script::new(true, &[]), &found.holders).is_err());
+}
+
+#[test]
+fn eject_force_asks_whether_to_unmount_under_working_processes_alone() {
+    use crate::sys::{Hold, Holder, Holders, Proc};
+    let w = World::new();
+    w.sys.run_proc(4, 1, "/bin/zsh");
+    let holders = Holders {
+        list: vec![Holder {
+            proc: Proc {
+                pid: 4,
+                name: "zsh".into(),
+            },
+            hold: Hold::Cwd,
+            path: PathBuf::from("/v/a"),
+        }],
+        cwd: std::collections::BTreeMap::new(),
+    };
+    let table = w.sys.table.borrow().clone();
+    let found = crate::force::survey(&w.ctx(), &table, &holders, &[]);
+    for (answer, go) in [("", false), ("y", true)] {
+        let script = Script::new(true, &[answer]);
+        assert_eq!(confirm_stop(&script, &found.holders).unwrap(), go);
+        let said = script.said.borrow();
+        assert!(said[0].starts_with("Left running"), "{said:?}");
+        assert_eq!(said[1], "  zsh (4) working in it");
+        let asked = script.asked.borrow();
+        assert!(
+            asked[0].starts_with("Unmount the volume under them?"),
+            "{asked:?}"
+        );
+        assert!(!asked[0].contains("SIGINT"));
+    }
+}
+
+#[test]
+fn eject_force_asks_through_the_prompt_unless_yes() {
+    use crate::eject::{Detail, Eject};
+    use crate::sys::{Hold, Holder, Holders, Proc};
+    let w = World::new();
+    w.sys.run_proc(3, 1, "/usr/bin/vim");
+    let holders = Holders {
+        list: vec![Holder {
+            proc: Proc {
+                pid: 3,
+                name: "vim".into(),
+            },
+            hold: Hold::Read,
+            path: PathBuf::from("/v/x"),
+        }],
+        cwd: std::collections::BTreeMap::new(),
+    };
+    let table = w.sys.table.borrow().clone();
+    let found = crate::force::survey(&w.ctx(), &table, &holders, &[]);
+    // An eject that asks once, and reports what the answer was.
+    let answered = std::cell::Cell::new(None);
+    let eject = |confirm: Option<eject::Confirm<'_>>| {
+        answered.set(confirm.map(|c| c(&found.holders).unwrap()));
+        Ok(Eject::Ejected(PathBuf::from("/v"), Detail::default()))
+    };
+    let cases = [
+        // (force, --yes, interactive, answer, what the eject was told)
+        (true, false, true, "n", Some(false)),
+        (true, false, true, "y", Some(true)),
+        (true, true, false, "", Some(true)),
+        (false, false, false, "", None),
+    ];
+    for (force, yes, interactive, answer, told) in cases {
+        let script = Script::new(interactive, &[answer]);
+        let r = eject_asking(force, yes, &script, eject).unwrap();
+        assert_eq!(r.exit_code, 0);
+        assert_eq!(answered.get(), told, "{force} {yes} {answer}");
+        assert_eq!(
+            script.asked.borrow().len(),
+            usize::from(force && !yes),
+            "asked only without --yes"
+        );
+    }
 }

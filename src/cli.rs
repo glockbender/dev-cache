@@ -576,6 +576,19 @@ fn eject_cmd(
     confirmed: bool,
     prompt: &dyn Prompt,
 ) -> Result<Report> {
+    eject_asking(force, confirmed, prompt, |confirm| {
+        eject::run(ctx, timeout, confirm)
+    })
+}
+
+/// `eject`, run by `run`: with `--force`, the list is confirmed through
+/// `prompt` unless `confirmed` (`--yes`).
+fn eject_asking(
+    force: bool,
+    confirmed: bool,
+    prompt: &dyn Prompt,
+    run: impl FnOnce(Option<eject::Confirm<'_>>) -> Result<eject::Eject>,
+) -> Result<Report> {
     // Asked up front: the stop comes after the waits, too late to find
     // that nobody can answer.
     if force && !confirmed && !prompt.interactive() {
@@ -587,11 +600,7 @@ fn eject_cmd(
         }
         confirm_stop(prompt, holders)
     };
-    let e = eject::run(
-        ctx,
-        timeout,
-        force.then_some(&confirm as eject::Confirm<'_>),
-    )?;
+    let e = run(force.then_some(&confirm as eject::Confirm<'_>))?;
     Ok(Report {
         lines: e.lines(),
         json: e.to_json(),
@@ -600,27 +609,31 @@ fn eject_cmd(
 }
 
 /// Lists what `eject --force` would stop, each with what it started, and
-/// what it leaves running, and asks whether to go on.
+/// what it leaves running with the volume unmounted under it, and asks
+/// whether to go on.
 fn confirm_stop(prompt: &dyn Prompt, holders: &[Holding]) -> Result<bool> {
-    prompt.say("These still hold the volume; eject --force stops each with what it started:");
-    for h in holders.iter().filter(|h| h.stoppable) {
-        prompt.say(&format!("  {}", h.line()));
-    }
-    let left: Vec<String> = holders
-        .iter()
-        .filter(|h| !h.stoppable)
-        .map(Holding::line)
-        .collect();
-    if !left.is_empty() {
-        prompt.say("Left running, the volume is unmounted under them:");
-        for line in left {
-            prompt.say(&format!("  {line}"));
+    let (stop, left): (Vec<&Holding>, Vec<&Holding>) = holders.iter().partition(|h| h.stoppable);
+    if !stop.is_empty() {
+        prompt.say("These still hold the volume; eject --force stops each with what it started:");
+        for h in &stop {
+            prompt.say(&format!("  {}", h.line()));
         }
     }
-    Ok(yes(&ask(
-        prompt,
-        "Send them SIGINT, then SIGTERM and SIGKILL to what keeps running? [y/N] ",
-    )?))
+    if !left.is_empty() {
+        prompt.say("Left running, the volume is unmounted under them with force:");
+        for h in &left {
+            prompt.say(&format!("  {}", h.line()));
+        }
+    }
+    let question = match (stop.is_empty(), left.is_empty()) {
+        (true, _) => "Unmount the volume under them? [y/N] ",
+        (false, true) => "Send them SIGINT, then SIGTERM and SIGKILL to what keeps running? [y/N] ",
+        (false, false) => {
+            "Send the first ones SIGINT, then SIGTERM and SIGKILL to what keeps running, \
+             and unmount the volume under the others? [y/N] "
+        }
+    };
+    Ok(yes(&ask(prompt, question)?))
 }
 
 fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {

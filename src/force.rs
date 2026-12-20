@@ -225,7 +225,7 @@ impl Survey {
 /// Who must never be signalled: this process and what started it, another
 /// user's processes, the system's (a program under `/System`,
 /// `/usr/libexec`, `/usr/sbin`, `/sbin` or `/Library/Apple`, or pid 1), and
-/// any other dev-cache.
+/// any other dev-cache. Run as root, it lets nothing through.
 struct Guard {
     callers: BTreeSet<u32>,
     uid: Option<u32>,
@@ -244,12 +244,14 @@ impl Guard {
         }
         Self {
             callers,
-            uid: by_pid.get(&me).map(|p| p.uid),
+            // Under root (`sudo`), every process would be its own user's:
+            // nothing is signalled then.
+            uid: by_pid.get(&me).map(|p| p.uid).filter(|&uid| uid != 0),
         }
     }
 
-    /// Whether `p` may be signalled. When the own user cannot be told,
-    /// nothing may.
+    /// Whether `p` may be signalled. When the own user cannot be told, or
+    /// is root, nothing may.
     fn allows(&self, p: &ProcInfo) -> bool {
         p.pid > 1
             && Some(p.uid) == self.uid
@@ -264,8 +266,12 @@ fn table_by_pid(table: &[ProcInfo]) -> BTreeMap<u32, &ProcInfo> {
 }
 
 /// Lists who holds the volume: `running`, the builds eject waits for,
-/// then what `holders` found, one entry per process. A process that ended
-/// before `ps` ran is left out.
+/// then what `holders` found, one entry per process.
+///
+/// `table` is from a `ps` run before the `lsof` run that found `holders`:
+/// a process not in it (one that started after it, or ended before it) is
+/// left out, and a pid reused in between keeps the start of the process
+/// `ps` saw, so the newcomer is never signalled.
 ///
 /// What a stop would signal: a holder run by a build through the build's
 /// driver (`cargo`, `go`), the nearest such program above it short of the
@@ -273,12 +279,9 @@ fn table_by_pid(table: &[ProcInfo]) -> BTreeMap<u32, &ProcInfo> {
 /// itself is listed as a running build. A holder that is never signalled,
 /// or one that only works in the volume, is not stoppable, unless it is
 /// such a driver.
-///
-/// # Errors
-/// When `ps` fails.
-pub fn survey(ctx: &Ctx<'_>, holders: &Holders, running: &[Proc]) -> Result<Survey> {
-    let table = ctx.sys.process_table()?;
-    let by_pid = table_by_pid(&table);
+#[must_use]
+pub fn survey(ctx: &Ctx<'_>, table: &[ProcInfo], holders: &Holders, running: &[Proc]) -> Survey {
+    let by_pid = table_by_pid(table);
     let guard = Guard::new(ctx, &by_pid);
     let found = running.iter().map(|p| (p, Mode::Running, None)).chain(
         holders
@@ -342,7 +345,7 @@ pub fn survey(ctx: &Ctx<'_>, holders: &Holders, running: &[Proc]) -> Result<Surv
             });
         }
     }
-    Ok(survey)
+    survey
 }
 
 /// The build driver that runs `start`, or `start` itself.
@@ -415,23 +418,43 @@ impl Tracked {
     }
 }
 
-/// Stops `targets` as a Ctrl-C stops a build, and returns every process it
-/// followed.
+/// What [`stop`] did.
+#[derive(Debug)]
+pub struct Stopped {
+    /// Every process it followed: the targets, their holders, and what
+    /// they started.
+    pub followed: Vec<Proc>,
+    /// Whether a signal went out.
+    pub signalled: bool,
+    /// Why it ended early (`ps` failing); what it did before stays above.
+    pub error: Option<crate::error::Error>,
+}
+
+/// Stops `targets` as a Ctrl-C stops a build.
 ///
 /// Each target goes with the processes it started and the holders it was
 /// chosen for: SIGINT first, then SIGTERM, then SIGKILL, each with
 /// [`GRACE`] to work, while any of them runs. Only these processes are
 /// signalled, and only while they are the same ones (pid and start time).
-///
-/// # Errors
-/// When `ps` fails.
-pub fn stop(ctx: &Ctx<'_>, targets: &[Target]) -> Result<Vec<Proc>> {
+/// When `ps` fails, it ends there, and says what it signalled before.
+#[must_use]
+pub fn stop(ctx: &Ctx<'_>, targets: &[Target]) -> Stopped {
     let mut tracked = Tracked(
         targets
             .iter()
             .flat_map(|t| std::iter::once((t.proc.clone(), t.started_at)).chain(t.holders.clone()))
             .collect(),
     );
+    let mut signalled = false;
+    let error = ladder(ctx, &mut tracked, &mut signalled).err();
+    Stopped {
+        followed: tracked.0.into_iter().map(|(p, _)| p).collect(),
+        signalled,
+        error,
+    }
+}
+
+fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool) -> Result<()> {
     for signal in [Signal::Int, Signal::Term, Signal::Kill] {
         let table = ctx.sys.process_table()?;
         let guard = Guard::new(ctx, &table_by_pid(&table));
@@ -440,6 +463,7 @@ pub fn stop(ctx: &Ctx<'_>, targets: &[Target]) -> Result<Vec<Proc>> {
         if sent.is_empty() {
             break;
         }
+        *signalled = true;
         for p in &sent {
             if let Err(e) = ctx.sys.signal(p.pid, signal) {
                 ctx.log(&format!(
@@ -467,7 +491,7 @@ pub fn stop(ctx: &Ctx<'_>, targets: &[Target]) -> Result<Vec<Proc>> {
             ctx.sys.sleep(POLL);
         }
     }
-    Ok(tracked.0.into_iter().map(|(p, _)| p).collect())
+    Ok(())
 }
 
 #[cfg(test)]

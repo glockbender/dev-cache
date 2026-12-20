@@ -58,6 +58,10 @@ pub struct Detail {
     /// Every process the stops followed: one that outlived them gets no
     /// second stop.
     followed: Vec<u32>,
+    /// Every holder on a list the person agreed to, as agreed: pid, start,
+    /// and whether it was to be stopped. The volume is unmounted with force
+    /// under none but those agreed to be left running.
+    confirmed: Vec<(u32, i64, bool)>,
 }
 
 impl Detail {
@@ -241,10 +245,10 @@ impl Eject {
             }
             Self::Held(m, held, left, _) => {
                 let mut lines = vec![format!(
-                    "not ejected: {} still hold files on {}; `eject --force` does not stop \
-                     dev-cache itself or what started it, another user's processes or the \
-                     system's, and a process stuck in the kernel outlives SIGKILL; close them \
-                     and try again",
+                    "not ejected: {} still hold {}; `eject --force` does not stop dev-cache \
+                     itself or what started it, another user's processes or the system's, \
+                     unmounts under no process it did not list, and a process stuck in the \
+                     kernel outlives SIGKILL; close them and try again",
                     describe_procs(held),
                     m.display()
                 )];
@@ -337,15 +341,23 @@ pub fn eject_with(
         // confirm: the wait for open files that follows is over by then.
         if let (switch::Builds::Running(busy), Some(confirm)) = (&builds, force) {
             let found = survey(ctx, mount, busy)?;
-            match stop_holders(ctx, confirm, &found, &mut forced)? {
-                Stop::Declined => {}
-                Stop::Protected(kept) => {
+            // Once a signal went out, an error still records what got it.
+            let stop = stop_holders(ctx, confirm, &found, &mut forced).and_then(|stop| {
+                if matches!(stop, Stop::Done) {
+                    builds = switch::wait_for_builds(ctx, &names, &external, ctx.sys.now())?;
+                }
+                Ok(stop)
+            });
+            match stop {
+                Err(e) => {
+                    note_stopped(ctx, &forced.stopped);
+                    return Err(e);
+                }
+                Ok(Stop::Protected(kept)) => {
                     forced.holders = found.holders;
                     return Ok(Eject::Held(mount.to_path_buf(), kept, Left::Volume, forced));
                 }
-                Stop::Done => {
-                    builds = switch::wait_for_builds(ctx, &names, &external, ctx.sys.now())?;
-                }
+                Ok(Stop::Declined | Stop::Done) => {}
             }
         }
         match builds {
@@ -472,7 +484,21 @@ fn point_back(
 /// # Errors
 /// When `lsof` or `ps` fails.
 fn survey(ctx: &Ctx<'_>, mount: &Path, running: &[Proc]) -> Result<Survey> {
-    force::survey(ctx, &ctx.sys.holders(mount)?, running)
+    let table = ctx.sys.process_table()?;
+    let holders = ctx.sys.holders(mount)?;
+    Ok(force::survey(ctx, &table, &holders, running))
+}
+
+/// What `lsof` finds on `mount`, and the survey of it, with `ps` run
+/// first (see [`force::survey`]).
+///
+/// # Errors
+/// When `lsof` or `ps` fails.
+fn list_holders(ctx: &Ctx<'_>, mount: &Path) -> Result<(crate::sys::Holders, Survey)> {
+    let table = ctx.sys.process_table()?;
+    let holders = ctx.sys.holders(mount)?;
+    let found = force::survey(ctx, &table, &holders, &[]);
+    Ok((holders, found))
 }
 
 /// The holders a refusal names besides the processes it refuses for: only
@@ -501,10 +527,15 @@ enum Stop {
 }
 
 /// Stops what `found` lists as stoppable, once `confirm` agrees to the
-/// list; nothing when it lists a holder that is never stopped.
+/// list; nothing when it lists a holder that is never stopped. A list with
+/// only processes working in the volume is asked about too: the volume is
+/// then unmounted with force under them. One whose holders were all
+/// agreed to before, each as it is listed now (to stop, or to leave
+/// running), is not asked about again.
 ///
 /// # Errors
-/// When `ps` fails, or the confirmation cannot be read.
+/// When `ps` fails, or the confirmation cannot be read. What was signalled
+/// before is recorded in `forced` all the same.
 fn stop_holders(
     ctx: &Ctx<'_>,
     confirm: Confirm<'_>,
@@ -519,17 +550,29 @@ fn stop_holders(
         ));
         return Ok(Stop::Protected(kept));
     }
+    let agreed = |h: &Holding| (h.proc.pid, h.started_at, h.stoppable);
+    let new = found
+        .holders
+        .iter()
+        .any(|h| !forced.confirmed.contains(&agreed(h)));
+    if new {
+        if !confirm(&found.holders)? {
+            ctx.log("eject --force: the list was not confirmed");
+            return Ok(Stop::Declined);
+        }
+        forced.confirmed.extend(found.holders.iter().map(agreed));
+    }
     if found.targets().is_empty() {
         return Ok(Stop::Done);
     }
-    if !confirm(&found.holders)? {
-        ctx.log("eject --force: stopping the processes was not confirmed");
-        return Ok(Stop::Declined);
+    let stopped = force::stop(ctx, found.targets());
+    if stopped.signalled {
+        forced
+            .followed
+            .extend(stopped.followed.iter().map(|p| p.pid));
+        forced.stopped.extend(found.targets().iter().cloned());
     }
-    let followed = force::stop(ctx, found.targets())?;
-    forced.followed.extend(followed.iter().map(|p| p.pid));
-    forced.stopped.extend(found.targets().iter().cloned());
-    Ok(Stop::Done)
+    stopped.error.map_or(Ok(Stop::Done), Err)
 }
 
 /// How a forced stop after the flip left the volume.
@@ -560,8 +603,7 @@ fn force_open(
     // What holds the volume is judged from `lsof` itself: the survey
     // leaves out a holder `ps` does not show, and the volume is unmounted
     // under none but working folders.
-    let listed = ctx.sys.holders(mount)?;
-    let found = force::survey(ctx, &listed, &[])?;
+    let (listed, found) = list_holders(ctx, mount)?;
     // What outlived a stop before the flip gets no second one.
     let outlived: Vec<Proc> = listed
         .list
@@ -576,22 +618,32 @@ fn force_open(
         Stop::Declined => Ok(Cleared::Declined),
         Stop::Protected(kept) => Ok(held(kept, found.holders, forced)),
         Stop::Done => {
-            // Done means only working folders hold it now, whatever ended:
-            // a holder not in the list, or one that outlived SIGKILL, keeps
-            // it.
-            let now = ctx.sys.holders(mount)?;
-            let (cwd, still): (Vec<_>, Vec<_>) = now.list.iter().partition(|h| h.hold == Hold::Cwd);
-            let still: Vec<Proc> = still.into_iter().map(|h| h.proc.clone()).collect();
+            // Done means only working folders agreed to be left running hold
+            // it now, whatever ended: a holder not on the list, or one that
+            // outlived SIGKILL, keeps it.
+            let (now, found) = list_holders(ctx, mount)?;
+            let left_running = |pid| {
+                forced
+                    .confirmed
+                    .iter()
+                    .any(|&(p, _, stop)| p == pid && !stop)
+            };
+            let still: Vec<Proc> = now
+                .list
+                .iter()
+                .filter(|h| h.hold > Hold::Cwd || !left_running(h.proc.pid))
+                .map(|h| h.proc.clone())
+                .collect();
             if still.is_empty() {
                 return Ok(Cleared::Working(
-                    cwd.into_iter().map(|h| h.proc.clone()).collect(),
+                    now.list.into_iter().map(|h| h.proc).collect(),
                 ));
             }
             ctx.log(&format!(
-                "eject refused: {} still hold files after eject --force",
+                "eject refused: {} still hold the volume after eject --force",
                 describe_procs(&still)
             ));
-            Ok(held(still, force::survey(ctx, &now, &[])?.holders, forced))
+            Ok(held(still, found.holders, forced))
         }
     }
 }
@@ -1468,10 +1520,21 @@ mod tests {
             .working
             .borrow_mut()
             .push((w.mount().join("dev-cache/go-mod"), proc(4, "zsh")));
+        // The forced unmount is asked about, even with nothing to stop.
+        let no = |h: &[Holding]| {
+            assert_eq!(h.len(), 1);
+            assert!(!h[0].stoppable);
+            Ok(false)
+        };
+        let e = forced_eject(&w, &no);
+        assert!(matches!(e, Eject::Refused(..)), "{e:?}");
+        assert!(w.sys.forced.borrow().is_empty());
+        assert!(w.sys.unmounted.borrow().is_empty());
+        assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
         let asked = std::cell::Cell::new(0);
         let e = forced_eject(&w, &yes_to_all(&asked));
         assert!(e.succeeded(), "{e:?}");
-        assert_eq!(asked.get(), 0, "nothing to stop, nothing to ask");
+        assert_eq!(asked.get(), 1);
         assert!(w.sys.signals.borrow().is_empty());
         assert_eq!(*w.sys.forced.borrow(), vec![w.mount()]);
         assert!(!switch::dirty_flag(&w.mount()).exists(), "nobody wrote");
@@ -1486,6 +1549,154 @@ mod tests {
         );
         // Nothing was stopped: no record.
         assert!(Events::load(&RealFs, &w.paths).stopped.is_none());
+    }
+
+    #[test]
+    fn a_process_that_starts_working_in_the_volume_after_the_list_keeps_it() {
+        let w = World::new();
+        w.attach();
+        w.sys.run_proc(4, 1, "/bin/zsh");
+        w.sys.run_proc(5, 1, "/bin/zsh");
+        w.sys
+            .working
+            .borrow_mut()
+            .push((w.mount().join("dev-cache/go-mod"), proc(4, "zsh")));
+        // A second shell cd's into the volume once the list is agreed to.
+        let yes = |_: &[Holding]| {
+            w.sys
+                .working
+                .borrow_mut()
+                .push((w.mount().join("dev-cache/go-build"), proc(5, "zsh")));
+            Ok(true)
+        };
+        let e = forced_eject(&w, &yes);
+        assert!(
+            matches!(&e, Eject::Held(_, kept, Left::Volume, _) if kept == &vec![proc(5, "zsh")]),
+            "{e:?}"
+        );
+        assert!(w.sys.forced.borrow().is_empty());
+        assert!(e.lines()[0].contains("unmounts under no process it did not list"));
+    }
+
+    #[test]
+    fn a_stop_cut_short_by_ps_is_recorded_and_keeps_the_flag() {
+        let w = World::new();
+        w.attach();
+        go_writing(&w);
+        w.sys.ends_at.borrow_mut().insert(3, None);
+        w.sys.ps_fails_after_a_signal.set(true);
+        let asked = std::cell::Cell::new(0);
+        let confirm = yes_to_all(&asked);
+        let err = eject_with(
+            &w.ctx(),
+            &w.state,
+            &w.mount(),
+            "U",
+            Duration::from_secs(3),
+            Some(&confirm),
+        )
+        .unwrap_err();
+        assert!(err.message().contains("ps failed"), "{err}");
+        assert_eq!(*w.sys.signals.borrow(), vec![(3, crate::sys::Signal::Int)]);
+        // The writer got SIGINT: the flag stays, the link local, and the
+        // stop is recorded.
+        assert!(switch::dirty_flag(&w.mount()).exists());
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        let stopped = Events::load(&RealFs, &w.paths).stopped.unwrap();
+        assert_eq!(
+            stopped.get("processes").unwrap().as_array().unwrap().len(),
+            1
+        );
+        assert!(w.sys.unmounted.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_stop_of_a_build_cut_short_by_ps_is_recorded() {
+        let w = World::with_tools(&["cargo-build"]);
+        w.attach();
+        cargo_building(&w);
+        w.sys.ends_at.borrow_mut().insert(7, None);
+        w.sys.ps_fails_after_a_signal.set(true);
+        let asked = std::cell::Cell::new(0);
+        let confirm = yes_to_all(&asked);
+        let err = eject_with(
+            &w.ctx(),
+            &w.state,
+            &w.mount(),
+            "U",
+            Duration::from_secs(3),
+            Some(&confirm),
+        )
+        .unwrap_err();
+        assert!(err.message().contains("ps failed"), "{err}");
+        // Before the flip: the link and its flag stay on the volume.
+        assert!(switch::dirty_flag(&w.mount()).exists());
+        assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
+        assert!(Events::load(&RealFs, &w.paths).stopped.is_some());
+    }
+
+    #[test]
+    fn a_process_agreed_to_be_left_running_is_asked_about_before_it_is_stopped() {
+        let w = World::with_tools(&["cargo-build"]);
+        w.attach();
+        cargo_building(&w);
+        w.sys.run_proc(4, 1, "/bin/zsh");
+        w.sys
+            .working
+            .borrow_mut()
+            .push((w.mount().join("dev-cache/go-mod"), proc(4, "zsh")));
+        // The shell, listed to be left running, opens a file during the
+        // build's stop: after the flip it is a reader, to be stopped.
+        let asked = std::cell::Cell::new(0);
+        let confirm = |h: &[Holding]| {
+            asked.set(asked.get() + 1);
+            if asked.get() == 1 {
+                assert!(h.iter().any(|h| h.proc.pid == 4 && !h.stoppable));
+                w.sys
+                    .open_reading
+                    .borrow_mut()
+                    .push((w.mount().join("dev-cache/go-mod/x"), proc(4, "zsh")));
+            } else {
+                assert!(h.iter().any(|h| h.proc.pid == 4 && h.stoppable));
+            }
+            Ok(true)
+        };
+        let e = forced_eject(&w, &confirm);
+        assert!(e.succeeded(), "{e:?}");
+        assert_eq!(asked.get(), 2, "asked again before it is stopped");
+        assert!(
+            w.sys
+                .signals
+                .borrow()
+                .contains(&(4, crate::sys::Signal::Int))
+        );
+    }
+
+    #[test]
+    fn one_agreed_to_be_stopped_that_lives_on_in_the_volume_keeps_it() {
+        let w = World::new();
+        w.attach();
+        w.sys.run_proc(5, 1, "/usr/bin/vim");
+        w.sys
+            .open_reading
+            .borrow_mut()
+            .push((w.mount().join("dev-cache/go-mod/x"), proc(5, "vim")));
+        // vim closes its file but outlives every signal, in the volume.
+        w.sys.ends_at.borrow_mut().insert(5, None);
+        let yes = |_: &[Holding]| {
+            w.sys.open_reading.borrow_mut().clear();
+            w.sys
+                .working
+                .borrow_mut()
+                .push((w.mount().join("dev-cache/go-mod"), proc(5, "vim")));
+            Ok(true)
+        };
+        let e = forced_eject(&w, &yes);
+        assert!(
+            matches!(&e, Eject::Held(_, kept, _, _) if kept == &vec![proc(5, "vim")]),
+            "{e:?}"
+        );
+        assert!(w.sys.forced.borrow().is_empty());
     }
 
     #[test]

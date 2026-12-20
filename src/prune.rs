@@ -225,7 +225,7 @@ pub fn run(ctx: &Ctx<'_>, older_than_days: u64, dry_run: bool) -> Result<Prune> 
         // A flag an eject removed before an unmount it did not see through
         // comes back first, if the disk left meanwhile.
         if !dry_run {
-            switch::settle_unflagged(ctx, &mount)?;
+            switch::settle_cleared_flag(ctx, &mount)?;
         }
         if owes_recovery(ctx, &mount)? {
             skipped.push(format!(

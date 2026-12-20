@@ -568,11 +568,10 @@ fn an_eject_taken_over_before_its_unmount_owes_a_recovery_only_once_the_disk_lef
         assert!(s(&out, &["error"]).contains("stopped answering"));
         assert!(!flag.exists());
         assert!(mount.join(".dev-cache-volume").exists(), "still attached");
-        let ev = events(w);
-        assert_eq!(s(&ev, &["unflagged", "mount"]), mount.to_str().unwrap());
+        assert!(w.home.join(CLEARED_FLAG).exists());
         // Eject had pointed the link to the local folder first.
         assert_eq!(
-            ev.get("hang").unwrap().get("left_volume"),
+            events(w).get("hang").unwrap().get("left_volume"),
             Some(&Json::Bool(true))
         );
         fs::remove_file(w.sandbox.join("volume-hangs")).unwrap();
@@ -592,7 +591,7 @@ fn an_eject_taken_over_before_its_unmount_owes_a_recovery_only_once_the_disk_lef
     );
     assert!(kept.exists());
     assert!(flag.exists());
-    assert_eq!(events(&w).get("unflagged"), Some(&Json::Null));
+    assert!(!w.home.join(CLEARED_FLAG).exists());
 
     // Cut off again, then pulled out and back before any run: the flag
     // comes back, and the recovery runs.
@@ -609,8 +608,10 @@ fn an_eject_taken_over_before_its_unmount_owes_a_recovery_only_once_the_disk_lef
         Some(&Json::Null)
     );
     assert!(!cut.exists());
-    assert_eq!(events(&w).get("unflagged"), Some(&Json::Null));
+    assert!(!w.home.join(CLEARED_FLAG).exists());
 }
+
+const CLEARED_FLAG: &str = "Library/Application Support/dev-cache/cleared-flag";
 
 #[test]
 fn every_command_holding_the_lock_stops_when_the_volume_stops_answering() {

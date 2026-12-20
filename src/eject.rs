@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::app::Ctx;
 use crate::error::{Error, Result};
-use crate::events::{self, Events, Kind, Unflagged};
+use crate::events::{self, Events, Kind};
 use crate::json::Json;
 use crate::lock;
 use crate::paths::Paths;
@@ -163,7 +163,7 @@ pub fn run(ctx: &Ctx<'_>, timeout: Duration) -> Result<Eject> {
 /// When a step fails; the link is then pointed back where it was, unless
 /// Cargo builds started in the local folder meanwhile.
 pub fn eject_mount(ctx: &Ctx<'_>, state: &State, mount: &Path, timeout: Duration) -> Result<Eject> {
-    switch::settle_unflagged(ctx, mount)?;
+    switch::settle_cleared_flag(ctx, mount)?;
     let from = switch::current_link(ctx)?;
     let external = Paths::external_target(mount);
     let local = ctx.paths.local_target();
@@ -323,41 +323,39 @@ fn unmount_when_closed(
         } else {
             match ctx.fs.read_to_string(&flag) {
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
-                text => unflag(ctx, mount, text.unwrap_or_default())?,
+                text => unflag(ctx, mount, &text.unwrap_or_default())?,
             }
         }
     }
     ctx.sys.test_pause("before-unmount");
     ctx.sys.unmount_volume(mount)?;
     crate::watch::WATCH.unmounted(mount);
+    switch::drop_cleared_flag(ctx);
     ctx.log(&format!("ejected {}", mount.display()));
-    note_ejected(ctx, mount);
+    note_ejected(ctx);
     Ok(Eject::Ejected(mount.to_path_buf()))
 }
 
-/// Removes the dirty flag on `mount`, whose text is `text`, once its
-/// removal is recorded on the internal disk: should this process end before
-/// the unmount (taken over, killed), the volume stays attached without its
-/// flag, and the record lets a run tell whether its disk was pulled
-/// meanwhile (see [`switch::settle_unflagged`]). When the record cannot be
-/// saved (an event file from a newer dev-cache), the flag stays: the next
-/// attach then recovers a volume that was ejected cleanly.
+/// Removes the dirty flag on `mount`, whose text is `text`, once it is
+/// saved on the internal disk: should this process end before the unmount
+/// (taken over, killed), the volume stays attached without its flag, and a
+/// later run puts it back (see [`switch::settle_cleared_flag`]). When it
+/// cannot be saved, the flag stays: the next attach then recovers a volume
+/// that was ejected cleanly.
 ///
 /// # Errors
 /// When the flag cannot be removed.
-fn unflag(ctx: &Ctx<'_>, mount: &Path, text: String) -> Result<()> {
-    let recorded = crate::watch::guarded(|| {
-        let mut ev = Events::load(ctx.fs, &ctx.paths);
-        ev.unflagged = Some(Unflagged {
-            mount: mount.to_path_buf(),
-            flag: text,
-        });
-        ev.save(ctx.fs, &ctx.paths)
-    });
-    if let Err(e) = recorded {
+fn unflag(ctx: &Ctx<'_>, mount: &Path, text: &str) -> Result<()> {
+    let file = ctx.paths.cleared_flag();
+    let saved = ctx
+        .fs
+        .create_dir_all(&ctx.paths.state_dir())
+        .and_then(|()| ctx.fs.write_atomic(&file, text.as_bytes()));
+    if let Err(e) = saved {
         ctx.log(&format!(
-            "eject keeps the dirty flag on {}, since its removal cannot be recorded: {e}",
-            mount.display()
+            "eject keeps the dirty flag on {}, since it cannot be saved to {}: {e}",
+            mount.display(),
+            file.display()
         ));
         return Ok(());
     }
@@ -370,15 +368,12 @@ fn unflag(ctx: &Ctx<'_>, mount: &Path, text: String) -> Result<()> {
 
 /// Records the eject in the event file and shows it, for whoever started
 /// the eject from a menu and does not see its output.
-fn note_ejected(ctx: &Ctx<'_>, mount: &Path) {
-    crate::watch::guarded(|| note_ejected_now(ctx, mount));
+fn note_ejected(ctx: &Ctx<'_>) {
+    crate::watch::guarded(|| note_ejected_now(ctx));
 }
 
-fn note_ejected_now(ctx: &Ctx<'_>, mount: &Path) {
+fn note_ejected_now(ctx: &Ctx<'_>) {
     let mut ev = Events::load(ctx.fs, &ctx.paths);
-    if ev.unflagged.as_ref().is_some_and(|u| u.mount == mount) {
-        ev.unflagged = None;
-    }
     ev.record(
         events::secs(ctx.sys.now()),
         Kind::Ejected,
@@ -478,7 +473,10 @@ mod tests {
         let ev = Events::load(&RealFs, &w.paths);
         assert_eq!(ev.last(Kind::Ejected).unwrap().id, ev.next_id - 1);
         assert_eq!(ev.situation.as_deref(), Some("absent"));
-        assert!(ev.unflagged.is_none(), "the unmount is seen through");
+        assert!(
+            !w.paths.cleared_flag().exists(),
+            "the unmount is seen through"
+        );
         let shown = w.sys.notifications.borrow();
         assert!(
             shown.last().unwrap().1.contains("eject the disk in Finder"),
@@ -500,33 +498,28 @@ mod tests {
         assert!(!flag.exists());
         assert!(w.sys.unmounted.borrow().is_empty());
         assert_eq!(w.link(), Some(w.paths.local_target()));
-        let record = Events::load(&RealFs, &w.paths).unflagged.unwrap();
-        assert_eq!((record.mount, record.flag), (w.mount(), text));
+        let saved = std::fs::read_to_string(w.paths.cleared_flag()).unwrap();
+        assert_eq!(saved, text);
         // Ejected again, with the disk never gone: the record goes with the
         // unmount, and no flag is left for a recovery.
         *w.sys.panic_at.borrow_mut() = None;
         let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::from_secs(5)).unwrap();
         assert!(e.succeeded());
         assert!(!flag.exists());
-        assert!(Events::load(&RealFs, &w.paths).unflagged.is_none());
+        assert!(!w.paths.cleared_flag().exists());
     }
 
     #[test]
     fn an_eject_that_cannot_record_the_flag_keeps_it() {
         let w = World::new();
         w.attach();
-        let file = w.paths.events_file();
-        std::fs::create_dir_all(w.paths.state_dir()).unwrap();
-        std::fs::write(&file, r#"{"version": 99}"#).unwrap();
+        // A folder in the way of the file.
+        std::fs::create_dir_all(w.paths.cleared_flag().join("x")).unwrap();
         let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::from_secs(5)).unwrap();
         assert!(e.succeeded());
         assert!(switch::dirty_flag(&w.mount()).exists());
         let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
         assert!(log.contains("eject keeps the dirty flag"), "{log}");
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            r#"{"version": 99}"#
-        );
     }
 
     fn proc(pid: u32, name: &str) -> Proc {

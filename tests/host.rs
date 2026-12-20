@@ -921,6 +921,50 @@ fn eject_is_refused_while_a_file_is_open() {
 }
 
 #[test]
+fn eject_force_unmounts_under_a_working_folder_and_never_stops_its_caller() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    // This test started the dev-cache below: a file it holds is never
+    // stopped for.
+    let held = fs::File::create(mount.join("dev-cache/go-build/held")).unwrap();
+    let (code, held_back) = w.dc(&["eject", "--timeout", "1", "--force", "--yes"]);
+    assert_eq!(code, 1, "{}", held_back.to_pretty());
+    let me = i64::from(std::process::id());
+    let kept = held_back.get("not_stopped").unwrap().as_array().unwrap();
+    assert!(
+        kept.iter()
+            .any(|p| p.get("pid").unwrap().as_i64() == Some(me)),
+        "{}",
+        held_back.to_pretty()
+    );
+    assert_eq!(w.link(), mount.join("dev-cache"));
+    drop(held);
+    // A process working in the volume, with nothing open there, is left
+    // running; the volume is unmounted under it.
+    let mut worker = Command::new("/bin/sleep")
+        .arg("60")
+        .current_dir(mount.join("dev-cache/go-build"))
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let ejected = w.ok(&["eject", "--timeout", "1", "--force", "--yes"]);
+    assert_eq!(s(&ejected, &["outcome"]), "ejected");
+    assert_eq!(
+        ejected.get("forced_unmount").unwrap().as_bool(),
+        Some(true),
+        "{}",
+        ejected.to_pretty()
+    );
+    assert!(!mount.join(".dev-cache-volume").exists(), "unmounted");
+    assert!(worker.try_wait().unwrap().is_none(), "still running");
+    assert!(!w.sandbox.join("signals").exists(), "nothing signalled");
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+}
+
+#[test]
 fn errors_are_json_and_usage_has_its_own_exit_code() {
     let w = World::new();
     let (code, j) = w.dc(&["status", "--fix"]);

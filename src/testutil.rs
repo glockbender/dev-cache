@@ -12,7 +12,10 @@ use std::time::{Duration, SystemTime};
 use crate::error::{Error, Result};
 use crate::fs::{Fs, RealFs};
 use crate::paths::Paths;
-use crate::sys::{AgentRun, Attachment, Probe, Proc, Signature, Sys, Toolchain};
+use crate::sys::{
+    AgentRun, Attachment, Hold, Holder, Holders, Probe, Proc, ProcInfo, Signal, Signature, Sys,
+    Toolchain,
+};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -195,6 +198,24 @@ pub struct FakeSys {
     pub unmount_error: RefCell<Option<String>>,
     /// Mount points unmounted.
     pub unmounted: RefCell<Vec<PathBuf>>,
+    /// Mount points unmounted with force.
+    pub forced: RefCell<Vec<PathBuf>>,
+    /// Running processes, for `process_table`, this one (pid 10) among
+    /// them; `signal` ends them.
+    pub table: RefCell<Vec<ProcInfo>>,
+    /// Working folders with nothing else open in them: (folder, process).
+    pub working: RefCell<Vec<(PathBuf, Proc)>>,
+    /// Working folders, for `holders`.
+    pub cwds: RefCell<BTreeMap<u32, PathBuf>>,
+    /// The signal a process ends at; `None`: none ends it. A process not
+    /// listed ends at the first, as do its children not listed.
+    pub ends_at: RefCell<BTreeMap<u32, Option<Signal>>>,
+    /// Signals sent.
+    pub signals: RefCell<Vec<(u32, Signal)>>,
+    /// Makes `signal` fail.
+    pub signal_error: RefCell<Option<String>>,
+    /// This process's id.
+    pub own_pid: Cell<u32>,
     /// A `test_pause` point that panics: the process ends there.
     pub panic_at: RefCell<Option<&'static str>>,
     /// The clock; `sleep` advances it.
@@ -268,6 +289,20 @@ impl FakeSys {
             verify_error: RefCell::default(),
             unmount_error: RefCell::default(),
             unmounted: RefCell::default(),
+            forced: RefCell::default(),
+            table: RefCell::new(vec![ProcInfo {
+                pid: 10,
+                ppid: 9,
+                uid: 501,
+                start: "start of 10".to_owned(),
+                path: "/usr/local/bin/dev-cache".to_owned(),
+            }]),
+            working: RefCell::default(),
+            cwds: RefCell::default(),
+            ends_at: RefCell::default(),
+            signals: RefCell::default(),
+            signal_error: RefCell::default(),
+            own_pid: Cell::new(10),
             panic_at: RefCell::default(),
             now: Cell::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007)),
             versions: RefCell::default(),
@@ -295,6 +330,37 @@ impl FakeSys {
 
     fn step(&self, what: &str) -> Result<()> {
         self.steps.step(what).map_err(Error::new)
+    }
+
+    /// Adds a process of this user to `table`.
+    pub fn run_proc(&self, pid: u32, parent: u32, path: &str) {
+        self.table.borrow_mut().push(ProcInfo {
+            pid,
+            ppid: parent,
+            uid: 501,
+            start: format!("start of {pid}"),
+            path: path.to_owned(),
+        });
+    }
+
+    /// Ends `pid`, and its children that do not end at a signal of their
+    /// own.
+    fn end(&self, pid: u32) {
+        let children: Vec<u32> = self
+            .table
+            .borrow()
+            .iter()
+            .filter(|p| p.ppid == pid && !self.ends_at.borrow().contains_key(&p.pid))
+            .map(|p| p.pid)
+            .collect();
+        self.table.borrow_mut().retain(|p| p.pid != pid);
+        self.procs.borrow_mut().retain(|p| p.pid != pid);
+        self.open.borrow_mut().retain(|(_, p)| p.pid != pid);
+        self.open_reading.borrow_mut().retain(|(_, p)| p.pid != pid);
+        self.working.borrow_mut().retain(|(_, p)| p.pid != pid);
+        for child in children {
+            self.end(child);
+        }
     }
 }
 
@@ -418,10 +484,12 @@ impl Sys for FakeSys {
         let under = |p: &Path, list: &[&Path]| list.iter().any(|d| p.starts_with(d));
         let writing = self.open.borrow();
         let reading = self.open_reading.borrow();
+        let working = self.working.borrow();
         let mut found: Vec<Proc> = writing
             .iter()
             .filter(|(p, _)| under(p, dirs) || under(p, written))
             .chain(reading.iter().filter(|(p, _)| under(p, dirs)))
+            .chain(working.iter().filter(|(p, _)| under(p, dirs)))
             .map(|(_, p)| p.clone())
             .collect();
         found.dedup();
@@ -440,13 +508,68 @@ impl Sys for FakeSys {
             "the process ends here"
         );
     }
-    fn unmount_volume(&self, mount: &Path) -> Result<()> {
+    fn unmount_volume(&self, mount: &Path, force: bool) -> Result<()> {
         self.step("unmount")?;
         if let Some(e) = self.unmount_error.borrow().clone() {
             return Err(Error::new(e));
         }
         self.unmounted.borrow_mut().push(mount.to_path_buf());
+        if force {
+            self.forced.borrow_mut().push(mount.to_path_buf());
+        }
         Ok(())
+    }
+    fn holders(&self, mount: &Path) -> Result<Holders> {
+        if let Some(e) = self.open_error.borrow().clone() {
+            return Err(Error::new(e));
+        }
+        let mut list: Vec<Holder> = Vec::new();
+        for (files, hold) in [
+            (&self.open, Hold::Write),
+            (&self.open_reading, Hold::Read),
+            (&self.working, Hold::Cwd),
+        ] {
+            for (_, proc) in files.borrow().iter().filter(|(p, _)| p.starts_with(mount)) {
+                match list.iter_mut().find(|h| h.proc.pid == proc.pid) {
+                    Some(h) => h.hold = h.hold.max(hold),
+                    None => list.push(Holder {
+                        proc: proc.clone(),
+                        hold,
+                    }),
+                }
+            }
+        }
+        list.sort_by(|a, b| a.proc.cmp(&b.proc));
+        Ok(Holders {
+            list,
+            cwd: self.cwds.borrow().clone(),
+        })
+    }
+    fn process_table(&self) -> Result<Vec<ProcInfo>> {
+        Ok(self.table.borrow().clone())
+    }
+    fn signal(&self, pid: u32, signal: Signal) -> Result<()> {
+        self.signals.borrow_mut().push((pid, signal));
+        if let Some(e) = self.signal_error.borrow().clone() {
+            return Err(Error::new(e));
+        }
+        if !self.table.borrow().iter().any(|p| p.pid == pid) {
+            return Err(Error::new("no such process"));
+        }
+        let ends = self
+            .ends_at
+            .borrow()
+            .get(&pid)
+            .copied()
+            .unwrap_or(Some(Signal::Int))
+            .is_some_and(|at| signal >= at);
+        if ends {
+            self.end(pid);
+        }
+        Ok(())
+    }
+    fn own_pid(&self) -> u32 {
+        self.own_pid.get()
     }
     fn attachment(&self, _mount: &Path) -> Result<Attachment> {
         self.attachment

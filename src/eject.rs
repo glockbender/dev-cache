@@ -1,6 +1,7 @@
 //! Planned disconnect: flip to local, wait for open files to close, clear the
 //! dirty flag and unmount the volume (never the other partitions of the disk).
 
+use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -8,12 +9,13 @@ use std::time::{Duration, SystemTime};
 use crate::app::Ctx;
 use crate::error::{Error, Result};
 use crate::events::{self, Events, Kind};
+use crate::force::{self, Plan, Target, targets_json};
 use crate::json::Json;
 use crate::lock;
 use crate::paths::Paths;
 use crate::state::State;
 use crate::switch::{self, describe_procs, procs_json};
-use crate::sys::Proc;
+use crate::sys::{Hold, Proc};
 use crate::volume::{self, Volume};
 
 const POLL: Duration = Duration::from_secs(1);
@@ -21,15 +23,59 @@ const POLL: Duration = Duration::from_secs(1);
 /// The result of an eject.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Eject {
-    /// Unmounted; safe to unplug once the disk's other partitions are ejected.
-    Ejected(PathBuf),
-    /// Files stayed open; nothing was unmounted. The last field says where
-    /// the link was left.
-    Refused(PathBuf, Vec<Proc>, Left),
+    /// Unmounted; safe to unplug once the disk's other partitions are
+    /// ejected. The second field says what `--force` did to get there.
+    Ejected(PathBuf, Forced),
+    /// Files stayed open; nothing was unmounted. The third field says where
+    /// the link was left; the last, here and below, what `--force` stopped
+    /// before.
+    Refused(PathBuf, Vec<Proc>, Left, Forced),
+    /// `--force` does not stop these, or they outlived it; nothing was
+    /// unmounted.
+    Held(PathBuf, Vec<Proc>, Left, Forced),
     /// Builds were running, so the link was left alone: Cargo's build folder
     /// is not content-addressed, and a build that changes folders halfway
     /// can link outputs from both.
-    Busy(PathBuf, Vec<Proc>),
+    Busy(PathBuf, Vec<Proc>, Forced),
+}
+
+/// Asks whether to stop the processes listed; `eject --force` asks a person
+/// unless `--yes` was given.
+pub type Confirm<'a> = &'a dyn Fn(&[Target]) -> Result<bool>;
+
+/// What `eject --force` did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Forced {
+    /// The processes it stopped.
+    pub stopped: Vec<Target>,
+    /// The processes left working in the volume, which it unmounted with
+    /// force under them.
+    pub working: Vec<Proc>,
+    /// Every process the stops followed: one that outlived them gets no
+    /// second stop.
+    followed: Vec<u32>,
+}
+
+impl Forced {
+    /// Whether it stopped a process that wrote to the volume.
+    fn wrote(&self) -> bool {
+        self.stopped.iter().any(|t| t.wrote)
+    }
+
+    fn writers(&self) -> Vec<Proc> {
+        self.stopped
+            .iter()
+            .filter(|t| t.wrote)
+            .map(|t| t.proc.clone())
+            .collect()
+    }
+
+    fn line(&self) -> Option<String> {
+        (!self.stopped.is_empty()).then(|| {
+            let list: Vec<String> = self.stopped.iter().map(Target::line).collect();
+            format!("stopped: {}", list.join("; "))
+        })
+    }
 }
 
 /// Where an eject that did not finish left the link.
@@ -48,6 +94,10 @@ pub enum Left {
     /// On the local folder, because the volume disappeared; its flag stays
     /// for the recovery on reattach.
     Gone,
+    /// On the local folder, because `--force` stopped these, which wrote to
+    /// the volume: it keeps its dirty flag, and the next switch recovers
+    /// what they left before it moves the link back.
+    Recovering(Vec<Proc>),
 }
 
 impl Left {
@@ -55,6 +105,13 @@ impl Left {
         match self {
             Self::Volume => "volume",
             _ => "local",
+        }
+    }
+
+    fn building(&self) -> &[Proc] {
+        match self {
+            Self::Building(b) => b,
+            _ => &[],
         }
     }
 
@@ -72,6 +129,12 @@ impl Left {
             Self::Gone => {
                 Some("the volume disappeared; ~/dev-cache points to the local folder".to_owned())
             }
+            Self::Recovering(stopped) => Some(format!(
+                "~/dev-cache stays on the local folder: eject stopped processes that wrote to the \
+                 volume ({}), so it keeps its dirty flag, and `dev-cache switch` (the LaunchAgent \
+                 runs it every minute) recovers what they left and moves the link back",
+                describe_procs(stopped)
+            )),
         }
     }
 }
@@ -80,24 +143,45 @@ impl Eject {
     /// Whether the volume was unmounted.
     #[must_use]
     pub const fn succeeded(&self) -> bool {
-        matches!(self, Self::Ejected(_))
+        matches!(self, Self::Ejected(..))
+    }
+
+    /// What `--force` did.
+    #[must_use]
+    pub const fn forced(&self) -> &Forced {
+        match self {
+            Self::Ejected(_, f) | Self::Refused(.., f) | Self::Held(.., f) | Self::Busy(.., f) => f,
+        }
     }
 
     /// The JSON form.
     #[must_use]
     pub fn to_json(&self) -> Json {
-        let none = Vec::new();
-        let (outcome, mount, open, busy, link, building) = match self {
-            Self::Ejected(m) => ("ejected", m, &none, &none, "local", &none),
-            Self::Refused(m, open, left) => {
-                let building = match left {
-                    Left::Building(b) => b,
-                    _ => &none,
-                };
-                ("refused", m, open, &none, left.as_str(), building)
+        let (outcome, mount, open, busy, link, building, kept): (
+            _,
+            _,
+            &[Proc],
+            &[Proc],
+            _,
+            _,
+            &[Proc],
+        ) = match self {
+            Self::Ejected(m, _) => ("ejected", m, &[], &[], "local", &[][..], &[]),
+            Self::Refused(m, open, left, _) => {
+                ("refused", m, open, &[], left.as_str(), left.building(), &[])
             }
-            Self::Busy(m, busy) => ("busy", m, &none, busy, "volume", &none),
+            Self::Held(m, held, left, _) => (
+                "refused",
+                m,
+                held,
+                &[],
+                left.as_str(),
+                left.building(),
+                held,
+            ),
+            Self::Busy(m, busy, _) => ("busy", m, &[], busy, "volume", &[][..], &[]),
         };
+        let forced = self.forced();
         Json::obj([
             ("outcome", Json::str(outcome)),
             ("mount", Json::str(mount.display().to_string())),
@@ -105,31 +189,65 @@ impl Eject {
             ("busy", procs_json(busy)),
             ("link", Json::str(link)),
             ("building", procs_json(building)),
+            ("stopped", targets_json(&forced.stopped)),
+            ("not_stopped", procs_json(kept)),
+            ("forced_unmount", Json::Bool(!forced.working.is_empty())),
         ])
     }
 
     /// Lines for people.
     #[must_use]
     pub fn lines(&self) -> Vec<String> {
-        match self {
-            Self::Ejected(m) => vec![
-                format!(
+        let mut lines = match self {
+            Self::Ejected(m, forced) => {
+                let mut lines = vec![format!(
                     "{} is unmounted; ~/dev-cache points to the local folder",
                     m.display()
-                ),
-                "eject the disk's other partitions in Finder before unplugging".to_owned(),
-            ],
-            Self::Refused(m, open, left) => {
+                )];
+                lines.extend(forced.line());
+                if forced.wrote() {
+                    lines.push(format!(
+                        "{} keeps its dirty flag: the next attach recovers what the stopped \
+                         processes were writing",
+                        m.display()
+                    ));
+                }
+                if !forced.working.is_empty() {
+                    lines.push(format!(
+                        "unmounted with force: {} worked in it, and their working folder is gone",
+                        describe_procs(&forced.working)
+                    ));
+                }
+                lines.push(
+                    "eject the disk's other partitions in Finder before unplugging".to_owned(),
+                );
+                return lines;
+            }
+            Self::Refused(m, open, left, _) => {
                 let mut lines = vec![refused(m, open)];
                 lines.extend(left.describe());
                 lines
             }
-            Self::Busy(m, busy) => vec![format!(
+            Self::Held(m, held, left, _) => {
+                let mut lines = vec![format!(
+                    "not ejected: {} still hold files on {}; `eject --force` does not stop \
+                     dev-cache itself or what started it, another user's processes or the \
+                     system's, and a process stuck in the kernel outlives SIGKILL; close them \
+                     and try again",
+                    describe_procs(held),
+                    m.display()
+                )];
+                lines.extend(left.describe());
+                lines
+            }
+            Self::Busy(m, busy, _) => vec![format!(
                 "not ejected: builds are running ({}); let them finish and try again; {} stays in use",
                 describe_procs(busy),
                 m.display()
             )],
-        }
+        };
+        lines.extend(self.forced().line());
+        lines
     }
 }
 
@@ -141,15 +259,17 @@ fn refused(mount: &Path, open: &[Proc]) -> String {
     )
 }
 
-/// Ejects the marked volume, waiting up to `timeout` for open files.
+/// Ejects the marked volume, waiting up to `timeout` for open files. With
+/// `force`, what still holds it then is stopped, once `force` confirms the
+/// list (see [`force`]).
 ///
 /// # Errors
 /// When the volume is not attached and marked, or unmounting fails.
-pub fn run(ctx: &Ctx<'_>, timeout: Duration) -> Result<Eject> {
+pub fn run(ctx: &Ctx<'_>, timeout: Duration, force: Option<Confirm<'_>>) -> Result<Eject> {
     let state = ctx.require_state()?;
     let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
     match volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref()) {
-        Volume::Ready { mount, uuid } => eject_mount(ctx, &state, &mount, &uuid, timeout),
+        Volume::Ready { mount, uuid } => eject_with(ctx, &state, &mount, &uuid, timeout, force),
         other => Err(Error::new(format!(
             "nothing to eject: {}",
             other.describe()
@@ -169,6 +289,22 @@ pub fn eject_mount(
     uuid: &str,
     timeout: Duration,
 ) -> Result<Eject> {
+    eject_with(ctx, state, mount, uuid, timeout, None)
+}
+
+/// [`eject_mount`], stopping what holds the volume after the waits when
+/// `force` confirms it.
+///
+/// # Errors
+/// As [`eject_mount`].
+pub fn eject_with(
+    ctx: &Ctx<'_>,
+    state: &State,
+    mount: &Path,
+    uuid: &str,
+    timeout: Duration,
+    force: Option<Confirm<'_>>,
+) -> Result<Eject> {
     switch::settle_cleared_flag(ctx, mount, uuid)?;
     let from = switch::current_link(ctx)?;
     let external = Paths::external_target(mount);
@@ -182,16 +318,39 @@ pub fn eject_mount(
     // Only a flip can mix outputs, and there is none when the link is
     // already elsewhere (a switch still waiting for builds, say).
     let names = switch::unmixable_writers(state);
+    let mut forced = Forced::default();
     if on_volume && !names.is_empty() {
-        match switch::wait_for_builds(ctx, &names, &external, deadline)? {
+        let mut builds = switch::wait_for_builds(ctx, &names, &external, deadline)?;
+        // Stopped, the builds no longer mix outputs; the link then moves.
+        // What else holds the volume is stopped with them, in one list to
+        // confirm: the wait for open files that follows is over by then.
+        if let (switch::Builds::Running(busy), Some(confirm)) = (&builds, force) {
+            let holders = ctx.sys.holders(mount)?;
+            let mut seeds: Vec<(Proc, bool)> = busy.iter().map(|p| (p.clone(), true)).collect();
+            seeds.extend(held_files(&holders.list));
+            match stop_holders(ctx, confirm, &seeds, &holders.cwd, &mut forced)? {
+                Stop::Declined => {}
+                Stop::Protected(kept) => {
+                    return Ok(Eject::Held(mount.to_path_buf(), kept, Left::Volume, forced));
+                }
+                Stop::Done => {
+                    builds = switch::wait_for_builds(ctx, &names, &external, ctx.sys.now())?;
+                }
+            }
+        }
+        match builds {
             switch::Builds::Done => {}
+            // The link stays on the volume, and so does its flag: as after
+            // a build stopped with Ctrl-C, a later clean eject clears it.
             switch::Builds::Running(busy) => {
                 ctx.log(&format!("eject refused: busy {}", describe_procs(&busy)));
-                return Ok(Eject::Busy(mount.to_path_buf(), busy));
+                note_stopped(ctx, &forced.stopped);
+                return Ok(Eject::Busy(mount.to_path_buf(), busy, forced));
             }
             // As `switch` does when the volume is gone, without waiting for
             // the LaunchAgent, which this lock holds up.
             switch::Builds::VolumeGone => {
+                note_stopped(ctx, &forced.stopped);
                 switch::ensure_target(ctx, &local, state)?;
                 switch::flip(ctx, &local)?;
                 return Err(Error::new(format!(
@@ -206,11 +365,28 @@ pub fn eject_mount(
     if from.as_deref() != Some(local.as_path()) {
         switch::flip(ctx, &local)?;
     }
-    let back = |ctx: &Ctx<'_>| point_back(ctx, state, mount, uuid, on_volume, timeout);
-    match unmount_when_closed(ctx, mount, uuid, on_volume, deadline) {
-        Ok(Eject::Refused(m, open, _)) => match back(ctx) {
-            Ok(left) => Ok(Eject::Refused(m, open, left)),
+    let result = unmount_when_closed(ctx, mount, uuid, on_volume, deadline, force, &mut forced);
+    if !result.as_ref().is_ok_and(Eject::succeeded) {
+        note_stopped(ctx, &forced.stopped);
+    }
+    // After writers were stopped, the link stays local and the flag set, for
+    // the next switch to recover what they left.
+    let back = |ctx: &Ctx<'_>| {
+        if forced.wrote() {
+            switch::mark_dirty(ctx, mount, uuid)?;
+            Ok(Left::Recovering(forced.writers()))
+        } else {
+            point_back(ctx, state, mount, uuid, on_volume, timeout)
+        }
+    };
+    match result {
+        Ok(Eject::Refused(m, open, _, f)) => match back(ctx) {
+            Ok(left) => Ok(Eject::Refused(m, open, left, f)),
             Err(r) => Err(Error::new(refused(&m, &open)).with_note(r.message())),
+        },
+        Ok(Eject::Held(m, held, _, f)) => match back(ctx) {
+            Ok(left) => Ok(Eject::Held(m, held, left, f)),
+            Err(r) => Err(Error::new(refused(&m, &held)).with_note(r.message())),
         },
         Ok(other) => Ok(other),
         // The step's error is the one to report; where the link was left
@@ -280,28 +456,166 @@ fn point_back(
     Ok(Left::Volume)
 }
 
+/// The holders with files open, not only their working folder, each with
+/// whether it writes.
+fn held_files(list: &[crate::sys::Holder]) -> Vec<(Proc, bool)> {
+    list.iter()
+        .filter(|h| h.hold > Hold::Cwd)
+        .map(|h| (h.proc.clone(), h.hold == Hold::Write))
+        .collect()
+}
+
+/// How a forced stop ended.
+enum Stop {
+    /// What was listed was stopped, if anything was.
+    Done,
+    /// The person said no.
+    Declined,
+    /// These are never stopped.
+    Protected(Vec<Proc>),
+}
+
+/// Stops `seeds`, the processes that hold the volume (each with whether it
+/// writes there), once `confirm` agrees to the list.
+///
+/// # Errors
+/// When `ps` fails, or the confirmation cannot be read.
+fn stop_holders(
+    ctx: &Ctx<'_>,
+    confirm: Confirm<'_>,
+    seeds: &[(Proc, bool)],
+    cwd: &std::collections::BTreeMap<u32, PathBuf>,
+    forced: &mut Forced,
+) -> Result<Stop> {
+    match force::plan(ctx, seeds, cwd)? {
+        Plan::Protected(kept) => {
+            ctx.log(&format!(
+                "eject --force does not stop {}",
+                describe_procs(&kept)
+            ));
+            Ok(Stop::Protected(kept))
+        }
+        Plan::Stop(targets) if targets.is_empty() => Ok(Stop::Done),
+        Plan::Stop(targets) => {
+            if !confirm(&targets)? {
+                ctx.log("eject --force: stopping the processes was not confirmed");
+                return Ok(Stop::Declined);
+            }
+            let followed = force::stop(ctx, &targets)?;
+            forced.followed.extend(followed.iter().map(|p| p.pid));
+            forced.stopped.extend(targets);
+            Ok(Stop::Done)
+        }
+    }
+}
+
+/// How a forced stop after the flip left the volume.
+enum Cleared {
+    /// The person said no.
+    Declined,
+    /// Only these work in it, with nothing open there.
+    Working(Vec<Proc>),
+    /// Something still holds files there.
+    Held(Eject),
+}
+
+/// Stops what holds files on `mount`, after the flip, once `confirm` agrees.
+///
+/// # Errors
+/// When `lsof` or `ps` fails, or the confirmation cannot be read.
+fn force_open(
+    ctx: &Ctx<'_>,
+    mount: &Path,
+    confirm: Confirm<'_>,
+    forced: &mut Forced,
+) -> Result<Cleared> {
+    let held = |procs, forced: &Forced| {
+        Cleared::Held(Eject::Held(
+            mount.to_path_buf(),
+            procs,
+            Left::Local,
+            forced.clone(),
+        ))
+    };
+    let holders = ctx.sys.holders(mount)?;
+    let seeds = held_files(&holders.list);
+    // What outlived a stop before the flip gets no second one.
+    let outlived: Vec<Proc> = seeds
+        .iter()
+        .filter(|(p, _)| forced.followed.contains(&p.pid))
+        .map(|(p, _)| p.clone())
+        .collect();
+    if !outlived.is_empty() {
+        return Ok(held(outlived, forced));
+    }
+    match stop_holders(ctx, confirm, &seeds, &holders.cwd, forced)? {
+        Stop::Declined => Ok(Cleared::Declined),
+        Stop::Protected(kept) => Ok(held(kept, forced)),
+        Stop::Done => {
+            // Done means only working folders hold it now, whatever ended:
+            // a holder not in the list, or one that outlived SIGKILL, keeps
+            // it.
+            let (cwd, still): (Vec<_>, Vec<_>) = ctx
+                .sys
+                .holders(mount)?
+                .list
+                .into_iter()
+                .partition(|h| h.hold == Hold::Cwd);
+            let still: Vec<Proc> = still.into_iter().map(|h| h.proc).collect();
+            if still.is_empty() {
+                return Ok(Cleared::Working(cwd.into_iter().map(|h| h.proc).collect()));
+            }
+            ctx.log(&format!(
+                "eject refused: {} still hold files after eject --force",
+                describe_procs(&still)
+            ));
+            Ok(held(still, forced))
+        }
+    }
+}
+
 /// With the link off the volume: waits until `deadline` for open files,
-/// then clears the flag and unmounts. Leaves the link to the caller.
+/// then clears the flag and unmounts. With `force`, what still holds the
+/// volume is stopped first, except processes that only work in it: the
+/// unmount goes on with force under them. Leaves the link to the caller.
 fn unmount_when_closed(
     ctx: &Ctx<'_>,
     mount: &Path,
     uuid: &str,
     on_volume: bool,
     deadline: SystemTime,
+    force: Option<Confirm<'_>>,
+    forced: &mut Forced,
 ) -> Result<Eject> {
-    let open = loop {
+    let mut open = loop {
         let open = ctx.sys.open_files_under(&[mount], &[])?;
         if open.is_empty() || ctx.sys.now() >= deadline {
             break open;
         }
         ctx.sys.sleep(POLL);
     };
+    let mut working = Vec::new();
+    if let (false, Some(confirm)) = (open.is_empty(), force) {
+        match force_open(ctx, mount, confirm, forced)? {
+            Cleared::Declined => {}
+            Cleared::Held(e) => return Ok(e),
+            Cleared::Working(w) => {
+                working = w;
+                open.clear();
+            }
+        }
+    }
     if !open.is_empty() {
         ctx.log(&format!(
             "eject refused: open files by {}",
             describe_procs(&open)
         ));
-        return Ok(Eject::Refused(mount.to_path_buf(), open, Left::Local));
+        return Ok(Eject::Refused(
+            mount.to_path_buf(),
+            open,
+            Left::Local,
+            forced.clone(),
+        ));
     }
     // An earlier eject's flag, which the start found the disk still in, may
     // be owed since: the disk may have been pulled and attached again while
@@ -314,7 +628,9 @@ fn unmount_when_closed(
     // one that names another attachment of the disk, or records when a run
     // found one: it was detached and attached again before any run noticed,
     // and its recovery is owed too. An attachment that cannot be read keeps
-    // it as well; that costs at most a needless recovery.
+    // it as well; that costs at most a needless recovery. So does one whose
+    // writers eject stopped (below): the recovery on the next attach
+    // removes what they left half written.
     if on_volume {
         let current = switch::recorded_attachment(ctx, mount)
             .is_some()
@@ -333,20 +649,39 @@ fn unmount_when_closed(
                  last seen in use, and it is recovered on the next attach",
                 mount.display()
             ));
-        } else {
+        } else if !forced.wrote() {
             match ctx.fs.read_to_string(&flag) {
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 text => unflag(ctx, mount, uuid, &text.unwrap_or_default())?,
             }
         }
     }
+    if forced.wrote() {
+        // Set when the link was elsewhere: the writers held files from
+        // before it moved.
+        switch::mark_dirty(ctx, mount, uuid)?;
+        ctx.log(&format!(
+            "eject keeps the dirty flag on {}: it stopped {}, which wrote to it",
+            mount.display(),
+            describe_procs(&forced.writers())
+        ));
+    }
     ctx.sys.test_pause("before-unmount");
-    ctx.sys.unmount_volume(mount)?;
+    ctx.sys.unmount_volume(mount, !working.is_empty())?;
     crate::watch::WATCH.unmounted(mount);
     switch::drop_cleared_flag(ctx, uuid);
-    ctx.log(&format!("ejected {}", mount.display()));
-    note_ejected(ctx);
-    Ok(Eject::Ejected(mount.to_path_buf()))
+    if working.is_empty() {
+        ctx.log(&format!("ejected {}", mount.display()));
+    } else {
+        ctx.log(&format!(
+            "ejected {} with force: {} worked in it",
+            mount.display(),
+            describe_procs(&working)
+        ));
+    }
+    forced.working = working;
+    note_ejected(ctx, &forced.stopped);
+    Ok(Eject::Ejected(mount.to_path_buf(), forced.clone()))
 }
 
 /// Removes the dirty flag on the volume `uuid` at `mount`, whose text is
@@ -392,26 +727,48 @@ fn unflag(ctx: &Ctx<'_>, mount: &Path, uuid: &str, text: &str) -> Result<()> {
 
 /// Records the eject in the event file and shows it, for whoever started
 /// the eject from a menu and does not see its output.
-fn note_ejected(ctx: &Ctx<'_>) {
-    crate::watch::guarded(|| note_ejected_now(ctx));
+fn note_ejected(ctx: &Ctx<'_>, stopped: &[Target]) {
+    crate::watch::guarded(|| note_ejected_now(ctx, stopped));
 }
 
-fn note_ejected_now(ctx: &Ctx<'_>) {
+fn note_ejected_now(ctx: &Ctx<'_>, stopped: &[Target]) {
     let mut ev = Events::load(ctx.fs, &ctx.paths);
-    ev.record(
-        events::secs(ctx.sys.now()),
-        Kind::Ejected,
-        format!(
-            "{} is ejected: eject the disk in Finder and unplug it.",
-            ctx.paths.volume_name()
-        ),
-    );
+    let mut text = format!("{} is ejected", ctx.paths.volume_name());
+    if !stopped.is_empty() {
+        let names: Vec<Proc> = stopped.iter().map(|t| t.proc.clone()).collect();
+        let _ = write!(text, " after stopping {}", describe_procs(&names));
+        record_stopped(ctx, &mut ev, stopped);
+    }
+    text.push_str(": eject the disk in Finder and unplug it.");
+    ev.record(events::secs(ctx.sys.now()), Kind::Ejected, text);
     ev.hang = None;
     ev.situation = Some("absent".to_owned());
     ev.notify(ctx);
     if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
         ctx.log(&format!("could not record the eject: {e}"));
     }
+}
+
+/// Notes in the event file what `eject --force` stopped, when the eject
+/// did not finish: the record must not wait for a later one.
+fn note_stopped(ctx: &Ctx<'_>, stopped: &[Target]) {
+    if stopped.is_empty() {
+        return;
+    }
+    crate::watch::guarded(|| {
+        let mut ev = Events::load(ctx.fs, &ctx.paths);
+        record_stopped(ctx, &mut ev, stopped);
+        if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
+            ctx.log(&format!("could not record what eject stopped: {e}"));
+        }
+    });
+}
+
+fn record_stopped(ctx: &Ctx<'_>, ev: &mut Events, stopped: &[Target]) {
+    ev.stopped = Some(Json::obj([
+        ("at", Json::Int(events::secs(ctx.sys.now()))),
+        ("processes", targets_json(stopped)),
+    ]));
 }
 
 #[cfg(test)]
@@ -550,7 +907,16 @@ mod tests {
         *w.sys.panic_at.borrow_mut() = None;
         w.sys.attachment.borrow_mut().as_mut().unwrap().since = 2;
         let deadline = w.sys.now.get() + Duration::from_secs(5);
-        let e = unmount_when_closed(&w.ctx(), &w.mount(), "U", false, deadline).unwrap();
+        let e = unmount_when_closed(
+            &w.ctx(),
+            &w.mount(),
+            "U",
+            false,
+            deadline,
+            None,
+            &mut Forced::default(),
+        )
+        .unwrap();
         assert!(e.succeeded());
         assert_eq!(std::fs::read_to_string(&flag).unwrap(), text);
         assert!(!w.paths.cleared_flag().exists());
@@ -732,7 +1098,8 @@ mod tests {
                     pid: 3,
                     name: "go".into()
                 }],
-                Left::Volume
+                Left::Volume,
+                Forced::default()
             )
         );
         assert!(!e.succeeded());
@@ -847,7 +1214,8 @@ mod tests {
             Eject::Refused(
                 w.mount(),
                 vec![proc(3, "vim")],
-                Left::Building(vec![proc(7, "cargo")])
+                Left::Building(vec![proc(7, "cargo")]),
+                Forced::default()
             )
         );
         let json = e.to_json();
@@ -878,7 +1246,7 @@ mod tests {
         hold_a_file(&w);
         std::fs::remove_dir_all(w.mount()).unwrap();
         let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
-        assert!(matches!(e, Eject::Refused(_, _, Left::Gone)));
+        assert!(matches!(e, Eject::Refused(_, _, Left::Gone, _)));
         assert_eq!(w.link(), Some(w.paths.local_target()));
         assert!(e.lines()[1].contains("disappeared"));
         assert_eq!(e.to_json().get("link").unwrap().as_str(), Some("local"));
@@ -965,7 +1333,321 @@ mod tests {
     fn run_needs_a_ready_volume() {
         let w = World::new();
         w.state.save(&RealFs, &w.paths).unwrap();
-        let err = run(&w.ctx(), Duration::ZERO).unwrap_err();
+        let err = run(&w.ctx(), Duration::ZERO, None).unwrap_err();
         assert!(err.message().contains("nothing to eject"));
+    }
+
+    /// Confirms every list, counting the lists.
+    fn yes_to_all(asked: &std::cell::Cell<usize>) -> impl Fn(&[Target]) -> Result<bool> + '_ {
+        move |_| {
+            asked.set(asked.get() + 1);
+            Ok(true)
+        }
+    }
+
+    fn forced_eject(w: &World, confirm: Confirm<'_>) -> Eject {
+        eject_with(
+            &w.ctx(),
+            &w.state,
+            &w.mount(),
+            "U",
+            Duration::from_secs(3),
+            Some(confirm),
+        )
+        .unwrap()
+    }
+
+    /// go (3), in a terminal, writing in the volume.
+    fn go_writing(w: &World) {
+        w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+        w.sys
+            .open
+            .borrow_mut()
+            .push((w.mount().join("dev-cache/go-build/x"), proc(3, "go")));
+        w.sys
+            .cwds
+            .borrow_mut()
+            .insert(3, PathBuf::from("/Users/me/proj"));
+    }
+
+    #[test]
+    fn force_stops_a_writer_keeps_the_flag_and_records_it() {
+        let w = World::new();
+        w.attach();
+        go_writing(&w);
+        let asked = std::cell::Cell::new(0);
+        let e = forced_eject(&w, &yes_to_all(&asked));
+        assert!(e.succeeded(), "{e:?}");
+        assert_eq!(asked.get(), 1);
+        assert_eq!(*w.sys.signals.borrow(), vec![(3, crate::sys::Signal::Int)]);
+        assert!(w.sys.forced.borrow().is_empty(), "nothing left in it");
+        assert!(switch::dirty_flag(&w.mount()).exists(), "the flag stays");
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        let lines = e.lines();
+        assert!(
+            lines[1].contains("stopped: go (3) in /Users/me/proj, writing"),
+            "{lines:?}"
+        );
+        assert!(lines[2].contains("keeps its dirty flag"), "{lines:?}");
+        let json = e.to_json();
+        assert_eq!(json.get("stopped").unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(json.get("forced_unmount").unwrap().as_bool(), Some(false));
+        let ev = Events::load(&RealFs, &w.paths);
+        let stopped = ev.stopped.as_ref().unwrap();
+        assert!(stopped.get("at").is_some());
+        let first = &stopped.get("processes").unwrap().as_array().unwrap()[0];
+        assert_eq!(first.get("name").unwrap().as_str(), Some("go"));
+        assert_eq!(
+            first.get("folder").unwrap().as_str(),
+            Some("/Users/me/proj")
+        );
+        let text = &ev.last(Kind::Ejected).unwrap().text;
+        assert!(
+            text.contains("is ejected after stopping go (3): eject"),
+            "{text}"
+        );
+        // The record survives a save by a dev-cache that never reads it.
+        let again = Events::load(&RealFs, &w.paths);
+        again.save(&RealFs, &w.paths).unwrap();
+        assert_eq!(Events::load(&RealFs, &w.paths).stopped, ev.stopped);
+    }
+
+    #[test]
+    fn force_leaves_processes_working_in_the_volume_and_unmounts_under_them() {
+        let w = World::new();
+        w.attach();
+        w.sys.run_proc(4, 1, "/bin/zsh");
+        w.sys
+            .working
+            .borrow_mut()
+            .push((w.mount().join("dev-cache/go-mod"), proc(4, "zsh")));
+        let asked = std::cell::Cell::new(0);
+        let e = forced_eject(&w, &yes_to_all(&asked));
+        assert!(e.succeeded(), "{e:?}");
+        assert_eq!(asked.get(), 0, "nothing to stop, nothing to ask");
+        assert!(w.sys.signals.borrow().is_empty());
+        assert_eq!(*w.sys.forced.borrow(), vec![w.mount()]);
+        assert!(!switch::dirty_flag(&w.mount()).exists(), "nobody wrote");
+        assert_eq!(e.forced().working, vec![proc(4, "zsh")]);
+        assert!(
+            e.lines()[1].contains("unmounted with force: zsh (4)"),
+            "{e:?}"
+        );
+        assert_eq!(
+            e.to_json().get("forced_unmount").unwrap().as_bool(),
+            Some(true)
+        );
+        // Nothing was stopped: no record.
+        assert!(Events::load(&RealFs, &w.paths).stopped.is_none());
+    }
+
+    #[test]
+    fn force_clears_the_flag_after_stopping_only_readers() {
+        let w = World::new();
+        w.attach();
+        w.sys.run_proc(5, 1, "/usr/local/bin/gopls");
+        w.sys
+            .open_reading
+            .borrow_mut()
+            .push((w.mount().join("dev-cache/go-mod/x"), proc(5, "gopls")));
+        let asked = std::cell::Cell::new(0);
+        let e = forced_eject(&w, &yes_to_all(&asked));
+        assert!(e.succeeded(), "{e:?}");
+        assert_eq!(*w.sys.signals.borrow(), vec![(5, crate::sys::Signal::Int)]);
+        assert!(!switch::dirty_flag(&w.mount()).exists());
+    }
+
+    #[test]
+    fn a_declined_force_refuses_as_without_it() {
+        let w = World::new();
+        w.attach();
+        go_writing(&w);
+        let no = |_: &[Target]| Ok(false);
+        let e = forced_eject(&w, &no);
+        assert!(matches!(e, Eject::Refused(_, _, Left::Volume, _)), "{e:?}");
+        assert!(w.sys.signals.borrow().is_empty());
+        assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
+    }
+
+    #[test]
+    fn force_never_stops_another_users_process() {
+        let w = World::new();
+        w.attach();
+        go_writing(&w);
+        w.sys.table.borrow_mut().last_mut().unwrap().uid = 0;
+        let asked = std::cell::Cell::new(0);
+        let e = forced_eject(&w, &yes_to_all(&asked));
+        assert_eq!(
+            e,
+            Eject::Held(
+                w.mount(),
+                vec![proc(3, "go")],
+                Left::Volume,
+                Forced::default()
+            )
+        );
+        assert_eq!(asked.get(), 0);
+        assert!(w.sys.signals.borrow().is_empty());
+        assert!(e.lines()[0].contains("does not stop"), "{e:?}");
+        let json = e.to_json();
+        assert_eq!(json.get("outcome").unwrap().as_str(), Some("refused"));
+        assert_eq!(
+            json.get("not_stopped").unwrap().as_array().unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_writer_that_outlives_sigkill_leaves_the_link_local_for_a_recovery() {
+        let w = World::new();
+        // The recovery compares the clock with real file times.
+        w.sys.now.set(SystemTime::now());
+        w.attach();
+        go_writing(&w);
+        w.sys.ends_at.borrow_mut().insert(3, None);
+        let written = w.mount().join("dev-cache/go-build/half");
+        std::fs::create_dir_all(written.parent().unwrap()).unwrap();
+        std::fs::write(&written, "x").unwrap();
+        let asked = std::cell::Cell::new(0);
+        let e = forced_eject(&w, &yes_to_all(&asked));
+        let Eject::Held(_, held, Left::Recovering(writers), forced) = &e else {
+            panic!("{e:?}")
+        };
+        assert_eq!(held, &vec![proc(3, "go")]);
+        assert_eq!(writers, &vec![proc(3, "go")]);
+        assert_eq!(forced.stopped.len(), 1);
+        assert_eq!(w.sys.signals.borrow().len(), 3);
+        assert!(w.sys.unmounted.borrow().is_empty());
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert!(switch::dirty_flag(&w.mount()).exists());
+        assert!(
+            e.lines()
+                .iter()
+                .any(|l| l.contains("recovers what they left")),
+            "{e:?}"
+        );
+        assert!(Events::load(&RealFs, &w.paths).stopped.is_some());
+        // Once it ends, the next switch recovers what it left and moves
+        // the link back.
+        w.sys.table.borrow_mut().retain(|p| p.pid != 3);
+        w.sys.open.borrow_mut().clear();
+        let v = Volume::Ready {
+            mount: w.mount(),
+            uuid: "U".into(),
+        };
+        let s = switch::apply(&w.ctx(), &w.state, v, Duration::ZERO).unwrap();
+        assert!(s.recovery.is_some(), "{s:?}");
+        assert!(
+            !written.exists(),
+            "a file written before the stop is recovered"
+        );
+        assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
+    }
+
+    #[test]
+    fn writers_stopped_while_the_link_was_local_flag_the_volume() {
+        let w = World::new();
+        std::fs::create_dir_all(w.mount()).unwrap();
+        switch::apply(&w.ctx(), &w.state, Volume::Absent, Duration::ZERO).unwrap();
+        assert!(!switch::dirty_flag(&w.mount()).exists());
+        go_writing(&w);
+        let asked = std::cell::Cell::new(0);
+        let e = forced_eject(&w, &yes_to_all(&asked));
+        assert!(e.succeeded(), "{e:?}");
+        assert!(switch::dirty_flag(&w.mount()).exists());
+    }
+
+    /// cargo (7) runs a build in the volume, with rustc (8) writing there.
+    fn cargo_building(w: &World) {
+        w.sys.procs.borrow_mut().push(proc(7, "cargo"));
+        w.sys.run_proc(7, 1, "/Users/me/.cargo/bin/cargo");
+        w.sys
+            .run_proc(8, 7, "/Users/me/.rustup/toolchains/x/bin/rustc");
+        w.sys
+            .open
+            .borrow_mut()
+            .push((w.mount().join("dev-cache/cargo-build/x"), proc(8, "rustc")));
+    }
+
+    #[test]
+    fn force_stops_a_running_build_with_its_compiler_in_one_list() {
+        let w = World::with_tools(&["cargo-build"]);
+        w.attach();
+        cargo_building(&w);
+        let asked = std::cell::Cell::new(0);
+        let e = forced_eject(&w, &yes_to_all(&asked));
+        assert!(e.succeeded(), "{e:?}");
+        assert_eq!(asked.get(), 1);
+        let signals = w.sys.signals.borrow().clone();
+        assert_eq!(
+            signals,
+            vec![(7, crate::sys::Signal::Int), (8, crate::sys::Signal::Int)]
+        );
+        assert_eq!(e.forced().stopped[0].proc, proc(7, "cargo"));
+        assert!(switch::dirty_flag(&w.mount()).exists());
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+    }
+
+    #[test]
+    fn a_build_that_outlives_force_keeps_the_eject_busy_and_is_recorded() {
+        let w = World::with_tools(&["cargo-build"]);
+        w.attach();
+        cargo_building(&w);
+        w.sys.ends_at.borrow_mut().insert(7, None);
+        let asked = std::cell::Cell::new(0);
+        let e = forced_eject(&w, &yes_to_all(&asked));
+        assert!(matches!(e, Eject::Busy(..)), "{e:?}");
+        assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
+        let json = e.to_json();
+        assert_eq!(json.get("stopped").unwrap().as_array().unwrap().len(), 1);
+        assert!(
+            e.lines()
+                .iter()
+                .any(|l| l.starts_with("stopped: cargo (7)")),
+            "{e:?}"
+        );
+        assert!(Events::load(&RealFs, &w.paths).stopped.is_some());
+    }
+
+    #[test]
+    fn what_outlives_a_stop_before_the_flip_is_not_stopped_again() {
+        let w = World::with_tools(&["cargo-build"]);
+        w.attach();
+        cargo_building(&w);
+        // rustc outlives every signal, cargo does not.
+        w.sys.ends_at.borrow_mut().insert(8, None);
+        let asked = std::cell::Cell::new(0);
+        let e = forced_eject(&w, &yes_to_all(&asked));
+        let Eject::Held(_, held, Left::Recovering(_), _) = &e else {
+            panic!("{e:?}")
+        };
+        assert_eq!(held, &vec![proc(8, "rustc")]);
+        assert_eq!(asked.get(), 1, "one list only");
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+    }
+
+    #[test]
+    fn force_does_not_stop_another_users_build() {
+        let w = World::with_tools(&["cargo-build"]);
+        w.attach();
+        cargo_building(&w);
+        w.sys.table.borrow_mut().retain(|p| p.pid != 8);
+        w.sys.table.borrow_mut().last_mut().unwrap().uid = 502;
+        let asked = std::cell::Cell::new(0);
+        let e = forced_eject(&w, &yes_to_all(&asked));
+        assert!(matches!(e, Eject::Held(_, _, Left::Volume, _)), "{e:?}");
+        assert!(w.sys.signals.borrow().is_empty());
+        assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
+    }
+
+    #[test]
+    fn a_declined_force_on_a_running_build_is_busy() {
+        let w = World::with_tools(&["cargo-build"]);
+        w.attach();
+        cargo_building(&w);
+        let no = |_: &[Target]| Ok(false);
+        let e = forced_eject(&w, &no);
+        assert!(matches!(e, Eject::Busy(..)), "{e:?}");
+        assert!(w.sys.signals.borrow().is_empty());
     }
 }

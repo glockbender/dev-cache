@@ -10,6 +10,7 @@ use crate::doctor;
 use crate::eject;
 use crate::error::{Error, Result};
 use crate::events;
+use crate::force::Target;
 use crate::json::Json;
 use crate::lock;
 use crate::ops::{self, InitOptions};
@@ -33,9 +34,10 @@ Commands:
   enable <tool>...   point tools at ~/dev-cache/<tool>
   disable <tool>...  restore the tools' previous settings
   switch [--wait S]  point ~/dev-cache at the right target (run by the LaunchAgent)
-  eject [--timeout S]
+  eject [--timeout S] [--force [--yes]]
                      wait for Cargo builds, flip to local, wait for open
-                     files, unmount the volume
+                     files, unmount the volume; --force then stops what
+                     still holds it (after a confirmation, or with --yes)
   status             where ~/dev-cache points and why
   doctor [--fix]     check (and repair) the whole setup
   prune [--older-than DAYS] [--dry-run]
@@ -68,7 +70,14 @@ pub enum Command {
     /// `switch`.
     Switch(Duration),
     /// `eject`.
-    Eject(Duration),
+    Eject {
+        /// `--timeout`.
+        timeout: Duration,
+        /// `--force`.
+        force: bool,
+        /// `--yes`.
+        yes: bool,
+    },
     /// `status`.
     Status,
     /// `doctor`.
@@ -249,8 +258,15 @@ fn command(a: &Args<'_>) -> Result<Command> {
             }
         }
         "eject" => {
-            a.only(&["timeout"], false)?;
-            Command::Eject(a.secs("timeout", Duration::from_secs(30))?)
+            a.only(&["timeout", "force", "yes"], false)?;
+            if a.flag("yes") && !a.flag("force") {
+                return Err(Error::usage("`eject` takes --yes only with --force"));
+            }
+            Command::Eject {
+                timeout: a.secs("timeout", Duration::from_secs(30))?,
+                force: a.flag("force"),
+                yes: a.flag("yes"),
+            }
         }
         "doctor" => {
             a.only(&["fix"], false)?;
@@ -290,6 +306,19 @@ pub fn parse(args: &[String]) -> Result<Cli> {
         None => Command::Help,
         Some(name) => command(&Args::split(name, rest)?)?,
     };
+    // The question would go to standard output, into the JSON.
+    if json
+        && matches!(
+            command,
+            Command::Eject {
+                force: true,
+                yes: false,
+                ..
+            }
+        )
+    {
+        return Err(Error::usage("`eject --force --json` needs --yes"));
+    }
     Ok(Cli { json, command })
 }
 
@@ -540,6 +569,49 @@ fn uninstall_cmd(ctx: &Ctx<'_>, confirmed: bool, prompt: &dyn Prompt) -> Result<
     ))
 }
 
+fn eject_cmd(
+    ctx: &Ctx<'_>,
+    timeout: Duration,
+    force: bool,
+    confirmed: bool,
+    prompt: &dyn Prompt,
+) -> Result<Report> {
+    // Asked up front: the stop comes after the waits, too late to find
+    // that nobody can answer.
+    if force && !confirmed && !prompt.interactive() {
+        return Err(Error::usage("not a terminal: pass --yes to eject --force"));
+    }
+    let confirm = |targets: &[Target]| -> Result<bool> {
+        if confirmed {
+            return Ok(true);
+        }
+        confirm_stop(prompt, targets)
+    };
+    let e = eject::run(
+        ctx,
+        timeout,
+        force.then_some(&confirm as eject::Confirm<'_>),
+    )?;
+    Ok(Report {
+        lines: e.lines(),
+        json: e.to_json(),
+        exit_code: u8::from(!e.succeeded()),
+    })
+}
+
+/// Lists what `eject --force` would stop, each with what it started, and
+/// asks whether to go on.
+fn confirm_stop(prompt: &dyn Prompt, targets: &[Target]) -> Result<bool> {
+    prompt.say("These still hold the volume; eject --force stops each with what it started:");
+    for t in targets {
+        prompt.say(&format!("  {}", t.line()));
+    }
+    Ok(yes(&ask(
+        prompt,
+        "Send them SIGINT, then SIGTERM and SIGKILL to what keeps running? [y/N] ",
+    )?))
+}
+
 fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
     // Under the lock, so it never re-applies a variable that uninstall or
     // disable is restoring at the same moment.
@@ -595,14 +667,11 @@ pub fn execute(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<
             let s = switch::run(ctx, *wait)?;
             Ok(Report::ok(s.lines(), s.to_json()))
         }
-        Command::Eject(timeout) => {
-            let e = eject::run(ctx, *timeout)?;
-            Ok(Report {
-                lines: e.lines(),
-                json: e.to_json(),
-                exit_code: u8::from(!e.succeeded()),
-            })
-        }
+        Command::Eject {
+            timeout,
+            force,
+            yes,
+        } => eject_cmd(ctx, *timeout, *force, *yes, prompt),
         Command::Status => {
             let s = status::run(ctx)?;
             Ok(Report::ok(s.lines(), s.to_json()))

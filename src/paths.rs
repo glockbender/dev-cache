@@ -18,6 +18,24 @@ pub const MARKER_NAME: &str = ".dev-cache-volume";
 pub const DIRTY_NAME: &str = ".dev-cache-dirty";
 /// Environment variable that moves the volumes folder (tests only).
 pub const VOLUMES_DIR_ENV: &str = "DEV_CACHE_VOLUMES_DIR";
+/// Environment variable with which Agent Watch runs a test copy: the
+/// sandbox of [`crate::sys::SANDBOX_ENV`] and the volumes folder at once.
+pub const ADAPTER_SANDBOX_ENV: &str = "AGENT_WATCH_ADAPTER_SANDBOX";
+
+/// The folder of [`ADAPTER_SANDBOX_ENV`], when it is set.
+///
+/// # Errors
+/// When it is set but empty or relative: a test copy must never fall
+/// through to the real login session and volumes.
+pub fn adapter_sandbox(get: impl Fn(&str) -> Option<String>) -> Result<Option<PathBuf>> {
+    match get(ADAPTER_SANDBOX_ENV) {
+        None => Ok(None),
+        Some(dir) if Path::new(&dir).is_absolute() => Ok(Some(PathBuf::from(dir))),
+        Some(dir) => Err(Error::new(format!(
+            "{ADAPTER_SANDBOX_ENV} must be an absolute path, not `{dir}`"
+        ))),
+    }
+}
 
 /// Roots and the derived locations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,18 +56,25 @@ impl Paths {
         }
     }
 
-    /// Paths from `HOME` and the optional `DEV_CACHE_VOLUMES_DIR`.
+    /// Paths from `HOME` and the optional `DEV_CACHE_VOLUMES_DIR`, or the
+    /// `Volumes` folder in [`ADAPTER_SANDBOX_ENV`]'s, which wins.
     ///
     /// # Errors
-    /// Fails when `HOME` is unset, empty or relative.
+    /// Fails when `HOME` is unset, empty or relative, or as
+    /// [`adapter_sandbox`] does.
     pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let home = get("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
         let home = home
             .filter(|h| h.is_absolute())
             .ok_or_else(|| Error::new("HOME is not set to an absolute path"))?;
-        let volumes = get(VOLUMES_DIR_ENV)
-            .filter(|v| !v.is_empty())
-            .map_or_else(|| PathBuf::from("/Volumes"), PathBuf::from);
+        let volumes = adapter_sandbox(&get)?.map_or_else(
+            || {
+                get(VOLUMES_DIR_ENV)
+                    .filter(|v| !v.is_empty())
+                    .map_or_else(|| PathBuf::from("/Volumes"), PathBuf::from)
+            },
+            |sandbox| sandbox.join("Volumes"),
+        );
         Ok(Self::new(home, volumes, DEFAULT_VOLUME_NAME.to_owned()))
     }
 
@@ -127,6 +152,13 @@ impl Paths {
     #[must_use]
     pub fn events_file(&self) -> PathBuf {
         self.state_dir().join("events.json")
+    }
+
+    /// The state file of Agent Watch's adapter contract (see
+    /// [`crate::adapter`]): on the internal disk, never behind the link.
+    #[must_use]
+    pub fn adapter_state_file(&self) -> PathBuf {
+        self.state_dir().join("agentwatch-state.json")
     }
 
     /// The dirty flag eject cleared before an unmount it has not seen

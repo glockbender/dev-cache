@@ -45,6 +45,8 @@ Commands:
   uninstall [--yes]  restore every tool, remove the LaunchAgent and link; keep data
   tools              list supported tools
   agent              what the LaunchAgent runs: re-apply app variables, then switch
+  adapter <describe|status> --json --contract 1
+                     Agent Watch's tool adapter commands (JSON lines)
 
 Tools: go-build, go-mod, cargo-build, tart, huggingface, uv
 ";

@@ -24,9 +24,14 @@ dev-cache uninstall               # restore every previous setting; the data sta
 ```
 
 Every command takes `--json`. `init --enable go-build,go-mod --yes` runs
-without questions. Roll out in the order from DESIGN.md: the switcher and the
-LaunchAgent first, then `go-build`, then `go-mod`, then the rest. Enabling a Go
-tool runs `go env -w`, which changes every running shell at once.
+without questions. A disk pulled without `dev-cache eject` is checked on its
+return, and what the caches got in the minutes before the pull is deleted,
+so builds redo it. A restart with the disk attached counts as such a pull
+once: it also deletes what the caches got after the restart until the first
+check, usually seconds, longer while a Cargo build holds it. Roll out in the
+order from DESIGN.md: the switcher and the LaunchAgent first, then
+`go-build`, then `go-mod`, then the rest. Enabling a Go tool runs
+`go env -w`, which changes every running shell at once.
 
 Install with `make install`, not `cargo install`. The LaunchAgent runs
 `dev-cache` on its own, so macOS asks whether it may access files on

@@ -7,9 +7,10 @@
 //! session. Volume commands stay real: tests use their own disk images.
 
 use std::fs;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
 use crate::paths::AGENT_LABEL;
@@ -24,6 +25,38 @@ pub struct Proc {
     pub pid: u32,
     /// Command name.
     pub name: String,
+}
+
+/// One attachment of a disk.
+///
+/// It tells one attachment from the next time the same disk is attached at
+/// the same place: the volume UUID, the device name and the device number
+/// all come back the same; the device node does not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    /// The boot session (`kern.bootsessionuuid`): a restart attaches every
+    /// disk anew.
+    pub boot: String,
+    /// The volume's device, such as `disk5s1`.
+    pub device: String,
+    /// When devfs made the device node, in whole seconds since 1970: when the
+    /// disk was attached. Unmounting and mounting again, which `diskutil
+    /// verifyVolume` does, keeps the node; detaching removes it.
+    pub since: u64,
+}
+
+impl Attachment {
+    /// The id the dirty flag records: `<boot>/<device>/<since>`.
+    #[must_use]
+    pub fn id(&self) -> String {
+        format!("{}/{}/{}", self.boot, self.device, self.since)
+    }
+
+    /// When the disk was attached; `None` past what `SystemTime` holds.
+    #[must_use]
+    pub fn time(&self) -> Option<SystemTime> {
+        UNIX_EPOCH.checked_add(Duration::from_secs(self.since))
+    }
 }
 
 /// A toolchain rustup has installed.
@@ -207,11 +240,15 @@ pub trait Sys {
     /// When `ps` fails.
     fn processes_named(&self, names: &[&str]) -> Result<Vec<Proc>>;
 
-    /// Processes with a file open under `dir`.
+    /// Processes with a file open under any of `dirs`, or open for writing
+    /// under any of `written`, from one `lsof` run.
+    ///
+    /// Under `written` a working folder, a mapped file or a file open only
+    /// for reading does not count.
     ///
     /// # Errors
     /// When `lsof` fails.
-    fn open_files_under(&self, dir: &Path) -> Result<Vec<Proc>>;
+    fn open_files_under(&self, dirs: &[&Path], written: &[&Path]) -> Result<Vec<Proc>>;
 
     /// `diskutil verifyVolume`.
     ///
@@ -224,6 +261,12 @@ pub trait Sys {
     /// # Errors
     /// When `diskutil` refuses.
     fn unmount_volume(&self, mount: &Path) -> Result<()>;
+
+    /// Which attachment of its disk the volume mounted at `mount` is.
+    ///
+    /// # Errors
+    /// When `diskutil`, the device node or `sysctl` cannot be read.
+    fn attachment(&self, mount: &Path) -> Result<Attachment>;
 
     /// The current time.
     fn now(&self) -> SystemTime {
@@ -473,18 +516,31 @@ pub fn parse_ps(output: &str, names: &[&str]) -> Vec<Proc> {
         .collect()
 }
 
-/// Parses `lsof -F pcn` output, keeping processes with a file under `dir`.
+/// Parses `lsof -F pcfan` output, keeping processes with a file under any
+/// of `dirs`, or one open for writing under any of `written`.
+///
+/// A file's access is `w` (writing) or `u` (reading and writing, as a lock
+/// file is opened); a working folder, a program or a mapped file has none.
 #[must_use]
-pub fn parse_lsof(output: &str, dir: &Path) -> Vec<Proc> {
+pub fn parse_lsof(output: &str, dirs: &[PathBuf], written: &[PathBuf]) -> Vec<Proc> {
     let mut found = Vec::new();
     let mut pid = 0;
     let mut name = String::new();
+    let mut writing = false;
+    let under = |list: &[PathBuf], path: &str| list.iter().any(|d| Path::new(path).starts_with(d));
     for line in output.lines() {
         let mut chars = line.chars();
         match chars.next() {
-            Some('p') => pid = chars.as_str().parse().unwrap_or(0),
+            Some('p') => {
+                pid = chars.as_str().parse().unwrap_or(0);
+                writing = false;
+            }
             Some('c') => chars.as_str().clone_into(&mut name),
-            Some('n') if Path::new(chars.as_str()).starts_with(dir) => {
+            Some('f') => writing = false,
+            Some('a') => writing = matches!(chars.as_str(), "w" | "u"),
+            Some('n')
+                if under(dirs, chars.as_str()) || (writing && under(written, chars.as_str())) =>
+            {
                 let proc = Proc {
                     pid,
                     name: name.clone(),
@@ -719,12 +775,20 @@ impl Sys for RealSys {
         Ok(parse_ps(&listing, names))
     }
 
-    fn open_files_under(&self, dir: &Path) -> Result<Vec<Proc>> {
+    fn open_files_under(&self, dirs: &[&Path], written: &[&Path]) -> Result<Vec<Proc>> {
         // Resolve symlinks (`/tmp` → `/private/tmp`): lsof prints real paths.
-        let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let real = |list: &[&Path]| -> Vec<PathBuf> {
+            list.iter()
+                .map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()))
+                .collect()
+        };
         // `-w` silences warnings; exit status 1 only means "nothing listed".
-        let out = run("/usr/sbin/lsof", &["-n", "-P", "-w", "-F", "pcn"])?;
-        Ok(parse_lsof(&String::from_utf8_lossy(&out.stdout), &dir))
+        let out = run("/usr/sbin/lsof", &["-n", "-P", "-w", "-F", "pcfan"])?;
+        Ok(parse_lsof(
+            &String::from_utf8_lossy(&out.stdout),
+            &real(dirs),
+            &real(written),
+        ))
     }
 
     fn verify_volume(&self, mount: &Path) -> Result<()> {
@@ -758,6 +822,30 @@ impl Sys for RealSys {
 
     fn unmount_volume(&self, mount: &Path) -> Result<()> {
         run_ok("/usr/sbin/diskutil", &["unmount", path_arg(mount)?]).map(drop)
+    }
+
+    fn attachment(&self, mount: &Path) -> Result<Attachment> {
+        let info = run_ok("/usr/sbin/diskutil", &["info", path_arg(mount)?])?;
+        let node = parse_info_field(&info, "Device Node")
+            .ok_or_else(|| Error::new(format!("no device node for {}", mount.display())))?;
+        let node = PathBuf::from(node);
+        let meta = fs::metadata(&node).map_err(|e| Error::io("inspect", &node, &e))?;
+        let since = u64::try_from(meta.ctime())
+            .map_err(|_| Error::new(format!("{} is dated before 1970", node.display())))?;
+        let boot = run_ok("/usr/sbin/sysctl", &["-n", "kern.bootsessionuuid"])?
+            .trim()
+            .to_owned();
+        if boot.is_empty() {
+            return Err(Error::new("sysctl printed no boot session"));
+        }
+        let device = node
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        Ok(Attachment {
+            boot,
+            device,
+            since,
+        })
     }
 }
 
@@ -837,6 +925,24 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_attachment_of_a_real_volume() {
+        let sys = RealSys::new(None);
+        let a = sys.attachment(Path::new("/")).unwrap();
+        assert!(a.device.starts_with("disk"), "{a:?}");
+        assert!(!a.boot.is_empty() && !a.boot.contains('/'), "{a:?}");
+        assert!(a.time().unwrap() <= SystemTime::now());
+        assert_eq!(a.id(), format!("{}/{}/{}", a.boot, a.device, a.since));
+        assert_eq!(sys.attachment(Path::new("/")).unwrap(), a);
+        let none = Attachment {
+            since: u64::MAX,
+            ..a
+        };
+        assert_eq!(none.time(), None);
+        let missing = sys.attachment(Path::new("/nonexistent/x")).unwrap_err();
+        assert!(missing.message().contains("diskutil"), "{missing:?}");
+    }
+
+    #[test]
     fn reads_real_signatures() {
         let sys = RealSys::new(None);
         // The linker signs a test binary ad hoc.
@@ -892,20 +998,37 @@ mod tests {
 
     #[test]
     fn parses_lsof_output() {
-        let out = "p10\ncgo\nf1\nn/dev/null\nn/v/dev-cache/a\nn/v/dev-cache/b\np11\nctart\nn/other\np12\ncvim\nn/v/dev-cache\n";
-        let procs = parse_lsof(out, Path::new("/v/dev-cache"));
+        // As `lsof -F pcfan` prints it: a working folder and a program have
+        // no access field, a file open for reading `r`, for writing `w`, for
+        // both (a lock file) `u`.
+        let out = "p10\ncgo\nfcwd\nn/v/dev-cache/go-build\nf3\nar\nn/v/dev-cache/go-build/a\n\
+                   ftxt\nn/v/dev-cache/cargo-build/m.dylib\nf4\nar\nn/dev/null\n\
+                   p11\nchf\nf4\naw\nn/v/dev-cache/huggingface/blob.incomplete\n\
+                   p12\ncpython\nf5\nau\nn/v/dev-cache/huggingface/.locks/x.lock\n\
+                   p13\nczsh\nf6\naw\nn/v/other.txt\nfcwd\nn/v/dev-cache\n\
+                   p14\ncvim\nf7\nar\nn/l/file\n\
+                   p15\nctart\nf8\naw\nn/elsewhere\n";
+        let pids = |dirs: &[&str], written: &[&str]| -> Vec<u32> {
+            let list = |l: &[&str]| l.iter().map(PathBuf::from).collect::<Vec<_>>();
+            parse_lsof(out, &list(dirs), &list(written))
+                .iter()
+                .map(|p| p.pid)
+                .collect()
+        };
+        // Anything open counts under `dirs`, as eject needs.
+        assert_eq!(pids(&["/v"], &[]), [10, 11, 12, 13]);
+        assert_eq!(pids(&["/v/dev-cache", "/l"], &[]), [10, 11, 12, 13, 14]);
+        // Under `written` only files open for writing do: not the working
+        // folders, the program, the reader or the writer outside it.
+        assert_eq!(pids(&["/l"], &["/v/dev-cache"]), [11, 12, 14]);
+        assert!(pids(&[], &[]).is_empty());
+        let named = parse_lsof(out, &[], &[PathBuf::from("/v/dev-cache")]);
         assert_eq!(
-            procs,
-            vec![
-                Proc {
-                    pid: 10,
-                    name: "go".into()
-                },
-                Proc {
-                    pid: 12,
-                    name: "vim".into()
-                }
-            ]
+            named[0],
+            Proc {
+                pid: 11,
+                name: "hf".into()
+            }
         );
     }
 
@@ -947,14 +1070,32 @@ mod tests {
 
     #[test]
     fn lsof_finds_a_file_this_process_holds() {
-        let dir = TempDir::new();
-        let path = dir.path().join("held");
-        let _file = fs::File::create(&path).unwrap();
-        let procs = RealSys::new(None).open_files_under(dir.path()).unwrap();
-        assert!(
-            procs.iter().any(|p| p.pid == std::process::id()),
-            "{procs:?}"
-        );
+        let written = TempDir::new();
+        let _writer = fs::File::create(written.path().join("held")).unwrap();
+        let read = TempDir::new();
+        let path = read.path().join("read");
+        fs::write(&path, "x").unwrap();
+        let _reader = fs::File::open(&path).unwrap();
+        let locked = TempDir::new();
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(locked.path().join("x.lock"))
+            .unwrap();
+        let empty = TempDir::new();
+        let sys = RealSys::new(None);
+        let holds = |dirs: &[&Path], w: &[&Path]| {
+            let procs = sys.open_files_under(dirs, w).unwrap();
+            procs.iter().any(|p| p.pid == std::process::id())
+        };
+        assert!(holds(&[empty.path(), written.path()], &[]));
+        assert!(holds(&[read.path()], &[]));
+        assert!(!holds(&[empty.path()], &[]));
+        assert!(holds(&[], &[written.path()]));
+        assert!(!holds(&[], &[read.path()]), "a reader is not a writer");
+        assert!(holds(&[], &[locked.path()]), "a lock open for both is");
     }
 
     #[test]

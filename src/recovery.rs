@@ -21,6 +21,16 @@ use crate::tools::TOOLS;
 /// the last sighting of the volume in use, are treated as suspect.
 pub const RECENT_WINDOW: Duration = Duration::from_mins(10);
 
+/// What ends the window of recent files, besides the writes themselves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Bounds {
+    /// When the volume was last seen in use, from its dirty flag.
+    pub seen: Option<SystemTime>,
+    /// When the disk was first found attached again since the flag was
+    /// written: the earliest attachment known since then.
+    pub attached: Option<SystemTime>,
+}
+
 /// What the cleanup removed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
@@ -91,6 +101,17 @@ fn written_at(modified: SystemTime, changed: Option<SystemTime>) -> SystemTime {
 /// real last writes, but count when they fall inside it. If every time is
 /// later than `now`, the newest of them ends it.
 ///
+/// `attached`, when the disk was attached again before any run of the
+/// LaunchAgent noticed it gone (the first such attachment, if there were
+/// more), keeps the writes since from ending the
+/// window in the same way: the link still led to the volume, so builds went
+/// on writing there, and a long one would push the end past the disconnect
+/// and keep what it cut short. They count when they fall inside the window,
+/// which ends no earlier than the disconnect, so they go too. The device
+/// node's time is in whole seconds, so writes in the second of the attach
+/// count as before it. If no write is that old, the newest up to `now` ends
+/// the window as before.
+///
 /// `seen`, when the volume was last seen in use, moves the end later. Writes
 /// stop by the disconnect, and the volume was seen at most about a minute
 /// before it while the Mac was awake (no writes happen during sleep), so a
@@ -99,20 +120,24 @@ fn written_at(modified: SystemTime, changed: Option<SystemTime>) -> SystemTime {
 /// later than `now` is not trusted: like a write time, it may come from a
 /// clock that was wrong, and one after the disconnect would hide its
 /// writes.
-fn cut_short(
-    files: &[(PathBuf, SystemTime)],
-    now: SystemTime,
-    seen: Option<SystemTime>,
-) -> Vec<&Path> {
+fn cut_short(files: &[(PathBuf, SystemTime)], now: SystemTime, bounds: Bounds) -> Vec<&Path> {
     let times = || files.iter().map(|(_, t)| *t);
+    let before = bounds
+        .attached
+        .and_then(|a| a.checked_add(Duration::from_secs(1)))
+        .map_or(now, |a| a.min(now));
     let Some(newest) = times()
-        .filter(|t| *t <= now)
+        .filter(|t| *t <= before)
         .max()
+        .or_else(|| times().filter(|t| *t <= now).max())
         .or_else(|| times().max())
     else {
         return Vec::new();
     };
-    let end = seen.filter(|s| *s <= now).map_or(newest, |s| newest.max(s));
+    let end = bounds
+        .seen
+        .filter(|s| *s <= now)
+        .map_or(newest, |s| newest.max(s));
     let cutoff = end
         .checked_sub(RECENT_WINDOW)
         .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -211,14 +236,14 @@ fn remove_flag_temporaries(ctx: &Ctx<'_>, mount: &Path) -> Result<usize> {
 
 /// Verifies the volume and cleans every tool folder on it.
 ///
-/// `seen` is when the volume was last seen in use, from its dirty flag:
-/// when later than the newest write, it ends the window of recent files
-/// instead.
+/// `bounds.seen` is when the volume was last seen in use, from its dirty
+/// flag: when later than the newest write, it ends the window of recent
+/// files instead. Writes after `bounds.attached` do not end it.
 ///
 /// # Errors
 /// When `diskutil verifyVolume` reports a problem (nothing is deleted then)
 /// or a file cannot be removed.
-pub fn run(ctx: &Ctx<'_>, mount: &Path, seen: Option<SystemTime>) -> Result<Report> {
+pub fn run(ctx: &Ctx<'_>, mount: &Path, bounds: Bounds) -> Result<Report> {
     ctx.sys.verify_volume(mount).map_err(|e| {
         Error::new(format!(
             "{} failed verification, so dev-cache stays on the local folder; \
@@ -236,7 +261,7 @@ pub fn run(ctx: &Ctx<'_>, mount: &Path, seen: Option<SystemTime>) -> Result<Repo
     report.leftovers += remove_flag_temporaries(ctx, mount)?;
 
     let now = ctx.sys.now();
-    if seen.is_some_and(|s| s > now) {
+    if bounds.seen.is_some_and(|s| s > now) {
         ctx.log(
             "the dirty flag says the volume was last seen in use later than the clock, \
              so the newest write alone ends the window of recent files",
@@ -248,7 +273,7 @@ pub fn run(ctx: &Ctx<'_>, mount: &Path, seen: Option<SystemTime>) -> Result<Repo
             walk(ctx, &root.join(tool.id).join(sub), &mut recent)?;
         }
     }
-    for path in cut_short(&recent, now, seen) {
+    for path in cut_short(&recent, now, bounds) {
         if remove(ctx, path)? {
             report.recent += 1;
         }
@@ -280,6 +305,83 @@ mod tests {
     use crate::testutil::{FakeSys, MtimeOnly, Steps, TempDir, test_paths};
     use std::fs::{self, File, FileTimes};
     use std::os::unix::fs::PermissionsExt as _;
+
+    fn seen(at: SystemTime) -> Bounds {
+        Bounds {
+            seen: Some(at),
+            attached: None,
+        }
+    }
+
+    #[test]
+    fn writes_since_an_unnoticed_reattach_do_not_end_the_window() {
+        let t = |m: u64| SystemTime::UNIX_EPOCH + Duration::from_mins(100_000 + m);
+        let names =
+            |v: Vec<&Path>| -> Vec<String> { v.iter().map(|p| p.display().to_string()).collect() };
+        let files = |times: &[(&str, SystemTime)]| -> Vec<(PathBuf, SystemTime)> {
+            times
+                .iter()
+                .map(|(p, at)| (PathBuf::from(p), *at))
+                .collect()
+        };
+        // Seen at minute 60, cut short at 58, attached again at 61 before any
+        // run noticed; builds wrote there until 125.
+        let f = files(&[
+            ("old", t(40)),
+            ("cut", t(58)),
+            ("after", t(70)),
+            ("later", t(125)),
+        ]);
+        let bounds = Bounds {
+            seen: Some(t(60)),
+            attached: Some(t(61)),
+        };
+        assert_eq!(
+            names(cut_short(&f, t(126), bounds)),
+            ["cut", "after", "later"]
+        );
+        // Without the attach time the last build ends the window.
+        assert_eq!(names(cut_short(&f, t(126), seen(t(60)))), ["later"]);
+        // Without a sighting the newest write before the attach ends it.
+        let unseen = Bounds {
+            seen: None,
+            ..bounds
+        };
+        assert_eq!(
+            names(cut_short(&f, t(126), unseen)),
+            ["cut", "after", "later"]
+        );
+        // A write in the second of the attach counts as before it.
+        let same_second = files(&[
+            ("old", t(40)),
+            ("tail", t(61) + Duration::from_millis(500)),
+            ("later", t(125)),
+        ]);
+        assert_eq!(
+            names(cut_short(&same_second, t(126), unseen)),
+            ["tail", "later"]
+        );
+        // No write before the attach: the newest up to now ends the window,
+        // not one stamped ahead of the clock.
+        let f = files(&[("after", t(70)), ("later", t(125)), ("future", t(300))]);
+        assert_eq!(names(cut_short(&f, t(126), unseen)), ["later", "future"]);
+        // An attach later than the clock bounds nothing past the clock: a
+        // write between the clock and the attach does not end the window.
+        let f = files(&[
+            ("old", t(40)),
+            ("cut", t(58)),
+            ("between", t(150)),
+            ("ahead", t(300)),
+        ]);
+        let ahead = Bounds {
+            seen: None,
+            attached: Some(t(200)),
+        };
+        assert_eq!(
+            names(cut_short(&f, t(126), ahead)),
+            ["cut", "between", "ahead"]
+        );
+    }
 
     fn touch(path: &Path, age: Duration, now: SystemTime) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -345,14 +447,23 @@ mod tests {
             |v: Vec<&Path>| -> Vec<String> { v.iter().map(|p| p.display().to_string()).collect() };
         // The volume comes back an hour after the last write at minute 60.
         let f = files(&[("old", 49), ("edge", 50), ("new", 55), ("last", 60)]);
-        assert_eq!(names(cut_short(&f, t(120), None)), ["edge", "new", "last"]);
+        assert_eq!(
+            names(cut_short(&f, t(120), Bounds::default())),
+            ["edge", "new", "last"]
+        );
         // A time in the future does not end the window.
         let f = files(&[("old", 40), ("new", 55), ("last", 60), ("ahead", 500)]);
-        assert_eq!(names(cut_short(&f, t(120), None)), ["new", "last", "ahead"]);
+        assert_eq!(
+            names(cut_short(&f, t(120), Bounds::default())),
+            ["new", "last", "ahead"]
+        );
         // A clock behind every write: the newest of them ends it.
         let f = files(&[("old", 40), ("new", 55), ("last", 60)]);
-        assert_eq!(names(cut_short(&f, t(0), None)), ["new", "last"]);
-        assert!(cut_short(&[], t(0), None).is_empty());
+        assert_eq!(
+            names(cut_short(&f, t(0), Bounds::default())),
+            ["new", "last"]
+        );
+        assert!(cut_short(&[], t(0), Bounds::default()).is_empty());
     }
 
     #[test]
@@ -365,32 +476,32 @@ mod tests {
         let names =
             |v: Vec<&Path>| -> Vec<String> { v.iter().map(|p| p.display().to_string()).collect() };
         // Seen 40 minutes after the last write: none was cut short.
-        assert!(cut_short(&f, t(120), Some(t(100))).is_empty());
+        assert!(cut_short(&f, t(120), seen(t(100))).is_empty());
         // Seen 5 minutes after it: the window reaches back from the sighting.
-        assert_eq!(names(cut_short(&f, t(120), Some(t(65)))), ["new", "last"]);
+        assert_eq!(names(cut_short(&f, t(120), seen(t(65)))), ["new", "last"]);
         // Seen before the last write: the write ends the window.
         assert_eq!(
-            names(cut_short(&f, t(120), Some(t(30)))),
+            names(cut_short(&f, t(120), seen(t(30)))),
             ["edge", "new", "last"]
         );
         // Seen later than the clock: not trusted.
         assert_eq!(
-            names(cut_short(&f, t(120), Some(t(121)))),
+            names(cut_short(&f, t(120), seen(t(121)))),
             ["edge", "new", "last"]
         );
         // A clock behind every write: a sighting up to it changes nothing.
         assert_eq!(
-            names(cut_short(&f, t(0), Some(t(0)))),
+            names(cut_short(&f, t(0), seen(t(0)))),
             ["edge", "new", "last"]
         );
         // A sighting only ever keeps more than the newest write alone.
         for now in [0, 45, 58, 120] {
-            let alone = cut_short(&f, t(now), None);
-            for seen in [0, 30, 45, 52, 58, 65, 100, 200] {
-                let with = cut_short(&f, t(now), Some(t(seen)));
+            let alone = cut_short(&f, t(now), Bounds::default());
+            for at in [0, 30, 45, 52, 58, 65, 100, 200] {
+                let with = cut_short(&f, t(now), seen(t(at)));
                 assert!(
                     with.iter().all(|p| alone.contains(p)),
-                    "now {now}, seen {seen}"
+                    "now {now}, seen {at}"
                 );
             }
         }
@@ -424,7 +535,7 @@ mod tests {
             sys: &sys,
             exe: PathBuf::from("/bin/dev-cache"),
         };
-        assert_eq!(run(&ctx, &mount, None).unwrap().recent, 3);
+        assert_eq!(run(&ctx, &mount, Bounds::default()).unwrap().recent, 3);
         assert!(!gb.join("01/new").exists());
         assert!(!gb.join("02/newest").exists());
         assert!(!out.join("stamped.rs").exists());
@@ -451,7 +562,7 @@ mod tests {
             sys: &sys,
             exe: PathBuf::from("/bin/dev-cache"),
         };
-        assert_eq!(run(&ctx, &mount, None).unwrap().recent, 2);
+        assert_eq!(run(&ctx, &mount, Bounds::default()).unwrap().recent, 2);
         assert!(gb.join("00/old").exists());
         assert!(!gb.join("01/new").exists());
         assert!(!gb.join("02/newest").exists());
@@ -529,7 +640,7 @@ mod tests {
             sys: &sys,
             exe: PathBuf::from("/bin/dev-cache"),
         };
-        let report = run(&ctx, &mount, None).unwrap();
+        let report = run(&ctx, &mount, Bounds::default()).unwrap();
         assert_eq!(
             report,
             Report {
@@ -569,7 +680,8 @@ mod tests {
         );
 
         // A second run finds nothing left to do.
-        assert_eq!(run(&ctx, &mount, None).unwrap().partial_modules, 0);
+        let again = run(&ctx, &mount, Bounds::default()).unwrap();
+        assert_eq!(again.partial_modules, 0);
     }
 
     #[test]
@@ -598,7 +710,7 @@ mod tests {
             sys: &sys,
             exe: PathBuf::from("/bin/dev-cache"),
         };
-        assert_eq!(run(&ctx, &mount, None).unwrap().recent, 2);
+        assert_eq!(run(&ctx, &mount, Bounds::default()).unwrap().recent, 2);
         assert!(hf.join("models--a/blobs/old").exists());
         assert!(!hf.join("blobs/12/1234").exists());
         assert!(!hf.join("models--b/refs/main").exists());
@@ -635,7 +747,7 @@ mod tests {
             exe: PathBuf::from("/bin/dev-cache"),
         };
         assert_eq!(
-            run(&ctx, &mount, None).unwrap(),
+            run(&ctx, &mount, Bounds::default()).unwrap(),
             Report {
                 recent: 1,
                 leftovers: 2,
@@ -671,7 +783,7 @@ mod tests {
             sys: &sys,
             exe: PathBuf::from("/bin/dev-cache"),
         };
-        assert_eq!(run(&ctx, &mount, None).unwrap().recent, 2);
+        assert_eq!(run(&ctx, &mount, Bounds::default()).unwrap().recent, 2);
         assert!(!cb.join("build/x/out/copied.rs").exists());
     }
 
@@ -700,7 +812,7 @@ mod tests {
             sys: &sys,
             exe: PathBuf::from("/bin/dev-cache"),
         };
-        assert_eq!(run(&ctx, &mount, None).unwrap().recent, 2);
+        assert_eq!(run(&ctx, &mount, Bounds::default()).unwrap().recent, 2);
         assert!(!cb.join("build/x/out/copied.rs").exists());
     }
 
@@ -719,7 +831,7 @@ mod tests {
             sys: &sys,
             exe: PathBuf::from("/bin/dev-cache"),
         };
-        let err = run(&ctx, &mount, None).unwrap_err();
+        let err = run(&ctx, &mount, Bounds::default()).unwrap_err();
         assert!(err.message().contains("First Aid"), "{err}");
         assert!(file.exists());
     }
@@ -746,7 +858,7 @@ mod tests {
             sys: &sys,
             exe: PathBuf::from("/bin/dev-cache"),
         };
-        assert_eq!(run(&ctx, &mount, None).unwrap().leftovers, 1);
+        assert_eq!(run(&ctx, &mount, Bounds::default()).unwrap().leftovers, 1);
         assert!(!tmp.exists());
         for f in &keep {
             assert!(f.exists(), "{}", f.display());
@@ -765,7 +877,7 @@ mod tests {
             exe: PathBuf::from("/bin/dev-cache"),
         };
         assert_eq!(
-            run(&ctx, &dir.path().join("vol"), None).unwrap(),
+            run(&ctx, &dir.path().join("vol"), Bounds::default()).unwrap(),
             Report::default()
         );
     }

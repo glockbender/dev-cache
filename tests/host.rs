@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dev_cache::json::Json;
 
@@ -462,6 +462,94 @@ fn busy_processes_defer_the_switch_back() {
     let flipped = w.ok(&["agent"]);
     assert_eq!(s(&flipped, &["switch", "outcome"]), "flipped");
     assert_eq!(w.link(), mount.join("dev-cache"));
+}
+
+#[test]
+fn a_disk_attached_again_unnoticed_is_recovered() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    assert_eq!(w.link(), mount.join("dev-cache"));
+    let flag = || fs::read_to_string(mount.join(".dev-cache-dirty")).unwrap();
+    let attachment = |text: &str| {
+        text.split("; ")
+            .find_map(|p| p.strip_prefix("attach "))
+            .map(str::to_owned)
+    };
+    w.ok(&["switch"]);
+    let first = attachment(&flag()).expect("the flag names the attachment");
+    let cut = mount.join("dev-cache/go-build/00/cut-d");
+    fs::create_dir_all(cut.parent().unwrap()).unwrap();
+    fs::write(&cut, "partial").unwrap();
+
+    // Pulled out and back before any switch runs. The device node's time
+    // has whole seconds.
+    w.images[img].detach(true);
+    sleep(Duration::from_millis(1100));
+    let secs = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let before = secs();
+    assert_eq!(w.attach(img), mount, "back at the same place");
+    let after = secs();
+    assert_eq!(w.link(), mount.join("dev-cache"));
+    // Written through the link before a run noticed: recovered too.
+    let since = mount.join("dev-cache/go-build/01/since-d");
+    fs::create_dir_all(since.parent().unwrap()).unwrap();
+    fs::write(&since, "built from the cut file").unwrap();
+    let status = w.ok(&["status"]);
+    assert_eq!(
+        status.get("reattached_unnoticed"),
+        Some(&Json::Bool(true)),
+        "{}",
+        status.to_pretty()
+    );
+    let doctor = w.ok(&["doctor"]);
+    let owed = doctor
+        .get("checks")
+        .and_then(Json::as_array)
+        .unwrap()
+        .iter()
+        .find(|c| s(c, &["name"]) == "recovery")
+        .cloned()
+        .unwrap_or_else(|| panic!("{}", doctor.to_pretty()));
+    assert_eq!(s(&owed, &["level"]), "warn");
+
+    let recovered = w.ok(&["switch"]);
+    assert_eq!(s(&recovered, &["outcome"]), "flipped");
+    assert_eq!(
+        recovered.get("reattached_unnoticed"),
+        Some(&Json::Bool(true))
+    );
+    let deleted = recovered
+        .get("recovery")
+        .and_then(|r| r.get("recent_files_deleted"))
+        .and_then(Json::as_i64)
+        .unwrap();
+    assert!(deleted >= 2, "{}", recovered.to_pretty());
+    assert!(!cut.exists() && !since.exists());
+    assert_eq!(w.link(), mount.join("dev-cache"));
+    let second = attachment(&flag()).unwrap();
+    assert_ne!(first, second);
+    // The attachment's time is when the disk was attached again. A file
+    // written before the cut one and kept is checked in the VM, which can
+    // wait past the window: a host test cannot date a change time back.
+    let attached: u64 = second.rsplit('/').next().unwrap().parse().unwrap();
+    assert!(
+        (before..=after).contains(&attached),
+        "{before} <= {attached} <= {after}"
+    );
+
+    // Without a remount a run only records the sighting.
+    let again = w.ok(&["switch"]);
+    assert_eq!(s(&again, &["outcome"]), "unchanged");
+    assert_eq!(again.get("recovery"), Some(&Json::Null));
+    assert_eq!(attachment(&flag()), Some(second));
+    w.build();
 }
 
 #[test]

@@ -278,39 +278,33 @@ pub fn unanswered_among(
 /// Looks for the volume.
 ///
 /// Checks `<name>` and `<name> N` mounts. A mount that does not answer a
-/// probe is not touched. When it is the one `~/dev-cache` points into, the
-/// result is [`Volume::Hung`] at once: builds wait on it. Otherwise the
+/// probe is not touched. The one `~/dev-cache` points into goes first: when
+/// it does not answer, the result is [`Volume::Hung`] at once, since builds
+/// wait on it, and when it is ready, no other mount is probed. Otherwise the
 /// first mount that is ready wins, then one that does not answer, then the
-/// first one found explains why not. Every mount that answered is watched
-/// while the lock is held (see [`crate::watch`]).
+/// first one found explains why not. The ready one is watched while the
+/// lock is held (see [`crate::watch`]).
 #[must_use]
 pub fn probe(fs: &dyn Fs, sys: &dyn Sys, paths: &Paths, expected_uuid: Option<&str>) -> Volume {
-    let mounts = candidates(fs, paths);
     let linked = fs
         .read_link(&paths.link())
         .ok()
-        .and_then(|t| paths.mount_of(&t))
-        .filter(|m| mounts.contains(m));
-    let mut hung = None;
-    if let Some(mount) = &linked
-        && let Some(probe) = unanswered(fs, sys, paths, mount)
-    {
-        return Volume::Hung {
-            mount: mount.clone(),
-            probe,
-        };
-    }
-    let mut first = None;
+        .and_then(|t| paths.mount_of(&t));
+    let mut mounts = candidates(fs, paths);
+    // A stable sort: the linked one first, the others in name order.
+    mounts.sort_by_key(|m| linked.as_ref() != Some(m));
+    let (mut hung, mut first) = (None, None);
     for mount in mounts {
-        if linked.as_ref() != Some(&mount)
-            && let Some(probe) = unanswered(fs, sys, paths, &mount)
-        {
+        if let Some(probe) = unanswered(fs, sys, paths, &mount) {
+            if linked.as_ref() == Some(&mount) {
+                return Volume::Hung { mount, probe };
+            }
             hung.get_or_insert(Volume::Hung { mount, probe });
             continue;
         }
-        crate::watch::WATCH.reached(&mount);
-        let found = check(fs, sys, paths, mount, expected_uuid);
+        let found = check(fs, sys, paths, mount.clone(), expected_uuid);
         if matches!(found, Volume::Ready { .. }) {
+            crate::watch::WATCH.reached(&mount);
             sys.test_pause("after-probe");
             return found;
         }
@@ -410,13 +404,17 @@ mod tests {
         std::fs::create_dir(&other).unwrap();
         sys.uuids.borrow_mut().insert(ours.clone(), "U-1".into());
         sys.hung.borrow_mut().push(other.clone());
-        assert_eq!(
-            probe(&fs, &sys, &paths, Some("U-1")),
-            Volume::Ready {
-                mount: ours.clone(),
-                uuid: "U-1".into()
-            }
-        );
+        let ready = Volume::Ready {
+            mount: ours.clone(),
+            uuid: "U-1".into(),
+        };
+        assert_eq!(probe(&fs, &sys, &paths, Some("U-1")), ready);
+        // Once the link points into it, no other mount is probed.
+        std::os::unix::fs::symlink(Paths::external_target(&ours), paths.link()).unwrap();
+        let probes = sys.probes.get();
+        assert_eq!(probe(&fs, &sys, &paths, Some("U-1")), ready);
+        assert_eq!(sys.probes.get(), probes + 1);
+        std::fs::remove_file(paths.link()).unwrap();
 
         // Without a ready one, the one that does not answer explains why.
         std::fs::remove_file(ours.join(MARKER_NAME)).unwrap();

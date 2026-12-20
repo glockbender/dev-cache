@@ -401,6 +401,22 @@ fn uninstall_leaves_data_and_works_without_state() {
 }
 
 #[test]
+fn an_agent_watch_file_that_cannot_be_removed_does_not_stop_uninstall() {
+    let w = World::new();
+    w.init();
+    let ctx = w.ctx(&RealFs);
+    // A folder where the file goes: removing it as a file fails.
+    let file = w.paths.adapter_state_file();
+    fs::remove_file(&file).unwrap();
+    fs::create_dir_all(file.join("x")).unwrap();
+    uninstall(&ctx).unwrap();
+    assert!(!w.paths.state_file().exists());
+    assert!(!w.paths.events_file().exists());
+    let log = fs::read_to_string(w.paths.log_file()).unwrap();
+    assert!(log.contains("could not remove"), "{log}");
+}
+
+#[test]
 fn uninstall_puts_a_cleared_flag_back_on_its_ready_volume() {
     let w = World::new();
     w.init();

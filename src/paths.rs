@@ -3,7 +3,7 @@
 //! Tests build `Paths` on a temporary home and a temporary volumes folder, so
 //! nothing below can reach the real account by accident.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::tools::Tool;
@@ -18,6 +18,50 @@ pub const MARKER_NAME: &str = ".dev-cache-volume";
 pub const DIRTY_NAME: &str = ".dev-cache-dirty";
 /// Environment variable that moves the volumes folder (tests only).
 pub const VOLUMES_DIR_ENV: &str = "DEV_CACHE_VOLUMES_DIR";
+/// Environment variable with which Agent Watch runs a test copy: the
+/// sandbox of [`crate::sys::SANDBOX_ENV`] and the volumes folder at once.
+pub const ADAPTER_SANDBOX_ENV: &str = "AGENT_WATCH_ADAPTER_SANDBOX";
+
+/// A variable of this process's environment. A value that is not UTF-8
+/// is none, except [`ADAPTER_SANDBOX_ENV`]'s: that one comes with the
+/// bytes replaced, to be refused, not ignored.
+#[must_use]
+pub fn env_var(key: &str) -> Option<String> {
+    match std::env::var_os(key)?.into_string() {
+        Ok(value) => Some(value),
+        Err(value) if key == ADAPTER_SANDBOX_ENV => Some(value.to_string_lossy().into_owned()),
+        Err(_) => None,
+    }
+}
+
+/// The folder of [`ADAPTER_SANDBOX_ENV`], when it is set.
+///
+/// # Errors
+/// When it is set but is not UTF-8, is relative, or names no folder below
+/// `/`: a test copy must never fall through to the real login session
+/// and volumes.
+pub fn adapter_sandbox(get: impl Fn(&str) -> Option<String>) -> Result<Option<PathBuf>> {
+    let Some(dir) = get(ADAPTER_SANDBOX_ENV) else {
+        return Ok(None);
+    };
+    let path = Path::new(&dir);
+    let refused = |why: &str| {
+        Err(Error::new(format!(
+            "{ADAPTER_SANDBOX_ENV} must be {why}, not `{dir}`"
+        )))
+    };
+    if dir.contains(char::REPLACEMENT_CHARACTER) {
+        return refused("UTF-8");
+    }
+    if !path.is_absolute() {
+        return refused("an absolute path");
+    }
+    let named = path.components().any(|c| matches!(c, Component::Normal(_)));
+    if !named || path.components().any(|c| c == Component::ParentDir) {
+        return refused("a folder below `/`, without `..`");
+    }
+    Ok(Some(PathBuf::from(dir)))
+}
 
 /// Roots and the derived locations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,18 +82,25 @@ impl Paths {
         }
     }
 
-    /// Paths from `HOME` and the optional `DEV_CACHE_VOLUMES_DIR`.
+    /// Paths from `HOME` and the optional `DEV_CACHE_VOLUMES_DIR`, or the
+    /// `Volumes` folder in [`ADAPTER_SANDBOX_ENV`]'s, which wins.
     ///
     /// # Errors
-    /// Fails when `HOME` is unset, empty or relative.
+    /// Fails when `HOME` is unset, empty or relative, or as
+    /// [`adapter_sandbox`] does.
     pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let home = get("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
         let home = home
             .filter(|h| h.is_absolute())
             .ok_or_else(|| Error::new("HOME is not set to an absolute path"))?;
-        let volumes = get(VOLUMES_DIR_ENV)
-            .filter(|v| !v.is_empty())
-            .map_or_else(|| PathBuf::from("/Volumes"), PathBuf::from);
+        let volumes = adapter_sandbox(&get)?.map_or_else(
+            || {
+                get(VOLUMES_DIR_ENV)
+                    .filter(|v| !v.is_empty())
+                    .map_or_else(|| PathBuf::from("/Volumes"), PathBuf::from)
+            },
+            |sandbox| sandbox.join("Volumes"),
+        );
         Ok(Self::new(home, volumes, DEFAULT_VOLUME_NAME.to_owned()))
     }
 
@@ -127,6 +178,13 @@ impl Paths {
     #[must_use]
     pub fn events_file(&self) -> PathBuf {
         self.state_dir().join("events.json")
+    }
+
+    /// The state file of Agent Watch's adapter contract (see
+    /// [`crate::adapter`]): on the internal disk, never behind the link.
+    #[must_use]
+    pub fn adapter_state_file(&self) -> PathBuf {
+        self.state_dir().join("agentwatch-state.json")
     }
 
     /// The dirty flag eject cleared before an unmount it has not seen

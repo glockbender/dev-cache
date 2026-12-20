@@ -498,6 +498,9 @@ fn uninstall_with(
                 .remove_file(&link)
                 .map_err(|e| Error::io("remove", &link, &e))?;
         }
+        // Agent Watch's file first: written only while the state says set
+        // up, so no run recreates it once that is gone.
+        crate::adapter::state::remove(ctx);
         State::remove(ctx.fs, &ctx.paths)?;
         Events::remove(ctx.fs, &ctx.paths)
     })?;

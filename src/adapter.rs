@@ -1,0 +1,316 @@
+//! The commands Agent Watch runs: `dev-cache adapter <command> --json
+//! --contract N`.
+//!
+//! By its tool adapter contract (version 1): one JSON object per line on
+//! standard output, the last one the `result`, and exit codes paired with
+//! its `outcome` and `code`.
+//!
+//! So far `describe`, and `status`, which is dev-cache's own: Agent Watch
+//! reads the state file ([`state`]) itself, and `status` only prints it.
+//! Neither takes the lock, runs a program or touches the volume.
+
+pub mod state;
+
+use crate::error::Error;
+use crate::fs::Fs;
+use crate::json::Json;
+use crate::paths::{self, AGENT_LABEL, Paths};
+use crate::programs;
+use crate::state::State;
+use crate::tools::{Mechanism, TOOLS};
+
+/// The contract versions this dev-cache speaks.
+pub const CONTRACT: i64 = 1;
+
+/// What a command printed, and its exit code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Output {
+    /// The lines, the `result` last.
+    pub lines: Vec<Json>,
+    /// The exit code, paired with the result's `outcome` and `code`.
+    pub exit_code: u8,
+}
+
+/// How a command ended: the contract's `outcome`, `code` and exit code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Done,
+    /// `refused` with `code` `arguments`, exit 2.
+    Arguments,
+    /// `refused` with `code` `contract`, exit 64.
+    Contract,
+    /// `refused` with another `code`, exit 1.
+    Refused(&'static str),
+    /// `failed`, exit 1.
+    Failed,
+}
+
+impl End {
+    fn result(self, text: &str) -> Json {
+        let (outcome, code) = match self {
+            Self::Done => ("done", None),
+            Self::Arguments => ("refused", Some("arguments")),
+            Self::Contract => ("refused", Some("contract")),
+            Self::Refused(code) => ("refused", Some(code)),
+            Self::Failed => ("failed", None),
+        };
+        let mut pairs = vec![
+            ("type".to_owned(), Json::str("result")),
+            ("outcome".to_owned(), Json::str(outcome)),
+            ("text".to_owned(), Json::str(text)),
+        ];
+        if let Some(code) = code {
+            pairs.push(("code".to_owned(), Json::str(code)));
+        }
+        Json::Obj(pairs)
+    }
+
+    const fn exit_code(self) -> u8 {
+        match self {
+            Self::Done => 0,
+            Self::Arguments => 2,
+            Self::Contract => 64,
+            Self::Refused(_) | Self::Failed => 1,
+        }
+    }
+}
+
+/// A command and the lines before its result.
+type Ran = (End, String, Vec<Json>);
+
+/// The commands of the contract that this dev-cache does not have yet.
+const NOT_YET: [&str; 7] = [
+    "grant-access",
+    "setup",
+    "repair",
+    "uninstall",
+    "start",
+    "stop",
+    "run",
+];
+
+/// Runs `adapter <args>` with the environment `get`.
+pub fn run(args: &[String], get: &dyn Fn(&str) -> Option<String>, fs: &dyn Fs) -> Output {
+    let (end, text, mut lines) = match parse(args) {
+        Err((end, text)) => (end, text, Vec::new()),
+        Ok(Command::Describe) => describe(get, fs),
+        Ok(Command::Status) => status(get, fs),
+    };
+    lines.push(end.result(&text));
+    Output {
+        lines,
+        exit_code: end.exit_code(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Command {
+    Describe,
+    Status,
+}
+
+/// `<command> --json --contract N`, in any order after the command.
+fn parse(args: &[String]) -> Result<Command, (End, String)> {
+    let usage = |text: String| (End::Arguments, text);
+    let Some((name, rest)) = args.split_first() else {
+        return Err(usage("adapter needs a command".to_owned()));
+    };
+    let mut json = false;
+    let mut contract = None;
+    // Told after the version: a newer Agent Watch's arguments are not
+    // known here, and its version is what it must hear about.
+    let mut unknown = None;
+    let mut rest = rest.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--contract" => {
+                let n = rest
+                    .next()
+                    .ok_or_else(|| usage("--contract needs a version".to_owned()))?;
+                contract = Some(
+                    n.parse::<i64>()
+                        .map_err(|_| usage(format!("`{n}` is not a contract version")))?,
+                );
+            }
+            other => {
+                unknown.get_or_insert_with(|| other.to_owned());
+            }
+        }
+    }
+    let Some(contract) = contract else {
+        return Err(usage("adapter needs --contract".to_owned()));
+    };
+    if contract != CONTRACT {
+        return Err((
+            End::Contract,
+            format!("this dev-cache speaks contract {CONTRACT}, not {contract}"),
+        ));
+    }
+    let command = match name.as_str() {
+        "describe" => Command::Describe,
+        "status" => Command::Status,
+        n if NOT_YET.contains(&n) => {
+            return Err(usage(format!("this dev-cache has no `adapter {n}` yet")));
+        }
+        n => return Err(usage(format!("unknown adapter command `{n}`"))),
+    };
+    if let Some(arg) = unknown {
+        return Err(usage(format!("unknown argument `{arg}`")));
+    }
+    if !json {
+        return Err(usage("adapter needs --json".to_owned()));
+    }
+    Ok(command)
+}
+
+/// The paths of this environment, or how the command ends without them.
+fn env_paths(get: &dyn Fn(&str) -> Option<String>) -> Result<Paths, (End, String)> {
+    if let Err(e) = paths::adapter_sandbox(get) {
+        return Err((End::Refused("sandbox"), e.message().to_owned()));
+    }
+    Paths::from_env(get).map_err(|e| (End::Failed, e.message().to_owned()))
+}
+
+/// What dev-cache tells about itself. It reads no file but the programs it
+/// looks for, and never one under the volumes folder or behind the link.
+fn describe(get: &dyn Fn(&str) -> Option<String>, fs: &dyn Fs) -> Ran {
+    let paths = match env_paths(get) {
+        Ok(p) => p,
+        Err((end, text)) => return (end, text, Vec::new()),
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    let line = Json::obj([
+        ("type", Json::str("describe")),
+        ("contract", Json::Int(CONTRACT)),
+        (
+            "tool",
+            Json::obj([
+                ("id", Json::str("dev-cache")),
+                ("version", Json::str(version)),
+            ]),
+        ),
+        ("sandbox", Json::Bool(true)),
+        (
+            "service",
+            Json::obj([
+                ("kind", Json::str("launchd")),
+                ("label", Json::str(AGENT_LABEL)),
+            ]),
+        ),
+        ("requirements", requirements(get, fs, &paths)),
+        // None yet: an action listed here would be offered, and `adapter
+        // run` does not exist.
+        // Neither step exists yet: no access step to take, no setup to
+        // offer.
+        ("access", Json::Null),
+        ("setup", Json::Null),
+        ("actions", Json::Arr(Vec::new())),
+        ("rollback_floor", Json::Null),
+    ]);
+    (End::Done, format!("dev-cache {version}"), vec![line])
+}
+
+/// `go`, `cargo` and `rustup`: where each is, and the tools that need it.
+fn requirements(get: &dyn Fn(&str) -> Option<String>, fs: &dyn Fs, paths: &Paths) -> Json {
+    let dirs = programs::search_dirs(
+        get("PATH").as_deref(),
+        paths.home(),
+        get("CARGO_HOME").as_deref(),
+    );
+    let link = paths.link();
+    // The real volumes folder too: a sandbox moves only the one dev-cache
+    // uses, and a program on a real volume may still be in `PATH`.
+    let avoid = [
+        link.as_path(),
+        paths.volumes_dir(),
+        std::path::Path::new("/Volumes"),
+    ];
+    let ids = |keep: &dyn Fn(&crate::tools::Tool) -> bool| -> Vec<Json> {
+        TOOLS
+            .iter()
+            .filter(|t| keep(t))
+            .map(|t| Json::str(t.id))
+            .collect()
+    };
+    let found = |program: &str| {
+        Json::opt_str(programs::find(fs, program, &dirs, &avoid).map(|p| p.display().to_string()))
+    };
+    let entry = |program: &str, needed_for: Option<Vec<Json>>| {
+        let mut pairs = vec![
+            ("program".to_owned(), Json::str(program)),
+            ("found".to_owned(), found(program)),
+        ];
+        if let Some(ids) = needed_for {
+            pairs.push(("needed_for".to_owned(), Json::Arr(ids)));
+        }
+        Json::Obj(pairs)
+    };
+    Json::Arr(vec![
+        entry(
+            "go",
+            Some(ids(&|t| matches!(t.mechanism, Mechanism::GoEnv(_)))),
+        ),
+        entry(
+            "cargo",
+            Some(ids(&|t| t.needs.is_some_and(|n| n.program == "cargo"))),
+        ),
+        // Optional: with it, doctor checks every toolchain, not only the
+        // default one.
+        entry("rustup", None),
+    ])
+}
+
+/// Prints the state file as the last service run or command wrote it.
+fn status(get: &dyn Fn(&str) -> Option<String>, fs: &dyn Fs) -> Ran {
+    let paths = match env_paths(get) {
+        Ok(p) => p,
+        Err((end, text)) => return (end, text, Vec::new()),
+    };
+    let file = paths.adapter_state_file();
+    match fs.read_to_string(&file) {
+        Ok(text) => match Json::parse(&text) {
+            Ok(doc) => {
+                let line = doc
+                    .get("status")
+                    .and_then(|s| s.get("line"))
+                    .and_then(Json::as_str)
+                    .unwrap_or("state read")
+                    .to_owned();
+                let out = Json::obj([("type", Json::str("state")), ("state", doc)]);
+                (End::Done, line, vec![out])
+            }
+            Err(e) => (
+                End::Failed,
+                format!("{} is not JSON: {e}", file.display()),
+                Vec::new(),
+            ),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => not_written(fs, &paths),
+        Err(e) => (
+            End::Failed,
+            Error::io("read", &file, &e).message().to_owned(),
+            Vec::new(),
+        ),
+    }
+}
+
+/// [`status`] without a state file.
+fn not_written(fs: &dyn Fs, paths: &Paths) -> Ran {
+    match State::load(fs, paths) {
+        Ok(None) => (
+            End::Refused("not_set_up"),
+            "dev-cache is not set up".to_owned(),
+            Vec::new(),
+        ),
+        Ok(Some(_)) => (
+            End::Done,
+            "no state written yet: the LaunchAgent writes it on its next run".to_owned(),
+            Vec::new(),
+        ),
+        Err(e) => (End::Failed, e.message().to_owned(), Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests;

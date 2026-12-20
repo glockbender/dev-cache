@@ -76,9 +76,9 @@ basicConstraints = critical, CA:false
 keyUsage = critical, digitalSignature
 extendedKeyUsage = critical, codeSigning
 EOF
-/usr/bin/openssl genrsa -out key.pem 2048
+(umask 077; /usr/bin/openssl genrsa -out key.pem 2048)
 /usr/bin/openssl req -new -x509 -days 3650 -key key.pem -config cert.cnf -out cert.pem
-security import key.pem -t priv -f openssl -T /usr/bin/codesign
+security import key.pem -t priv -f openssl -x -T /usr/bin/codesign
 security import cert.pem
 rm key.pem
 security find-identity -p codesigning   # lists "dev-cache local signing"
@@ -93,7 +93,11 @@ security find-identity -p codesigning   # lists "dev-cache local signing"
   openssl` rejects.
 - `-T /usr/bin/codesign` lets `codesign` use the key; the keychain may still
   ask once.
-- Delete `key.pem` once imported: the keychain keeps the key.
+- `umask 077` keeps `key.pem` readable only by you while it exists, and `-x`
+  makes the key non-extractable: the keychain signs with it but will not give
+  it back. Delete `key.pem` once imported. To sign with the same certificate on
+  another Mac, keep a copy of `key.pem` somewhere safe before deleting it:
+  there is no later export.
 - `find-identity` marks the certificate `CSSMERR_TP_NOT_TRUSTED`, and with
   `-v` does not list it at all. That is expected: signing does not need the
   certificate to be trusted, and `make install` looks it up without `-v`.

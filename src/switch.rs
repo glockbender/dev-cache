@@ -822,7 +822,7 @@ pub fn run_locked(ctx: &Ctx<'_>, state: &State, wait: Duration) -> Result<Switch
         note(ctx, s);
     }
     // What holds the volume now, in Agent Watch's state file, whoever
-    // switched: the LaunchAgent, `switch`, init, enable or doctor --fix.
+    // switched: the LaunchAgent, `switch`, `init` or `doctor --fix`.
     let held = switched.as_ref().map_or_else(
         |_| adapter::held_now(ctx, state),
         |s| adapter::held_after(ctx, state, s),
@@ -831,6 +831,7 @@ pub fn run_locked(ctx: &Ctx<'_>, state: &State, wait: Duration) -> Result<Switch
         ctx,
         &adapter::Update {
             held_by: Some(held),
+            switch_error: switched.as_ref().err().map(|e| e.message().to_owned()),
             ..adapter::Update::default()
         },
     );

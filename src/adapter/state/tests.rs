@@ -2,7 +2,7 @@ use super::*;
 use crate::events::{Hang, Kind};
 use crate::fs::{Fs, RealFs};
 use crate::state::{Previous, ToolRecord};
-use crate::testutil::{FakeSys, MtimeOnly, Steps, TempDir, test_paths};
+use crate::testutil::{FailFs, FakeSys, MtimeOnly, Steps, TempDir, test_paths};
 use std::cell::Cell;
 use std::io;
 use std::time::{Duration, SystemTime};
@@ -332,6 +332,27 @@ fn a_switch_rewrites_what_holds_the_volume_even_when_it_fails() {
     let s = switch::run_locked(&w.ctx(&RealFs), &w.state, Duration::ZERO).unwrap();
     assert_eq!(s.volume, Volume::Absent);
     assert_eq!(w.at_path(&["held_by"]), Json::Null);
+    // With the link local, a failed switch is not "disk not attached":
+    // here its first step fails.
+    let failing = FailFs(Steps::failing_at(0));
+    assert!(switch::run_locked(&w.ctx(&failing), &w.state, Duration::ZERO).is_err());
+    assert_eq!(
+        w.line(),
+        ("problem".into(), "Caches: local — switch failed".into())
+    );
+    // A LaunchAgent run that failed says so until one ends well.
+    w.write(&ran(T0, T0 + 1, Some((1, "launchctl failed"))));
+    assert_eq!(
+        w.line(),
+        ("problem".into(), "Caches: local — last run failed".into())
+    );
+    w.write(&Update::default());
+    assert_eq!(w.line().1, "Caches: local — last run failed");
+    w.write(&ran(T0 + 60, T0 + 61, None));
+    assert_eq!(
+        w.line(),
+        ("ok".into(), "Caches: local — disk not attached".into())
+    );
 }
 
 #[test]

@@ -45,6 +45,8 @@ pub struct Update {
     pub action: Option<Action>,
     /// What the LaunchAgent waits for now; `None` keeps the last.
     pub held_by: Option<Held>,
+    /// Why the switch just made failed.
+    pub switch_error: Option<String>,
 }
 
 /// A LaunchAgent run.
@@ -291,6 +293,12 @@ fn document(ctx: &Ctx<'_>, state: &State, last: Option<&Json>, update: &Update) 
         ),
     };
     let run_error = run_error.filter(|e| *e != Json::Null);
+    // Kept while the run's error is: until a run ends well.
+    let failed = if update.switch_error.is_some() {
+        Some("switch failed")
+    } else {
+        run_error.is_some().then_some("last run failed")
+    };
     let (service, last_error, advice) = service(ctx, run_error);
     let last_held = last.and_then(|l| l.get("held_by"));
     let held_by = update.held_by.as_ref().map_or_else(
@@ -298,7 +306,7 @@ fn document(ctx: &Ctx<'_>, state: &State, last: Option<&Json>, update: &Update) 
         |h| held_json(h, last_held, now),
     );
     let target = ctx.fs.read_link(&ctx.paths.link()).ok();
-    let (level, text) = status_line(ctx, state, target.as_deref(), &ev, &held_by);
+    let (level, text) = status_line(ctx, state, target.as_deref(), &ev, &held_by, failed);
     let mut status = vec![
         ("level".to_owned(), Json::str(level)),
         ("line".to_owned(), Json::str(text)),
@@ -358,6 +366,7 @@ fn status_line(
     link: Option<&Path>,
     ev: &Events,
     held_by: &Json,
+    failed: Option<&'static str>,
 ) -> (&'static str, String) {
     let name = &state.volume_name;
     let reason = held_by.get("reason").and_then(Json::as_str);
@@ -365,6 +374,9 @@ fn status_line(
         return ("problem", "Caches: ~/dev-cache is missing".to_owned());
     };
     if ctx.paths.mount_of(link).is_some() {
+        if let Some(failed) = failed {
+            return ("problem", format!("Caches: {name} — {failed}"));
+        }
         return if reason == Some("recovery") {
             (
                 "attention",
@@ -376,6 +388,9 @@ fn status_line(
     }
     let (level, what) = if ev.hang.is_some() {
         ("problem", "disk not answering")
+    } else if let Some(failed) = failed {
+        // Not "not attached": the disk may be, and the switch to it failed.
+        ("problem", failed)
     } else if reason == Some("recovery") {
         ("attention", "waiting for recovery")
     } else if reason == Some("switch") {

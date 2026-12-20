@@ -625,3 +625,97 @@ fn a_hang_found_before_keeps_the_line_on_it() {
     w.write(&Update::default());
     assert_eq!(w.line().0, "problem");
 }
+
+/// The real file system, which fails the test on any read under the
+/// volumes folder or behind the link: the link itself may be read, not
+/// followed.
+struct NoVolume {
+    volumes: PathBuf,
+    link: PathBuf,
+}
+
+impl NoVolume {
+    /// `follows`: the read goes through a link at `path`.
+    fn check(&self, path: &Path, follows: bool) {
+        let behind = if follows {
+            path.starts_with(&self.link)
+        } else {
+            path != self.link && path.starts_with(&self.link)
+        };
+        assert!(
+            !path.starts_with(&self.volumes) && !behind,
+            "touched {}",
+            path.display()
+        );
+    }
+}
+
+impl Fs for NoVolume {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        RealFs.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        RealFs.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, _: &Path, link: &Path) -> io::Result<()> {
+        panic!("symlink {}", link.display())
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        RealFs.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        panic!("rmdir {}", path.display())
+    }
+    fn read_to_string(&self, path: &Path) -> io::Result<String> {
+        self.check(path, true);
+        RealFs.read_to_string(path)
+    }
+    fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+        self.check(path, false);
+        RealFs.read_link(path)
+    }
+    fn symlink_metadata(&self, path: &Path) -> io::Result<std::fs::Metadata> {
+        self.check(path, false);
+        RealFs.symlink_metadata(path)
+    }
+    fn metadata(&self, path: &Path) -> io::Result<std::fs::Metadata> {
+        self.check(path, true);
+        RealFs.metadata(path)
+    }
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+        self.check(path, true);
+        RealFs.read_dir(path)
+    }
+}
+
+#[test]
+fn writing_the_file_never_reads_the_volume_or_behind_the_link() {
+    let w = World::new();
+    w.go(7);
+    w.run(T0, w.ready());
+    let guard = NoVolume {
+        volumes: w.paths.volumes_dir().to_path_buf(),
+        link: w.paths.link(),
+    };
+    let ctx = w.ctx(&guard);
+    write(
+        &ctx,
+        &Update {
+            run: Some(Run::Started(T0 + MIN)),
+            ..Update::default()
+        },
+    );
+    write(
+        &ctx,
+        &Update {
+            action: Some(Action {
+                id: "eject",
+                started_at: T0 + MIN,
+                ended: None,
+            }),
+            ..Update::default()
+        },
+    );
+    assert_eq!(w.line(), ("ok".into(), "Caches: devcache".into()));
+    assert_eq!(w.at_path(&["held_by", "reason"]).as_str(), Some("in_use"));
+}

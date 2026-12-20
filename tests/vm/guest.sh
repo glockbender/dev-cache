@@ -50,6 +50,17 @@ wait_for() {
     return 1
 }
 link_is() { [[ $(link) == "$1" ]]; }
+events_file="$HOME/Library/Application Support/dev-cache/events.json"
+# event_kinds: the kinds the event file records, oldest first.
+event_kinds() {
+    local i=0 k out=()
+    while k=$(plutil -extract "events.$i.kind" raw -o - "$events_file" 2>/dev/null); do
+        out+=("$k")
+        i=$((i + 1))
+    done
+    echo "${out[*]}"
+}
+event_field() { plutil -extract "$1" raw -o - "$events_file" 2>/dev/null; }
 
 image() { # image <file> : a fresh 4 GB APFS image named devcache
     rm -f "$1.sparseimage"
@@ -112,9 +123,11 @@ printf 'package main\n\nimport "time"\n\nfunc main() { time.Sleep(40 * time.Seco
 
 before=$(snapshot)
 
-# 1. Clean first run: init on an attached volume, real session effects.
+# 1. Clean first run: init on an attached volume, real session effects. Init
+#    starts the LaunchAgent and waits for its first access to the volume.
 reset
 if dc init --enable go-build,go-mod,cargo-build,tart --yes >"$work/init.log" 2>&1 &&
+    grep -q 'the LaunchAgent reached /Volumes/devcache' "$work/init.log" &&
     link_is "$external" &&
     [[ $(go env GOCACHE) == "$HOME/dev-cache/go-build" ]] &&
     [[ $(launchctl getenv TART_HOME) == "$HOME/dev-cache/tart" ]] &&
@@ -125,6 +138,10 @@ if dc init --enable go-build,go-mod,cargo-build,tart --yes >"$work/init.log" 2>&
 else
     fail "clean first run" "$(cat "$work/init.log"; snapshot)"
 fi
+# Init's own notification is posted from this shell; from here on only the
+# LaunchAgent posts them.
+sleep 2
+started=$(date '+%Y-%m-%d %H:%M:%S')
 
 # 2. WatchPaths fires on unmount and on mount. StartInterval is 60 s, so a
 #    flip within 15 s can only come from WatchPaths. The mount is timed after
@@ -142,6 +159,25 @@ if wait_for 150 link_is "$external" >/dev/null && (($(recoveries) > seen)); then
     pass "reattach with the dirty flag runs recovery"
 else
     fail "reattach with the dirty flag" "link $(link); $(tail -3 "$log_file")"
+fi
+# 2c. Each change is recorded in the event file and shown once, as one
+#     notification per run; Notification Center files osascript's
+#     notifications under Script Editor.
+# The events are written just after the link flips.
+kinds_are() { [[ $(event_kinds) == "$1" ]]; }
+wait_for 30 kinds_are "attached detached recovered attached" >/dev/null
+kinds=$(event_kinds)
+dc status --json >"$work/status.json" 2>&1
+detach_kind=$(plutil -extract last_unclean_detach.kind raw -o - "$work/status.json" 2>/dev/null)
+shown=$(log show --start "$started" --style compact --predicate '(process == "usernoted" OR process == "NotificationCenter") AND eventMessage CONTAINS "com.apple.ScriptEditor2"' 2>/dev/null | grep -c 'ScriptEditor2' || true)
+if [[ $kinds == "attached detached recovered attached" ]] &&
+    (($(event_field notified) == $(event_field next_id) - 1)) &&
+    [[ $detach_kind == detached ]] &&
+    ! grep -q 'could not show a notification' "$log_file" &&
+    ((shown > 0)); then
+    pass "changes recorded and shown as notifications ($shown Notification Center log lines)"
+else
+    fail "events and notifications" "kinds: $kinds; notified $(event_field notified) of next $(event_field next_id); status detach: $detach_kind; shown: $shown; $(grep 'notification' "$log_file" | tail -2)"
 fi
 dc eject >/dev/null
 detach

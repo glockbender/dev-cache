@@ -387,7 +387,9 @@ fn uninstall_leaves_data_and_works_without_state() {
     let ctx = w.ctx(&RealFs);
     enable(&ctx, &mut state, tool("go-build")).unwrap();
     fs::write(w.paths.local_target().join("go-build/data"), "x").unwrap();
+    assert!(w.paths.events_file().exists());
     let changes = uninstall(&ctx).unwrap();
+    assert!(!w.paths.events_file().exists());
     assert_eq!(changes, vec![("go-build", Change::Disabled)]);
     assert!(w.paths.local_target().join("go-build/data").exists());
     assert!(!w.paths.agent_plist().exists());

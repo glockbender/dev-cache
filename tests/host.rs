@@ -357,6 +357,8 @@ fn eject_and_reattach(w: &mut World, img: usize) {
     let eject = w.ok(&["eject", "--timeout", "10"]);
     assert_eq!(s(&eject, &["outcome"]), "ejected");
     assert_eq!(w.link(), w.local());
+    let shown = fs::read_to_string(w.sandbox.join("notifications")).unwrap();
+    assert!(shown.contains("eject the disk in Finder"), "{shown}");
     w.images[img].detach(false);
     assert_eq!(s(&w.ok(&["switch"]), &["outcome"]), "unchanged");
     w.build(); // works locally
@@ -404,6 +406,16 @@ fn pulled_out_and_recovered(w: &mut World, img: usize) -> PathBuf {
     assert!(deleted > 0, "{}", recovered.to_pretty());
     assert_eq!(w.link(), mount.join("dev-cache"));
     w.build(); // the next build succeeds on the cleaned cache
+    let shown = fs::read_to_string(w.sandbox.join("notifications")).unwrap();
+    assert!(shown.contains("detached without eject"), "{shown}");
+    assert!(shown.contains("recently written files deleted"), "{shown}");
+    let status = w.ok(&["status"]);
+    assert_eq!(
+        s(&status, &["last_unclean_detach", "kind"]),
+        "detached",
+        "{}",
+        status.to_pretty()
+    );
     mount
 }
 
@@ -462,6 +474,56 @@ fn busy_processes_defer_the_switch_back() {
     let flipped = w.ok(&["agent"]);
     assert_eq!(s(&flipped, &["switch", "outcome"]), "flipped");
     assert_eq!(w.link(), mount.join("dev-cache"));
+}
+
+#[test]
+fn a_volume_that_does_not_answer_is_left_and_taken_back_without_recovery() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    let init = w.ok(&["init", "--enable", "go-build", "--yes"]);
+    // Sandboxed, no LaunchAgent runs, so init does not wait for it.
+    assert!(
+        s(&init, &["agent_access"]).contains("did not start"),
+        "{}",
+        init.to_pretty()
+    );
+    w.build();
+    let cache = mount.join("dev-cache/go-build");
+    let built = files_under(&cache);
+    assert!(built > 10);
+
+    // Every probe hangs, as while macOS waits for an answer to a prompt.
+    let hangs = w.sandbox.join("volume-hangs");
+    fs::write(&hangs, "").unwrap();
+    let left = w.ok(&["agent"]);
+    assert_eq!(s(&left, &["switch", "volume", "state"]), "hung");
+    assert_eq!(s(&left, &["switch", "outcome"]), "flipped");
+    assert_eq!(w.link(), w.local());
+    let status = w.ok(&["status"]);
+    assert_eq!(s(&status, &["volume", "state"]), "hung");
+    assert!(status.get("hung_since").unwrap().as_i64().is_some());
+    let (code, eject) = w.dc(&["eject"]);
+    assert_eq!(code, 1);
+    assert!(
+        eject.to_pretty().contains("nothing to eject"),
+        "{}",
+        eject.to_pretty()
+    );
+
+    // Answered: back on the volume, and the fresh cache stays.
+    fs::remove_file(&hangs).unwrap();
+    let back = w.ok(&["agent"]);
+    assert_eq!(s(&back, &["switch", "outcome"]), "flipped");
+    assert!(matches!(
+        back.get("switch").unwrap().get("recovery"),
+        Some(Json::Null)
+    ));
+    assert_eq!(w.link(), mount.join("dev-cache"));
+    assert_eq!(files_under(&cache), built);
+    let shown = fs::read_to_string(w.sandbox.join("notifications")).unwrap();
+    assert!(shown.contains("does not answer"), "{shown}");
+    assert!(shown.contains("answers again"), "{shown}");
 }
 
 #[test]

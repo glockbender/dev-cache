@@ -10,6 +10,7 @@ pub mod cli;
 pub mod doctor;
 pub mod eject;
 pub mod error;
+pub mod events;
 pub mod fs;
 pub mod goenv;
 pub mod json;
@@ -34,6 +35,12 @@ mod testutil;
 #[must_use]
 pub fn run_main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [probe, mount] = args.as_slice()
+        && probe == sys::PROBE_ARG
+    {
+        volume::answer_probe(std::path::Path::new(mount));
+        return ExitCode::SUCCESS;
+    }
     let json = args.iter().any(|a| a == "--json");
     match run(&args, &output::Terminal) {
         Ok(report) => {
@@ -79,5 +86,8 @@ pub fn run(args: &[String], prompt: &dyn output::Prompt) -> error::Result<output
         sys: &sys,
         exe: cli::own_exe(),
     };
+    if matches!(cli.command, cli::Command::Agent) {
+        agent::watch(ctx.paths.clone(), sys.clone(), ctx.exe.clone());
+    }
     cli::execute(&ctx, &cli.command, prompt)
 }

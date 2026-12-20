@@ -11,6 +11,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use crate::agent;
 use crate::app::Ctx;
 use crate::error::{Error, Result};
+use crate::events::{self, Events};
 use crate::json::Json;
 use crate::lock;
 use crate::paths::MARKER_NAME;
@@ -430,6 +431,13 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
     for tool in &options.disable {
         changes.push((tool.id, disable(ctx, &mut state, tool.id)?));
     }
+    if matches!(volume, Volume::Ready { .. }) {
+        // Under the lock, so that the run that loading the agent starts,
+        // which waits for it, sees the question.
+        let mut ev = Events::load(ctx.fs, &ctx.paths);
+        ev.access_asked = Some(events::secs(ctx.sys.now()));
+        ev.save(ctx.fs, &ctx.paths)?;
+    }
     let agent_changed = agent::install(ctx)?;
     Ok(InitReport {
         volume,
@@ -463,6 +471,7 @@ pub fn uninstall(ctx: &Ctx<'_>) -> Result<Vec<(&'static str, Change)>> {
             .map_err(|e| Error::io("remove", &link, &e))?;
     }
     State::remove(ctx.fs, &ctx.paths)?;
+    Events::remove(ctx.fs, &ctx.paths)?;
     ctx.log("uninstalled; data left in place");
     Ok(changes)
 }

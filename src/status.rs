@@ -1,9 +1,12 @@
 //! `status`: where the link points and why, volume, dirty flag, tools.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::app::Ctx;
+use crate::doctor;
 use crate::error::Result;
+use crate::events::{Event, Events, Kind};
 use crate::json::Json;
 use crate::ops::{self, ToolView};
 use crate::paths::Paths;
@@ -35,6 +38,28 @@ pub struct Status {
     pub tools: Vec<ToolView>,
     /// Whether the LaunchAgent is loaded (`None`: cannot tell).
     pub agent_loaded: Option<bool>,
+    /// The latest detach without eject the event file records.
+    pub last_detach: Option<Event>,
+    /// Since when the volume has not answered, as the event file records.
+    pub hung_since: Option<i64>,
+    /// The time of this status, in seconds since 1970.
+    pub now: i64,
+}
+
+/// When `secs` seconds since 1970 was, in words.
+fn ago(now: i64, secs: i64) -> String {
+    let at = |s: i64| UNIX_EPOCH + Duration::from_secs(u64::try_from(s).unwrap_or(0));
+    doctor::ago(at(now), at(secs))
+}
+
+fn detach_line(now: i64, at: i64) -> String {
+    format!("last detach without eject: {}", ago(now, at))
+}
+
+/// The latest detach without eject, in words, for `doctor`.
+pub(crate) fn last_detach_text(now: SystemTime, ev: &Events) -> Option<String> {
+    let now = crate::events::secs(now);
+    ev.last(Kind::Detached).map(|e| detach_line(now, e.at))
 }
 
 impl Status {
@@ -67,6 +92,11 @@ impl Status {
                 self.agent_loaded.map_or(Json::Null, Json::Bool),
             ),
             (
+                "last_unclean_detach",
+                self.last_detach.as_ref().map_or(Json::Null, Event::to_json),
+            ),
+            ("hung_since", self.hung_since.map_or(Json::Null, Json::Int)),
+            (
                 "tools",
                 Json::Arr(self.tools.iter().map(ToolView::to_json).collect()),
             ),
@@ -91,6 +121,12 @@ impl Status {
             ));
         }
         lines.push(format!("volume: {}", self.volume.describe()));
+        if let (Volume::Hung { .. }, Some(since)) = (&self.volume, self.hung_since) {
+            lines.push(format!("not answering since {}", ago(self.now, since)));
+        }
+        if let Some(e) = &self.last_detach {
+            lines.push(detach_line(self.now, e.at));
+        }
         if let Some(dirty) = self.dirty {
             lines.push(format!(
                 "dirty flag: {}",
@@ -189,7 +225,11 @@ pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
     } else {
         Vec::new()
     };
+    let ev = Events::load(ctx.fs, &ctx.paths);
     Ok(Status {
+        last_detach: ev.last(Kind::Detached).cloned(),
+        hung_since: ev.hang.as_ref().map(|h| h.since),
+        now: crate::events::secs(ctx.sys.now()),
         set_up: state.is_some(),
         link,
         desired: switch::desired_target(&ctx.paths, &volume),
@@ -254,6 +294,55 @@ mod tests {
     }
 
     #[test]
+    fn shows_a_volume_that_does_not_answer_and_the_last_detach() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let mount = paths.volumes_dir().join("devcache");
+        std::fs::create_dir(&mount).unwrap();
+        sys.hung.borrow_mut().push(mount.clone());
+        let now = crate::events::secs(sys.now.get());
+        let mut ev = Events::default();
+        ev.record(now - 3600, Kind::Detached, "gone");
+        ev.hang = Some(crate::events::Hang {
+            since: now - 120,
+            mount,
+            probe: 1,
+            left_volume: true,
+        });
+        ev.save(&RealFs, &paths).unwrap();
+        let s = run(&ctx).unwrap();
+        let lines = s.lines();
+        assert!(lines.iter().any(|l| l.contains("disk access prompt")));
+        State::new("devcache".into()).save(&RealFs, &paths).unwrap();
+        assert!(lines.contains(&"not answering since 2 min ago".to_owned()));
+        assert!(lines.contains(&"last detach without eject: 60 min ago".to_owned()));
+        let json = s.to_json();
+        assert_eq!(json.get("hung_since").unwrap().as_i64(), Some(now - 120));
+        assert_eq!(
+            json.get("last_unclean_detach")
+                .unwrap()
+                .get("kind")
+                .unwrap()
+                .as_str(),
+            Some("detached")
+        );
+        assert!(
+            doctor::run(&ctx, false)
+                .unwrap()
+                .lines()
+                .iter()
+                .any(|l| l.contains("answer it, and until then"))
+        );
+    }
+
+    #[test]
     fn dirty_flag_shows_for_a_ready_volume() {
         let s = Status {
             set_up: true,
@@ -268,6 +357,9 @@ mod tests {
             recovery_waits: Vec::new(),
             tools: Vec::new(),
             agent_loaded: None,
+            last_detach: None,
+            hung_since: None,
+            now: 0,
         };
         let lines = s.lines();
         assert!(lines.iter().any(|l| l.contains("dirty flag: set (in use")));
@@ -347,6 +439,9 @@ mod tests {
             recovery_waits: Vec::new(),
             tools: Vec::new(),
             agent_loaded: Some(true),
+            last_detach: None,
+            hung_since: None,
+            now: 0,
         };
         assert!(
             s.lines()

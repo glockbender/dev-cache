@@ -6,17 +6,29 @@
 //! probe inside `<dir>`, so host integration tests never reach the real
 //! session. Volume commands stay real: tests use their own disk images.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
 use crate::paths::AGENT_LABEL;
 
 /// Environment variable that turns on the sandbox (tests only).
 pub const SANDBOX_ENV: &str = "DEV_CACHE_SANDBOX";
+
+/// The hidden subcommand a volume probe runs as (see [`Sys::probe_volume`]).
+pub const PROBE_ARG: &str = "__probe-volume";
+
+/// A file in the sandbox folder that makes every volume probe hang, as one
+/// does while macOS waits for an answer to a disk access prompt.
+pub const HANG_SWITCH: &str = "volume-hangs";
+
+/// How long a volume has to answer a probe.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// A process that blocks a switch or an eject.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -228,6 +240,13 @@ pub trait Sys {
     /// When `launchctl` or `ps` cannot be run or prints what cannot be read.
     fn agent_run(&self) -> Result<Option<AgentRun>>;
 
+    /// Starts a run of the LaunchAgent now (`launchctl kickstart`); `false`
+    /// when none was started: sandboxed, not loaded, or already running.
+    ///
+    /// # Errors
+    /// When `launchctl` cannot be run.
+    fn agent_kickstart(&self) -> Result<bool>;
+
     /// How `program` is signed (`codesign -dvv`).
     ///
     /// # Errors
@@ -267,6 +286,29 @@ pub trait Sys {
     /// # Errors
     /// When `diskutil`, the device node or `sysctl` cannot be read.
     fn attachment(&self, mount: &Path) -> Result<Attachment>;
+
+    /// Whether the volume at `mount` answers within `timeout`. A child of
+    /// this program reads it, so macOS asks for access in dev-cache's name,
+    /// and no wait blocks this process. `None` when it answered, whatever
+    /// it found; otherwise the child's pid. That child was killed, but one
+    /// blocked by macOS may live on until its prompt is answered.
+    ///
+    /// # Errors
+    /// When the child cannot be started.
+    fn probe_volume(&self, mount: &Path, timeout: Duration) -> Result<Option<u32>>;
+
+    /// Whether `pid` is a volume probe still waiting for an answer.
+    fn probe_waiting(&self, pid: u32) -> bool;
+
+    /// How long process `pid` has run; `None` when it is gone or `ps`
+    /// cannot tell.
+    fn process_age(&self, pid: u32) -> Option<Duration>;
+
+    /// Shows a macOS notification and does not wait for it.
+    ///
+    /// # Errors
+    /// When it cannot be posted.
+    fn notify(&self, title: &str, text: &str) -> Result<()>;
 
     /// The current time.
     fn now(&self) -> SystemTime {
@@ -745,6 +787,98 @@ impl Sys for RealSys {
         Ok(process_elapsed(pid)?.map(|elapsed| AgentRun { pid, elapsed }))
     }
 
+    fn agent_kickstart(&self) -> Result<bool> {
+        if self.sandbox.is_some() {
+            return Ok(false);
+        }
+        let out = run(
+            "/bin/launchctl",
+            &["kickstart", &format!("gui/{}/{AGENT_LABEL}", uid()?)],
+        )?;
+        Ok(out.status.success())
+    }
+
+    fn probe_volume(&self, mount: &Path, timeout: Duration) -> Result<Option<u32>> {
+        let exe = std::env::current_exe().map_err(|e| {
+            Error::new(format!(
+                "cannot find this program to probe {}: {e}",
+                mount.display()
+            ))
+        })?;
+        let mut child = Command::new(exe)
+            .arg(PROBE_ARG)
+            .arg(mount)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| Error::new(format!("cannot probe {}: {e}", mount.display())))?;
+        let exited = |child: &mut std::process::Child| matches!(child.try_wait(), Ok(Some(_)));
+        let start = Instant::now();
+        loop {
+            if exited(&mut child) {
+                return Ok(None);
+            }
+            if start.elapsed() >= timeout {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        // Reaped when it dies now; one blocked by macOS stays until the
+        // prompt is answered, and `probe_waiting` finds it.
+        for _ in 0..25 {
+            if exited(&mut child) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(Some(child.id()))
+    }
+
+    fn probe_waiting(&self, pid: u32) -> bool {
+        run("/bin/ps", &["-o", "command=", "-p", &pid.to_string()]).is_ok_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains(PROBE_ARG)
+        })
+    }
+
+    fn process_age(&self, pid: u32) -> Option<Duration> {
+        process_elapsed(pid).ok().flatten()
+    }
+
+    fn notify(&self, title: &str, text: &str) -> Result<()> {
+        if let Some(sandbox) = &self.sandbox {
+            let file = sandbox.join("notifications");
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&file)
+                .map_err(sandbox_io("open", &file))?;
+            return writeln!(f, "{title}: {text}").map_err(sandbox_io("write", &file));
+        }
+        // The text goes in as arguments, never into the script, since
+        // process names are part of it. In its own process group, so that
+        // it outlives a run that exits at once: launchd ends a job's group.
+        Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e",
+                "end run",
+                title,
+                text,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map(drop)
+            .map_err(|e| Error::new(format!("cannot run osascript: {e}")))
+    }
+
     fn signature(&self, program: &Path) -> Result<Signature> {
         let out = run("/usr/bin/codesign", &["-dvv", path_arg(program)?])?;
         let text = String::from_utf8_lossy(&out.stderr);
@@ -1077,7 +1211,7 @@ mod tests {
         fs::write(&path, "x").unwrap();
         let _reader = fs::File::open(&path).unwrap();
         let locked = TempDir::new();
-        let _lock = fs::OpenOptions::new()
+        let _lock = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)

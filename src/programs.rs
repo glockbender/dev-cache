@@ -6,8 +6,9 @@
 //! `rustup`. `go env` is no way to ask either: it may download a toolchain
 //! into `GOMODCACHE`, behind `~/dev-cache`.
 
+use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::fs::{Fs, RealFs};
 
@@ -40,17 +41,84 @@ pub fn search_dirs(path: Option<&str>, home: &Path, cargo_home: Option<&str>) ->
     dirs
 }
 
-/// The first executable file named `name` in `dirs`, skipping every
-/// folder under one of `avoid`.
+/// The most links followed in one path, as macOS allows (`MAXSYMLINKS`).
+const MAX_LINKS: usize = 32;
+
+/// The first executable file named `name` in `dirs`. Nothing at or under
+/// one of `avoid` is looked at, through a link either, nor told apart by
+/// case: an APFS volume's names usually ignore it.
 #[must_use]
 pub fn find(fs: &dyn Fs, name: &str, dirs: &[PathBuf], avoid: &[&Path]) -> Option<PathBuf> {
-    dirs.iter()
-        .filter(|d| !avoid.iter().any(|a| d.starts_with(a)))
-        .map(|d| d.join(name))
-        .find(|p| {
-            fs.metadata(p)
+    dirs.iter().map(|d| d.join(name)).find(|p| {
+        resolve(fs, p, avoid).is_some_and(|real| {
+            fs.symlink_metadata(&real)
                 .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         })
+    })
+}
+
+/// `path` without links, read one name at a time with `lstat`, so that
+/// nothing at or under one of `avoid` is touched; `None` when it leads
+/// there, does not exist, or loops.
+fn resolve(fs: &dyn Fs, path: &Path, avoid: &[&Path]) -> Option<PathBuf> {
+    let mut done = PathBuf::from("/");
+    // The names left, the next last.
+    let mut todo: Vec<OsString> = names(path)?;
+    todo.reverse();
+    let mut links = 0;
+    while let Some(name) = todo.pop() {
+        if name == ".." {
+            done.pop();
+            continue;
+        }
+        let next = done.join(&name);
+        if avoid.iter().any(|a| under(&next, a)) {
+            return None;
+        }
+        let meta = fs.symlink_metadata(&next).ok()?;
+        if !meta.file_type().is_symlink() {
+            done = next;
+            continue;
+        }
+        links += 1;
+        if links > MAX_LINKS {
+            return None;
+        }
+        let target = fs.read_link(&next).ok()?;
+        if target.is_absolute() {
+            done = PathBuf::from("/");
+        }
+        let mut more = names(&target)?;
+        more.reverse();
+        todo.extend(more);
+    }
+    Some(done)
+}
+
+/// The names of `path`, without `.`; `None` for a path with a prefix.
+fn names(path: &Path) -> Option<Vec<OsString>> {
+    path.components()
+        .filter_map(|c| match c {
+            Component::RootDir | Component::CurDir => None,
+            Component::ParentDir => Some(Some(OsString::from(".."))),
+            Component::Normal(n) => Some(Some(n.to_owned())),
+            Component::Prefix(_) => Some(None),
+        })
+        .collect()
+}
+
+/// Whether `path` is `dir` or under it, ignoring case and the firmlink
+/// that shows the data volume's folders, `/Volumes` among them, again
+/// under `/System/Volumes/Data`.
+fn under(path: &Path, dir: &Path) -> bool {
+    let lower = |p: &Path| {
+        let p = p.to_string_lossy().to_lowercase();
+        p.strip_prefix("/system/volumes/data/")
+            .map_or_else(|| p.clone(), |rest| format!("/{rest}"))
+    };
+    let (path, dir) = (lower(path), lower(dir));
+    let dir = dir.trim_end_matches('/');
+    path == dir || path.starts_with(&format!("{dir}/"))
 }
 
 /// `program` as a path to run: as given when it names a path, else where
@@ -129,6 +197,115 @@ mod tests {
             Some(linked.join("go"))
         );
         assert_eq!(find(&RealFs, "cargo", &dirs, &[]), None);
+    }
+
+    #[test]
+    fn never_looks_at_or_through_what_it_must_not_touch() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new();
+        let vol = dir.path().join("Volumes/devcache");
+        let on_volume = vol.join("bin");
+        fs::create_dir_all(&on_volume).unwrap();
+        let go = on_volume.join("go");
+        fs::write(&go, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&go, fs::Permissions::from_mode(0o755)).unwrap();
+        // A program linked onto the volume, a folder linked onto it, and
+        // the volume named in another case: none is followed there.
+        let local = dir.path().join("local");
+        fs::create_dir_all(&local).unwrap();
+        symlink(&go, local.join("go")).unwrap();
+        let folder = dir.path().join("folder");
+        symlink(&on_volume, &folder).unwrap();
+        let cased = PathBuf::from(
+            on_volume
+                .display()
+                .to_string()
+                .replace("/Volumes/", "/volumes/"),
+        );
+        let avoid = [dir.path().join("Volumes")];
+        let guard = Untouched(avoid[0].clone());
+        for d in [&local, &folder, &cased] {
+            assert_eq!(
+                find(&guard, "go", std::slice::from_ref(d), &[avoid[0].as_path()]),
+                None,
+                "{}",
+                d.display()
+            );
+        }
+        // A relative link, as Homebrew makes, and `..` in it.
+        let cellar = dir.path().join("cellar/go/bin");
+        fs::create_dir_all(&cellar).unwrap();
+        fs::copy(&go, cellar.join("go")).unwrap();
+        let brew = dir.path().join("brew/bin");
+        fs::create_dir_all(&brew).unwrap();
+        symlink("../../cellar/./go/bin/go", brew.join("go")).unwrap();
+        assert_eq!(
+            find(
+                &guard,
+                "go",
+                std::slice::from_ref(&brew),
+                &[avoid[0].as_path()]
+            ),
+            Some(brew.join("go"))
+        );
+        assert!(under(
+            Path::new("/System/Volumes/Data/Volumes/devcache/bin"),
+            Path::new("/Volumes")
+        ));
+        assert!(!under(Path::new("/Volumesx/bin"), Path::new("/Volumes")));
+        // A loop ends.
+        let looped = dir.path().join("loop");
+        fs::create_dir_all(&looped).unwrap();
+        symlink(looped.join("go"), looped.join("go")).unwrap();
+        assert_eq!(find(&guard, "go", &[looped], &[]), None);
+    }
+
+    /// The real file system, which fails the test on any look at or under
+    /// a folder, whatever the case.
+    struct Untouched(PathBuf);
+
+    impl Untouched {
+        fn check(&self, path: &Path) {
+            assert!(!under(path, &self.0), "touched {}", path.display());
+        }
+    }
+
+    impl Fs for Untouched {
+        fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            panic!("mkdir {}", path.display())
+        }
+        fn write_atomic(&self, path: &Path, _: &[u8]) -> std::io::Result<()> {
+            panic!("write {}", path.display())
+        }
+        fn replace_symlink(&self, _: &Path, link: &Path) -> std::io::Result<()> {
+            panic!("symlink {}", link.display())
+        }
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            panic!("rm {}", path.display())
+        }
+        fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            panic!("rmdir {}", path.display())
+        }
+        fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+            self.check(path);
+            RealFs.read_to_string(path)
+        }
+        fn read_link(&self, path: &Path) -> std::io::Result<PathBuf> {
+            self.check(path);
+            RealFs.read_link(path)
+        }
+        fn symlink_metadata(&self, path: &Path) -> std::io::Result<fs::Metadata> {
+            self.check(path);
+            RealFs.symlink_metadata(path)
+        }
+        fn metadata(&self, path: &Path) -> std::io::Result<fs::Metadata> {
+            // Follows links: never safe here.
+            panic!("stat {}", path.display())
+        }
+        fn read_dir(&self, path: &Path) -> std::io::Result<Vec<PathBuf>> {
+            self.check(path);
+            RealFs.read_dir(path)
+        }
     }
 
     #[test]

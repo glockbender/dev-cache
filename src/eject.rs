@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::app::Ctx;
 use crate::error::{Error, Result};
+use crate::events::{self, Events, Kind};
 use crate::json::Json;
 use crate::lock;
 use crate::paths::Paths;
@@ -148,7 +149,7 @@ pub fn run(ctx: &Ctx<'_>, timeout: Duration) -> Result<Eject> {
     let state = ctx.require_state()?;
     let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
     match volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref()) {
-        Volume::Ready { mount, .. } => eject_mount(ctx, &state, &mount, timeout),
+        Volume::Ready { mount, uuid } => eject_mount(ctx, &state, &mount, &uuid, timeout),
         other => Err(Error::new(format!(
             "nothing to eject: {}",
             other.describe()
@@ -156,12 +157,19 @@ pub fn run(ctx: &Ctx<'_>, timeout: Duration) -> Result<Eject> {
     }
 }
 
-/// Ejects the volume at `mount`, with the lock held.
+/// Ejects the volume `uuid` at `mount`, with the lock held.
 ///
 /// # Errors
 /// When a step fails; the link is then pointed back where it was, unless
 /// Cargo builds started in the local folder meanwhile.
-pub fn eject_mount(ctx: &Ctx<'_>, state: &State, mount: &Path, timeout: Duration) -> Result<Eject> {
+pub fn eject_mount(
+    ctx: &Ctx<'_>,
+    state: &State,
+    mount: &Path,
+    uuid: &str,
+    timeout: Duration,
+) -> Result<Eject> {
+    switch::settle_cleared_flag(ctx, mount, uuid)?;
     let from = switch::current_link(ctx)?;
     let external = Paths::external_target(mount);
     let local = ctx.paths.local_target();
@@ -198,8 +206,8 @@ pub fn eject_mount(ctx: &Ctx<'_>, state: &State, mount: &Path, timeout: Duration
     if from.as_deref() != Some(local.as_path()) {
         switch::flip(ctx, &local)?;
     }
-    let back = |ctx: &Ctx<'_>| point_back(ctx, state, mount, on_volume, timeout);
-    match unmount_when_closed(ctx, mount, on_volume, deadline) {
+    let back = |ctx: &Ctx<'_>| point_back(ctx, state, mount, uuid, on_volume, timeout);
+    match unmount_when_closed(ctx, mount, uuid, on_volume, deadline) {
         Ok(Eject::Refused(m, open, _)) => match back(ctx) {
             Ok(left) => Ok(Eject::Refused(m, open, left)),
             Err(r) => Err(Error::new(refused(&m, &open)).with_note(r.message())),
@@ -227,6 +235,7 @@ fn point_back(
     ctx: &Ctx<'_>,
     state: &State,
     mount: &Path,
+    uuid: &str,
     on_volume: bool,
     timeout: Duration,
 ) -> Result<Left> {
@@ -246,7 +255,7 @@ fn point_back(
     };
     // In use again; set before the wait, so a disk pulled during it is
     // recovered.
-    switch::mark_dirty(ctx, mount).map_err(not_back)?;
+    switch::mark_dirty(ctx, mount, uuid).map_err(not_back)?;
     let names = switch::unmixable_writers(state);
     if !names.is_empty() {
         let deadline = ctx.sys.now() + timeout;
@@ -276,6 +285,7 @@ fn point_back(
 fn unmount_when_closed(
     ctx: &Ctx<'_>,
     mount: &Path,
+    uuid: &str,
     on_volume: bool,
     deadline: SystemTime,
 ) -> Result<Eject> {
@@ -293,6 +303,11 @@ fn unmount_when_closed(
         ));
         return Ok(Eject::Refused(mount.to_path_buf(), open, Left::Local));
     }
+    // An earlier eject's flag, which the start found the disk still in, may
+    // be owed since: the disk may have been pulled and attached again while
+    // files were open. Before the flag below is cleared: a flag cleared
+    // here names its attachment or none, and none would come back at once.
+    switch::settle_cleared_flag(ctx, mount, uuid)?;
 
     // A flag found while the link points elsewhere is from an unclean
     // disconnect whose recovery has not run yet; it must survive. So must
@@ -319,17 +334,84 @@ fn unmount_when_closed(
                 mount.display()
             ));
         } else {
-            match ctx.fs.remove_file(&flag) {
-                Err(e) if e.kind() != ErrorKind::NotFound => {
-                    return Err(Error::io("remove", &flag, &e));
-                }
-                _ => {}
+            match ctx.fs.read_to_string(&flag) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                text => unflag(ctx, mount, uuid, &text.unwrap_or_default())?,
             }
         }
     }
+    ctx.sys.test_pause("before-unmount");
     ctx.sys.unmount_volume(mount)?;
+    crate::watch::WATCH.unmounted(mount);
+    switch::drop_cleared_flag(ctx, uuid);
     ctx.log(&format!("ejected {}", mount.display()));
+    note_ejected(ctx);
     Ok(Eject::Ejected(mount.to_path_buf()))
+}
+
+/// Removes the dirty flag on the volume `uuid` at `mount`, whose text is
+/// `text`, once it is saved on the internal disk: should this process end
+/// before the unmount (taken over, killed), the volume stays attached
+/// without its flag, and a later run puts it back (see
+/// [`switch::settle_cleared_flag`]). When it cannot be saved, or the file
+/// holds another volume's flag, the flag stays: the next attach then
+/// recovers a volume that was ejected cleanly.
+///
+/// # Errors
+/// When the flag cannot be removed.
+fn unflag(ctx: &Ctx<'_>, mount: &Path, uuid: &str, text: &str) -> Result<()> {
+    let file = ctx.paths.cleared_flag();
+    let saved = match switch::saved_flag(ctx, uuid) {
+        switch::Saved::Other(other) => Err(format!(
+            "it holds the flag of volume {other}, which an eject cleared before its unmount; \
+             remove that file if volume {other} is gone for good"
+        )),
+        _ => ctx
+            .fs
+            .create_dir_all(&ctx.paths.state_dir())
+            .and_then(|()| {
+                ctx.fs
+                    .write_atomic(&file, format!("{uuid}\n{text}").as_bytes())
+            })
+            .map_err(|e| e.to_string()),
+    };
+    if let Err(e) = saved {
+        ctx.log(&format!(
+            "eject keeps the dirty flag on {}, since it cannot be saved to {}: {e}",
+            mount.display(),
+            file.display()
+        ));
+        return Ok(());
+    }
+    let flag = switch::dirty_flag(mount);
+    match ctx.fs.remove_file(&flag) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::io("remove", &flag, &e)),
+        _ => Ok(()),
+    }
+}
+
+/// Records the eject in the event file and shows it, for whoever started
+/// the eject from a menu and does not see its output.
+fn note_ejected(ctx: &Ctx<'_>) {
+    crate::watch::guarded(|| note_ejected_now(ctx));
+}
+
+fn note_ejected_now(ctx: &Ctx<'_>) {
+    let mut ev = Events::load(ctx.fs, &ctx.paths);
+    ev.record(
+        events::secs(ctx.sys.now()),
+        Kind::Ejected,
+        format!(
+            "{} is ejected: eject the disk in Finder and unplug it.",
+            ctx.paths.volume_name()
+        ),
+    );
+    ev.hang = None;
+    ev.situation = Some("absent".to_owned());
+    ev.notify(ctx);
+    if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
+        ctx.log(&format!("could not record the eject: {e}"));
+    }
 }
 
 #[cfg(test)]
@@ -402,7 +484,7 @@ mod tests {
         let w = World::new();
         w.attach();
         assert!(switch::dirty_flag(&w.mount()).exists());
-        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::from_secs(5)).unwrap();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(5)).unwrap();
         assert!(e.succeeded());
         assert_eq!(w.link(), Some(w.paths.local_target()));
         assert!(!switch::dirty_flag(&w.mount()).exists());
@@ -412,6 +494,79 @@ mod tests {
             Some("ejected")
         );
         assert_eq!(e.lines().len(), 2);
+        let ev = Events::load(&RealFs, &w.paths);
+        assert_eq!(ev.last(Kind::Ejected).unwrap().id, ev.next_id - 1);
+        assert_eq!(ev.situation.as_deref(), Some("absent"));
+        assert!(
+            !w.paths.cleared_flag().exists(),
+            "the unmount is seen through"
+        );
+        let shown = w.sys.notifications.borrow();
+        assert!(
+            shown.last().unwrap().1.contains("eject the disk in Finder"),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn an_eject_cut_off_before_its_unmount_leaves_a_record_of_the_flag() {
+        let w = World::new();
+        w.attach();
+        let flag = switch::dirty_flag(&w.mount());
+        let text = std::fs::read_to_string(&flag).unwrap();
+        *w.sys.panic_at.borrow_mut() = Some("before-unmount");
+        let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(5))
+        }));
+        assert!(cut.is_err());
+        assert!(!flag.exists());
+        assert!(w.sys.unmounted.borrow().is_empty());
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        let saved = std::fs::read_to_string(w.paths.cleared_flag()).unwrap();
+        assert_eq!(saved, format!("U\n{text}"));
+        // Ejected again, with the disk never gone: the record goes with the
+        // unmount, and no flag is left for a recovery.
+        *w.sys.panic_at.borrow_mut() = None;
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(5)).unwrap();
+        assert!(e.succeeded());
+        assert!(!flag.exists());
+        assert!(!w.paths.cleared_flag().exists());
+    }
+
+    #[test]
+    fn a_disk_attached_again_while_eject_waits_gets_its_cleared_flag_back() {
+        let w = World::new();
+        w.attach();
+        let flag = switch::dirty_flag(&w.mount());
+        let text = std::fs::read_to_string(&flag).unwrap();
+        // An earlier eject cut off before its unmount, then found the disk
+        // still there; it was pulled and attached again while files were
+        // open.
+        *w.sys.panic_at.borrow_mut() = Some("before-unmount");
+        let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(5))
+        }));
+        assert!(cut.is_err());
+        *w.sys.panic_at.borrow_mut() = None;
+        w.sys.attachment.borrow_mut().as_mut().unwrap().since = 2;
+        let deadline = w.sys.now.get() + Duration::from_secs(5);
+        let e = unmount_when_closed(&w.ctx(), &w.mount(), "U", false, deadline).unwrap();
+        assert!(e.succeeded());
+        assert_eq!(std::fs::read_to_string(&flag).unwrap(), text);
+        assert!(!w.paths.cleared_flag().exists());
+    }
+
+    #[test]
+    fn an_eject_that_cannot_record_the_flag_keeps_it() {
+        let w = World::new();
+        w.attach();
+        // A folder in the way of the file.
+        std::fs::create_dir_all(w.paths.cleared_flag().join("x")).unwrap();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(5)).unwrap();
+        assert!(e.succeeded());
+        assert!(switch::dirty_flag(&w.mount()).exists());
+        let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
+        assert!(log.contains("eject keeps the dirty flag"), "{log}");
     }
 
     fn proc(pid: u32, name: &str) -> Proc {
@@ -428,7 +583,7 @@ mod tests {
         let external = w.link();
         w.sys.procs.borrow_mut().push(proc(7, "cargo-nextest"));
         let start = w.sys.now.get();
-        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::from_secs(3)).unwrap();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(3)).unwrap();
         assert!(matches!(e, Eject::Busy(..)));
         assert!(w.sys.now.get() >= start + Duration::from_secs(3));
         assert!(!e.succeeded());
@@ -445,7 +600,7 @@ mod tests {
         w.state.tools.get_mut("cargo-build").unwrap().status = Status::Restoring;
         w.attach();
         w.sys.procs.borrow_mut().push(proc(7, "cargo"));
-        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
         assert!(matches!(e, Eject::Busy(..)));
     }
 
@@ -455,7 +610,7 @@ mod tests {
         w.attach();
         w.sys.procs.borrow_mut().push(proc(7, "rustc"));
         w.sys.procs_for_calls.set(2);
-        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::from_secs(10)).unwrap();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(10)).unwrap();
         assert!(e.succeeded());
         assert_eq!(w.link(), Some(w.paths.local_target()));
     }
@@ -469,7 +624,7 @@ mod tests {
             .procs
             .borrow_mut()
             .extend([proc(1, "go"), proc(2, "cargo")]);
-        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
         assert!(e.succeeded());
     }
 
@@ -482,7 +637,7 @@ mod tests {
         switch::apply(&w.ctx(), &w.state, Volume::Absent, Duration::ZERO).unwrap();
         assert!(switch::dirty_flag(&w.mount()).exists());
         w.sys.procs.borrow_mut().push(proc(7, "cargo"));
-        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
         assert!(e.succeeded());
         assert_eq!(w.link(), Some(w.paths.local_target()));
         assert!(switch::dirty_flag(&w.mount()).exists());
@@ -499,7 +654,7 @@ mod tests {
             since: first.since + 60,
             ..first.clone()
         });
-        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
         assert!(e.succeeded());
         assert_eq!(w.link(), Some(w.paths.local_target()));
         let flag = std::fs::read_to_string(switch::dirty_flag(&w.mount())).unwrap();
@@ -517,7 +672,7 @@ mod tests {
             since: first.since + 600,
             ..first
         });
-        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
         assert!(e.succeeded());
         assert_eq!(
             std::fs::read_to_string(switch::dirty_flag(&w.mount())).unwrap(),
@@ -527,7 +682,7 @@ mod tests {
         let w = World::new();
         w.attach();
         *w.sys.attachment.borrow_mut() = None;
-        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
         assert!(e.succeeded());
         let kept = std::fs::read_to_string(switch::dirty_flag(&w.mount())).unwrap();
         assert!(!kept.contains("reattached"), "{kept}");
@@ -536,7 +691,7 @@ mod tests {
         w.attach();
         std::fs::write(switch::dirty_flag(&w.mount()), "in use since 1; x\n").unwrap();
         *w.sys.attachment.borrow_mut() = None;
-        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
         assert!(e.succeeded());
         assert!(!switch::dirty_flag(&w.mount()).exists());
     }
@@ -553,7 +708,7 @@ mod tests {
             },
         ));
         w.sys.open_for_calls.set(2);
-        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::from_secs(5)).unwrap();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(5)).unwrap();
         assert!(e.succeeded());
     }
 
@@ -568,7 +723,7 @@ mod tests {
                 name: "go".into(),
             },
         ));
-        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::from_secs(3)).unwrap();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(3)).unwrap();
         assert_eq!(
             e,
             Eject::Refused(
@@ -601,7 +756,7 @@ mod tests {
         let w = World::new();
         w.attach();
         *w.sys.unmount_error.borrow_mut() = Some("Resource busy".into());
-        let err = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap_err();
+        let err = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap_err();
         assert!(err.message().contains("busy"));
         assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
         assert!(switch::dirty_flag(&w.mount()).exists());
@@ -612,7 +767,7 @@ mod tests {
         let w = World::new();
         w.attach();
         *w.sys.open_error.borrow_mut() = Some("lsof: cannot run".into());
-        let err = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap_err();
+        let err = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap_err();
         assert!(err.message().contains("lsof"));
         assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
         assert!(switch::dirty_flag(&w.mount()).exists());
@@ -628,7 +783,7 @@ mod tests {
             std::fs::set_permissions(w.mount(), std::fs::Permissions::from_mode(mode)).unwrap();
         };
         lock(0o555);
-        let result = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO);
+        let result = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO);
         lock(0o755);
         assert!(result.unwrap_err().message().starts_with("remove"));
         assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
@@ -648,7 +803,7 @@ mod tests {
         };
         lock(0o555);
         *w.sys.unmount_error.borrow_mut() = Some("Resource busy".into());
-        let result = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO);
+        let result = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO);
         lock(0o755);
         let err = result.unwrap_err();
         assert!(
@@ -678,7 +833,7 @@ mod tests {
         w.sys.procs.borrow_mut().push(proc(7, "cargo"));
         w.sys.procs_start_after.set(1);
         let start = w.sys.now.get();
-        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::from_secs(3)).unwrap();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(3)).unwrap();
         assert!(!e.succeeded());
         // It waited a second timeout for the build before giving up.
         assert!(w.sys.now.get() >= start + Duration::from_secs(6));
@@ -722,7 +877,7 @@ mod tests {
         w.attach();
         hold_a_file(&w);
         std::fs::remove_dir_all(w.mount()).unwrap();
-        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
         assert!(matches!(e, Eject::Refused(_, _, Left::Gone)));
         assert_eq!(w.link(), Some(w.paths.local_target()));
         assert!(e.lines()[1].contains("disappeared"));
@@ -737,7 +892,7 @@ mod tests {
         w.sys.procs.borrow_mut().push(proc(7, "cargo"));
         w.sys.procs_start_after.set(1);
         w.sys.procs_for_calls.set(2);
-        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::from_secs(3)).unwrap();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(3)).unwrap();
         assert!(!e.succeeded());
         assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
         assert!(switch::dirty_flag(&w.mount()).exists());
@@ -752,7 +907,7 @@ mod tests {
         *w.sys.unmount_error.borrow_mut() = Some("Resource busy".into());
         w.sys.procs.borrow_mut().push(proc(7, "rustc"));
         w.sys.procs_start_after.set(1);
-        let err = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap_err();
+        let err = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap_err();
         assert!(err.message().starts_with("Resource busy; "), "{err}");
         assert!(err.message().contains("rustc (7)"), "{err}");
         assert_eq!(w.link(), Some(w.paths.local_target()));
@@ -768,7 +923,8 @@ mod tests {
         w.sys.procs.borrow_mut().push(proc(7, "cargo"));
         std::fs::remove_dir_all(w.mount()).unwrap();
         let start = w.sys.now.get();
-        let err = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::from_secs(30)).unwrap_err();
+        let err =
+            eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(30)).unwrap_err();
         assert!(err.message().contains("disappeared"), "{err}");
         assert_eq!(w.link(), Some(w.paths.local_target()));
         assert!(w.sys.now.get() < start + Duration::from_secs(30));
@@ -786,7 +942,7 @@ mod tests {
             std::fs::set_permissions(w.mount(), std::fs::Permissions::from_mode(mode)).unwrap();
         };
         lock(0o555);
-        let result = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO);
+        let result = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO);
         lock(0o755);
         let err = result.unwrap_err();
         assert!(err.message().starts_with("not ejected: "), "{err}");
@@ -800,7 +956,7 @@ mod tests {
         let w = World::new();
         std::fs::create_dir_all(w.mount()).unwrap();
         switch::apply(&w.ctx(), &w.state, Volume::Absent, Duration::ZERO).unwrap();
-        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), Duration::ZERO).unwrap();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
         assert!(e.succeeded());
         assert_eq!(w.link(), Some(w.paths.local_target()));
     }

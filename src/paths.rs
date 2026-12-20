@@ -96,6 +96,15 @@ impl Paths {
         mount.join("dev-cache")
     }
 
+    /// The mount point whose dev-cache folder `target` is, when it is one
+    /// in the volumes folder.
+    #[must_use]
+    pub fn mount_of(&self, target: &Path) -> Option<PathBuf> {
+        let mount = target.parent()?;
+        (target.file_name()? == "dev-cache" && mount.parent()? == self.volumes_dir())
+            .then(|| mount.to_path_buf())
+    }
+
     /// The lock taken by `switch`, `eject` and recovery.
     #[must_use]
     pub fn lock_file(&self) -> PathBuf {
@@ -112,6 +121,19 @@ impl Paths {
     #[must_use]
     pub fn state_file(&self) -> PathBuf {
         self.state_dir().join("state.json")
+    }
+
+    /// The event file (see [`crate::events`]).
+    #[must_use]
+    pub fn events_file(&self) -> PathBuf {
+        self.state_dir().join("events.json")
+    }
+
+    /// The dirty flag eject cleared before an unmount it has not seen
+    /// through; see `switch::settle_cleared_flag`.
+    #[must_use]
+    pub fn cleared_flag(&self) -> PathBuf {
+        self.state_dir().join("cleared-flag")
     }
 
     /// The step log.

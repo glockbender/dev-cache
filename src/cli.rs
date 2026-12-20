@@ -9,6 +9,7 @@ use crate::app::Ctx;
 use crate::doctor;
 use crate::eject;
 use crate::error::{Error, Result};
+use crate::events;
 use crate::json::Json;
 use crate::lock;
 use crate::ops::{self, InitOptions};
@@ -482,7 +483,16 @@ fn init_cmd(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<Rep
         ));
     };
     let report = ops::init(ctx, &options)?;
-    Ok(Report::ok(report.lines(), report.to_json()))
+    let mut lines = report.lines();
+    let mut json = report.to_json();
+    if let Volume::Ready { mount, .. } = &report.volume {
+        let access = agent::first_access(ctx, mount, &|t| prompt.say(t));
+        if let Json::Obj(pairs) = &mut json {
+            pairs.push(("agent_access".to_owned(), Json::str(access.clone())));
+        }
+        lines.push(access);
+    }
+    Ok(Report::ok(lines, json))
 }
 
 fn toggle_cmd(ctx: &Ctx<'_>, list: &[&'static Tool], on: bool) -> Result<Report> {
@@ -542,6 +552,9 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
     };
     let set = agent::reapply_env(ctx, &state)?;
     let s = switch::run_locked(ctx, &state, Duration::ZERO)?;
+    if matches!(s.volume, Volume::Ready { .. }) {
+        events::access_reached(ctx);
+    }
     ctx.log(&format!("agent: {}", s.lines().join("; ")));
     let mut lines = s.lines();
     if !set.is_empty() {

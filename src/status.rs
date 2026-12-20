@@ -1,9 +1,12 @@
 //! `status`: where the link points and why, volume, dirty flag, tools.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::app::Ctx;
+use crate::doctor;
 use crate::error::Result;
+use crate::events::{Event, Events, Kind};
 use crate::json::Json;
 use crate::ops::{self, ToolView};
 use crate::paths::Paths;
@@ -31,10 +34,129 @@ pub struct Status {
     pub reattached: Option<bool>,
     /// The Cargo builds that owed recovery waits for.
     pub recovery_waits: Vec<Proc>,
+    /// The dirty flag an eject ended before its unmount cleared, while it
+    /// is not back.
+    pub cleared: Option<Cleared>,
     /// Tools and their settings.
     pub tools: Vec<ToolView>,
     /// Whether the LaunchAgent is loaded (`None`: cannot tell).
     pub agent_loaded: Option<bool>,
+    /// The latest detach without eject the event file records.
+    pub last_detach: Option<Event>,
+    /// Since when the volume has not answered, as the event file records.
+    pub hung_since: Option<i64>,
+    /// The time of this status, in seconds since 1970.
+    pub now: i64,
+}
+
+/// A dirty flag an eject cleared before an unmount it did not see through,
+/// saved on the internal disk (see `switch::settle_cleared_flag`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cleared {
+    /// The UUID of the volume it is of; `None`: the file cannot be read,
+    /// and counts as the flag of the volume found ready next.
+    pub volume: Option<String>,
+    /// Whether it is the ready volume's.
+    pub here: bool,
+    /// Whether it is known to be another volume's than the one ready, or,
+    /// with none ready, the one the state file names.
+    pub foreign: bool,
+    /// Whether a recovery is owed: the disk is not in the attachment the
+    /// flag names, or that cannot be told. Otherwise the flag comes back as
+    /// it was at the next switch.
+    pub owed: bool,
+}
+
+impl Cleared {
+    fn to_json(&self) -> Json {
+        Json::obj([
+            ("volume", Json::opt_str(self.volume.clone())),
+            ("ready", Json::Bool(self.here)),
+            ("other_volume", Json::Bool(self.foreign)),
+            ("recovery_owed", Json::Bool(self.owed)),
+        ])
+    }
+
+    fn line(&self, waits: &[Proc]) -> String {
+        let cut = "cleared by an eject that ended before its unmount";
+        match (&self.volume, self.here, self.foreign) {
+            (_, true, _) if self.owed => format!(
+                "dirty flag: {cut}, and the disk was attached again since, or that cannot be \
+                 told: it comes back, and {}",
+                owed_text(waits)
+            ),
+            (_, true, _) => {
+                format!("dirty flag: {cut}; it comes back as it was at the next switch")
+            }
+            (Some(uuid), false, true) => format!(
+                "dirty flag of volume {uuid}: {cut}; that volume is recovered once ready again. \
+                 Until then an eject of another volume keeps that one's flag, so it is recovered \
+                 at its next attach; if volume {uuid} is gone for good, remove \
+                 ~/Library/Application Support/dev-cache/cleared-flag"
+            ),
+            (Some(uuid), false, false) => format!(
+                "dirty flag of volume {uuid}: {cut}; it comes back once the volume is ready \
+                 again, and the volume is recovered then if its disk was attached again meanwhile"
+            ),
+            (None, false, _) => {
+                "the dirty flag an eject cleared cannot be read: the volume found ready next is \
+                 recovered"
+                    .to_owned()
+            }
+        }
+    }
+}
+
+/// What an eject cut off before its unmount left of the dirty flag, read
+/// without a line in the log: `None` when nothing, or when the flag is back
+/// on the ready `volume`. With none ready, `expected` is the UUID the state
+/// file names, if any: a file of that volume is never called another's.
+pub(crate) fn cleared(ctx: &Ctx<'_>, volume: &Volume, expected: Option<&str>) -> Option<Cleared> {
+    let (mount, uuid) = match volume {
+        Volume::Ready { mount, uuid } => (Some(mount), Some(uuid.as_str())),
+        _ => (None, expected),
+    };
+    // A disk that does not answer is still attached: once it does, its
+    // flag comes back as it was.
+    let left = !matches!(volume, Volume::Hung { .. });
+    let (saved, foreign, owed) = match switch::saved_flag(ctx, uuid.unwrap_or_default()) {
+        switch::Saved::None => return None,
+        switch::Saved::Other(other) => (Some(other), uuid.is_some(), uuid.is_some() || left),
+        switch::Saved::Mine(text) => (
+            uuid.map(str::to_owned),
+            false,
+            mount.map_or(left, |m| {
+                !switch::stayed_attached(&text, ctx.sys.attachment(m).ok().as_ref())
+            }),
+        ),
+        switch::Saved::Damaged(_) => (None, false, true),
+    };
+    let back = mount.is_some_and(|m| ctx.fs.symlink_metadata(&switch::dirty_flag(m)).is_ok());
+    if back && !foreign {
+        return None;
+    }
+    Some(Cleared {
+        volume: saved,
+        here: mount.is_some() && !foreign,
+        foreign,
+        owed,
+    })
+}
+
+/// When `secs` seconds since 1970 was, in words.
+fn ago(now: i64, secs: i64) -> String {
+    let at = |s: i64| UNIX_EPOCH + Duration::from_secs(u64::try_from(s).unwrap_or(0));
+    doctor::ago(at(now), at(secs))
+}
+
+fn detach_line(now: i64, at: i64) -> String {
+    format!("last detach without eject: {}", ago(now, at))
+}
+
+/// The latest detach without eject, in words, for `doctor`.
+pub(crate) fn last_detach_text(now: SystemTime, ev: &Events) -> Option<String> {
+    let now = crate::events::secs(now);
+    ev.last(Kind::Detached).map(|e| detach_line(now, e.at))
 }
 
 impl Status {
@@ -63,9 +185,18 @@ impl Status {
                 switch::procs_json(&self.recovery_waits),
             ),
             (
+                "cleared_flag",
+                self.cleared.as_ref().map_or(Json::Null, Cleared::to_json),
+            ),
+            (
                 "agent_loaded",
                 self.agent_loaded.map_or(Json::Null, Json::Bool),
             ),
+            (
+                "last_unclean_detach",
+                self.last_detach.as_ref().map_or(Json::Null, Event::to_json),
+            ),
+            ("hung_since", self.hung_since.map_or(Json::Null, Json::Int)),
             (
                 "tools",
                 Json::Arr(self.tools.iter().map(ToolView::to_json).collect()),
@@ -91,7 +222,17 @@ impl Status {
             ));
         }
         lines.push(format!("volume: {}", self.volume.describe()));
-        if let Some(dirty) = self.dirty {
+        if let Some(since) = self.hung_since {
+            lines.push(format!("not answering since {}", ago(self.now, since)));
+        }
+        if let Some(e) = &self.last_detach {
+            lines.push(detach_line(self.now, e.at));
+        }
+        let cleared_here = self.cleared.as_ref().filter(|c| c.here);
+        if let Some(c) = &self.cleared {
+            lines.push(c.line(&self.recovery_waits));
+        }
+        if let (Some(dirty), None) = (self.dirty, cleared_here) {
             lines.push(format!(
                 "dirty flag: {}",
                 match (dirty, self.reattached) {
@@ -181,7 +322,13 @@ pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
         ),
         _ => (None, None),
     };
-    let recovery_waits = if reattached == Some(true) {
+    let cleared = cleared(
+        ctx,
+        &volume,
+        state.as_ref().and_then(|s| s.volume_uuid.as_deref()),
+    );
+    let owed_here = cleared.as_ref().is_some_and(|c| c.here && c.owed);
+    let recovery_waits = if reattached == Some(true) || owed_here {
         match &volume {
             Volume::Ready { mount, .. } => recovery_waits(ctx, state.as_ref(), mount),
             _ => Vec::new(),
@@ -189,7 +336,20 @@ pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
     } else {
         Vec::new()
     };
+    let ev = Events::load(ctx.fs, &ctx.paths);
     Ok(Status {
+        last_detach: ev.last(Kind::Detached).cloned(),
+        // Only while it does not answer: a record outlives that until the
+        // next switch.
+        hung_since: match &volume {
+            Volume::Hung { mount, .. } => ev
+                .hang
+                .as_ref()
+                .filter(|h| &h.mount == mount)
+                .map(|h| h.since),
+            _ => None,
+        },
+        now: crate::events::secs(ctx.sys.now()),
         set_up: state.is_some(),
         link,
         desired: switch::desired_target(&ctx.paths, &volume),
@@ -198,6 +358,7 @@ pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
         dirty,
         reattached,
         recovery_waits,
+        cleared,
         volume,
     })
 }
@@ -254,6 +415,61 @@ mod tests {
     }
 
     #[test]
+    fn shows_a_volume_that_does_not_answer_and_the_last_detach() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let mount = paths.volumes_dir().join("devcache");
+        std::fs::create_dir(&mount).unwrap();
+        sys.hung.borrow_mut().push(mount.clone());
+        let now = crate::events::secs(sys.now.get());
+        let mut ev = Events::default();
+        ev.record(now - 3600, Kind::Detached, "gone");
+        ev.hang = Some(crate::events::Hang {
+            since: now - 120,
+            mount,
+            probe: sys.hung_probe(),
+            left_volume: true,
+        });
+        ev.save(&RealFs, &paths).unwrap();
+        let s = run(&ctx).unwrap();
+        let lines = s.lines();
+        assert!(lines.iter().any(|l| l.contains("disk access prompt")));
+        State::new("devcache".into()).save(&RealFs, &paths).unwrap();
+        assert!(lines.contains(&"not answering since 2 min ago".to_owned()));
+        assert!(lines.contains(&"last detach without eject: 60 min ago".to_owned()));
+        let json = s.to_json();
+        assert_eq!(json.get("hung_since").unwrap().as_i64(), Some(now - 120));
+        assert_eq!(
+            json.get("last_unclean_detach")
+                .unwrap()
+                .get("kind")
+                .unwrap()
+                .as_str(),
+            Some("detached")
+        );
+        assert!(
+            doctor::run(&ctx, false)
+                .unwrap()
+                .lines()
+                .iter()
+                .any(|l| l.contains("answer it, and until then"))
+        );
+
+        // Answering again before the next switch: the record is not shown.
+        sys.hung.borrow_mut().clear();
+        let s = run(&ctx).unwrap();
+        assert!(!s.lines().iter().any(|l| l.contains("not answering")));
+        assert_eq!(s.to_json().get("hung_since"), Some(&Json::Null));
+    }
+
+    #[test]
     fn dirty_flag_shows_for_a_ready_volume() {
         let s = Status {
             set_up: true,
@@ -266,8 +482,12 @@ mod tests {
             dirty: Some(true),
             reattached: Some(false),
             recovery_waits: Vec::new(),
+            cleared: None,
             tools: Vec::new(),
             agent_loaded: None,
+            last_detach: None,
+            hung_since: None,
+            now: 0,
         };
         let lines = s.lines();
         assert!(lines.iter().any(|l| l.contains("dirty flag: set (in use")));
@@ -285,6 +505,113 @@ mod tests {
                 .any(|l| l.contains("dirty flag: clear"))
         );
         assert!(clean.lines().iter().any(|l| l.contains("not loaded")));
+    }
+
+    #[test]
+    fn shows_a_flag_an_eject_cleared_until_it_is_back() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let mount = dir.path().join("vol");
+        std::fs::create_dir_all(&mount).unwrap();
+        std::fs::create_dir_all(paths.state_dir()).unwrap();
+        let ready = Volume::Ready {
+            mount: mount.clone(),
+            uuid: "U".into(),
+        };
+        let gone = Volume::NotMounted {
+            path: mount.clone(),
+        };
+        assert_eq!(cleared(&ctx, &ready, None), None);
+        let current = sys.attachment.borrow().clone().unwrap().id();
+        let save = |text: &str| std::fs::write(paths.cleared_flag(), text).unwrap();
+        save(&format!("U\nin use since 1; seen 2; attach {current}\n"));
+        let stayed = cleared(&ctx, &ready, None).unwrap();
+        assert!(stayed.here && !stayed.owed);
+        *sys.attachment.borrow_mut() = None;
+        let owed = cleared(&ctx, &ready, None).unwrap();
+        assert!(owed.here && owed.owed);
+        // Not ready: the volume the state names keeps its own; another one,
+        // or one that does not answer, is told apart.
+        let own = cleared(&ctx, &gone, Some("U")).unwrap();
+        assert_eq!(own.volume.as_deref(), Some("U"));
+        assert!(!own.here && !own.foreign && own.owed);
+        let hung = Volume::Hung {
+            mount: mount.clone(),
+            probe: sys.hung_probe(),
+        };
+        assert!(!cleared(&ctx, &hung, Some("U")).unwrap().owed);
+        let unpinned = cleared(&ctx, &gone, None).unwrap();
+        assert!(!unpinned.foreign && unpinned.owed);
+        let elsewhere = cleared(&ctx, &gone, Some("B")).unwrap();
+        assert_eq!(elsewhere.volume.as_deref(), Some("U"));
+        assert!(!elsewhere.here && elsewhere.foreign && elsewhere.owed);
+        let beside = Volume::Ready {
+            mount: mount.clone(),
+            uuid: "B".into(),
+        };
+        std::fs::write(switch::dirty_flag(&mount), "x").unwrap();
+        assert!(cleared(&ctx, &beside, None).unwrap().foreign);
+        std::fs::remove_file(switch::dirty_flag(&mount)).unwrap();
+        save("damaged");
+        let damaged = cleared(&ctx, &ready, None).unwrap();
+        assert_eq!((damaged.volume, damaged.here), (None, true));
+        assert!(!cleared(&ctx, &gone, None).unwrap().here);
+        // A first line that names no volume is not the one of no volume.
+        save("\nin use since 1\n");
+        let nameless = cleared(&ctx, &gone, None).unwrap();
+        assert_eq!((nameless.volume, nameless.here), (None, false));
+        // Back on the volume, it is moot.
+        std::fs::write(switch::dirty_flag(&mount), "x").unwrap();
+        assert_eq!(cleared(&ctx, &ready, None), None);
+        assert!(!paths.log_file().exists(), "status writes no log");
+
+        let with = |c: Cleared| Status {
+            set_up: true,
+            link: Some(paths.local_target()),
+            desired: Paths::external_target(&mount),
+            volume: ready.clone(),
+            dirty: Some(false),
+            reattached: Some(false),
+            recovery_waits: Vec::new(),
+            cleared: Some(c),
+            tools: Vec::new(),
+            agent_loaded: Some(true),
+            last_detach: None,
+            hung_since: None,
+            now: 0,
+        };
+        let lines = |c: Cleared| with(c).lines().join("\n");
+        let owed = lines(owed);
+        assert!(owed.contains("attached again since, or that cannot be told: it comes back, and the next switch recovers it"), "{owed}");
+        assert!(!owed.lines().any(|l| l == "dirty flag: clear"), "{owed}");
+        assert!(lines(stayed).contains("it comes back as it was at the next switch"));
+        let other = lines(elsewhere.clone());
+        assert!(other.contains("dirty flag of volume U: cleared by an eject"));
+        assert!(other.contains("remove ~/Library/Application Support/dev-cache/cleared-flag"));
+        let own = lines(own);
+        assert!(
+            own.contains("it comes back once the volume is ready again"),
+            "{own}"
+        );
+        assert!(!own.contains("remove"), "{own}");
+        let unread = Cleared {
+            volume: None,
+            here: false,
+            foreign: false,
+            owed: true,
+        };
+        assert!(lines(unread).contains("cannot be read: the volume found ready next is recovered"));
+        let json = with(elsewhere).to_json();
+        let c = json.get("cleared_flag").unwrap();
+        assert_eq!(c.get("volume").unwrap().as_str(), Some("U"));
+        assert_eq!(c.get("recovery_owed").unwrap().as_bool(), Some(true));
     }
 
     #[test]
@@ -345,8 +672,12 @@ mod tests {
             dirty: Some(true),
             reattached: Some(true),
             recovery_waits: Vec::new(),
+            cleared: None,
             tools: Vec::new(),
             agent_loaded: Some(true),
+            last_detach: None,
+            hung_since: None,
+            now: 0,
         };
         assert!(
             s.lines()

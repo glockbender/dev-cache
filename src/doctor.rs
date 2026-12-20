@@ -265,6 +265,13 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
     let link = switch::current_link(ctx);
     let recovering = matches!(&volume, Volume::Ready { mount, .. }
         if ctx.fs.symlink_metadata(&switch::dirty_flag(mount)).is_ok());
+    let lsof_failed = match (&volume, &link) {
+        (Volume::Ready { mount, .. }, Ok(Some(p))) if *p == local && desired != local => {
+            status::switch_waits(ctx, Some(state), recovering.then_some(mount.as_path()))
+                .lsof_failed
+        }
+        _ => None,
+    };
     out.push(match &link {
         Err(e) => check("link", Level::Fail, e.message()),
         Ok(None) => check("link", Level::Fail, "~/dev-cache is missing"),
@@ -274,21 +281,7 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
         Ok(Some(p)) if *p == local => check(
             "link",
             Level::Warn,
-            format!(
-                "the volume is attached but ~/dev-cache still points to the local folder; \
-                 the switch waits for {}files open under it{} to close \
-                 (the LaunchAgent retries every minute)",
-                match switch::writers(state).join(", ") {
-                    w if w.is_empty() => String::new(),
-                    w => format!("{w} to finish and for "),
-                },
-                if recovering {
-                    ", or open for writing in the volume's dev-cache folder, which is recovered \
-                     first,"
-                } else {
-                    ""
-                }
-            ),
+            flip_waits_text(state, recovering, lsof_failed.as_deref()),
         ),
         Ok(Some(p)) => check(
             "link",
@@ -322,6 +315,33 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
     out
 }
 
+/// Why the link stays local with the volume attached: what the switch
+/// waits for, or the `lsof` that failed.
+fn flip_waits_text(state: &State, recovering: bool, lsof_failed: Option<&str>) -> String {
+    let waits = lsof_failed.map_or_else(
+        || {
+            format!(
+                "for {}files open under it{} to close",
+                match switch::writers(state).join(", ") {
+                    w if w.is_empty() => String::new(),
+                    w => format!("{w} to finish and for "),
+                },
+                if recovering {
+                    ", or open for writing in the volume's dev-cache folder, which is recovered \
+                     first,"
+                } else {
+                    ""
+                }
+            )
+        },
+        |e| format!("until dev-cache can list open files ({e})"),
+    );
+    format!(
+        "the volume is attached but ~/dev-cache still points to the local folder; the switch \
+         waits {waits} (the LaunchAgent retries every minute)"
+    )
+}
+
 /// A warning while a recovery is owed for a disk detached and attached
 /// again before any run noticed, as `status` tells it.
 fn recovery_check(
@@ -337,7 +357,7 @@ fn recovery_check(
             format!(
                 "owed: the disk was detached and attached again before any run noticed; {} \
                  (the LaunchAgent switches every minute)",
-                status::owed_text(&status::recovery_waits(ctx, Some(state), mount))
+                status::owed_text(&status::switch_waits(ctx, Some(state), Some(mount)))
             ),
         )
     })
@@ -866,6 +886,36 @@ mod tests {
         let paths = test_paths(&dir);
         let sys = FakeSys::new(paths.home(), Steps::none());
         (dir, paths, sys)
+    }
+
+    #[test]
+    fn a_link_kept_local_names_what_the_switch_waits_for() {
+        let mut state = State::new("devcache".into());
+        state.tools.insert(
+            "go-build".into(),
+            ToolRecord {
+                status: Status::Enabled,
+                var: "GOCACHE".into(),
+                previous: crate::state::Previous::GoEnv { value: None },
+                enabled_at: None,
+            },
+        );
+        let text = flip_waits_text(&state, true, None);
+        assert!(
+            text.contains(
+                "the switch waits for go to finish and for files open under it, or open \
+                           for writing in the volume's dev-cache folder"
+            ),
+            "{text}"
+        );
+        let text = flip_waits_text(&state, false, Some("lsof failed (exit status: 1)"));
+        assert!(
+            text.contains(
+                "the switch waits until dev-cache can list open files (lsof failed (exit status: \
+                 1))"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

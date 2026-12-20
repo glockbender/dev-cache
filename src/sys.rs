@@ -505,13 +505,30 @@ pub trait Sys {
 #[derive(Debug, Clone, Default)]
 pub struct RealSys {
     sandbox: Option<PathBuf>,
+    /// Another `lsof`, for tests.
+    lsof: Option<PathBuf>,
 }
 
 impl RealSys {
     /// The real system; `sandbox` keeps session effects in a folder.
     #[must_use]
     pub const fn new(sandbox: Option<PathBuf>) -> Self {
-        Self { sandbox }
+        Self {
+            sandbox,
+            lsof: None,
+        }
+    }
+
+    /// A system-wide listing of open files: `-w` silences warnings.
+    fn lsof(&self) -> Result<Output> {
+        let program = self
+            .lsof
+            .as_deref()
+            .unwrap_or_else(|| Path::new("/usr/sbin/lsof"));
+        run(
+            &program.to_string_lossy(),
+            &["-n", "-P", "-w", "-F", "pcfan"],
+        )
     }
 
     fn sandbox_env_file(&self, var: &str) -> Option<PathBuf> {
@@ -1258,12 +1275,7 @@ impl Sys for RealSys {
                 .map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()))
                 .collect()
         };
-        // `-w` silences warnings.
-        open_files_from(
-            &run("/usr/sbin/lsof", &["-n", "-P", "-w", "-F", "pcfan"])?,
-            &real(dirs),
-            &real(written),
-        )
+        open_files_from(&self.lsof()?, &real(dirs), &real(written))
     }
 
     fn verify_volume(&self, mount: &Path) -> Result<()> {
@@ -1308,10 +1320,7 @@ impl Sys for RealSys {
     fn holders(&self, mount: &Path) -> Result<Holders> {
         // lsof prints real paths (`/tmp` → `/private/tmp`).
         let real = fs::canonicalize(mount).unwrap_or_else(|_| mount.to_path_buf());
-        holders_from(
-            &run("/usr/sbin/lsof", &["-n", "-P", "-w", "-F", "pcfan"])?,
-            &real,
-        )
+        holders_from(&self.lsof()?, &real)
     }
 
     fn process_table(&self) -> Result<Vec<ProcInfo>> {
@@ -1665,6 +1674,33 @@ mod tests {
             let err = open_files_from(&output(status), &dirs, &[]).unwrap_err();
             assert!(err.message().contains("lsof failed"), "{err}");
         }
+    }
+
+    #[test]
+    fn an_lsof_that_fails_after_listing_is_an_error_for_every_caller() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new();
+        let held = dir.path().join("held");
+        fs::create_dir(&held).unwrap();
+        let held = fs::canonicalize(&held).unwrap();
+        let lsof = dir.path().join("lsof");
+        fs::write(
+            &lsof,
+            format!(
+                "#!/bin/sh\nprintf 'p200\\nczsh\\nf3\\naw\\nn{}/a\\n'\nexit 1\n",
+                held.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&lsof, fs::Permissions::from_mode(0o755)).unwrap();
+        let sys = RealSys {
+            sandbox: None,
+            lsof: Some(lsof),
+        };
+        let err = sys.open_files_under(&[&held], &[]).unwrap_err();
+        assert!(err.message().contains("lsof failed"), "{err}");
+        let err = sys.holders(&held).unwrap_err();
+        assert!(err.message().contains("lsof failed"), "{err}");
     }
 
     #[test]

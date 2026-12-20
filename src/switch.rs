@@ -913,7 +913,11 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool) {
 
 /// [`note`] for a volume that is ready; returns the situation.
 fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) -> &'static str {
-    let was_deferred = ev.situation.as_deref() == Some("deferred");
+    let was_deferred = ev
+        .situation
+        .as_deref()
+        .is_some_and(|s| s.starts_with("deferred"));
+    let lsof_was_failing = ev.situation.as_deref() == Some("deferred-lsof");
     if s.reattached && !was_deferred {
         ev.record(
             now,
@@ -936,7 +940,10 @@ fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) 
     }
     match &s.outcome {
         Outcome::Deferred(busy) => {
-            if !was_deferred {
+            // A deferral that a failed lsof starts holding is news: the
+            // processes it named may have ended since, and nothing else
+            // would tell why it still waits.
+            if !was_deferred || (s.lsof_failed.is_some() && !lsof_was_failing) {
                 let mut until = Vec::new();
                 if !busy.is_empty() {
                     until.push(format!("these end: {}", holders(ctx, busy)));
@@ -955,7 +962,11 @@ fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) 
                     },
                 );
             }
-            "deferred"
+            if s.lsof_failed.is_some() {
+                "deferred-lsof"
+            } else {
+                "deferred"
+            }
         }
         Outcome::Flipped => {
             let again = if ev.hang.take().is_some() {
@@ -1656,6 +1667,40 @@ mod tests {
         assert_eq!(s.outcome, Outcome::Flipped);
         assert!(s.recovery.is_some() && !cut.exists());
         assert_eq!(s.to_json().get("lsof_failed").unwrap(), &Json::Null);
+    }
+
+    #[test]
+    fn a_wait_for_a_build_that_lsof_starts_holding_is_told_again() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.noted(t0, Volume::Absent);
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 7,
+            name: "go".into(),
+        });
+        w.noted(t0 + MIN, w.ready());
+        assert_eq!(w.kinds(), [Kind::Deferred]);
+        assert!(
+            w.shown()[0].ends_with("once these end: go (7)."),
+            "{:?}",
+            w.shown()
+        );
+        // The build ends, and lsof fails from then on.
+        w.sys.procs.borrow_mut().clear();
+        *w.sys.open_error.borrow_mut() = Some("lsof failed (exit status: 1)".into());
+        w.noted(t0 + 2 * MIN, w.ready());
+        w.noted(t0 + 3 * MIN, w.ready());
+        assert_eq!(w.kinds(), [Kind::Deferred, Kind::Deferred], "told once");
+        assert!(
+            w.shown()[1].ends_with(
+                "moves to it once dev-cache can list open files (lsof failed (exit status: 1))."
+            ),
+            "{:?}",
+            w.shown()
+        );
+        *w.sys.open_error.borrow_mut() = None;
+        w.noted(t0 + 4 * MIN, w.ready());
+        assert_eq!(w.kinds()[2], Kind::Attached);
     }
 
     #[test]

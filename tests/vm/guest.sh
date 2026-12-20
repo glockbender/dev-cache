@@ -512,6 +512,18 @@ sleep 1
 out=$(dc eject --timeout 2 2>&1)
 code=$?
 if ((code == 1)) && [[ $out == *"sleep"* ]] && link_is "$external"; then pass "eject refused with an open file"; else fail "eject refused" "code $code: $out"; fi
+# The same refusal in JSON, as AgentWatch's adapter contract gives holders.
+dc --json eject --timeout 0 >"$work/held.json" 2>&1
+held_field() { plutil -extract "$1" raw -o - "$work/held.json" 2>/dev/null; }
+now=$(date +%s)
+started=$(held_field holders.0.started_at)
+if [[ $(held_field code) == held && $(held_field holders.0.pid) == "$holder" &&
+    $(held_field holders.0.mode) == write && $(held_field holders.0.stoppable) == true &&
+    $started =~ ^[0-9]+$ ]] && ((now - 60 < started && started <= now)); then
+    pass "a refusal names its holders for AgentWatch"
+else
+    fail "a refusal names its holders for AgentWatch" "$(cat "$work/held.json")"
+fi
 kill "$holder" 2>/dev/null
 wait "$holder" 2>/dev/null
 if dc eject >/dev/null && ! [[ -e /Volumes/devcache ]] && link_is "$local_target"; then pass "eject after close"; else fail "eject after close" "$(link)"; fi

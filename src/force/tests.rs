@@ -3,6 +3,7 @@
 use super::*;
 use crate::fs::RealFs;
 use crate::paths::Paths;
+use crate::sys::Holder;
 use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
 
 struct World {
@@ -32,26 +33,41 @@ impl World {
             exe: PathBuf::from("/x"),
         }
     }
-    fn plan(&self, seeds: &[(u32, bool)]) -> Plan {
+    /// Surveys `held` (pid, how), files under /v, and `running` builds.
+    fn survey(&self, held: &[(u32, Hold)], running: &[u32]) -> Survey {
         let table = self.sys.table.borrow().clone();
-        let seeds: Vec<(Proc, bool)> = seeds
+        let named = |pid: u32| {
+            let name = table
+                .iter()
+                .find(|p| p.pid == pid)
+                .map_or("gone", ProcInfo::name);
+            proc(pid, name)
+        };
+        let holders = Holders {
+            list: held
+                .iter()
+                .map(|(pid, hold)| Holder {
+                    proc: named(*pid),
+                    hold: *hold,
+                    path: PathBuf::from(format!("/v/{pid}")),
+                })
+                .collect(),
+            cwd: [(300, PathBuf::from("/Users/me/proj"))].into(),
+        };
+        let running: Vec<Proc> = running.iter().map(|pid| named(*pid)).collect();
+        survey(&self.ctx(), &holders, &running).unwrap()
+    }
+    fn plan(&self, seeds: &[(u32, bool)]) -> Survey {
+        let held: Vec<(u32, Hold)> = seeds
             .iter()
-            .map(|(pid, wrote)| {
-                let name = table
-                    .iter()
-                    .find(|p| p.pid == *pid)
-                    .map_or("gone", ProcInfo::name);
-                (proc(*pid, name), *wrote)
-            })
+            .map(|(pid, wrote)| (*pid, if *wrote { Hold::Write } else { Hold::Read }))
             .collect();
-        let cwd = [(300, PathBuf::from("/Users/me/proj"))].into();
-        plan(&self.ctx(), &seeds, &cwd).unwrap()
+        self.survey(&held, &[])
     }
     fn targets(&self, seeds: &[(u32, bool)]) -> Vec<Target> {
-        match self.plan(seeds) {
-            Plan::Stop(t) => t,
-            Plan::Protected(p) => panic!("protected: {p:?}"),
-        }
+        let s = self.plan(seeds);
+        assert!(s.protected().is_empty(), "protected: {s:?}");
+        s.targets().to_vec()
     }
     fn signals(&self) -> Vec<(u32, Signal)> {
         self.sys.signals.borrow().clone()
@@ -118,15 +134,14 @@ fn never_plans_to_stop_dev_cache_its_callers_other_users_or_the_system() {
         if pid == 1 {
             w.sys.run_proc(1, 0, "/sbin/launchd");
         }
-        match w.plan(&[(pid, false)]) {
-            Plan::Protected(p) => assert_eq!(p.len(), 1, "{pid}"),
-            Plan::Stop(t) => panic!("{pid} would be stopped: {t:?}"),
-        }
+        let s = w.plan(&[(pid, false)]);
+        assert_eq!(s.protected().len(), 1, "{pid}: {s:?}");
+        assert!(s.targets().is_empty(), "{pid}");
     }
     // When this process is not in the table, its user is not known.
     build(&w);
     w.sys.table.borrow_mut().retain(|p| p.pid != 10);
-    assert!(matches!(w.plan(&[(400, false)]), Plan::Protected(_)));
+    assert!(!w.plan(&[(400, false)]).protected().is_empty());
 }
 
 #[test]
@@ -140,6 +155,65 @@ fn a_build_that_runs_dev_cache_is_not_its_target() {
     assert_eq!(t[0].proc, proc(600, "compile"));
     // A process that ended before the plan is left out.
     assert!(w.targets(&[(999, true)]).is_empty());
+}
+
+#[test]
+fn every_process_signalled_by_name_is_on_the_list_confirmed() {
+    let w = World::new();
+    w.sys.run_proc(200, 1, "/bin/zsh");
+    w.sys.run_proc(300, 200, "/usr/local/go/bin/go");
+    w.sys.run_proc(301, 300, "/usr/local/go/pkg/tool/compile");
+    w.sys.run_proc(400, 1, "/usr/bin/vim");
+    w.sys.run_proc(500, 200, "/usr/bin/less");
+    let s = w.survey(
+        &[(301, Hold::Write), (400, Hold::Mapped), (500, Hold::Cwd)],
+        &[],
+    );
+    let listed: Vec<(u32, Mode, bool)> = s
+        .holders
+        .iter()
+        .map(|h| (h.proc.pid, h.mode, h.stoppable))
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            (301, Mode::Write, true),
+            (400, Mode::Mapped, true),
+            // A working folder is left alone: the volume is unmounted under it.
+            (500, Mode::Cwd, false),
+            // go holds nothing itself, and is signalled for its compiler.
+            (300, Mode::Running, true),
+        ]
+    );
+    assert!(s.protected().is_empty());
+    let signalled: Vec<u32> = s.targets().iter().map(|t| t.proc.pid).collect();
+    assert_eq!(signalled, vec![300, 400]);
+    assert_eq!(s.targets()[0].started_at, 1_000_300);
+    assert_eq!(s.holders[3].line(), "go (300) building, in /Users/me/proj");
+    assert_eq!(s.holders[1].line(), "vim (400) with a file mapped");
+    let json = holdings_json(&s.holders);
+    let Json::Arr(items) = &json else {
+        panic!("{json:?}")
+    };
+    assert_eq!(items[1].get("mode").unwrap().as_str(), Some("mapped"));
+    assert_eq!(items[1].get("path").unwrap().as_str(), Some("/v/400"));
+    assert_eq!(items[3].get("path"), Some(&Json::Null));
+    // A driver working in the volume is stopped for its compiler, and
+    // listed so.
+    let s = w.survey(&[(301, Hold::Write), (300, Hold::Cwd)], &[]);
+    assert_eq!(
+        s.holders
+            .iter()
+            .map(|h| (h.proc.pid, h.mode, h.stoppable))
+            .collect::<Vec<_>>(),
+        vec![(301, Mode::Write, true), (300, Mode::Cwd, true)]
+    );
+    // A build eject waits for is listed once, as running, though it also
+    // holds a file.
+    let s = w.survey(&[(300, Hold::Write)], &[300]);
+    assert_eq!(s.holders.len(), 1);
+    assert_eq!(s.holders[0].mode, Mode::Running);
+    assert!(s.targets()[0].wrote);
 }
 
 #[test]
@@ -220,7 +294,7 @@ fn a_process_that_got_a_stopped_ones_pid_is_left_alone() {
     let t = w.targets(&[(400, false)]);
     w.sys.table.borrow_mut().retain(|p| p.pid != 400);
     w.sys.run_proc(400, 1, "/usr/bin/vim");
-    w.sys.table.borrow_mut().last_mut().unwrap().start = "later".into();
+    w.sys.table.borrow_mut().last_mut().unwrap().started_at = 1;
     stop(&w.ctx(), &t).unwrap();
     assert!(w.signals().is_empty());
 }

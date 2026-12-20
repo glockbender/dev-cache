@@ -11,7 +11,7 @@ use crate::app::Ctx;
 use crate::error::Result;
 use crate::json::Json;
 use crate::switch::describe_procs;
-use crate::sys::{Proc, ProcInfo, Signal};
+use crate::sys::{Hold, Holders, Proc, ProcInfo, Signal};
 
 /// How long each signal gets to work before the next, stronger one.
 pub const GRACE: Duration = Duration::from_secs(10);
@@ -36,16 +36,17 @@ const SYSTEM: [&str; 5] = [
 pub struct Target {
     /// The process.
     pub proc: Proc,
+    /// When it started, in seconds since 1970: with the pid, what a later
+    /// confirmation can name it by.
+    pub started_at: i64,
     /// Its working folder (the project it works for), when known.
     pub folder: Option<PathBuf>,
     /// Whether it wrote to the volume, or runs a build that may have: the
     /// volume then keeps its dirty flag.
     pub wrote: bool,
-    /// When it started (see [`ProcInfo::start`]).
-    start: String,
     /// The holders it was chosen for, other than itself, with their start:
     /// each is signalled itself if it outlives the target.
-    holders: Vec<(Proc, String)>,
+    holders: Vec<(Proc, i64)>,
 }
 
 impl Target {
@@ -67,6 +68,7 @@ impl Target {
     pub fn to_json(&self) -> Json {
         Json::obj([
             ("pid", Json::Int(i64::from(self.proc.pid))),
+            ("started_at", Json::Int(self.started_at)),
             ("name", Json::str(self.proc.name.clone())),
             (
                 "folder",
@@ -83,14 +85,141 @@ pub fn targets_json(targets: &[Target]) -> Json {
     Json::Arr(targets.iter().map(Target::to_json).collect())
 }
 
-/// What to do about the processes that hold the volume.
+/// How a process holds the volume, in the words of Agent Watch's adapter
+/// contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// A file open for writing.
+    Write,
+    /// A file open for reading.
+    Read,
+    /// A file mapped into memory, the program among them.
+    Mapped,
+    /// Only its working folder.
+    Cwd,
+    /// A build that holds eject by running (see [`crate::switch::wait_for_builds`]).
+    Running,
+}
+
+impl Mode {
+    /// The contract's name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Write => "write",
+            Self::Read => "read",
+            Self::Mapped => "mapped",
+            Self::Cwd => "cwd",
+            Self::Running => "running",
+        }
+    }
+
+    const fn words(self) -> &'static str {
+        match self {
+            Self::Write => "writing",
+            Self::Read => "reading",
+            Self::Mapped => "with a file mapped",
+            Self::Cwd => "working in it",
+            Self::Running => "building",
+        }
+    }
+
+    const fn of(hold: Hold) -> Self {
+        match hold {
+            Hold::Write => Self::Write,
+            Hold::Mapped => Self::Mapped,
+            Hold::Read => Self::Read,
+            Hold::Cwd => Self::Cwd,
+        }
+    }
+}
+
+/// A process that holds the volume, with the fields of a holder in Agent
+/// Watch's adapter contract, and its working folder for people.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Plan {
-    /// Stop these.
-    Stop(Vec<Target>),
-    /// These are never stopped: dev-cache itself or what started it, another
-    /// user's processes, or the system's.
-    Protected(Vec<Proc>),
+pub struct Holding {
+    /// The process.
+    pub proc: Proc,
+    /// When it started, in whole seconds since 1970.
+    pub started_at: i64,
+    /// How it holds the volume.
+    pub mode: Mode,
+    /// What it holds; none for a running build.
+    pub path: Option<PathBuf>,
+    /// Whether `eject --force` stops it once the list is confirmed. A
+    /// process only working in the volume is left running, and the volume
+    /// unmounted under it, unless it runs a build that holds files there.
+    pub stoppable: bool,
+    /// Its working folder (the project it works for), when known.
+    pub folder: Option<PathBuf>,
+}
+
+impl Holding {
+    /// The contract's form: `pid`, `started_at`, `name`, `mode`, `path`,
+    /// `stoppable`.
+    #[must_use]
+    pub fn to_json(&self) -> Json {
+        Json::obj([
+            ("pid", Json::Int(i64::from(self.proc.pid))),
+            ("started_at", Json::Int(self.started_at)),
+            ("name", Json::str(self.proc.name.clone())),
+            ("mode", Json::str(self.mode.as_str())),
+            (
+                "path",
+                Json::opt_str(self.path.as_ref().map(|p| p.display().to_string())),
+            ),
+            ("stoppable", Json::Bool(self.stoppable)),
+        ])
+    }
+
+    /// One line for a person: name, pid, how it holds the volume, folder.
+    #[must_use]
+    pub fn line(&self) -> String {
+        let mut line = format!(
+            "{} ({}) {}",
+            self.proc.name,
+            self.proc.pid,
+            self.mode.words()
+        );
+        if let Some(folder) = &self.folder {
+            let _ = write!(line, ", in {}", folder.display());
+        }
+        line
+    }
+}
+
+/// Holdings as JSON.
+#[must_use]
+pub fn holdings_json(holdings: &[Holding]) -> Json {
+    Json::Arr(holdings.iter().map(Holding::to_json).collect())
+}
+
+/// Who holds the volume, and what `eject --force` would stop.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Survey {
+    /// Every holder, the build drivers to stop among them.
+    pub holders: Vec<Holding>,
+    /// What a stop signals.
+    targets: Vec<Target>,
+}
+
+impl Survey {
+    /// The holders `eject --force` does not stop that keep the volume
+    /// busy: they keep it from stopping any.
+    #[must_use]
+    pub fn protected(&self) -> Vec<Proc> {
+        self.holders
+            .iter()
+            .filter(|h| !h.stoppable && h.mode != Mode::Cwd)
+            .map(|h| h.proc.clone())
+            .collect()
+    }
+
+    /// What a stop signals.
+    #[must_use]
+    pub fn targets(&self) -> &[Target] {
+        &self.targets
+    }
 }
 
 /// Who must never be signalled: this process and what started it, another
@@ -134,58 +263,86 @@ fn table_by_pid(table: &[ProcInfo]) -> BTreeMap<u32, &ProcInfo> {
     table.iter().map(|p| (p.pid, p)).collect()
 }
 
-/// Chooses what to stop for `seeds`, the processes that hold the volume,
-/// each with whether it writes there; `cwd` gives working folders.
+/// Lists who holds the volume: `running`, the builds eject waits for,
+/// then what `holders` found, one entry per process. A process that ended
+/// before `ps` ran is left out.
 ///
-/// A seed run by a build is stopped through the build's driver (`cargo`,
-/// `go`): the nearest such program above it, short of the processes
-/// [`stop`] never signals. A seed that is such a process itself makes the
-/// plan [`Plan::Protected`].
+/// What a stop would signal: a holder run by a build through the build's
+/// driver (`cargo`, `go`), the nearest such program above it short of the
+/// processes [`stop`] never signals; such a driver that holds nothing
+/// itself is listed as a running build. A holder that is never signalled,
+/// or one that only works in the volume, is not stoppable, unless it is
+/// such a driver.
 ///
 /// # Errors
 /// When `ps` fails.
-pub fn plan(ctx: &Ctx<'_>, seeds: &[(Proc, bool)], cwd: &BTreeMap<u32, PathBuf>) -> Result<Plan> {
+pub fn survey(ctx: &Ctx<'_>, holders: &Holders, running: &[Proc]) -> Result<Survey> {
     let table = ctx.sys.process_table()?;
     let by_pid = table_by_pid(&table);
     let guard = Guard::new(ctx, &by_pid);
-    let mut protected = Vec::new();
-    let mut targets: Vec<Target> = Vec::new();
-    for (seed, wrote) in seeds {
-        // Ended meanwhile.
-        let Some(info) = by_pid.get(&seed.pid) else {
+    let found = running.iter().map(|p| (p, Mode::Running, None)).chain(
+        holders
+            .list
+            .iter()
+            .map(|h| (&h.proc, Mode::of(h.hold), Some(h.path.clone()))),
+    );
+    let mut survey = Survey::default();
+    for (proc, mode, path) in found {
+        let Some(info) = by_pid.get(&proc.pid) else {
             continue;
         };
-        if !guard.allows(info) {
-            protected.push(seed.clone());
+        if survey.holders.iter().any(|h| h.proc.pid == proc.pid) {
+            continue;
+        }
+        let stoppable = mode != Mode::Cwd && guard.allows(info);
+        survey.holders.push(Holding {
+            proc: proc.clone(),
+            started_at: info.started_at,
+            mode,
+            path,
+            stoppable,
+            folder: holders.cwd.get(&proc.pid).cloned(),
+        });
+        if !stoppable {
             continue;
         }
         let main = driver(info, &by_pid, &guard);
-        let wrote = *wrote || DRIVERS.contains(&main.name());
-        let holder = (seed.pid != main.pid).then(|| (seed.clone(), info.start.clone()));
-        match targets.iter_mut().find(|t| t.proc.pid == main.pid) {
+        let wrote = matches!(mode, Mode::Write | Mode::Running) || DRIVERS.contains(&main.name());
+        let holder = (proc.pid != main.pid).then(|| (proc.clone(), info.started_at));
+        match survey.targets.iter_mut().find(|t| t.proc.pid == main.pid) {
             Some(t) => {
                 t.wrote |= wrote;
                 t.holders.extend(holder);
             }
-            None => targets.push(Target {
+            None => survey.targets.push(Target {
                 proc: Proc {
                     pid: main.pid,
                     name: main.name().to_owned(),
                 },
-                folder: cwd.get(&main.pid).cloned(),
+                started_at: main.started_at,
+                folder: holders.cwd.get(&main.pid).cloned(),
                 wrote,
-                start: main.start.clone(),
                 holders: holder.into_iter().collect(),
             }),
         }
     }
-    if protected.is_empty() {
-        Ok(Plan::Stop(targets))
-    } else {
-        protected.sort();
-        protected.dedup();
-        Ok(Plan::Protected(protected))
+    // Every process a stop signals by name is on the list confirmed, as
+    // one it stops: a driver working in the volume included.
+    for t in &survey.targets {
+        if let Some(h) = survey.holders.iter_mut().find(|h| h.proc.pid == t.proc.pid) {
+            h.stoppable = true;
+        } else {
+            survey.holders.push(Holding {
+                proc: t.proc.clone(),
+                started_at: t.started_at,
+                mode: Mode::Running,
+                path: None,
+                stoppable: true,
+                folder: t.folder.clone(),
+            });
+        }
     }
+    Ok(survey)
 }
 
 /// The build driver that runs `start`, or `start` itself.
@@ -209,7 +366,7 @@ fn driver<'a>(
 
 /// The processes a stop follows: each with its start time.
 #[derive(Debug, Default)]
-struct Tracked(Vec<(Proc, String)>);
+struct Tracked(Vec<(Proc, i64)>);
 
 impl Tracked {
     /// Adds every process the tracked ones that run started, at any depth,
@@ -220,16 +377,21 @@ impl Tracked {
     fn grow(&mut self, table: &[ProcInfo], guard: &Guard) {
         loop {
             let alive: Vec<u32> = self.alive(table).iter().map(|p| p.pid).collect();
-            let new: Vec<(Proc, String)> = table
+            let new: Vec<(Proc, i64)> = table
                 .iter()
                 .filter(|p| alive.contains(&p.ppid) && guard.allows(p))
-                .filter(|p| !self.0.iter().any(|(t, s)| t.pid == p.pid && *s == p.start))
+                .filter(|p| {
+                    !self
+                        .0
+                        .iter()
+                        .any(|(t, s)| t.pid == p.pid && *s == p.started_at)
+                })
                 .map(|p| {
                     let proc = Proc {
                         pid: p.pid,
                         name: p.name().to_owned(),
                     };
-                    (proc, p.start.clone())
+                    (proc, p.started_at)
                 })
                 .collect();
             if new.is_empty() {
@@ -243,7 +405,11 @@ impl Tracked {
     fn alive(&self, table: &[ProcInfo]) -> Vec<Proc> {
         self.0
             .iter()
-            .filter(|(p, start)| table.iter().any(|t| t.pid == p.pid && t.start == *start))
+            .filter(|(p, start)| {
+                table
+                    .iter()
+                    .any(|t| t.pid == p.pid && t.started_at == *start)
+            })
             .map(|(p, _)| p.clone())
             .collect()
     }
@@ -263,9 +429,7 @@ pub fn stop(ctx: &Ctx<'_>, targets: &[Target]) -> Result<Vec<Proc>> {
     let mut tracked = Tracked(
         targets
             .iter()
-            .flat_map(|t| {
-                std::iter::once((t.proc.clone(), t.start.clone())).chain(t.holders.clone())
-            })
+            .flat_map(|t| std::iter::once((t.proc.clone(), t.started_at)).chain(t.holders.clone()))
             .collect(),
     );
     for signal in [Signal::Int, Signal::Term, Signal::Kill] {

@@ -356,25 +356,30 @@ fn eject_force_needs_a_terminal_or_yes() {
 
 #[test]
 fn eject_force_lists_what_it_stops_and_asks() {
+    use crate::sys::{Hold, Holder, Holders, Proc};
     let w = World::new();
     w.sys.run_proc(3, 1, "/usr/bin/vim");
-    let seeds = [(
-        crate::sys::Proc {
-            pid: 3,
-            name: "vim".into(),
+    w.sys.run_proc(4, 1, "/bin/zsh");
+    let holder = |pid, name: &str, hold| Holder {
+        proc: Proc {
+            pid,
+            name: name.into(),
         },
-        false,
-    )];
-    let cwd = [(3, PathBuf::from("/Users/me/notes"))].into();
-    let crate::force::Plan::Stop(targets) = crate::force::plan(&w.ctx(), &seeds, &cwd).unwrap()
-    else {
-        panic!("protected")
+        hold,
+        path: PathBuf::from("/v/x"),
     };
+    let holders = Holders {
+        list: vec![holder(3, "vim", Hold::Read), holder(4, "zsh", Hold::Cwd)],
+        cwd: [(3, PathBuf::from("/Users/me/notes"))].into(),
+    };
+    let found = crate::force::survey(&w.ctx(), &holders, &[]).unwrap();
     for (answer, go) in [("y", true), ("", false)] {
         let script = Script::new(true, &[answer]);
-        assert_eq!(confirm_stop(&script, &targets).unwrap(), go);
-        assert_eq!(script.said.borrow()[1], "  vim (3) in /Users/me/notes");
+        assert_eq!(confirm_stop(&script, &found.holders).unwrap(), go);
+        let said = script.said.borrow();
+        assert_eq!(said[1], "  vim (3) reading, in /Users/me/notes");
+        assert_eq!(said[3], "  zsh (4) working in it");
         assert!(script.asked.borrow()[0].contains("SIGINT"));
     }
-    assert!(confirm_stop(&Script::new(true, &[]), &targets).is_err());
+    assert!(confirm_stop(&Script::new(true, &[]), &found.holders).is_err());
 }

@@ -10,7 +10,7 @@ use crate::doctor;
 use crate::eject;
 use crate::error::{Error, Result};
 use crate::events;
-use crate::force::Target;
+use crate::force::Holding;
 use crate::json::Json;
 use crate::lock;
 use crate::ops::{self, InitOptions};
@@ -581,11 +581,11 @@ fn eject_cmd(
     if force && !confirmed && !prompt.interactive() {
         return Err(Error::usage("not a terminal: pass --yes to eject --force"));
     }
-    let confirm = |targets: &[Target]| -> Result<bool> {
+    let confirm = |holders: &[Holding]| -> Result<bool> {
         if confirmed {
             return Ok(true);
         }
-        confirm_stop(prompt, targets)
+        confirm_stop(prompt, holders)
     };
     let e = eject::run(
         ctx,
@@ -600,11 +600,22 @@ fn eject_cmd(
 }
 
 /// Lists what `eject --force` would stop, each with what it started, and
-/// asks whether to go on.
-fn confirm_stop(prompt: &dyn Prompt, targets: &[Target]) -> Result<bool> {
+/// what it leaves running, and asks whether to go on.
+fn confirm_stop(prompt: &dyn Prompt, holders: &[Holding]) -> Result<bool> {
     prompt.say("These still hold the volume; eject --force stops each with what it started:");
-    for t in targets {
-        prompt.say(&format!("  {}", t.line()));
+    for h in holders.iter().filter(|h| h.stoppable) {
+        prompt.say(&format!("  {}", h.line()));
+    }
+    let left: Vec<String> = holders
+        .iter()
+        .filter(|h| !h.stoppable)
+        .map(Holding::line)
+        .collect();
+    if !left.is_empty() {
+        prompt.say("Left running, the volume is unmounted under them:");
+        for line in left {
+            prompt.say(&format!("  {line}"));
+        }
     }
     Ok(yes(&ask(
         prompt,

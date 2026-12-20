@@ -468,14 +468,18 @@ pub fn uninstall(ctx: &Ctx<'_>) -> Result<Vec<(&'static str, Change)>> {
         }
     }
     agent::remove(ctx)?;
-    if switch::current_link(ctx)?.is_some() {
-        let link = ctx.paths.link();
-        ctx.fs
-            .remove_file(&link)
-            .map_err(|e| Error::io("remove", &link, &e))?;
-    }
-    State::remove(ctx.fs, &ctx.paths)?;
-    Events::remove(ctx.fs, &ctx.paths)?;
+    // In one guarded section: a takeover in between would point the link to
+    // the local folder again and record that, as the state still says set up.
+    crate::watch::guarded(|| {
+        if switch::current_link(ctx)?.is_some() {
+            let link = ctx.paths.link();
+            ctx.fs
+                .remove_file(&link)
+                .map_err(|e| Error::io("remove", &link, &e))?;
+        }
+        State::remove(ctx.fs, &ctx.paths)?;
+        Events::remove(ctx.fs, &ctx.paths)
+    })?;
     ctx.log("uninstalled; data left in place");
     Ok(changes)
 }

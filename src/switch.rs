@@ -206,8 +206,19 @@ pub fn ensure_target(ctx: &Ctx<'_>, target: &Path, state: &State) -> Result<()> 
 /// # Errors
 /// When the symlink cannot be replaced.
 pub fn flip(ctx: &Ctx<'_>, target: &Path) -> Result<()> {
+    let link = ctx.paths.link();
+    // Noted before the flip: should the flip fail, the link still points
+    // there, which a takeover counts the same.
+    if let Some(from) = ctx
+        .fs
+        .read_link(&link)
+        .ok()
+        .and_then(|t| ctx.paths.mount_of(&t))
+        && ctx.paths.mount_of(target).as_ref() != Some(&from)
+    {
+        watch::WATCH.leaving(&from);
+    }
     watch::guarded(|| {
-        let link = ctx.paths.link();
         ctx.fs
             .replace_symlink(target, &link)
             .map_err(|e| Error::io("update", &link, &e))?;
@@ -324,6 +335,53 @@ pub(crate) fn reattached_since_flag(
     }
     let recorded = flag_field(&text, "attach")?;
     current.map(|c| c.id() != recorded)
+}
+
+/// Puts back the dirty flag an eject removed from the volume at `mount`
+/// before an unmount it did not see through (see [`events::Unflagged`]),
+/// when the disk was attached again since, or that cannot be told: writes
+/// may have been cut, and the recovery is owed. While the disk stays
+/// attached the record stays, until a run sets the flag again (see
+/// [`note`]) or an eject sees the unmount through; a flag in place makes
+/// it moot.
+///
+/// # Errors
+/// When the flag cannot be written back.
+pub(crate) fn settle_unflagged(ctx: &Ctx<'_>, mount: &Path) -> Result<()> {
+    let Some(record) = Events::load(ctx.fs, &ctx.paths)
+        .unflagged
+        .filter(|u| u.mount == mount)
+    else {
+        return Ok(());
+    };
+    let flag = dirty_flag(mount);
+    if ctx.fs.symlink_metadata(&flag).is_err() {
+        let current = attachment(ctx, mount);
+        let stayed = flag_field(&record.flag, "attach")
+            .zip(current.as_ref())
+            .is_some_and(|(recorded, current)| current.id() == recorded);
+        if stayed {
+            return Ok(());
+        }
+        ctx.fs
+            .write_atomic(&flag, record.flag.as_bytes())
+            .map_err(|e| Error::io("write", &flag, &e))?;
+        ctx.log(&format!(
+            "an eject of {} ended before its unmount, and the disk was attached again since: \
+             its dirty flag is back",
+            mount.display()
+        ));
+    }
+    watch::guarded(|| {
+        let mut ev = Events::load(ctx.fs, &ctx.paths);
+        if ev.unflagged.as_ref().is_some_and(|u| u.mount == mount) {
+            ev.unflagged = None;
+            if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
+                ctx.log(&format!("could not record the flag as back: {e}"));
+            }
+        }
+    });
+    Ok(())
 }
 
 /// Writes a new dirty flag: in use from now, in this attachment of the disk.
@@ -648,10 +706,17 @@ fn holders(ctx: &Ctx<'_>, procs: &[Proc]) -> String {
 /// a minute later, a volume still not answering) is not an event. Failures
 /// are logged: the switch itself is done.
 pub fn note(ctx: &Ctx<'_>, s: &Switch) {
-    watch::guarded(|| note_now(ctx, s));
+    // Asked before the guarded section, which holds the watcher's lock.
+    let left = match &s.volume {
+        Volume::Hung { mount, .. } => watch::WATCH.has_left(mount),
+        _ => false,
+    };
+    watch::guarded(|| note_now(ctx, s, left));
 }
 
-fn note_now(ctx: &Ctx<'_>, s: &Switch) {
+/// [`note`]; `left`: this process moved the link off the volume that does
+/// not answer.
+fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool) {
     let mut ev = Events::load(ctx.fs, &ctx.paths);
     if ev.from_newer_version() {
         ctx.log("the event file is from a newer dev-cache: this switch is not recorded");
@@ -668,7 +733,8 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch) {
                     since: now,
                     mount: mount.clone(),
                     probe: *probe,
-                    left_volume: s.from.as_deref() == Some(Paths::external_target(mount).as_path()),
+                    left_volume: left
+                        || s.from.as_deref() == Some(Paths::external_target(mount).as_path()),
                 });
                 ev.record(
                     now,
@@ -715,6 +781,13 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch) {
 /// [`note`] for a volume that is ready; returns the situation.
 fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) -> &'static str {
     let was_deferred = ev.situation.as_deref() == Some("deferred");
+    // Unless deferred, the switch set the flag again.
+    if !matches!(s.outcome, Outcome::Deferred(_))
+        && let Volume::Ready { mount, .. } = &s.volume
+        && ev.unflagged.as_ref().is_some_and(|u| &u.mount == mount)
+    {
+        ev.unflagged = None;
+    }
     if s.reattached && !was_deferred {
         ev.record(
             now,
@@ -810,6 +883,7 @@ pub fn apply(ctx: &Ctx<'_>, state: &State, volume: Volume, wait: Duration) -> Re
         return Ok(result);
     };
     let mount = mount.clone();
+    settle_unflagged(ctx, &mount)?;
     if from.as_deref() == Some(desired.as_path()) {
         ensure_target(ctx, &desired, state)?;
         if !mark_seen(ctx, &mount)? {
@@ -1095,6 +1169,141 @@ mod tests {
         assert!(w.events().hang.is_none());
         assert!(w.shown()[2].contains("answers again"), "{:?}", w.shown());
         assert!(w.log().contains("nothing to recover"), "{}", w.log());
+    }
+
+    impl World {
+        /// What eject does up to its unmount, which it then does not see
+        /// through: the link local, the flag removed and its text recorded.
+        fn unflag(&self) -> String {
+            let ctx = self.ctx(&RealFs);
+            flip(&ctx, &self.paths.local_target()).unwrap();
+            let text = self.flag();
+            let mut ev = self.events();
+            ev.unflagged = Some(events::Unflagged {
+                mount: self.mount(),
+                flag: text.clone(),
+            });
+            ev.save(&RealFs, &self.paths).unwrap();
+            fs::remove_file(dirty_flag(&self.mount())).unwrap();
+            text
+        }
+    }
+
+    #[test]
+    fn an_eject_cut_off_before_its_unmount_owes_a_recovery_once_the_disk_left() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        let kept = w.cache_file("kept-d", t0 + MIN);
+        w.unflag();
+        // A run held up by a build sets no flag: the record stays.
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 7,
+            name: "go".into(),
+        });
+        let s = w.noted(t0 + 2 * MIN, w.ready());
+        assert!(matches!(s.outcome, Outcome::Deferred(_)));
+        assert!(!dirty_flag(&w.mount()).exists());
+        assert!(w.events().unflagged.is_some());
+        // The disk stayed attached: nothing was cut, and the flag is set again.
+        w.sys.procs.borrow_mut().clear();
+        let s = w.noted(t0 + 3 * MIN, w.ready());
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert!(s.recovery.is_none());
+        assert!(kept.exists());
+        assert!(dirty_flag(&w.mount()).exists());
+        assert!(w.events().unflagged.is_none());
+
+        // Cut off again, and the disk pulled and attached again before any
+        // run: the flag comes back, and the recovery runs.
+        w.noted(t0 + DAY, w.ready());
+        let cut = w.cache_file("cut-d", t0 + DAY + MIN);
+        let text = w.unflag();
+        w.attach_at("B-1", t0 + DAY + 2 * MIN);
+        let s = w.noted(t0 + DAY + 3 * MIN, w.ready());
+        assert_eq!(s.recovery.as_ref().unwrap().recent, 1, "{}", w.log());
+        assert!(!cut.exists());
+        assert!(kept.exists());
+        assert!(w.events().unflagged.is_none());
+        assert!(w.log().contains("its dirty flag is back"), "{}", w.log());
+        assert!(text.contains("attach "), "{text}");
+
+        // A record found beside a flag is moot: it goes, and nothing else.
+        let mut ev = w.events();
+        ev.unflagged = Some(events::Unflagged {
+            mount: w.mount(),
+            flag: String::new(),
+        });
+        ev.save(&RealFs, &w.paths).unwrap();
+        let flag = w.flag();
+        settle_unflagged(&w.ctx(&RealFs), &w.mount()).unwrap();
+        assert!(w.events().unflagged.is_none());
+        assert_eq!(w.flag(), flag);
+        // A record of another volume is left alone.
+        let mut ev = w.events();
+        ev.unflagged = Some(events::Unflagged {
+            mount: "/elsewhere".into(),
+            flag: String::new(),
+        });
+        ev.save(&RealFs, &w.paths).unwrap();
+        settle_unflagged(&w.ctx(&RealFs), &w.mount()).unwrap();
+        assert!(w.events().unflagged.is_some());
+    }
+
+    #[test]
+    fn an_unflagged_volume_whose_attachment_cannot_be_read_is_recovered() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        let cut = w.cache_file("cut-d", t0 + MIN);
+        w.unflag();
+        *w.sys.attachment.borrow_mut() = None;
+        let s = w.noted(t0 + 2 * MIN, w.ready());
+        assert!(s.recovery.is_some(), "{}", w.log());
+        assert!(!cut.exists());
+        // The flag cannot be put back: the run fails, and the record stays.
+        w.unflag();
+        let failing = FailFs(Steps::failing_at(0));
+        let ctx = w.ctx(&failing);
+        assert!(settle_unflagged(&ctx, &w.mount()).is_err());
+        assert!(w.events().unflagged.is_some());
+    }
+
+    #[test]
+    fn a_volume_this_process_moved_the_link_off_is_recorded_as_left() {
+        let w = World::new();
+        let mount = w.paths.volumes_dir().join("devcache");
+        fs::create_dir_all(&mount).unwrap();
+        let ready = Volume::Ready {
+            mount: mount.clone(),
+            uuid: "U".into(),
+        };
+        let hung = Volume::Hung {
+            mount,
+            probe: w.sys.hung_probe(),
+        };
+        let ctx = w.ctx(&RealFs);
+        let left = |hold: bool| {
+            if hold {
+                watch::WATCH.hold(None);
+            }
+            apply(&ctx, &w.state, ready.clone(), Duration::ZERO).unwrap();
+            // Eject points the link to the local folder first.
+            flip(&ctx, &w.paths.local_target()).unwrap();
+            let s = apply(&ctx, &w.state, hung.clone(), Duration::ZERO).unwrap();
+            note(&ctx, &s);
+            watch::WATCH.release();
+            let left = w.events().hang.unwrap().left_volume;
+            Events::remove(&RealFs, &w.paths).unwrap();
+            left
+        };
+        assert!(left(true));
+        assert!(
+            !left(false),
+            "a process not holding the lock records nothing"
+        );
     }
 
     #[test]

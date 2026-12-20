@@ -353,6 +353,12 @@ pub(crate) enum Saved {
     Damaged(String),
 }
 
+/// Whether `s` can be a volume UUID: letters, digits and dashes. A flag
+/// line, which an earlier format put first, cannot.
+fn uuid_shaped(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
 /// Reads what `cleared-flag` holds for the volume `uuid`, without a line in
 /// the log.
 pub(crate) fn saved_flag(ctx: &Ctx<'_>, uuid: &str) -> Saved {
@@ -360,10 +366,10 @@ pub(crate) fn saved_flag(ctx: &Ctx<'_>, uuid: &str) -> Saved {
         Err(e) if e.kind() == ErrorKind::NotFound => Saved::None,
         Err(e) => Saved::Damaged(e.to_string()),
         Ok(text) => match text.split_once('\n') {
-            Some((saved, flag)) if !saved.is_empty() && saved == uuid => {
+            Some((saved, flag)) if uuid_shaped(saved) && saved == uuid => {
                 Saved::Mine(flag.to_owned())
             }
-            Some((saved, _)) if !saved.is_empty() => Saved::Other(saved.to_owned()),
+            Some((saved, _)) if uuid_shaped(saved) => Saved::Other(saved.to_owned()),
             _ => Saved::Damaged("it names no volume".to_owned()),
         },
     }
@@ -1315,6 +1321,14 @@ mod tests {
         assert!(!w.saved());
         assert!(w.log().contains("its dirty flag is back"), "{}", w.log());
 
+        // A file in an earlier format, the flag alone, names no volume.
+        assert!(matches!(saved_flag(&w.ctx(&RealFs), "U"), Saved::None));
+        fs::write(w.paths.cleared_flag(), "in use since 1; seen 2\n").unwrap();
+        assert!(matches!(
+            saved_flag(&w.ctx(&RealFs), "U"),
+            Saved::Damaged(_)
+        ));
+
         // What eject saved, found beside a flag, is moot.
         fs::write(w.paths.cleared_flag(), "").unwrap();
         let flag = w.flag();
@@ -1330,7 +1344,7 @@ mod tests {
         w.attach_at("B-1", t0);
         w.noted(t0, w.ready());
         let cut = w.cache_file("cut-d", t0 + MIN);
-        w.unflag();
+        let saved = w.unflag();
         // Pulled; another disk of the same name, with a flag, is attached
         // there, and no UUID pins the volume in the state.
         let other = || Volume::Ready {
@@ -1345,7 +1359,7 @@ mod tests {
         // Nor does it take the flag when a run sets one.
         fs::remove_file(&flag).unwrap();
         mark_dirty(&w.ctx(&RealFs), &w.mount(), "B").unwrap();
-        assert!(!w.flag().starts_with("in use since 1;"));
+        assert_ne!(w.flag(), saved);
         assert!(w.saved());
         // Ejected meanwhile, the other disk keeps its flag rather than lose
         // the volume's.

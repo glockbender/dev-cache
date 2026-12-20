@@ -457,6 +457,17 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
 /// # Errors
 /// When a step fails; re-running finishes the job.
 pub fn uninstall(ctx: &Ctx<'_>) -> Result<Vec<(&'static str, Change)>> {
+    uninstall_with(ctx, |expected| {
+        volume::probe(ctx.fs, ctx.sys, &ctx.paths, expected)
+    })
+}
+
+/// [`uninstall`], finding the volume with `probe`, given the UUID the state
+/// file names.
+fn uninstall_with(
+    ctx: &Ctx<'_>,
+    probe: impl FnOnce(Option<&str>) -> Volume,
+) -> Result<Vec<(&'static str, Change)>> {
     let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
     let mut changes = Vec::new();
     let state = State::load(ctx.fs, &ctx.paths)?;
@@ -465,8 +476,7 @@ pub fn uninstall(ctx: &Ctx<'_>) -> Result<Vec<(&'static str, Change)>> {
     // takes it back once used again, and no other volume ever takes it.
     if ctx.fs.symlink_metadata(&ctx.paths.cleared_flag()).is_ok() {
         let expected = state.as_ref().and_then(|s| s.volume_uuid.as_deref());
-        if let Volume::Ready { mount, uuid } = volume::probe(ctx.fs, ctx.sys, &ctx.paths, expected)
-        {
+        if let Volume::Ready { mount, uuid } = probe(expected) {
             switch::put_back_cleared_flag(ctx, &mount, &uuid)?;
         }
     }

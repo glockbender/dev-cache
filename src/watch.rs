@@ -374,10 +374,9 @@ mod tests {
         assert!(fresh.take_over(v()));
     }
 
-    /// Whether `f`, run on its own thread, is still under way after a while:
-    /// a thread parked for the end of the process never returns.
-    /// Runs `f` on a thread: `Ok` once it returned, a timeout while it is
-    /// parked, a disconnect when it panicked.
+    /// Runs `f` on its own thread: `Ok` once it returned, a timeout while it
+    /// is parked for the end of the process, which it never returns from, a
+    /// disconnect when it panicked.
     fn parks(f: impl FnOnce() + Send + 'static) -> Result<(), RecvTimeoutError> {
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {

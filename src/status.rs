@@ -34,6 +34,9 @@ pub struct Status {
     pub reattached: Option<bool>,
     /// The Cargo builds that owed recovery waits for.
     pub recovery_waits: Vec<Proc>,
+    /// Why `lsof` failed while a switch to the volume or an owed recovery
+    /// waits: until it works, what it waits for is not known.
+    pub lsof_failed: Option<String>,
     /// The dirty flag an eject ended before its unmount cleared, while it
     /// is not back.
     pub cleared: Option<Cleared>,
@@ -77,7 +80,7 @@ impl Cleared {
         ])
     }
 
-    fn line(&self, waits: &[Proc]) -> String {
+    fn line(&self, waits: &switch::Busy) -> String {
         let cut = "cleared by an eject that ended before its unmount";
         match (&self.volume, self.here, self.foreign) {
             (_, true, _) if self.owed => format!(
@@ -184,6 +187,7 @@ impl Status {
                 "recovery_waits_for",
                 switch::procs_json(&self.recovery_waits),
             ),
+            ("lsof_failed", Json::opt_str(self.lsof_failed.clone())),
             (
                 "cleared_flag",
                 self.cleared.as_ref().map_or(Json::Null, Cleared::to_json),
@@ -217,8 +221,13 @@ impl Status {
         ));
         if self.link.as_ref() != Some(&self.desired) {
             lines.push(format!(
-                "switch pending: should point to {}",
-                self.desired.display()
+                "switch pending: should point to {}{}",
+                self.desired.display(),
+                self.lsof_failed
+                    .as_ref()
+                    .map_or_else(String::new, |e| format!(
+                        "; it waits until dev-cache can list open files ({e})"
+                    ))
             ));
         }
         lines.push(format!("volume: {}", self.volume.describe()));
@@ -229,8 +238,12 @@ impl Status {
             lines.push(detach_line(self.now, e.at));
         }
         let cleared_here = self.cleared.as_ref().filter(|c| c.here);
+        let waits = switch::Busy {
+            procs: self.recovery_waits.clone(),
+            lsof_failed: self.lsof_failed.clone(),
+        };
         if let Some(c) = &self.cleared {
-            lines.push(c.line(&self.recovery_waits));
+            lines.push(c.line(&waits));
         }
         if let (Some(dirty), None) = (self.dirty, cleared_here) {
             lines.push(format!(
@@ -239,7 +252,7 @@ impl Status {
                     (true, Some(true)) => format!(
                         "set; the disk was detached and attached again since it was last seen \
                          in use; {}",
-                        owed_text(&self.recovery_waits)
+                        owed_text(&waits)
                     ),
                     (true, _) => "set (in use, not ejected yet)".to_owned(),
                     (false, _) => "clear".to_owned(),
@@ -275,30 +288,40 @@ pub(crate) fn reattached(ctx: &Ctx<'_>, mount: &Path, link: Option<&Path>) -> Op
     switch::reattached_since_flag(ctx, mount, ctx.sys.attachment(mount).ok().as_ref())
 }
 
-/// What an owed recovery of the disk mounted at `mount` waits for: what
-/// the switch's own wait finds (see [`switch::busy`]), writers of set-up
-/// tools, files open in the local folder and files open for writing in the
-/// volume's dev-cache folder. Empty when not set up, or when `ps` or `lsof`
-/// fails.
-pub(crate) fn recovery_waits(ctx: &Ctx<'_>, state: Option<&State>, mount: &Path) -> Vec<Proc> {
-    state.map_or_else(Vec::new, |state| {
-        switch::busy(ctx, state, &ctx.paths.local_target(), Some(mount)).unwrap_or_default()
+/// What a switch to the volume waits for, as its own wait finds it (see
+/// [`switch::busy`]): writers of set-up tools, files open in the local
+/// folder and, with `recovering` the mount of a disk it recovers first,
+/// files open for writing in its dev-cache folder; or a failed `lsof`.
+/// Empty when not set up, or when `ps` fails.
+pub(crate) fn switch_waits(
+    ctx: &Ctx<'_>,
+    state: Option<&State>,
+    recovering: Option<&Path>,
+) -> switch::Busy {
+    state.map_or_else(switch::Busy::default, |state| {
+        switch::busy(ctx, state, &ctx.paths.local_target(), recovering).unwrap_or_default()
     })
 }
 
-/// What happens to an owed recovery while `waits` run.
-pub(crate) fn owed_text(waits: &[Proc]) -> String {
-    if waits.is_empty() {
-        "the next switch recovers it, unless by then a set-up tool writes, a file is open in \
-         the local folder, or one is open for writing in the volume's dev-cache folder"
-            .to_owned()
-    } else {
-        format!(
+/// What happens to an owed recovery while `waits` hold it.
+pub(crate) fn owed_text(waits: &switch::Busy) -> String {
+    let lsof = waits
+        .lsof_failed
+        .as_ref()
+        .map(|e| format!("dev-cache can list open files ({e})"));
+    match (waits.procs.is_empty(), lsof) {
+        (true, None) => "the next switch recovers it, unless by then a set-up tool writes, a file \
+                         is open in the local folder, or one is open for writing in the volume's \
+                         dev-cache folder"
+            .to_owned(),
+        (true, Some(lsof)) => format!("its recovery waits until {lsof}"),
+        (false, lsof) => format!(
             "its recovery waits for {} (set-up tools writing, files open in the local folder, \
-             or files open for writing in the volume's dev-cache folder); what Cargo builds \
+             or files open for writing in the volume's dev-cache folder){}; what Cargo builds \
              write on the volume meanwhile goes too",
-            switch::describe_procs(waits)
-        )
+            switch::describe_procs(&waits.procs),
+            lsof.map_or_else(String::new, |l| format!(", and until {l}"))
+        ),
     }
 }
 
@@ -328,13 +351,17 @@ pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
         state.as_ref().and_then(|s| s.volume_uuid.as_deref()),
     );
     let owed_here = cleared.as_ref().is_some_and(|c| c.here && c.owed);
-    let recovery_waits = if reattached == Some(true) || owed_here {
-        match &volume {
-            Volume::Ready { mount, .. } => recovery_waits(ctx, state.as_ref(), mount),
-            _ => Vec::new(),
-        }
-    } else {
-        Vec::new()
+    let owed = reattached == Some(true) || owed_here;
+    let desired = switch::desired_target(&ctx.paths, &volume);
+    let local = ctx.paths.local_target();
+    let flip_waits = link.as_deref() == Some(local.as_path()) && desired != local;
+    let waits = match &volume {
+        Volume::Ready { mount, .. } if owed || flip_waits => switch_waits(
+            ctx,
+            state.as_ref(),
+            (owed || dirty == Some(true)).then_some(mount.as_path()),
+        ),
+        _ => switch::Busy::default(),
     };
     let ev = Events::load(ctx.fs, &ctx.paths);
     Ok(Status {
@@ -352,12 +379,13 @@ pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
         now: crate::events::secs(ctx.sys.now()),
         set_up: state.is_some(),
         link,
-        desired: switch::desired_target(&ctx.paths, &volume),
+        desired,
         tools: ops::tool_views(ctx, state.as_ref()),
         agent_loaded: ctx.sys.agent_loaded().ok(),
         dirty,
         reattached,
-        recovery_waits,
+        recovery_waits: if owed { waits.procs } else { Vec::new() },
+        lsof_failed: waits.lsof_failed,
         cleared,
         volume,
     })
@@ -482,6 +510,7 @@ mod tests {
             dirty: Some(true),
             reattached: Some(false),
             recovery_waits: Vec::new(),
+            lsof_failed: None,
             cleared: None,
             tools: Vec::new(),
             agent_loaded: None,
@@ -580,6 +609,7 @@ mod tests {
             dirty: Some(false),
             reattached: Some(false),
             recovery_waits: Vec::new(),
+            lsof_failed: None,
             cleared: Some(c),
             tools: Vec::new(),
             agent_loaded: Some(true),
@@ -672,6 +702,7 @@ mod tests {
             dirty: Some(true),
             reattached: Some(true),
             recovery_waits: Vec::new(),
+            lsof_failed: None,
             cleared: None,
             tools: Vec::new(),
             agent_loaded: Some(true),
@@ -708,6 +739,42 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_held_by_a_failed_lsof_says_so() {
+        let mount = PathBuf::from("/Volumes/devcache");
+        let held = Status {
+            set_up: true,
+            link: Some(PathBuf::from("/local")),
+            desired: Paths::external_target(&mount),
+            volume: Volume::Ready {
+                mount,
+                uuid: "U".into(),
+            },
+            dirty: Some(false),
+            reattached: Some(false),
+            recovery_waits: Vec::new(),
+            lsof_failed: Some("lsof failed (exit status: 1)".into()),
+            cleared: None,
+            tools: Vec::new(),
+            agent_loaded: Some(true),
+            last_detach: None,
+            hung_since: None,
+            now: 0,
+        };
+        let lines = held.lines();
+        assert!(
+            lines[1].starts_with("switch pending: should point to ")
+                && lines[1].ends_with(
+                    "; it waits until dev-cache can list open files (lsof failed (exit status: 1))"
+                ),
+            "{lines:?}"
+        );
+        assert_eq!(
+            held.to_json().get("lsof_failed").unwrap().as_str(),
+            Some("lsof failed (exit status: 1)")
+        );
+    }
+
+    #[test]
     fn an_owed_recovery_waits_for_what_the_switch_waits_for() {
         let dir = TempDir::new();
         let paths = test_paths(&dir);
@@ -721,7 +788,7 @@ mod tests {
         };
         let mount = dir.path().join("vol");
         let mut state = State::new("devcache".into());
-        assert!(recovery_waits(&ctx, Some(&state), &mount).is_empty());
+        assert!(switch_waits(&ctx, Some(&state), Some(&mount)).is_empty());
         let proc = |pid, name: &str| Proc {
             pid,
             name: name.into(),
@@ -754,7 +821,7 @@ mod tests {
             .borrow_mut()
             .push((external.join("cargo-build/m.dylib"), proc(12, "srv")));
         assert_eq!(
-            recovery_waits(&ctx, Some(&state), &mount),
+            switch_waits(&ctx, Some(&state), Some(&mount)).procs,
             [
                 proc(7, "cargo"),
                 proc(8, "go"),
@@ -762,6 +829,26 @@ mod tests {
                 proc(10, "go")
             ]
         );
-        assert!(recovery_waits(&ctx, None, &mount).is_empty());
+        assert!(switch_waits(&ctx, None, Some(&mount)).is_empty());
+        // A failed lsof: what it would have listed is not known.
+        *sys.open_error.borrow_mut() = Some("lsof failed (exit status: 1)".into());
+        let waits = switch_waits(&ctx, Some(&state), Some(&mount));
+        assert_eq!(
+            waits.lsof_failed.as_deref(),
+            Some("lsof failed (exit status: 1)")
+        );
+        assert_eq!(
+            owed_text(&waits),
+            "its recovery waits for cargo (7), go (8) (set-up tools writing, files open in the \
+             local folder, or files open for writing in the volume's dev-cache folder), and \
+             until dev-cache can list open files (lsof failed (exit status: 1)); what Cargo \
+             builds write on the volume meanwhile goes too"
+        );
+        sys.procs.borrow_mut().clear();
+        let waits = switch_waits(&ctx, Some(&state), Some(&mount));
+        assert_eq!(
+            owed_text(&waits),
+            "its recovery waits until dev-cache can list open files (lsof failed (exit status: 1))"
+        );
     }
 }

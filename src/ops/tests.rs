@@ -401,6 +401,24 @@ fn uninstall_leaves_data_and_works_without_state() {
 }
 
 #[test]
+fn uninstall_puts_a_cleared_flag_back_on_its_ready_volume() {
+    let w = World::new();
+    w.init();
+    let ctx = w.ctx(&RealFs);
+    let mount = w.paths.volumes_dir().join("devcache");
+    fs::create_dir_all(&mount).unwrap();
+    fs::write(w.paths.cleared_flag(), "U\nin use since 1\n").unwrap();
+    let ready = Volume::Ready {
+        mount: mount.clone(),
+        uuid: "U".into(),
+    };
+    uninstall_with(&ctx, |_| ready).unwrap();
+    let flag = fs::read_to_string(switch::dirty_flag(&mount)).unwrap();
+    assert_eq!(flag, "in use since 1\n");
+    assert!(!w.paths.cleared_flag().exists());
+}
+
+#[test]
 fn views_describe_current_settings() {
     let w = World::new();
     let mut state = w.init();

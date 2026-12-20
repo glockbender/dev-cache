@@ -58,6 +58,9 @@ pub struct Cleared {
     pub volume: Option<String>,
     /// Whether it is the ready volume's.
     pub here: bool,
+    /// Whether it is known to be another volume's than the one ready, or,
+    /// with none ready, the one the state file names.
+    pub foreign: bool,
     /// Whether a recovery is owed: the disk is not in the attachment the
     /// flag names, or that cannot be told. Otherwise the flag comes back as
     /// it was at the next switch.
@@ -69,26 +72,31 @@ impl Cleared {
         Json::obj([
             ("volume", Json::opt_str(self.volume.clone())),
             ("ready", Json::Bool(self.here)),
+            ("other_volume", Json::Bool(self.foreign)),
             ("recovery_owed", Json::Bool(self.owed)),
         ])
     }
 
     fn line(&self, waits: &[Proc]) -> String {
         let cut = "cleared by an eject that ended before its unmount";
-        match (&self.volume, self.here, self.owed) {
-            (_, true, true) => format!(
+        match (&self.volume, self.here, self.foreign) {
+            (_, true, _) if self.owed => format!(
                 "dirty flag: {cut}, and the disk was attached again since, or that cannot be \
                  told: it comes back, and {}",
                 owed_text(waits)
             ),
-            (_, true, false) => {
+            (_, true, _) => {
                 format!("dirty flag: {cut}; it comes back as it was at the next switch")
             }
-            (Some(uuid), false, _) => format!(
+            (Some(uuid), false, true) => format!(
                 "dirty flag of volume {uuid}: {cut}; that volume is recovered once ready again. \
                  Until then an eject of another volume keeps that one's flag, so it is recovered \
                  at its next attach; if volume {uuid} is gone for good, remove \
                  ~/Library/Application Support/dev-cache/cleared-flag"
+            ),
+            (Some(uuid), false, false) => format!(
+                "dirty flag of volume {uuid}: {cut}; it comes back once the volume is ready \
+                 again, and the volume is recovered then if its disk was attached again meanwhile"
             ),
             (None, false, _) => {
                 "the dirty flag an eject cleared cannot be read: the volume found ready next is \
@@ -101,42 +109,38 @@ impl Cleared {
 
 /// What an eject cut off before its unmount left of the dirty flag, read
 /// without a line in the log: `None` when nothing, or when the flag is back
-/// on the ready `volume`.
-pub(crate) fn cleared(ctx: &Ctx<'_>, volume: &Volume) -> Option<Cleared> {
+/// on the ready `volume`. With none ready, `expected` is the UUID the state
+/// file names, if any: a file of that volume is never called another's.
+pub(crate) fn cleared(ctx: &Ctx<'_>, volume: &Volume, expected: Option<&str>) -> Option<Cleared> {
     let (mount, uuid) = match volume {
-        Volume::Ready { mount, uuid } => (Some(mount), uuid.as_str()),
-        _ => (None, ""),
+        Volume::Ready { mount, uuid } => (Some(mount), Some(uuid.as_str())),
+        _ => (None, expected),
     };
-    let flag_back = |m: &Path| ctx.fs.symlink_metadata(&switch::dirty_flag(m)).is_ok();
-    let here = |owed| {
-        let back = mount.is_some_and(|m| flag_back(m));
-        (!back).then(|| Cleared {
-            volume: Some(uuid.to_owned()),
-            here: true,
-            owed,
-        })
+    // A disk that does not answer is still attached: once it does, its
+    // flag comes back as it was.
+    let left = !matches!(volume, Volume::Hung { .. });
+    let (saved, foreign, owed) = match switch::saved_flag(ctx, uuid.unwrap_or_default()) {
+        switch::Saved::None => return None,
+        switch::Saved::Other(other) => (Some(other), uuid.is_some(), uuid.is_some() || left),
+        switch::Saved::Mine(text) => (
+            uuid.map(str::to_owned),
+            false,
+            mount.map_or(left, |m| {
+                !switch::stayed_attached(&text, ctx.sys.attachment(m).ok().as_ref())
+            }),
+        ),
+        switch::Saved::Damaged(_) => (None, false, true),
     };
-    match switch::saved_flag(ctx, uuid) {
-        switch::Saved::None => None,
-        switch::Saved::Other(other) => Some(Cleared {
-            volume: Some(other),
-            here: false,
-            owed: true,
-        }),
-        switch::Saved::Mine(text) => {
-            here(!mount.is_some_and(|m| {
-                switch::stayed_attached(&text, ctx.sys.attachment(m).ok().as_ref())
-            }))
-        }
-        switch::Saved::Damaged(_) if mount.is_some() => {
-            here(true).map(|c| Cleared { volume: None, ..c })
-        }
-        switch::Saved::Damaged(_) => Some(Cleared {
-            volume: None,
-            here: false,
-            owed: true,
-        }),
+    let back = mount.is_some_and(|m| ctx.fs.symlink_metadata(&switch::dirty_flag(m)).is_ok());
+    if back && !foreign {
+        return None;
     }
+    Some(Cleared {
+        volume: saved,
+        here: mount.is_some() && !foreign,
+        foreign,
+        owed,
+    })
 }
 
 /// When `secs` seconds since 1970 was, in words.
@@ -318,7 +322,11 @@ pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
         ),
         _ => (None, None),
     };
-    let cleared = cleared(ctx, &volume);
+    let cleared = cleared(
+        ctx,
+        &volume,
+        state.as_ref().and_then(|s| s.volume_uuid.as_deref()),
+    );
     let owed_here = cleared.as_ref().is_some_and(|c| c.here && c.owed);
     let recovery_waits = if reattached == Some(true) || owed_here {
         match &volume {
@@ -520,29 +528,48 @@ mod tests {
         let gone = Volume::NotMounted {
             path: mount.clone(),
         };
-        assert_eq!(cleared(&ctx, &ready), None);
+        assert_eq!(cleared(&ctx, &ready, None), None);
         let current = sys.attachment.borrow().clone().unwrap().id();
         let save = |text: &str| std::fs::write(paths.cleared_flag(), text).unwrap();
         save(&format!("U\nin use since 1; seen 2; attach {current}\n"));
-        let stayed = cleared(&ctx, &ready).unwrap();
+        let stayed = cleared(&ctx, &ready, None).unwrap();
         assert!(stayed.here && !stayed.owed);
         *sys.attachment.borrow_mut() = None;
-        let owed = cleared(&ctx, &ready).unwrap();
+        let owed = cleared(&ctx, &ready, None).unwrap();
         assert!(owed.here && owed.owed);
-        let elsewhere = cleared(&ctx, &gone).unwrap();
+        // Not ready: the volume the state names keeps its own; another one,
+        // or one that does not answer, is told apart.
+        let own = cleared(&ctx, &gone, Some("U")).unwrap();
+        assert_eq!(own.volume.as_deref(), Some("U"));
+        assert!(!own.here && !own.foreign && own.owed);
+        let hung = Volume::Hung {
+            mount: mount.clone(),
+            probe: sys.hung_probe(),
+        };
+        assert!(!cleared(&ctx, &hung, Some("U")).unwrap().owed);
+        let unpinned = cleared(&ctx, &gone, None).unwrap();
+        assert!(!unpinned.foreign && unpinned.owed);
+        let elsewhere = cleared(&ctx, &gone, Some("B")).unwrap();
         assert_eq!(elsewhere.volume.as_deref(), Some("U"));
-        assert!(!elsewhere.here && elsewhere.owed);
+        assert!(!elsewhere.here && elsewhere.foreign && elsewhere.owed);
+        let beside = Volume::Ready {
+            mount: mount.clone(),
+            uuid: "B".into(),
+        };
+        std::fs::write(switch::dirty_flag(&mount), "x").unwrap();
+        assert!(cleared(&ctx, &beside, None).unwrap().foreign);
+        std::fs::remove_file(switch::dirty_flag(&mount)).unwrap();
         save("damaged");
-        let damaged = cleared(&ctx, &ready).unwrap();
+        let damaged = cleared(&ctx, &ready, None).unwrap();
         assert_eq!((damaged.volume, damaged.here), (None, true));
-        assert!(!cleared(&ctx, &gone).unwrap().here);
+        assert!(!cleared(&ctx, &gone, None).unwrap().here);
         // A first line that names no volume is not the one of no volume.
         save("\nin use since 1\n");
-        let nameless = cleared(&ctx, &gone).unwrap();
+        let nameless = cleared(&ctx, &gone, None).unwrap();
         assert_eq!((nameless.volume, nameless.here), (None, false));
         // Back on the volume, it is moot.
         std::fs::write(switch::dirty_flag(&mount), "x").unwrap();
-        assert_eq!(cleared(&ctx, &ready), None);
+        assert_eq!(cleared(&ctx, &ready, None), None);
         assert!(!paths.log_file().exists(), "status writes no log");
 
         let with = |c: Cleared| Status {
@@ -568,9 +595,16 @@ mod tests {
         let other = lines(elsewhere.clone());
         assert!(other.contains("dirty flag of volume U: cleared by an eject"));
         assert!(other.contains("remove ~/Library/Application Support/dev-cache/cleared-flag"));
+        let own = lines(own);
+        assert!(
+            own.contains("it comes back once the volume is ready again"),
+            "{own}"
+        );
+        assert!(!own.contains("remove"), "{own}");
         let unread = Cleared {
             volume: None,
             here: false,
+            foreign: false,
             owed: true,
         };
         assert!(lines(unread).contains("cannot be read: the volume found ready next is recovered"));

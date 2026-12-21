@@ -484,6 +484,12 @@ fn an_agent_run_removes_a_probe_job_left_behind_once_it_ended() {
     w.run("init --yes", &quiet).unwrap();
     let [plist, _] = w.paths.access_probe_files();
     std::fs::write(&plist, "plist").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&plist)
+        .unwrap()
+        .set_modified(w.sys.now.get())
+        .unwrap();
     let job = |running: bool| {
         Some(JobInfo {
             running,

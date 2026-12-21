@@ -815,6 +815,23 @@ fn run_doctor_tells_each_check_as_a_log_line() {
 }
 
 #[test]
+fn run_doctor_cancelled_during_its_checks_ends_cancelled() {
+    let (w, _) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    // The look before the checks passes; the one after them sees it.
+    sys.cancel_from.set(Some(2));
+    let out = w.run_in(
+        &["run", "doctor", "--json", "--contract", "1"],
+        &RealFs,
+        &sys,
+        &|line| panic!("progress {line:?}"),
+    );
+    assert_eq!(out.lines.len(), 1, "{out:?}");
+    assert_eq!(field(result(&out), "outcome"), Some("cancelled"));
+    assert_eq!(out.exit_code, 130);
+}
+
+#[test]
 fn run_eject_waits_for_the_lock_telling_whom_it_waits_for() {
     // Asking too: the service writes the volume's flags under the lock,
     // and caught at that it would be a holder never stopped.

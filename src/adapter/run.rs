@@ -156,6 +156,11 @@ fn doctor(ctx: &Ctx<'_>) -> Ran {
         Ok(d) => d,
         Err(e) => return (End::Failed, e.message().to_owned(), Vec::new()),
     };
+    // Its checks take seconds: a cancel during them is answered, not its
+    // findings.
+    if ctx.sys.cancelled() {
+        return cancelled("nothing was changed");
+    }
     let lines = d
         .checks
         .iter()

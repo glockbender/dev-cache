@@ -848,7 +848,17 @@ fn run_eject_waits_for_the_lock_telling_whom_it_waits_for() {
 #[test]
 fn run_eject_does_not_wait_for_another_eject() {
     let (w, paths) = set_up();
-    held_by(&paths, &["adapter", "run", "eject-force", "--json"]);
+    held_by(
+        &paths,
+        &[
+            "adapter",
+            "run",
+            "eject-force",
+            "--confirm",
+            "0a1b",
+            "--json",
+        ],
+    );
     let _lock = flock(&paths);
     let sys = FakeSys::new(&w.home(), Steps::none());
     for args in [EJECT, ASK] {
@@ -865,6 +875,12 @@ fn run_eject_does_not_wait_for_another_eject() {
 
 #[test]
 fn a_queued_eject_uses_the_setup_access_and_copy_at_lock_acquisition() {
+    for args in [EJECT, ASK] {
+        queued_rereads(&args);
+    }
+}
+
+fn queued_rereads(args: &[&str]) {
     for (change, code, volume) in [
         ("uninstall", "not_set_up", None),
         ("new volume", "no_volume", Some("new-volume")),
@@ -875,7 +891,7 @@ fn a_queued_eject_uses_the_setup_access_and_copy_at_lock_acquisition() {
         let (w, paths) = set_up();
         let sys = FakeSys::new(&w.home(), Steps::none());
         let lock = std::cell::RefCell::new(Some(flock(&paths)));
-        let out = w.run_in(&EJECT, &RealFs, &sys, &|_| {
+        let out = w.run_in(args, &RealFs, &sys, &|_| {
             match change {
                 "uninstall" => std::fs::remove_file(paths.state_file()).unwrap(),
                 "new volume" => State::new("new-volume".into())
@@ -900,11 +916,49 @@ fn a_queued_eject_uses_the_setup_access_and_copy_at_lock_acquisition() {
             lock.borrow_mut().take().unwrap().unlock().unwrap();
         });
         let result = result(&out);
-        assert_eq!(field(result, "code"), Some(code), "{change}");
+        assert_eq!(field(result, "code"), Some(code), "{args:?} {change}");
         if let Some(volume) = volume {
             assert!(field(result, "text").unwrap().contains(volume));
         }
         assert!(sys.unmounted.borrow().is_empty());
+    }
+}
+
+#[test]
+fn an_asking_eject_force_is_waited_for_not_taken_for_an_eject() {
+    let (w, paths) = set_up();
+    held_by(&paths, &["adapter", "run", "eject-force", "--json"]);
+    let lock = flock(&paths);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(lock);
+    });
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let told = std::cell::RefCell::new(Vec::new());
+    let out = w.run_in(&EJECT, &RealFs, &sys, &|line| {
+        told.borrow_mut().push(line.clone());
+    });
+    release.join().unwrap();
+    assert_eq!(
+        field(&told.borrow()[0], "text"),
+        Some("Waiting for another dev-cache run: another Agent Watch action, pid 10")
+    );
+    assert_eq!(field(result(&out), "code"), Some("no_volume"));
+}
+
+#[test]
+fn a_cancel_while_the_asking_step_looks_asks_nothing() {
+    for (cancel_from, outcome) in [(Some(3), "cancelled"), (None, "needs_confirmation")] {
+        let (w, paths) = set_up();
+        let sys = FakeSys::new(&w.home(), Steps::none());
+        let (fs, _) = mounted_volume(&paths, &sys);
+        // The looks before it: as the run starts, and once it holds the lock.
+        sys.cancel_from.set(cancel_from);
+        let out = w.run_in(&ASK, &fs, &sys, &|_| ());
+        assert_eq!(field(result(&out), "outcome"), Some(outcome), "{out:?}");
+        let tokens = std::fs::read_dir(paths.state_dir().join("confirm"))
+            .map_or(0, |d| d.filter_map(Result::ok).count());
+        assert_eq!(tokens, usize::from(cancel_from.is_none()), "{outcome}");
     }
 }
 
@@ -949,6 +1003,8 @@ fn grant_access_checks_cancellation_before_a_copy_that_took_over_during_the_prom
         assert!(!paths.access_file().exists());
         assert!(!mark.with_extension("running").exists());
         assert_eq!(sys.jobs_stopped.borrow().len(), 1);
+        // Neither another copy's service nor a cancelled answer is started.
+        assert_eq!(sys.kickstarts.get(), 0);
     }
 }
 
@@ -1251,6 +1307,12 @@ fn a_run_cancelled_before_it_starts_changes_nothing() {
 
 #[test]
 fn a_run_waiting_for_the_lock_ends_when_cancelled() {
+    for args in [EJECT, ASK] {
+        cancelled_while_waiting(&args);
+    }
+}
+
+fn cancelled_while_waiting(args: &[&str]) {
     let (w, paths) = set_up();
     let file = paths.adapter_state_file();
     std::fs::write(&file, PREVIOUS_STATE).unwrap();
@@ -1262,7 +1324,7 @@ fn a_run_waiting_for_the_lock_ends_when_cancelled() {
     sender.run_proc(20, 1, "/usr/local/bin/dev-cache");
     sender.own_pid.set(20);
     let told = std::cell::RefCell::new(Vec::new());
-    let out = w.run_in(&EJECT, &RealFs, &sys, &|line| {
+    let out = w.run_in(args, &RealFs, &sys, &|line| {
         told.borrow_mut().push(line.clone());
         let out = w.run_in(&cancel_args("10"), &RealFs, &sender, &|_| ());
         assert_eq!(field(result(&out), "outcome"), Some("done"));

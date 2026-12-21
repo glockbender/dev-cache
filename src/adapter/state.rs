@@ -254,6 +254,8 @@ fn holdings(ctx: &Ctx<'_>, names: &[&str], procs: &[Proc], looked: &[PathBuf]) -
                 path,
                 stoppable: false,
                 folder: None,
+                started_by: None,
+                started: Vec::new(),
             })
         })
         .take(MAX_HOLDERS)

@@ -264,7 +264,15 @@ fn every_process_signalled_by_name_is_on_the_list_confirmed() {
     let signalled: Vec<u32> = s.targets().iter().map(|t| t.proc.pid).collect();
     assert_eq!(signalled, vec![300, 400]);
     assert_eq!(s.targets()[0].started_at, 1_000_300);
-    assert_eq!(s.holders[3].line(), "go (300) building, in /Users/me/proj");
+    // go holds nothing itself: it is named for what it started.
+    assert_eq!(
+        s.holders[3].line(),
+        "go (300), which started compile (301), in /Users/me/proj"
+    );
+    assert_eq!(
+        s.holders[0].line(),
+        "compile (301) writing, started by go (300)"
+    );
     assert_eq!(s.holders[1].line(), "vim (400) with a file mapped");
     let json = holdings_json(&s.holders);
     let Json::Arr(items) = &json else {

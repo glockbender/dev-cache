@@ -10,7 +10,6 @@
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use super::size;
 use crate::app::Ctx;
@@ -361,21 +360,7 @@ fn check(ctx: &Ctx<'_>, state: &State, local: &mut Local) -> Result<()> {
         Ok(open) => local.open_by = open,
         Err(e) => local.lsof_failed = Some(e.message().to_owned()),
     }
-    // Every flip creates the link anew, so its own time is the flip's, a
-    // few microseconds early; `ps` gives whole seconds. Rounded up, a
-    // process started in the flip's second counts as started before.
-    let link = ctx.paths.link();
-    let flipped = ctx
-        .fs
-        .symlink_metadata(&link)
-        .and_then(|m| m.modified())
-        .map_err(|e| Error::io("inspect", &link, &e))?
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| {
-            i64::try_from(d.as_secs())
-                .unwrap_or(i64::MAX)
-                .saturating_add(i64::from(d.subsec_nanos() > 0))
-        });
+    let flipped = switch::flipped_at(ctx)?;
     let mut names = switch::writers(state);
     // uv has no writers a switch waits for: it renames what it downloaded
     // into place. Deleting under an install started before the flip could

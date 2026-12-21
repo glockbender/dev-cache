@@ -7,7 +7,7 @@ use crate::fs::RealFs;
 use crate::state::{Previous, Status, ToolRecord};
 use crate::switch::{self, dirty_flag};
 use crate::sys::{ProcInfo, Signal};
-use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
+use crate::testutil::{FakeSys, Steps, TableChange, TempDir, test_paths};
 
 struct World {
     dir: TempDir,
@@ -177,6 +177,79 @@ fn tart_holds_it_too_and_hugging_face_does_not() {
 }
 
 #[test]
+fn a_vm_that_go_test_boots_is_named_with_the_go_command_that_started_it() {
+    let w = World::with_tools(&["go-build", "tart"]);
+    w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+    w.sys.run_proc(4, 3, "/opt/homebrew/bin/tart");
+    let listed = std::cell::RefCell::new(Vec::new());
+    let ask = |holders: &[Holding]| {
+        listed.replace(holders.iter().map(Holding::line).collect());
+        Ok(true)
+    };
+    let s = w.force(&ask).unwrap();
+    assert_eq!(s.outcome, Outcome::Flipped);
+    assert_eq!(
+        *listed.borrow(),
+        [
+            "tart (4) building, started by go (3)",
+            "go (3), which started tart (4)"
+        ]
+    );
+}
+
+#[test]
+fn a_build_started_between_the_last_look_and_the_flip_is_reported_not_stopped() {
+    use std::time::UNIX_EPOCH;
+    let w = World::new();
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap();
+    // The look after the flip finds one that started as it flipped, and
+    // one that started seconds after it.
+    let next = w.sys.table_reads.get() + 2;
+    for (pid, started_at) in [(7, now), (9, now + 5)] {
+        w.sys.table_changes.borrow_mut().push((
+            next,
+            TableChange::Start(ProcInfo {
+                pid,
+                ppid: 1,
+                uid: 501,
+                started_at,
+                path: "/Users/me/.cargo/bin/cargo".into(),
+            }),
+        ));
+    }
+    let s = w.force(&never).unwrap();
+    assert_eq!(s.outcome, Outcome::Flipped);
+    assert!(w.sys.signals.borrow().is_empty(), "not stopped");
+    let f = s.forced.as_ref().unwrap();
+    assert_eq!(f.late.iter().map(|p| p.pid).collect::<Vec<_>>(), [7]);
+    assert_eq!(code(&s), None);
+    let json = s.to_json();
+    assert_eq!(json.get("late").unwrap().as_array().unwrap().len(), 1);
+    let lines = s.lines();
+    assert!(
+        lines.iter().any(|l| l.contains(
+            "cargo (7) started just before the move and was not stopped; what it builds"
+        )),
+        "{lines:?}"
+    );
+    let ev = w.events();
+    let attached = ev.last(Kind::Attached).unwrap();
+    assert!(
+        attached
+            .text
+            .contains("cargo (7) started just before the move"),
+        "{}",
+        attached.text
+    );
+}
+
+#[test]
 fn a_refusal_keeps_the_link_local_and_lists_the_holders() {
     let w = World::new();
     w.cargo_building();
@@ -193,7 +266,10 @@ fn a_refusal_keeps_the_link_local_and_lists_the_holders() {
     assert!(holders.iter().all(|h| h.mode == force::Mode::Running));
     let lines = s.lines();
     assert!(
-        lines[0].starts_with("not switched: cargo (7) building, rustc (8) building still hold"),
+        lines[0].starts_with(
+            "not switched, these still hold the move: cargo (7) building; rustc (8) building, \
+             started by cargo (7). "
+        ),
         "{lines:?}"
     );
     assert!(w.events().last(Kind::Deferred).is_some());

@@ -6,7 +6,8 @@ use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
-/// Fails on writes outside the cancel directory and reads of the volume.
+/// Fails on reads of the volume, and on writes outside the cancel
+/// directory: everywhere for a command that never registers for a cancel.
 struct Guard {
     volumes: PathBuf,
     link: PathBuf,
@@ -97,18 +98,22 @@ impl World {
         self.env.insert(key.to_owned(), value.to_owned());
     }
 
-    fn guard(&self) -> Guard {
+    /// A guard for `args`: only `run` and `grant-access` register for a
+    /// cancel, and `cancel` marks one.
+    fn guard(&self, args: &[&str]) -> Guard {
+        let registers = matches!(args.first(), Some(&("run" | "grant-access" | "cancel")));
         Guard {
             volumes: self.dir.path().join("volumes"),
             link: self.home().join("dev-cache"),
             cancel_dir: Paths::from_env(|k| self.env.get(k).cloned())
                 .ok()
+                .filter(|_| registers)
                 .map(|p| p.cancel_dir()),
         }
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.run_with(args, &self.guard())
+        self.run_with(args, &self.guard(args))
     }
 
     /// [`World::run`] with the file system `fs`.

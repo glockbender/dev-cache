@@ -61,6 +61,7 @@ enum End {
 
 impl End {
     fn result(&self, text: &str) -> Json {
+        let text = clip(text, MAX_TEXT);
         let (outcome, code) = match *self {
             Self::Done => ("done", None),
             Self::Held(_) => ("refused", Some("held")),
@@ -98,6 +99,25 @@ impl End {
 
 /// A command and the lines before its result.
 type Ran = (End, String, Vec<Json>);
+
+/// The most of a result's text that is printed: a line is at most 64 KB.
+const MAX_TEXT: usize = 4096;
+
+/// `text`, cut to at most `max` bytes at a character boundary, with `…`
+/// when cut.
+fn clip(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let room = max.saturating_sub('…'.len_utf8());
+    let end = text
+        .char_indices()
+        .map(|(at, c)| at + c.len_utf8())
+        .take_while(|&end| end <= room)
+        .last()
+        .unwrap_or(0);
+    format!("{}…", text.get(..end).unwrap_or_default())
+}
 
 /// The `result` line of a command the hang watcher took over: it ends
 /// then, with exit 1.

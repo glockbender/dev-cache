@@ -52,19 +52,28 @@ impl Holder {
     /// The LaunchAgent's run.
     #[must_use]
     pub fn is_service(&self) -> bool {
-        self.args.first().is_some_and(|a| a == "agent")
+        self.words().first() == Some(&"agent")
+    }
+
+    /// Its arguments without `--json`, which may come before the command.
+    fn words(&self) -> Vec<&str> {
+        self.args
+            .iter()
+            .map(String::as_str)
+            .filter(|a| *a != "--json")
+            .collect()
     }
 
     /// A command Agent Watch runs.
     #[must_use]
     pub fn is_adapter(&self) -> bool {
-        self.args.first().is_some_and(|a| a == "adapter")
+        self.words().first() == Some(&"adapter")
     }
 
     /// An eject, from a terminal or from Agent Watch, forced or not.
     #[must_use]
     pub fn is_eject(&self) -> bool {
-        match self.args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        match self.words()[..] {
             ["eject", ..] => true,
             ["adapter", "run", action, ..] => action.starts_with("eject"),
             _ => false,
@@ -79,7 +88,8 @@ impl Holder {
         } else if self.is_adapter() {
             format!("another Agent Watch action, pid {}", self.pid)
         } else {
-            let command = self.args.first().map_or("dev-cache", String::as_str);
+            let words = self.words();
+            let command = words.first().copied().unwrap_or("dev-cache");
             format!("a terminal command ({command}), pid {}", self.pid)
         }
     }
@@ -309,6 +319,11 @@ mod tests {
             assert_eq!(h.describe(), "another Agent Watch action, pid 42");
         }
         assert!(!as_args(&["switch", "--force"]).is_eject());
+        // `--json` may come first.
+        let terminal = as_args(&["--json", "eject", "--force"]);
+        assert!(terminal.is_eject());
+        assert_eq!(terminal.describe(), "a terminal command (eject), pid 42");
+        assert!(as_args(&["--json", "agent"]).is_service());
         assert_eq!(
             as_args(&[]).describe(),
             "a terminal command (dev-cache), pid 42"

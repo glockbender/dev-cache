@@ -935,6 +935,15 @@ fn eject_is_offered_as_the_last_switch_found_the_volume() {
     assert_eq!(eject(&w).as_deref(), Some("The disk is not attached"));
     w.run(T0, Volume::NoAccess { mount: w.mount() });
     assert_eq!(eject(&w).as_deref(), Some("Disk access is needed"));
+    // Nor is checking the setup, which `adapter run` refuses then too.
+    assert_eq!(
+        w.at_path(&["actions"]).as_array().unwrap()[1],
+        Json::obj([
+            ("id", Json::str("doctor")),
+            ("enabled", Json::Bool(false)),
+            ("reason", Json::str("Disk access is needed")),
+        ])
+    );
     w.run(T0, w.ready());
     w.run(T0, Volume::Denied { mount: w.mount() });
     assert_eq!(eject(&w).as_deref(), Some("macOS denies disk access"));
@@ -946,7 +955,7 @@ fn eject_is_offered_as_the_last_switch_found_the_volume() {
         },
     );
     assert_eq!(eject(&w).as_deref(), Some("The disk does not answer"));
-    // Checking the setup is always offered.
+    // Checking the setup is offered with access.
     let actions = w.at_path(&["actions"]);
     assert_eq!(
         actions.as_array().unwrap()[1],

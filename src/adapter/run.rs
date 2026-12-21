@@ -13,7 +13,7 @@ use crate::access::{self, Gate};
 use crate::app::Ctx;
 use crate::doctor::{self, Level};
 use crate::eject::{self, Eject};
-use crate::force::holdings_json;
+use crate::force::Holding;
 use crate::json::Json;
 use crate::lock::{self, Lock};
 use crate::state::State;
@@ -25,8 +25,9 @@ const EJECT_WAIT: Duration = Duration::from_secs(30);
 /// How often a wait for the lock asks who holds it.
 const LOOK: Duration = Duration::from_secs(1);
 
-/// At most this many holders in a line: one is at most 64 KB.
-const MAX_HOLDERS: usize = 100;
+/// The most bytes a list of holders takes in a line, which is at most
+/// 64 KB with its text.
+const HOLDERS_BYTES: usize = 48 * 1024;
 
 /// The actions, as `describe` lists them.
 pub(super) const ACTIONS: [&str; 2] = ["eject", "doctor"];
@@ -169,10 +170,23 @@ pub(super) fn ended(e: &Eject) -> Ran {
     if e.succeeded() {
         return (End::Done, text, Vec::new());
     }
-    let holders = &e.detail().holders;
-    let holders = holdings_json(holders.get(..MAX_HOLDERS).unwrap_or(holders));
+    let holders = fitting(&e.detail().holders);
     let line = Json::obj([("type", Json::str("holders")), ("holders", holders.clone())]);
     (End::Held(holders), text, vec![line])
+}
+
+/// As many of `holders` as fit in [`HOLDERS_BYTES`], in their order.
+pub(super) fn fitting(holders: &[Holding]) -> Json {
+    let mut size = 2;
+    let fit = holders
+        .iter()
+        .map(Holding::to_json)
+        .take_while(|h| {
+            size += h.to_line().len() + 1;
+            size <= HOLDERS_BYTES
+        })
+        .collect();
+    Json::Arr(fit)
 }
 
 /// Takes the lock, waiting as long as it takes, and telling in `progress`

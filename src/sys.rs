@@ -2199,8 +2199,14 @@ mod tests {
         assert!(sys.signature(Path::new("/bin/ls")).is_err());
         assert!(start.elapsed() < Duration::from_secs(5));
 
-        // One that ends well and prints no requirement tells nothing.
+        // One that ends well and prints no requirement tells nothing. With
+        // the usual limit: under load a shell can take more than 300 ms to
+        // start, and only the output is checked here.
         fs::write(&codesign, "#!/bin/sh\necho Executable=/bin/ls\n").unwrap();
+        let sys = RealSys {
+            timeout: None,
+            ..sys
+        };
         let err = sys.designated(Path::new("/bin/ls")).unwrap_err();
         assert!(
             err.message().contains("printed no designated requirement"),

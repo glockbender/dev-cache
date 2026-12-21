@@ -294,6 +294,9 @@ pub struct FakeSys {
     pub cancel_at_signal: Cell<bool>,
     /// `lsof_runs` when [`FakeSys::cancel_at_signal`] cancelled.
     pub lsof_at_cancel: Cell<Option<usize>>,
+    /// What `started_at` answers for a pid instead of the table: a process
+    /// that ended and whose pid another took after the last snapshot.
+    pub started_since: RefCell<BTreeMap<u32, Option<i64>>>,
     /// This process's id.
     pub own_pid: Cell<u32>,
     /// This process's arguments.
@@ -463,6 +466,7 @@ impl FakeSys {
             open_after_signal: RefCell::default(),
             cancel_at_signal: Cell::new(false),
             lsof_at_cancel: Cell::new(None),
+            started_since: RefCell::default(),
         }
     }
 
@@ -839,6 +843,9 @@ impl Sys for FakeSys {
         self.age.get()
     }
     fn started_at(&self, pid: u32) -> Option<i64> {
+        if let Some(since) = self.started_since.borrow().get(&pid) {
+            return *since;
+        }
         self.table
             .borrow()
             .iter()

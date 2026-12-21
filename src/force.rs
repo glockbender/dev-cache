@@ -476,6 +476,19 @@ impl Tracked {
         }
     }
 
+    /// [`Tracked::alive`], each with its start.
+    fn alive_since(&self, table: &[ProcInfo]) -> Vec<(Proc, i64)> {
+        self.0
+            .iter()
+            .filter(|(p, start)| {
+                table
+                    .iter()
+                    .any(|t| t.pid == p.pid && t.started_at == *start)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// The tracked processes still running: same pid, same start.
     fn alive(&self, table: &[ProcInfo]) -> Vec<Proc> {
         self.0
@@ -532,7 +545,7 @@ fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool, by: &str) 
         let table = ctx.sys.process_table()?;
         let guard = Guard::new(ctx, &table_by_pid(&table));
         tracked.grow(&table, &guard);
-        let sent = tracked.alive(&table);
+        let sent = tracked.alive_since(&table);
         if sent.is_empty() {
             break;
         }
@@ -542,7 +555,20 @@ fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool, by: &str) 
             break;
         }
         *signalled = true;
-        for p in &sent {
+        for (p, start) in &sent {
+            // The snapshot is older than this signal by the survey and the
+            // signals before it: a pid freed and taken since is another
+            // process. Asked again right before, the window is one `ps`
+            // long; macOS has no call that signals a process by identity.
+            if ctx.sys.started_at(p.pid) != Some(*start) {
+                ctx.log(&format!(
+                    "{} ({}) ended before SIG{}; not signalled",
+                    p.name,
+                    p.pid,
+                    signal.as_str()
+                ));
+                continue;
+            }
             if let Err(e) = ctx.sys.signal(p.pid, signal) {
                 ctx.log(&format!(
                     "could not send SIG{} to {} ({}): {e}",
@@ -552,6 +578,7 @@ fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool, by: &str) 
                 ));
             }
         }
+        let sent: Vec<Proc> = sent.into_iter().map(|(p, _)| p).collect();
         ctx.log(&format!(
             "{by} sent SIG{} to {}",
             signal.as_str(),

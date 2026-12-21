@@ -2261,6 +2261,11 @@ mod tests {
         let w = World::with_tools(&["cargo-build"]);
         w.attach();
         cargo_building(&w);
+        // The compiler ends at its own SIGINT, not with cargo's.
+        w.sys
+            .ends_at
+            .borrow_mut()
+            .insert(8, Some(crate::sys::Signal::Int));
         let asked = std::cell::Cell::new(0);
         let e = forced_eject(&w, &yes_to_all(&asked));
         assert!(e.succeeded(), "{e:?}");

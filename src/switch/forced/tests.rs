@@ -119,6 +119,8 @@ fn it_stops_cargo_and_flips_while_go_runs_without_listing_open_files() {
     let w = World::new();
     w.cargo_building();
     w.go_running();
+    // The compiler ends at its own SIGINT, not with cargo's.
+    w.sys.ends_at.borrow_mut().insert(8, Some(Signal::Int));
     let asked = Cell::new(0);
     let s = w.force(&answering(true, &asked)).unwrap();
     assert_eq!(s.outcome, Outcome::Flipped);

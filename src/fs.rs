@@ -5,7 +5,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -55,12 +55,14 @@ pub trait Fs {
         fs::remove_dir(path)
     }
 
-    /// Sets the permission bits of `path`, following a final symlink.
+    /// Gives the owner full access to the folder `path` if it lacks it (Go
+    /// marks extracted modules read-only), never through a link: see
+    /// [`make_writable`].
     ///
     /// # Errors
-    /// Any I/O error.
-    fn set_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    /// Any I/O error, or `path` changed while it was opened.
+    fn make_writable(&self, path: &Path) -> io::Result<()> {
+        make_writable(path)
     }
 
     /// Renames `from` to `to`, replacing a file there.
@@ -185,16 +187,83 @@ impl Fs for RealFs {
         fs::remove_file(path)
     }
 
+    /// std's removal works through file descriptors and removes a link
+    /// swapped in as a link; only a tree it cannot remove for lack of
+    /// permission is made writable, and removed again.
     fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
-        make_tree_writable(path)?;
-        fs::remove_dir_all(path)
+        match fs::remove_dir_all(path) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                make_tree_writable(path)?;
+                fs::remove_dir_all(path)
+            }
+            other => other,
+        }
     }
 }
 
+/// `O_NOFOLLOW` of macOS's `<fcntl.h>`: opening a link fails. Other
+/// systems use other values; this tool runs only on macOS.
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW: i32 = 0x0100;
+
+/// Gives the owner full access to the folder `path` if it lacks it.
+///
+/// The change goes through a handle opened without following a link and
+/// checked to be the folder `path` named when looked at, so a folder
+/// swapped for a link meanwhile is not changed, nor what the link leads
+/// to. A link, a file, or nothing at `path` is left alone.
+///
+/// # Errors
+/// Any I/O error, or `path` changed while it was opened.
+pub fn make_writable(path: &Path) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    let mode = meta.permissions().mode();
+    if !meta.is_dir() || mode & 0o700 == 0o700 {
+        return Ok(());
+    }
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)?;
+    let now = dir.metadata()?;
+    if (now.dev(), now.ino()) != (meta.dev(), meta.ino()) {
+        return Err(io::Error::other(format!(
+            "{} changed while it was made writable; left as it is",
+            path.display()
+        )));
+    }
+    dir.set_permissions(fs::Permissions::from_mode(mode | 0o700))
+}
+
+/// Makes every folder of the tree at `path` writable for its owner, each
+/// as [`make_writable`] does. The tree is walked by name, and the folders
+/// above each one are checked, right before it is changed, to be those
+/// listed: a folder swapped for a link meanwhile stops the walk. Only a
+/// swap in the instant between that check and the change leads it outside,
+/// where it makes a folder writable for its owner and removes nothing.
 /// Entries that vanish meanwhile (a build deleting its temporary files)
-/// are skipped: they need no permission change.
+/// are skipped.
 fn make_tree_writable(path: &Path) -> io::Result<()> {
+    writable_tree(path, &mut Vec::new())
+}
+
+/// [`make_tree_writable`] for `path`, the folders above it being `above`
+/// with their device and inode.
+fn writable_tree(path: &Path, above: &mut Vec<(PathBuf, (u64, u64))>) -> io::Result<()> {
     let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    for (dir, id) in above.iter() {
+        let meta = fs::symlink_metadata(dir)?;
+        if !meta.is_dir() || (meta.dev(), meta.ino()) != *id {
+            return Err(io::Error::other(format!(
+                "{} changed while it was made writable; left as it is",
+                dir.display()
+            )));
+        }
+    }
+    make_writable(path)?;
     let meta = match fs::symlink_metadata(path) {
         Err(e) if gone(&e) => return Ok(()),
         other => other?,
@@ -202,18 +271,15 @@ fn make_tree_writable(path: &Path) -> io::Result<()> {
     if !meta.is_dir() {
         return Ok(());
     }
-    let mut perms = meta.permissions();
-    if perms.mode() & 0o700 != 0o700 {
-        perms.set_mode(perms.mode() | 0o700);
-        fs::set_permissions(path, perms)?;
-    }
     let entries = match fs::read_dir(path) {
         Err(e) if gone(&e) => return Ok(()),
         other => other?,
     };
+    above.push((path.to_path_buf(), (meta.dev(), meta.ino())));
     for entry in entries {
-        make_tree_writable(&entry?.path())?;
+        writable_tree(&entry?.path(), above)?;
     }
+    above.pop();
     Ok(())
 }
 
@@ -280,6 +346,37 @@ mod tests {
         fs::set_permissions(&tree, fs::Permissions::from_mode(0o555)).unwrap();
         RealFs.remove_dir_all(&tree).unwrap();
         assert!(!tree.exists());
+    }
+
+    #[test]
+    fn remove_dir_all_removes_a_link_as_a_link() {
+        let dir = TempDir::new();
+        let kept = dir.path().join("kept");
+        fs::create_dir_all(&kept).unwrap();
+        fs::write(kept.join("f"), "").unwrap();
+        let tree = dir.path().join("tree");
+        fs::create_dir_all(&tree).unwrap();
+        symlink(&kept, tree.join("link")).unwrap();
+        RealFs.remove_dir_all(&tree).unwrap();
+        assert!(kept.join("f").exists());
+    }
+
+    #[test]
+    fn make_writable_changes_only_a_read_only_folder_itself() {
+        let dir = TempDir::new();
+        let folder = dir.path().join("ro");
+        fs::create_dir_all(&folder).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        // A link to it is left alone, as is what it leads to.
+        let link = dir.path().join("link");
+        symlink(&folder, &link).unwrap();
+        RealFs.make_writable(&link).unwrap();
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&folder), 0o555);
+        RealFs.make_writable(&folder).unwrap();
+        assert_eq!(mode(&folder), 0o755);
+        // Nothing there is nothing to do.
+        RealFs.make_writable(&dir.path().join("gone")).unwrap();
     }
 
     #[test]

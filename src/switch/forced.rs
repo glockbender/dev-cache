@@ -28,8 +28,26 @@ use crate::volume::Volume;
 /// The command, as logs and lines name it.
 const NAME: &str = "switch --force";
 
-/// What a process that started just before the flip may do.
-pub(super) const LATE: &str = "what it builds may mix both folders";
+impl Forced {
+    /// What the look right after the flip found, for a person; `None` when
+    /// it found nothing.
+    #[must_use]
+    pub fn late_text(&self) -> Option<String> {
+        match &self.late {
+            Late::Nothing => None,
+            Late::Found(late) => Some(format!(
+                "{} started just before the move and {} not stopped; what it builds may mix \
+                 both folders",
+                describe_procs(late),
+                if late.len() == 1 { "was" } else { "were" },
+            )),
+            Late::Unknown(e) => Some(format!(
+                "it could not look for a build started just before the move ({e}); one may mix \
+                 both folders"
+            )),
+        }
+    }
+}
 
 /// How many times one forced switch stops what holds it: builds that keep
 /// starting refuse it after that.
@@ -49,7 +67,20 @@ pub struct Forced {
     pub waits: bool,
     /// What would hold it, started after the last look and no later than
     /// the flip: not stopped, and it may mix both folders.
-    pub late: Vec<Proc>,
+    pub late: Late,
+}
+
+/// What a look right after the flip found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Late {
+    /// Nothing; or nothing was looked for before the flip, so nothing can
+    /// have slipped past a look.
+    #[default]
+    Nothing,
+    /// These started after the last look and no later than the flip.
+    Found(Vec<Proc>),
+    /// The look failed, for this reason.
+    Unknown(String),
 }
 
 impl Forced {
@@ -66,7 +97,14 @@ impl Forced {
             ),
             ("holders".to_owned(), holdings_json(&self.holders)),
             ("stopped".to_owned(), targets_json(&self.stopped)),
-            ("late".to_owned(), procs_json(&self.late)),
+            (
+                "late".to_owned(),
+                match &self.late {
+                    Late::Nothing => Json::Arr(Vec::new()),
+                    Late::Found(late) => procs_json(late),
+                    Late::Unknown(_) => Json::Null,
+                },
+            ),
         ]
     }
 
@@ -77,13 +115,8 @@ impl Forced {
             let stopped: Vec<String> = self.stopped.iter().map(Target::line).collect();
             lines.push(format!("{NAME} stopped {}", stopped.join(", ")));
         }
-        if !self.late.is_empty() {
-            lines.push(format!(
-                "{NAME}: {} started just before the move and {} not stopped; {}",
-                describe_procs(&self.late),
-                if self.late.len() == 1 { "was" } else { "were" },
-                LATE
-            ));
+        if let Some(late) = self.late_text() {
+            lines.push(format!("{NAME}: {late}"));
         }
         if self.waits {
             lines.push(format!(
@@ -139,12 +172,25 @@ pub fn force(ctx: &Ctx<'_>, state: &State, volume: Volume, confirm: Confirm<'_>)
         return refused;
     }
     let mut detail = Detail::default();
+    // Whether it looked for holders before the flip and found none: with
+    // the link missing or elsewhere, nothing is looked for.
+    let mut looked = false;
     let mut switched = apply_with(
         ctx,
         state,
         volume,
         Duration::ZERO,
-        &mut |result, recovering| clear(ctx, state, result, recovering, confirm, &mut detail),
+        &mut |result, recovering| {
+            clear(
+                ctx,
+                state,
+                result,
+                recovering,
+                confirm,
+                &mut detail,
+                &mut looked,
+            )
+        },
     );
     match &mut switched {
         Ok(s) => {
@@ -156,10 +202,10 @@ pub fn force(ctx: &Ctx<'_>, state: &State, volume: Volume, confirm: Confirm<'_>)
                 Outcome::Deferred(procs) if waits => running(ctx, procs),
                 _ => detail.holders,
             };
-            let late = if s.outcome == Outcome::Flipped {
+            let late = if s.outcome == Outcome::Flipped && looked {
                 late(ctx, state)
             } else {
-                Vec::new()
+                Late::Nothing
             };
             s.forced = Some(Forced {
                 holders,
@@ -177,7 +223,8 @@ pub fn force(ctx: &Ctx<'_>, state: &State, volume: Volume, confirm: Confirm<'_>)
 
 /// Clears the way for the flip: stops what holds it once `confirm` agrees,
 /// and looks again. `recovering`: the volume about to be recovered, which
-/// files open for writing in its `dev-cache` folder hold too.
+/// files open for writing in its `dev-cache` folder hold too. `looked`
+/// turns true once a look finds nothing that holds it.
 fn clear(
     ctx: &Ctx<'_>,
     state: &State,
@@ -185,6 +232,7 @@ fn clear(
     recovering: Option<&Path>,
     confirm: Confirm<'_>,
     detail: &mut Detail,
+    looked: &mut bool,
 ) -> Result<bool> {
     let names = holding_writers(state);
     let mut rounds = 0;
@@ -214,6 +262,7 @@ fn clear(
             None => Holders::default(),
         };
         if running.is_empty() && writing.list.is_empty() {
+            *looked = true;
             return Ok(true);
         }
         let found = force::survey(ctx, &table, &writing, &running);
@@ -252,23 +301,30 @@ fn clear(
 }
 
 /// What would hold the switch and started no later than its flip: after
-/// the last look, which found nothing, so it was not stopped.
-fn late(ctx: &Ctx<'_>, state: &State) -> Vec<Proc> {
+/// the last look, which found none, so it was not stopped.
+fn late(ctx: &Ctx<'_>, state: &State) -> Late {
     let names = holding_writers(state);
     match flipped_at(ctx).and_then(|flipped| Ok((flipped, ctx.sys.process_table()?))) {
-        Ok((flipped, table)) => table
-            .iter()
-            .filter(|p| names.contains(&p.name()) && p.started_at <= flipped)
-            .map(|p| Proc {
-                pid: p.pid,
-                name: p.name().to_owned(),
-            })
-            .collect(),
+        Ok((flipped, table)) => {
+            let late: Vec<Proc> = table
+                .iter()
+                .filter(|p| names.contains(&p.name()) && p.started_at <= flipped)
+                .map(|p| Proc {
+                    pid: p.pid,
+                    name: p.name().to_owned(),
+                })
+                .collect();
+            if late.is_empty() {
+                Late::Nothing
+            } else {
+                Late::Found(late)
+            }
+        }
         Err(e) => {
             ctx.log(&format!(
                 "{NAME}: could not look for builds started just before the move: {e}"
             ));
-            Vec::new()
+            Late::Unknown(e.message().to_owned())
         }
     }
 }

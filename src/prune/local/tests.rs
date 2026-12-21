@@ -1,10 +1,10 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::*;
-use crate::fs::RealFs;
+use crate::fs::{Fs, RealFs};
 use crate::state::{Previous, Status, ToolRecord};
 use crate::sys::ProcInfo;
 use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
@@ -57,9 +57,12 @@ impl World {
         w
     }
     fn ctx(&self) -> Ctx<'_> {
+        self.ctx_with(&RealFs)
+    }
+    fn ctx_with<'a>(&'a self, fs: &'a dyn Fs) -> Ctx<'a> {
         Ctx {
             paths: self.paths.clone(),
-            fs: &RealFs,
+            fs,
             sys: &self.sys,
             exe: PathBuf::from("/x"),
         }
@@ -117,6 +120,91 @@ fn answering(answer: bool, asked: &Cell<usize>) -> impl Fn(&[Size]) -> Result<bo
 
 fn never(_: &[Size]) -> Result<bool> {
     panic!("asked")
+}
+
+/// The real file system, recording each change with the guarded section it
+/// ran in (0 for none), and calling `after` once each change or look at a
+/// path is done.
+struct Recording<'a> {
+    changes: RefCell<Vec<(&'static str, PathBuf, usize)>>,
+    after: Box<After<'a>>,
+}
+
+/// What [`Recording`] calls after each change or look: its kind and path.
+type After<'a> = dyn Fn(&'static str, &Path) + 'a;
+
+impl<'a> Recording<'a> {
+    fn new(after: impl Fn(&'static str, &Path) + 'a) -> Self {
+        Self {
+            changes: RefCell::default(),
+            after: Box::new(after),
+        }
+    }
+    fn note<T>(&self, what: &'static str, path: &Path, done: T) -> T {
+        if what != "look" {
+            let section = watch::SECTION.with(Cell::get);
+            self.changes
+                .borrow_mut()
+                .push((what, path.to_path_buf(), section));
+        }
+        (self.after)(what, path);
+        done
+    }
+    fn paths(&self, what: &str) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = self
+            .changes
+            .borrow()
+            .iter()
+            .filter(|c| c.0 == what)
+            .map(|c| c.1.clone())
+            .collect();
+        paths.sort();
+        paths
+    }
+}
+
+impl Fs for Recording<'_> {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        RealFs.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        RealFs.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        RealFs.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.note("file", path, RealFs.remove_file(path))
+    }
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.note("tree", path, RealFs.remove_dir_all(path))
+    }
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        self.note("dir", path, RealFs.remove_dir(path))
+    }
+    fn make_writable(&self, path: &Path) -> io::Result<()> {
+        self.note("writable", path, RealFs.make_writable(path))
+    }
+    fn symlink_metadata(&self, path: &Path) -> io::Result<fs::Metadata> {
+        self.note("look", path, RealFs.symlink_metadata(path))
+    }
+}
+
+/// Swaps the folder `dir` for a link to `to`, keeping it aside.
+fn swap_for_link(dir: &Path, to: &Path) {
+    let mut aside = dir.as_os_str().to_owned();
+    aside.push(".aside");
+    fs::rename(dir, aside).unwrap();
+    symlink(to, dir).unwrap();
+}
+
+/// A folder of `tree`'s files, relative paths each, under `root`.
+fn lay_out(root: &Path, tree: &[&str]) {
+    for file in tree {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "x").unwrap();
+    }
 }
 
 fn outcome(l: &Local) -> String {
@@ -407,8 +495,35 @@ fn an_install_of_uv_started_before_the_flip_refuses_it() {
 /// Once the watcher took the process over (the volume stopped answering,
 /// and the link points to the local folder again), nothing more is deleted:
 /// the deleting thread waits for the end of the process.
+/// Set in the child process `once_taken_over_nothing_more_is_deleted`
+/// starts.
+const CHILD: &str = "DEV_CACHE_TEST_TAKEN_OVER";
+
 #[test]
 fn once_taken_over_nothing_more_is_deleted() {
+    // A takeover parks every thread of its process that enters a guarded
+    // section after it, and plain `cargo test` runs tests as threads of one
+    // process: it happens in a child, which ends with the test.
+    let child = "prune::local::tests::taken_over_in_a_child";
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([child, "--exact", "--include-ignored", "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
+}
+
+#[test]
+#[ignore = "runs in a child process of once_taken_over_nothing_more_is_deleted"]
+fn taken_over_in_a_child() {
+    if std::env::var_os(CHILD).is_none() {
+        return;
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let w = World::new();
@@ -439,4 +554,131 @@ fn once_taken_over_nothing_more_is_deleted() {
     assert!(local.join("cargo-build/ab/cdef/lib.rlib").exists());
     // The waiting thread never drops its world.
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn each_unit_goes_in_a_guarded_step_of_its_own() {
+    let w = World::new();
+    let local = w.paths.local_target();
+    let build = "cargo-build/ab/cdef/debug";
+    let module = "go-mod/example.com/m@v1.0.0";
+    lay_out(
+        &local,
+        &[
+            "go-build/00/b",
+            &format!("{build}/deps/x.rlib"),
+            &format!("{build}/deps/y.rlib"),
+            &format!("{build}/incremental/m-1/s-1/q.bin"),
+            &format!("{module}/go.mod"),
+            &format!("{module}/sub/f.go"),
+            "go-mod/cache/download/example.com/m/@v/v1.0.0.zip",
+            "go-mod/cache/download/example.com/n/@v/v1.0.0.zip",
+        ],
+    );
+    // Go leaves an extracted module read-only.
+    for dir in [format!("{module}/sub"), module.to_owned()] {
+        fs::set_permissions(local.join(dir), fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let rec = Recording::new(|_, _| {});
+    let yes = |_: &[Size]| Ok(true);
+    let done = prune(&w.ctx_with(&rec), &w.state, &|| w.ready(), false, &yes).unwrap();
+    assert!(done.failed.is_empty(), "{:?}", done.failed);
+    let changes = rec.changes.borrow().clone();
+    // Each change ran in a guarded section, one of its own.
+    assert!(changes.iter().all(|c| c.2 > 0), "{changes:?}");
+    let mut sections: Vec<usize> = changes.iter().map(|c| c.2).collect();
+    sections.dedup();
+    assert_eq!(sections.len(), changes.len(), "{changes:?}");
+    // Removed whole: one cached thing each, never what holds several.
+    assert_eq!(
+        rec.paths("tree"),
+        [
+            &format!("{build}/incremental/m-1"),
+            "go-mod/cache/download/example.com/m/@v",
+            "go-mod/cache/download/example.com/n/@v",
+            module,
+        ]
+        .map(|p| local.join(p))
+    );
+    let files = rec.paths("file");
+    for file in ["go-build/00/a", "go-build/00/b", "go-build/out"] {
+        assert!(files.contains(&local.join(file)), "{file}: {files:?}");
+    }
+    assert!(files.contains(&local.join(format!("{build}/deps/x.rlib"))));
+    assert!(fs::read_dir(local.join("go-mod")).unwrap().next().is_none());
+    assert!(w.outside().join("keep").exists());
+}
+
+#[test]
+fn a_folder_swapped_for_a_link_while_emptied_leads_nowhere_outside() {
+    let w = World::new();
+    let local = w.paths.local_target();
+    let cache = local.join("go-mod/cache");
+    lay_out(
+        &local,
+        &["go-mod/cache/download/example.com/m/@v/v1.0.0.zip"],
+    );
+    let elsewhere = w.dir.path().join("elsewhere");
+    lay_out(&elsewhere, &["download/example.com/m/@v/v1.0.0.zip"]);
+    // Swapped once the folder is listed and made writable.
+    let rec = Recording::new(|what, path| {
+        if what == "writable" && path == cache {
+            swap_for_link(&cache, &elsewhere);
+        }
+    });
+    let yes = |_: &[Size]| Ok(true);
+    let done = prune(&w.ctx_with(&rec), &w.state, &|| w.ready(), false, &yes).unwrap();
+    assert!(
+        elsewhere
+            .join("download/example.com/m/@v/v1.0.0.zip")
+            .exists()
+    );
+    assert_eq!(
+        done.failed,
+        [(
+            cache.join("download"),
+            "a link or a file, not followed".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn a_folder_swapped_for_a_link_just_before_it_is_listed_is_not_followed() {
+    let w = World::new();
+    let local = w.paths.local_target();
+    let cache = local.join("go-mod/cache");
+    lay_out(&local, &["go-mod/cache/download/a.zip"]);
+    let elsewhere = w.dir.path().join("elsewhere");
+    lay_out(&elsewhere, &["download/a.zip"]);
+    // Swapped right after the walk looked at it, before it is listed.
+    let armed = Cell::new(false);
+    let rec = Recording::new(|what, path| {
+        if what == "writable" && path == local.join("go-mod") {
+            armed.set(true);
+        } else if what == "look" && path == cache && armed.replace(false) {
+            swap_for_link(&cache, &elsewhere);
+        }
+    });
+    let yes = |_: &[Size]| Ok(true);
+    let done = prune(&w.ctx_with(&rec), &w.state, &|| w.ready(), false, &yes).unwrap();
+    assert!(elsewhere.join("download/a.zip").exists());
+    assert_eq!(
+        done.failed,
+        [(cache.clone(), "a link or a file, not followed".to_owned())]
+    );
+}
+
+#[test]
+fn a_local_folder_swapped_for_a_link_while_asked_is_not_followed() {
+    let w = World::new();
+    let local = w.paths.local_target();
+    let elsewhere = w.dir.path().join("elsewhere");
+    lay_out(&elsewhere, &["go-build/00/z"]);
+    let ask = |_: &[Size]| {
+        swap_for_link(&local, &elsewhere);
+        Ok(true)
+    };
+    let err = w.prune(false, &ask).unwrap_err();
+    assert!(err.message().contains("is not a folder"), "{err}");
+    assert!(elsewhere.join("go-build/00/z").exists());
 }

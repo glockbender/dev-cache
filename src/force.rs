@@ -162,9 +162,16 @@ pub struct Holding {
 
 impl Holding {
     /// The contract's form: `pid`, `started_at`, `name`, `mode`, `path`,
-    /// `stoppable`.
+    /// `stoppable`; with dev-cache's `started_by` (`pid` and `name`, or
+    /// null) and `started` (a list of those).
     #[must_use]
     pub fn to_json(&self) -> Json {
+        let proc = |p: &Proc| {
+            Json::obj([
+                ("pid", Json::Int(i64::from(p.pid))),
+                ("name", Json::str(p.name.clone())),
+            ])
+        };
         Json::obj([
             ("pid", Json::Int(i64::from(self.proc.pid))),
             ("started_at", Json::Int(self.started_at)),
@@ -175,6 +182,14 @@ impl Holding {
                 Json::opt_str(self.path.as_ref().map(|p| p.display().to_string())),
             ),
             ("stoppable", Json::Bool(self.stoppable)),
+            (
+                "started_by",
+                self.started_by.as_ref().map_or(Json::Null, proc),
+            ),
+            (
+                "started",
+                Json::Arr(self.started.iter().map(proc).collect()),
+            ),
         ])
     }
 

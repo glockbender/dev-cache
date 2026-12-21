@@ -94,7 +94,7 @@ pub(super) fn run(
         sys: env.sys,
         exe: env.exe.clone(),
     };
-    checked(&ctx, &state, action, confirm, progress)
+    checked(&ctx, action, confirm, progress)
 }
 
 fn load_state(fs: &dyn crate::fs::Fs, paths: &Paths) -> std::result::Result<State, Ran> {
@@ -110,13 +110,7 @@ fn load_state(fs: &dyn crate::fs::Fs, paths: &Paths) -> std::result::Result<Stat
 }
 
 /// [`run`], once this process looks for its cancel mark.
-fn checked(
-    ctx: &Ctx<'_>,
-    state: &State,
-    action: &str,
-    confirm: Option<&str>,
-    progress: &dyn Fn(&Json),
-) -> Ran {
+fn checked(ctx: &Ctx<'_>, action: &str, confirm: Option<&str>, progress: &dyn Fn(&Json)) -> Ran {
     if let Some(ran) = preflight(ctx, action != "doctor") {
         return ran;
     }
@@ -129,7 +123,7 @@ fn checked(
         _ => confirm
             .and_then(|t| token::take(ctx, t, action))
             .map_or_else(
-                || ask(ctx, state),
+                || ask_queued(ctx, progress),
                 |claimed| eject(ctx, Some(&claimed), progress),
             ),
     }
@@ -220,21 +214,11 @@ fn not_ready(state: &State, found: &Volume) -> Ran {
 /// `eject`, as in a terminal, once the lock is taken. A claimed
 /// confirmation allows a forced eject while it is still valid.
 fn eject(ctx: &Ctx<'_>, claimed: Option<&Claimed>, progress: &dyn Fn(&Json)) -> Ran {
-    let lock = match wait_for_lock(ctx, progress) {
-        Ok(lock) => lock,
+    let (lock, state, ctx) = match queued(ctx, progress) {
+        Ok(queued) => queued,
         Err(ran) => return ran,
     };
-    // Setup, the access record and the service can change while we queue.
-    let state = match load_state(ctx.fs, &ctx.paths) {
-        Ok(state) => state,
-        Err(ran) => return ran,
-    };
-    let ctx = &Ctx {
-        paths: ctx.paths.clone().with_volume_name(&state.volume_name),
-        fs: ctx.fs,
-        sys: ctx.sys,
-        exe: ctx.exe.clone(),
-    };
+    let ctx = &ctx;
     if !ctx.sys.cancelled() {
         if let Some(ran) = preflight(ctx, true) {
             return ran;
@@ -297,6 +281,40 @@ fn ask(ctx: &Ctx<'_>, state: &State) -> Ran {
         return held(&text, &survey.holders);
     }
     needs_confirmation(ctx, state, &survey.holders)
+}
+
+/// Takes the lock, then reads the setup again: it, the access record and
+/// the service can change while a run queues.
+fn queued<'a>(
+    ctx: &Ctx<'a>,
+    progress: &dyn Fn(&Json),
+) -> std::result::Result<(Lock, State, Ctx<'a>), Ran> {
+    let lock = wait_for_lock(ctx, progress)?;
+    let state = load_state(ctx.fs, &ctx.paths)?;
+    let ctx = Ctx {
+        paths: ctx.paths.clone().with_volume_name(&state.volume_name),
+        fs: ctx.fs,
+        sys: ctx.sys,
+        exe: ctx.exe.clone(),
+    };
+    Ok((lock, state, ctx))
+}
+
+/// [`ask`] under the lock: a dev-cache run, the LaunchAgent's included,
+/// rewrites the volume's flags under it, and caught at that by `lsof` it
+/// is a holder no answer would let be stopped.
+fn ask_queued(ctx: &Ctx<'_>, progress: &dyn Fn(&Json)) -> Ran {
+    let (_lock, state, ctx) = match queued(ctx, progress) {
+        Ok(queued) => queued,
+        Err(ran) => return ran,
+    };
+    if ctx.sys.cancelled() {
+        return cancelled("nothing was changed");
+    }
+    if let Some(ran) = preflight(&ctx, true) {
+        return ran;
+    }
+    ask(&ctx, &state)
 }
 
 /// `needs_confirmation` for `holders`, with a token covering those it

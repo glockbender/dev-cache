@@ -340,6 +340,58 @@ fn with_a_recovery_owed_a_writer_ps_does_not_show_yet_is_looked_for_again() {
 }
 
 #[test]
+fn a_disk_attached_again_unnoticed_waits_for_cargo_as_switch_does_and_names_it() {
+    use crate::sys::Attachment;
+    let w = World::new();
+    let attach = |since| {
+        *w.sys.attachment.borrow_mut() = Some(Attachment {
+            boot: "B-1".into(),
+            device: "disk9s1".into(),
+            since,
+        });
+    };
+    attach(1);
+    assert_eq!(w.force(&never).unwrap().outcome, Outcome::Flipped);
+    attach(2);
+    w.cargo_building();
+    w.sys.procs.borrow_mut().push(Proc {
+        pid: 7,
+        name: "cargo".into(),
+    });
+    let s = w.force(&never).unwrap();
+    assert!(s.reattached);
+    assert!(matches!(&s.outcome, Outcome::Deferred(p) if p[0].pid == 7));
+    assert_eq!(w.link(), Some(w.external()), "never moved under the build");
+    assert!(w.sys.signals.borrow().is_empty());
+    assert_eq!(code(&s), Some("held".to_owned()));
+    let f = s.forced.as_ref().unwrap();
+    assert!(f.waits);
+    assert_eq!(f.holders.len(), 1);
+    assert_eq!(f.holders[0].proc.pid, 7);
+    let lines = s.lines();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("stops no build for the recovery")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.starts_with("not switched")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_volume_it_may_not_switch_to_is_recorded_for_agent_watch() {
+    let w = World::new();
+    w.state.save(&RealFs, &w.paths).unwrap();
+    let err = force(&w.ctx(), &w.state, Volume::Absent, &never).unwrap_err();
+    assert!(err.message().starts_with("not switched"), "{err}");
+    let file = std::fs::read_to_string(w.paths.adapter_state_file()).unwrap();
+    assert!(file.contains("switch failed"), "{file}");
+}
+
+#[test]
 fn on_the_volume_already_it_stops_nothing() {
     let w = World::new();
     switch::apply(&w.ctx(), &w.state, w.ready(), Duration::ZERO).unwrap();

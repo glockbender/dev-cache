@@ -355,6 +355,59 @@ fn eject_force_needs_a_terminal_or_yes() {
 }
 
 #[test]
+fn switch_takes_force_and_yes() {
+    assert_eq!(parsed("switch --force"), Command::SwitchForce(false));
+    assert_eq!(parsed("switch --force --yes"), Command::SwitchForce(true));
+    assert_eq!(
+        parse(&args("--json switch --force --yes")).unwrap().command,
+        Command::SwitchForce(true)
+    );
+    for bad in [
+        "switch --yes",
+        "switch --force --wait 3",
+        "--json switch --force",
+    ] {
+        let err = parse(&args(bad)).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{bad}");
+    }
+}
+
+#[test]
+fn switch_force_needs_a_terminal_or_yes() {
+    let w = World::new();
+    let err = w
+        .run("switch --force", &Script::new(false, &[]))
+        .unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(err.message().contains("--yes"), "{err}");
+    for (text, interactive) in [("switch --force --yes", false), ("switch --force", true)] {
+        let err = w.run(text, &Script::new(interactive, &[])).unwrap_err();
+        assert!(err.message().contains("not set up"), "{text}: {err}");
+    }
+}
+
+#[test]
+fn switch_force_lists_what_it_stops_and_asks() {
+    let w = World::new();
+    w.sys.run_proc(7, 1, "/Users/me/.cargo/bin/cargo");
+    let running = [crate::sys::Proc {
+        pid: 7,
+        name: "cargo".into(),
+    }];
+    let table = w.sys.table.borrow().clone();
+    let found = crate::force::survey(&w.ctx(), &table, &crate::sys::Holders::default(), &running);
+    for (answer, go) in [("y", true), ("", false)] {
+        let script = Script::new(true, &[answer]);
+        assert_eq!(confirm_switch(&script, &found.holders).unwrap(), go);
+        let said = script.said.borrow();
+        assert!(said[0].contains("switch --force stops each"), "{said:?}");
+        assert_eq!(said[1], "  cargo (7) building");
+        assert!(script.asked.borrow()[0].contains("SIGINT"));
+    }
+    assert!(confirm_switch(&Script::new(true, &[]), &found.holders).is_err());
+}
+
+#[test]
 fn eject_force_lists_what_it_stops_and_asks() {
     use crate::sys::{Hold, Holder, Holders, Proc};
     let w = World::new();

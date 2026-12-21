@@ -1,0 +1,340 @@
+use std::cell::Cell;
+use std::path::PathBuf;
+
+use super::*;
+use crate::events::{Events, Kind};
+use crate::fs::RealFs;
+use crate::state::{Previous, Status, ToolRecord};
+use crate::switch::{self, dirty_flag};
+use crate::sys::{ProcInfo, Signal};
+use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
+
+struct World {
+    dir: TempDir,
+    sys: FakeSys,
+    paths: Paths,
+    state: State,
+}
+
+impl World {
+    /// Go and Cargo set up, the volume attached, the link local.
+    fn new() -> Self {
+        Self::with_tools(&["go-build", "cargo-build"])
+    }
+    fn with_tools(ids: &[&str]) -> Self {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let mut state = State::new("devcache".into());
+        for id in ids {
+            state.tools.insert(
+                (*id).into(),
+                ToolRecord {
+                    status: Status::Enabled,
+                    var: String::new(),
+                    previous: Previous::GoEnv { value: None },
+                    enabled_at: None,
+                },
+            );
+        }
+        let w = Self {
+            dir,
+            sys,
+            paths,
+            state,
+        };
+        switch::apply(&w.ctx(), &w.state, Volume::Absent, Duration::ZERO).unwrap();
+        std::fs::create_dir_all(w.mount()).unwrap();
+        w
+    }
+    fn ctx(&self) -> Ctx<'_> {
+        Ctx {
+            paths: self.paths.clone(),
+            fs: &RealFs,
+            sys: &self.sys,
+            exe: PathBuf::from("/x"),
+        }
+    }
+    fn mount(&self) -> PathBuf {
+        self.dir.path().join("vol")
+    }
+    fn ready(&self) -> Volume {
+        Volume::Ready {
+            mount: self.mount(),
+            uuid: "U".into(),
+        }
+    }
+    fn external(&self) -> PathBuf {
+        Paths::external_target(&self.mount())
+    }
+    fn link(&self) -> Option<PathBuf> {
+        switch::current_link(&self.ctx()).unwrap()
+    }
+    fn force(&self, confirm: Confirm<'_>) -> Result<Switch> {
+        force(&self.ctx(), &self.state, self.ready(), confirm)
+    }
+    fn events(&self) -> Events {
+        Events::load(&RealFs, &self.paths)
+    }
+    /// cargo (7) building through rustc (8).
+    fn cargo_building(&self) {
+        self.sys.run_proc(7, 1, "/Users/me/.cargo/bin/cargo");
+        self.sys
+            .run_proc(8, 7, "/Users/me/.rustup/toolchains/x/bin/rustc");
+    }
+    /// go (3) running, and a file open under the local target.
+    fn go_running(&self) {
+        self.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+        self.sys.open.borrow_mut().push((
+            self.paths.local_target().join("go-build/x"),
+            Proc {
+                pid: 3,
+                name: "go".into(),
+            },
+        ));
+    }
+}
+
+fn answering(answer: bool, asked: &Cell<usize>) -> impl Fn(&[Holding]) -> Result<bool> + '_ {
+    move |_| {
+        asked.set(asked.get() + 1);
+        Ok(answer)
+    }
+}
+
+fn never(_: &[Holding]) -> Result<bool> {
+    panic!("asked")
+}
+
+fn code(s: &Switch) -> Option<String> {
+    s.to_json()
+        .get("code")
+        .and_then(Json::as_str)
+        .map(str::to_owned)
+}
+
+#[test]
+fn it_stops_cargo_and_flips_while_go_runs_without_listing_open_files() {
+    let w = World::new();
+    w.cargo_building();
+    w.go_running();
+    let asked = Cell::new(0);
+    let s = w.force(&answering(true, &asked)).unwrap();
+    assert_eq!(s.outcome, Outcome::Flipped);
+    assert_eq!(w.link(), Some(w.external()));
+    assert_eq!(asked.get(), 1);
+    // The build as a whole, as Ctrl-C stops it; go is left running.
+    assert_eq!(
+        *w.sys.signals.borrow(),
+        vec![(7, Signal::Int), (8, Signal::Int)]
+    );
+    assert_eq!(w.sys.lsof_runs.get(), 0, "no lsof without a recovery owed");
+    assert!(dirty_flag(&w.mount()).exists());
+    let json = s.to_json();
+    assert_eq!(json.get("forced").unwrap().as_bool(), Some(true));
+    assert_eq!(code(&s), None);
+    assert_eq!(json.get("stopped").unwrap().as_array().unwrap().len(), 1);
+    let lines = s.lines();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == "switch --force stopped cargo (7), writing"),
+        "{lines:?}"
+    );
+    let ev = w.events();
+    let text = &ev.last(Kind::Attached).unwrap().text;
+    assert!(
+        text.ends_with("It was moved by switch --force, which stopped cargo (7), writing."),
+        "{text}"
+    );
+    let stopped = ev.stopped.as_ref().unwrap();
+    let first = &stopped.get("processes").unwrap().as_array().unwrap()[0];
+    assert_eq!(first.get("name").unwrap().as_str(), Some("cargo"));
+}
+
+#[test]
+fn with_nothing_holding_it_flips_unasked() {
+    let w = World::new();
+    w.go_running();
+    let s = w.force(&never).unwrap();
+    assert_eq!(s.outcome, Outcome::Flipped);
+    assert!(w.sys.signals.borrow().is_empty());
+    let ev = w.events();
+    let text = &ev.last(Kind::Attached).unwrap().text;
+    assert!(text.ends_with("It was moved by switch --force."), "{text}");
+    assert!(w.events().stopped.is_none());
+}
+
+#[test]
+fn tart_holds_it_too_and_hugging_face_does_not() {
+    let w = World::with_tools(&["tart", "huggingface", "uv"]);
+    w.sys.run_proc(5, 1, "/opt/homebrew/bin/tart");
+    w.sys.run_proc(6, 1, "/usr/bin/python3");
+    let asked = Cell::new(0);
+    let s = w.force(&answering(true, &asked)).unwrap();
+    assert_eq!(s.outcome, Outcome::Flipped);
+    assert_eq!(*w.sys.signals.borrow(), vec![(5, Signal::Int)]);
+}
+
+#[test]
+fn a_refusal_keeps_the_link_local_and_lists_the_holders() {
+    let w = World::new();
+    w.cargo_building();
+    let asked = Cell::new(0);
+    let s = w.force(&answering(false, &asked)).unwrap();
+    assert_eq!(asked.get(), 1);
+    assert!(matches!(&s.outcome, Outcome::Deferred(p) if p.len() == 2));
+    assert_eq!(w.link(), Some(w.paths.local_target()));
+    assert!(w.sys.signals.borrow().is_empty());
+    assert_eq!(code(&s), Some("held".to_owned()));
+    let holders = s.forced.as_ref().unwrap().holders.clone();
+    let names: Vec<&str> = holders.iter().map(|h| h.proc.name.as_str()).collect();
+    assert_eq!(names, ["cargo", "rustc"]);
+    assert!(holders.iter().all(|h| h.mode == force::Mode::Running));
+    let lines = s.lines();
+    assert!(
+        lines[0].starts_with("not switched: cargo (7) building, rustc (8) building still hold"),
+        "{lines:?}"
+    );
+    assert!(w.events().last(Kind::Deferred).is_some());
+    assert_eq!(w.sys.lsof_runs.get(), 0);
+}
+
+#[test]
+fn a_holder_it_never_stops_refuses_it_unasked() {
+    let w = World::new();
+    // Another user's build.
+    w.sys.table.borrow_mut().push(ProcInfo {
+        pid: 7,
+        ppid: 1,
+        uid: 502,
+        started_at: 1_000_007,
+        path: "/Users/other/.cargo/bin/cargo".into(),
+    });
+    let s = w.force(&never).unwrap();
+    assert_eq!(code(&s), Some("held".to_owned()));
+    assert!(!s.forced.as_ref().unwrap().holders[0].stoppable);
+    assert_eq!(w.link(), Some(w.paths.local_target()));
+}
+
+#[test]
+fn one_that_outlives_its_stop_refuses_it_and_is_recorded() {
+    let w = World::new();
+    w.cargo_building();
+    w.sys.ends_at.borrow_mut().insert(7, None);
+    w.sys.ends_at.borrow_mut().insert(8, None);
+    let asked = Cell::new(0);
+    let s = w.force(&answering(true, &asked)).unwrap();
+    assert_eq!(asked.get(), 1, "not asked again about what it stopped");
+    assert_eq!(code(&s), Some("held".to_owned()));
+    assert_eq!(w.link(), Some(w.paths.local_target()));
+    let sent: Vec<Signal> = w.sys.signals.borrow().iter().map(|(_, s)| *s).collect();
+    assert!(sent.contains(&Signal::Kill), "{sent:?}");
+    assert_eq!(s.forced.as_ref().unwrap().stopped.len(), 1);
+    assert!(w.events().stopped.is_some());
+}
+
+#[test]
+fn builds_that_keep_starting_refuse_it_after_three_stops() {
+    let w = World::new();
+    w.cargo_building();
+    let next = Cell::new(20);
+    let asked = Cell::new(0);
+    let confirm = |_: &[Holding]| {
+        asked.set(asked.get() + 1);
+        w.sys.run_proc(next.get(), 1, "/Users/me/.cargo/bin/cargo");
+        next.set(next.get() + 1);
+        Ok(true)
+    };
+    let s = w.force(&confirm).unwrap();
+    assert_eq!(asked.get(), 3);
+    assert_eq!(code(&s), Some("held".to_owned()));
+    let holders = &s.forced.as_ref().unwrap().holders;
+    assert_eq!(holders[0].proc.pid, 22);
+    assert_eq!(s.forced.as_ref().unwrap().stopped.len(), 3);
+}
+
+#[test]
+fn a_stop_cut_short_by_ps_fails_and_records_what_got_a_signal() {
+    let w = World::new();
+    w.cargo_building();
+    w.sys.ps_fails_after_a_signal.set(true);
+    let asked = Cell::new(0);
+    w.force(&answering(true, &asked)).unwrap_err();
+    assert_eq!(w.link(), Some(w.paths.local_target()));
+    assert!(w.events().stopped.is_some());
+}
+
+/// The link back on the local target with the volume's flag set: a
+/// recovery is owed.
+fn owing(w: &World) {
+    switch::apply(&w.ctx(), &w.state, w.ready(), Duration::ZERO).unwrap();
+    switch::flip(&w.ctx(), &w.paths.local_target()).unwrap();
+    assert!(dirty_flag(&w.mount()).exists());
+}
+
+#[test]
+fn with_a_recovery_owed_a_failed_lsof_refuses_it() {
+    let w = World::new();
+    owing(&w);
+    *w.sys.open_error.borrow_mut() = Some("lsof timed out".into());
+    let s = w.force(&never).unwrap();
+    assert!(matches!(&s.outcome, Outcome::Deferred(p) if p.is_empty()));
+    assert_eq!(s.lsof_failed.as_deref(), Some("lsof timed out"));
+    assert!(s.recovery_waits);
+    assert_eq!(code(&s), Some("held".to_owned()));
+    assert_eq!(w.link(), Some(w.paths.local_target()));
+    assert!(dirty_flag(&w.mount()).exists());
+}
+
+#[test]
+fn with_a_recovery_owed_a_writer_there_holds_it_until_stopped() {
+    let w = World::new();
+    owing(&w);
+    w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+    w.sys.open.borrow_mut().push((
+        w.external().join("go-build/x"),
+        Proc {
+            pid: 3,
+            name: "go".into(),
+        },
+    ));
+    let asked = Cell::new(0);
+    let s = w.force(&answering(false, &asked)).unwrap();
+    let holders = &s.forced.as_ref().unwrap().holders;
+    assert_eq!(holders[0].mode, force::Mode::Write);
+    assert_eq!(holders[0].path.as_deref(), Some(w.external().as_path()));
+    assert!(s.recovery_waits);
+    assert_eq!(w.link(), Some(w.paths.local_target()));
+    let s = w.force(&answering(true, &asked)).unwrap();
+    assert_eq!(s.outcome, Outcome::Flipped);
+    assert!(s.recovery.is_some());
+    assert_eq!(*w.sys.signals.borrow(), vec![(3, Signal::Int)]);
+    assert_eq!(w.link(), Some(w.external()));
+}
+
+#[test]
+fn on_the_volume_already_it_stops_nothing() {
+    let w = World::new();
+    switch::apply(&w.ctx(), &w.state, w.ready(), Duration::ZERO).unwrap();
+    w.cargo_building();
+    let s = w.force(&never).unwrap();
+    assert_eq!(s.outcome, Outcome::Unchanged);
+    assert!(w.sys.signals.borrow().is_empty());
+}
+
+#[test]
+fn it_refuses_a_volume_that_is_not_ready_and_changes_nothing() {
+    let w = World::new();
+    let hung = Volume::Hung {
+        mount: w.mount(),
+        probe: w.sys.hung_probe(),
+    };
+    for volume in [Volume::Absent, hung] {
+        let e = force(&w.ctx(), &w.state, volume, &never).unwrap_err();
+        assert!(e.message().starts_with("not switched: "), "{e}");
+        assert!(e.message().ends_with("~/dev-cache is left as it is"), "{e}");
+    }
+    assert_eq!(w.link(), Some(w.paths.local_target()));
+    assert!(w.events().events.is_empty());
+}

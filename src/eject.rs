@@ -46,6 +46,9 @@ pub enum Eject {
 /// what each started, as Ctrl-C would.
 pub type Confirm<'a> = &'a dyn Fn(&[Holding]) -> Result<bool>;
 
+/// The command that stops holders here, as the log names it.
+const FORCE: &str = "eject --force";
+
 /// Who held the volume when an eject stopped short, and what `--force` did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Detail {
@@ -59,7 +62,7 @@ pub struct Detail {
     pub working: Vec<Proc>,
     /// Every process the stops followed: one that outlived them gets no
     /// second stop.
-    followed: Vec<u32>,
+    pub(crate) followed: Vec<u32>,
     /// Every holder on a list the person agreed to, by pid and start, with
     /// whether it was to be stopped, as last agreed. The volume is unmounted
     /// with force under none but those last agreed to be left running.
@@ -377,7 +380,7 @@ pub fn eject_with(
         if let (switch::Builds::Running(busy), Some(confirm)) = (&builds, force) {
             let found = survey(ctx, mount, busy)?;
             // Once a signal went out, an error still records what got it.
-            let stop = stop_holders(ctx, confirm, &found, &mut forced).and_then(|stop| {
+            let stop = stop_holders(ctx, confirm, &found, &mut forced, FORCE).and_then(|stop| {
                 if matches!(stop, Stop::Done) {
                     builds = switch::wait_for_builds(ctx, &names, &external, ctx.sys.now())?;
                 }
@@ -552,7 +555,7 @@ fn holders_at_refusal(ctx: &Ctx<'_>, mount: &Path, running: &[Proc]) -> Vec<Hold
 }
 
 /// How a forced stop ended.
-enum Stop {
+pub(crate) enum Stop {
     /// What was listed was stopped, if anything was.
     Done,
     /// The person said no.
@@ -571,18 +574,16 @@ enum Stop {
 /// # Errors
 /// When `ps` fails, or the confirmation cannot be read. What was signalled
 /// before is recorded in `forced` all the same.
-fn stop_holders(
+pub(crate) fn stop_holders(
     ctx: &Ctx<'_>,
     confirm: Confirm<'_>,
     found: &Survey,
     forced: &mut Detail,
+    by: &str,
 ) -> Result<Stop> {
     let kept = found.protected();
     if !kept.is_empty() {
-        ctx.log(&format!(
-            "eject --force does not stop {}",
-            describe_procs(&kept)
-        ));
+        ctx.log(&format!("{by} does not stop {}", describe_procs(&kept)));
         return Ok(Stop::Protected(kept));
     }
     let new = found
@@ -591,7 +592,7 @@ fn stop_holders(
         .any(|h| forced.confirmed.get(&(h.proc.pid, h.started_at)) != Some(&h.stoppable));
     if new {
         if !confirm(&found.holders)? {
-            ctx.log("eject --force: the list was not confirmed");
+            ctx.log(&format!("{by}: the list was not confirmed"));
             return Ok(Stop::Declined);
         }
         // The latest answer stands.
@@ -605,7 +606,7 @@ fn stop_holders(
     if found.targets().is_empty() {
         return Ok(Stop::Done);
     }
-    let stopped = force::stop(ctx, found.targets());
+    let stopped = force::stop(ctx, found.targets(), by);
     if stopped.signalled {
         forced
             .followed
@@ -654,7 +655,7 @@ fn force_open(
     if !outlived.is_empty() {
         return Ok(held(outlived, found.holders, forced));
     }
-    match stop_holders(ctx, confirm, &found, forced)? {
+    match stop_holders(ctx, confirm, &found, forced, FORCE)? {
         Stop::Declined => Ok(Cleared::Declined),
         Stop::Protected(kept) => Ok(held(kept, found.holders, forced)),
         Stop::Done => {
@@ -867,7 +868,7 @@ fn note_ejected_now(ctx: &Ctx<'_>, stopped: &[Target]) {
 
 /// Notes in the event file what `eject --force` stopped, when the eject
 /// did not finish: the record must not wait for a later one.
-fn note_stopped(ctx: &Ctx<'_>, stopped: &[Target]) {
+pub(crate) fn note_stopped(ctx: &Ctx<'_>, stopped: &[Target]) {
     if stopped.is_empty() {
         return;
     }
@@ -875,12 +876,12 @@ fn note_stopped(ctx: &Ctx<'_>, stopped: &[Target]) {
         let mut ev = Events::load(ctx.fs, &ctx.paths);
         record_stopped(ctx, &mut ev, stopped);
         if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
-            ctx.log(&format!("could not record what eject stopped: {e}"));
+            ctx.log(&format!("could not record what was stopped: {e}"));
         }
     });
 }
 
-fn record_stopped(ctx: &Ctx<'_>, ev: &mut Events, stopped: &[Target]) {
+pub(crate) fn record_stopped(ctx: &Ctx<'_>, ev: &mut Events, stopped: &[Target]) {
     ev.stopped = Some(Json::obj([
         ("at", Json::Int(events::secs(ctx.sys.now()))),
         ("processes", targets_json(stopped)),

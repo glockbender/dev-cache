@@ -1,0 +1,228 @@
+//! `switch --force`: the flip onto the volume that does not wait.
+//!
+//! Go, Hugging Face and uv run on across a flip (see
+//! [`crate::tools::Tool::crosses_flip`]), and so does whatever has files open
+//! under the local target. The others' processes (Cargo, tart) hold the
+//! flip: once a person agrees, they are stopped as `eject --force` stops
+//! builds. They are found from the process list alone: a system-wide `lsof`
+//! can take minutes under load, and runs only while a recovery is owed.
+
+use std::path::Path;
+use std::time::Duration;
+
+use super::{By, LOCK_TIMEOUT, Outcome, Switch, apply_with, holding_writers, reach, record};
+use crate::app::Ctx;
+use crate::eject::{self, Confirm, Detail, Stop};
+use crate::error::{Error, Result};
+use crate::force::{self, Holding, Target, holdings_json, targets_json};
+use crate::json::Json;
+use crate::lock;
+use crate::paths::Paths;
+use crate::state::State;
+use crate::sys::{Hold, Holder, Holders, Proc};
+use crate::volume::Volume;
+
+/// The command, as logs and lines name it.
+const NAME: &str = "switch --force";
+
+/// How many times one forced switch stops what holds it: builds that keep
+/// starting refuse it after that.
+const ROUNDS: usize = 3;
+
+/// What `switch --force` did besides the switch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Forced {
+    /// Who held the flip when it was refused, in the form of Agent Watch's
+    /// adapter contract.
+    pub holders: Vec<Holding>,
+    /// What it stopped.
+    pub stopped: Vec<Target>,
+}
+
+impl Forced {
+    /// Its fields of the switch's JSON form; `refused`: the switch did not
+    /// flip for what holds it.
+    pub(super) fn json_fields(&self, refused: bool) -> Vec<(String, Json)> {
+        vec![
+            ("forced".to_owned(), Json::Bool(true)),
+            // Agent Watch's adapter contract calls a refusal for holders
+            // `held`, with its `holders`.
+            (
+                "code".to_owned(),
+                Json::opt_str(refused.then(|| "held".to_owned())),
+            ),
+            ("holders".to_owned(), holdings_json(&self.holders)),
+            ("stopped".to_owned(), targets_json(&self.stopped)),
+        ]
+    }
+
+    /// Lines for people.
+    pub(super) fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if !self.stopped.is_empty() {
+            let stopped: Vec<String> = self.stopped.iter().map(Target::line).collect();
+            lines.push(format!("{NAME} stopped {}", stopped.join(", ")));
+        }
+        if !self.holders.is_empty() {
+            let held: Vec<String> = self.holders.iter().map(Holding::line).collect();
+            lines.push(format!(
+                "not switched: {} still hold the move; {NAME} does not stop dev-cache itself or \
+                 what started it, another user's processes or the system's, and a process stuck \
+                 in the kernel outlives SIGKILL",
+                held.join(", ")
+            ));
+        }
+        lines
+    }
+}
+
+/// Takes the lock and moves the link onto the volume, stopping what holds
+/// the move once `confirm` agrees.
+///
+/// # Errors
+/// When not set up, the lock is held too long, the volume is not attached,
+/// marked and answering, or a step fails.
+pub fn run(ctx: &Ctx<'_>, confirm: Confirm<'_>) -> Result<Switch> {
+    let state = ctx.require_state()?;
+    let _lock = lock::acquire(&ctx.paths, ctx.sys, LOCK_TIMEOUT)?;
+    let volume = reach(ctx, &state, By::Terminal)?;
+    force(ctx, &state, volume, confirm)
+}
+
+/// [`run`] for the probed `volume`, with the lock held.
+///
+/// # Errors
+/// As [`run`].
+pub fn force(ctx: &Ctx<'_>, state: &State, volume: Volume, confirm: Confirm<'_>) -> Result<Switch> {
+    // Nothing to switch to changes nothing, and leaves the last switch
+    // standing: a volume that does not answer is not touched either.
+    if !matches!(volume, Volume::Ready { .. }) {
+        return Err(Error::new(format!(
+            "not switched: {}; ~/dev-cache is left as it is",
+            volume.describe()
+        )));
+    }
+    let mut detail = Detail::default();
+    let mut switched = apply_with(
+        ctx,
+        state,
+        volume,
+        Duration::ZERO,
+        &mut |result, recovering| clear(ctx, state, result, recovering, confirm, &mut detail),
+    );
+    match &mut switched {
+        Ok(s) => {
+            s.forced = Some(Forced {
+                holders: detail.holders,
+                stopped: detail.stopped,
+            });
+        }
+        // Once a signal went out, an error still records what got it.
+        Err(_) => eject::note_stopped(ctx, &detail.stopped),
+    }
+    record(ctx, state, &switched);
+    switched
+}
+
+/// Clears the way for the flip: stops what holds it once `confirm` agrees,
+/// and looks again. `recovering`: the volume about to be recovered, which
+/// files open for writing in its `dev-cache` folder hold too.
+fn clear(
+    ctx: &Ctx<'_>,
+    state: &State,
+    result: &mut Switch,
+    recovering: Option<&Path>,
+    confirm: Confirm<'_>,
+    detail: &mut Detail,
+) -> Result<bool> {
+    let names = holding_writers(state);
+    let mut rounds = 0;
+    loop {
+        let table = ctx.sys.process_table()?;
+        let running: Vec<Proc> = table
+            .iter()
+            .filter(|p| names.contains(&p.name()))
+            .map(|p| Proc {
+                pid: p.pid,
+                name: p.name().to_owned(),
+            })
+            .collect();
+        let writing = match recovering {
+            Some(mount) => match writing_in(ctx, mount) {
+                Ok(holders) => holders,
+                Err(e) => {
+                    let why = e.message().to_owned();
+                    ctx.log(&format!(
+                        "{NAME} refused: a recovery is owed, and open files cannot be listed: {why}"
+                    ));
+                    refuse(ctx, result, running, recovering);
+                    result.lsof_failed = Some(why);
+                    return Ok(false);
+                }
+            },
+            None => Holders::default(),
+        };
+        if running.is_empty() && writing.list.is_empty() {
+            return Ok(true);
+        }
+        let found = force::survey(ctx, &table, &writing, &running);
+        if found.holders.is_empty() {
+            // All ended between `ps` and now.
+            return Ok(true);
+        }
+        let procs: Vec<Proc> = found.holders.iter().map(|h| h.proc.clone()).collect();
+        // What outlived a stop gets no second one.
+        let outlived = procs.iter().any(|p| detail.followed.contains(&p.pid));
+        if outlived || rounds == ROUNDS {
+            ctx.log(&format!(
+                "{NAME} refused: {} still hold the move",
+                super::describe_procs(&procs)
+            ));
+            refuse(ctx, result, procs, recovering);
+            detail.holders = found.holders;
+            return Ok(false);
+        }
+        match eject::stop_holders(ctx, confirm, &found, detail, NAME)? {
+            Stop::Done => rounds += 1,
+            Stop::Declined | Stop::Protected(_) => {
+                refuse(ctx, result, procs, recovering);
+                detail.holders = found.holders;
+                return Ok(false);
+            }
+        }
+    }
+}
+
+/// Leaves `result` deferred for `procs`, with the link on the local
+/// target, as a switch that waits leaves it: the LaunchAgent moves it once
+/// they end.
+fn refuse(ctx: &Ctx<'_>, result: &mut Switch, mut procs: Vec<Proc>, recovering: Option<&Path>) {
+    procs.sort();
+    result.to = ctx.paths.local_target();
+    result.outcome = Outcome::Deferred(procs);
+    result.recovery_waits = recovering.is_some();
+}
+
+/// What has files open for writing in the `dev-cache` folder of the volume
+/// at `mount`, which a recovery could delete while they are written.
+///
+/// # Errors
+/// When `lsof` fails.
+fn writing_in(ctx: &Ctx<'_>, mount: &Path) -> Result<Holders> {
+    let folder = Paths::external_target(mount);
+    let open = ctx.sys.open_files_under(&[], &[&folder])?;
+    Ok(Holders {
+        list: open
+            .into_iter()
+            .map(|proc| Holder {
+                proc,
+                hold: Hold::Write,
+                path: folder.clone(),
+            })
+            .collect(),
+        cwd: std::collections::BTreeMap::new(),
+    })
+}
+
+#[cfg(test)]
+mod tests;

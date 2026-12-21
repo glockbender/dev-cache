@@ -517,6 +517,62 @@ pub fn sweep(ctx: &Ctx<'_>, state: &State) -> Sweep {
     done
 }
 
+/// The lines a LaunchAgent run logs of its sweep, and prints.
+///
+/// Runs come a minute apart, and a failure or a `.build` left alone stays
+/// the same from one to the next. So the lines are what was linked, and the
+/// failures only when they differ from those the last run logged, kept in
+/// [`Paths::swiftpm_failed_file`]; once none fail, a line says so once. A
+/// `.build` left alone is never logged: `status` and `doctor` name it.
+pub fn log_lines(ctx: &Ctx<'_>, swept: &Sweep) -> Vec<String> {
+    let mut lines = Sweep {
+        linked: swept.linked.clone(),
+        ..Sweep::default()
+    }
+    .lines();
+    let failed = Sweep {
+        failed: swept.failed.clone(),
+        ..Sweep::default()
+    }
+    .lines();
+    let file = ctx.paths.swiftpm_failed_file();
+    // A record that cannot be read reads as none: the failures are then
+    // logged once more.
+    let logged: Vec<String> = ctx
+        .fs
+        .read_to_string(&file)
+        .ok()
+        .and_then(|t| Json::parse(&t).ok())
+        .and_then(|j| {
+            j.as_array()?
+                .iter()
+                .map(|l| l.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if failed == logged {
+        return lines;
+    }
+    let saved = if failed.is_empty() {
+        lines.push("swiftpm: nothing fails any more".to_owned());
+        ctx.fs.remove_file(&file).or_else(|e| match e.kind() {
+            ErrorKind::NotFound => Ok(()),
+            _ => Err(e),
+        })
+    } else {
+        lines.extend(failed.iter().cloned());
+        let json = Json::Arr(failed.into_iter().map(Json::Str).collect());
+        ctx.fs.write_atomic(&file, json.to_pretty().as_bytes())
+    };
+    if let Err(e) = saved {
+        lines.push(format!(
+            "swiftpm: {}; the failures are logged again next run",
+            Error::io("write", &file, &e).message()
+        ));
+    }
+    lines
+}
+
 fn has_manifest(ctx: &Ctx<'_>, package: &Path) -> bool {
     ctx.fs
         .symlink_metadata(&package.join("Package.swift"))
@@ -822,6 +878,13 @@ pub fn unlink_all(ctx: &Ctx<'_>) -> Result<Vec<PathBuf>> {
     }
     registry.repos.clear();
     registry.save(ctx.fs, &ctx.paths)?;
+    let failed = ctx.paths.swiftpm_failed_file();
+    match ctx.fs.remove_file(&failed) {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            return Err(Error::io("remove", &failed, &e));
+        }
+        _ => {}
+    }
     if !unreachable.is_empty() {
         return Err(Error::new(format!(
             "{}; run it again once they can be read",

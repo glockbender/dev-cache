@@ -685,3 +685,30 @@ fn swiftpm_commands_need_the_tool_and_the_agent_sweeps() {
     let linked = r.json.get("swiftpm").unwrap().get("linked").unwrap();
     assert!(linked.as_array().unwrap().is_empty());
 }
+
+#[test]
+fn the_agent_logs_and_prints_a_sweep_failure_once() {
+    let w = World::new();
+    let quiet = Script::new(false, &[]);
+    w.run("init --enable go-build --yes", &quiet).unwrap();
+    w.run("enable swiftpm", &quiet).unwrap();
+    crate::swiftpm::Registry {
+        repos: vec![w.paths.home().join("gone")],
+        packages: Vec::new(),
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    let failing = |r: &Report| r.lines.iter().any(|l| l.contains("failed for"));
+    let first = w.run("agent", &quiet).unwrap();
+    let second = w.run("agent", &quiet).unwrap();
+    assert!(failing(&first) && !failing(&second), "{second:?}");
+    let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
+    assert_eq!(
+        log.matches("agent: swiftpm: failed for").count(),
+        1,
+        "{log}"
+    );
+    // The JSON form keeps the whole sweep.
+    let failed = second.json.get("swiftpm").unwrap().get("failed").unwrap();
+    assert_eq!(failed.as_array().unwrap().len(), 1);
+}

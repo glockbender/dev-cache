@@ -351,8 +351,7 @@ fn document(ctx: &Ctx<'_>, state: &State, last: Option<&Json>, update: &Update) 
             ("status", Json::Obj(status)),
             ("advice", advice),
             ("repair_reason", Json::Null),
-            // None until `adapter run` exists.
-            ("actions", Json::Arr(Vec::new())),
+            ("actions", actions(ctx, target.as_deref(), &ev)),
             ("last_action", last_action),
             ("held_by", held_by.clone()),
             (
@@ -364,6 +363,36 @@ fn document(ctx: &Ctx<'_>, state: &State, last: Option<&Json>, update: &Update) 
             ("facts", facts(state, target.as_deref(), &held_by, &ev)),
         ]),
     )
+}
+
+/// Whether each action of `adapter run` can run now, and why not, as the
+/// last switch found the volume: nothing of it is read here.
+fn actions(ctx: &Ctx<'_>, link: Option<&Path>, ev: &Events) -> Json {
+    let situation = ev.situation.as_deref();
+    let eject_off = if ev.hang.is_some() {
+        Some("The disk does not answer")
+    } else if situation == Some("denied") {
+        Some("macOS denies disk access")
+    } else if situation == Some("no-access") {
+        Some("Disk access is needed")
+    } else if link.is_some_and(|l| ctx.paths.mount_of(l).is_some()) {
+        None
+    } else if situation == Some("absent") {
+        Some("The disk is not attached")
+    } else {
+        None
+    };
+    let entry = |id: &str, off: Option<&str>| {
+        let mut pairs = vec![
+            ("id".to_owned(), Json::str(id)),
+            ("enabled".to_owned(), Json::Bool(off.is_none())),
+        ];
+        if let Some(why) = off {
+            pairs.push(("reason".to_owned(), Json::str(why)));
+        }
+        Json::Obj(pairs)
+    };
+    Json::Arr(vec![entry("eject", eject_off), entry("doctor", None)])
 }
 
 /// `doc` with `access` before `advice`, as the contract orders them, once

@@ -250,10 +250,26 @@ fn look(ctx: &Ctx<'_>, mut mounts: Vec<PathBuf>) -> Option<Volume> {
     volume::unanswered_among(ctx.fs, ctx.sys, &ctx.paths, &mounts)
 }
 
+/// Who is told when the watcher takes the process over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Told {
+    /// A LaunchAgent run, which ends quietly.
+    Agent,
+    /// A command in a terminal, told [`STOPPED`] as an error, as JSON with
+    /// `--json`.
+    Terminal {
+        /// `--json`.
+        json: bool,
+    },
+    /// An `adapter` command: a `result` line, `failed`, as Agent Watch's
+    /// contract has it.
+    Adapter,
+}
+
 /// Starts the watcher. It probes only while the process holds the lock.
-/// `agent`: a LaunchAgent run, which ends quietly; another command reports
-/// [`STOPPED`] and fails.
-pub fn start(paths: Paths, sys: RealSys, exe: PathBuf, json: bool, agent: bool) {
+/// A command but the LaunchAgent's run reports [`STOPPED`] and fails.
+pub fn start(paths: Paths, sys: RealSys, exe: PathBuf, told: Told) {
+    let agent = told == Told::Agent;
     thread::spawn(move || {
         loop {
             thread::sleep(EVERY);
@@ -280,8 +296,10 @@ pub fn start(paths: Paths, sys: RealSys, exe: PathBuf, json: bool, agent: bool) 
             };
             hand_over(&ctx, hung);
             WATCH.unlock_early();
-            if !agent {
-                output::emit_error(&Error::new(STOPPED), json);
+            match told {
+                Told::Agent => {}
+                Told::Terminal { json } => output::emit_error(&Error::new(STOPPED), json),
+                Told::Adapter => output::emit_lines(&[crate::adapter::stopped()]),
             }
             drop(end);
         }

@@ -1353,6 +1353,27 @@ fn an_eject_cancelled_after_taking_the_lock_records_cancelled() {
     assert!(action.get("ended_at").is_some());
 }
 
+#[test]
+fn an_eject_cancelled_under_the_lock_of_another_copy_writes_nothing() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let file = paths.adapter_state_file();
+    std::fs::write(&file, PREVIOUS_STATE).unwrap();
+    let lock = std::cell::RefCell::new(Some(flock(&paths)));
+    let mark = paths.cancel_mark(10, 1_000_010);
+    // Cancelled as the lock comes free, after another copy took the service.
+    let out = w.run_in(&EJECT, &RealFs, &sys, &|_| {
+        if let Some(lock) = lock.borrow_mut().take() {
+            install_other_copy(&paths);
+            std::fs::write(&mark, "").unwrap();
+            lock.unlock().unwrap();
+        }
+    });
+    assert_eq!(out.exit_code, 130);
+    assert_eq!(field(result(&out), "outcome"), Some("cancelled"));
+    assert_eq!(std::fs::read_to_string(file).unwrap(), PREVIOUS_STATE);
+}
+
 fn mounted_volume(paths: &Paths, sys: &FakeSys) -> (crate::testutil::Mounted, PathBuf) {
     let mount = paths.volumes_dir().join("devcache");
     let external = Paths::external_target(&mount);

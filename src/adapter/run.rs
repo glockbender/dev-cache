@@ -219,8 +219,16 @@ fn eject(ctx: &Ctx<'_>, claimed: Option<&Claimed>, progress: &dyn Fn(&Json)) -> 
         Err(ran) => return ran,
     };
     let ctx = &ctx;
-    if !ctx.sys.cancelled() {
-        if let Some(ran) = preflight(ctx, true) {
+    let refused = preflight(ctx, true);
+    if ctx.sys.cancelled() {
+        // A cancel records `cancelled`, but only from the service's own
+        // copy, set up and with access: otherwise the state file is not
+        // this run's to write.
+        if refused.is_some() {
+            return cancelled("nothing was changed");
+        }
+    } else {
+        if let Some(ran) = refused {
             return ran;
         }
         if claimed.is_some_and(|c| crate::events::secs(ctx.sys.now()) >= c.expires_at)

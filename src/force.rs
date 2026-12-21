@@ -152,13 +152,26 @@ pub struct Holding {
     pub stoppable: bool,
     /// Its working folder (the project it works for), when known.
     pub folder: Option<PathBuf>,
+    /// The build driver it is stopped through, when not itself: the
+    /// nearest `cargo` or `go` above it.
+    pub started_by: Option<Proc>,
+    /// For a build driver listed only because it is stopped for others:
+    /// those it started.
+    pub started: Vec<Proc>,
 }
 
 impl Holding {
     /// The contract's form: `pid`, `started_at`, `name`, `mode`, `path`,
-    /// `stoppable`.
+    /// `stoppable`; with dev-cache's `started_by` (`pid` and `name`, or
+    /// null) and `started` (a list of those).
     #[must_use]
     pub fn to_json(&self) -> Json {
+        let proc = |p: &Proc| {
+            Json::obj([
+                ("pid", Json::Int(i64::from(p.pid))),
+                ("name", Json::str(p.name.clone())),
+            ])
+        };
         Json::obj([
             ("pid", Json::Int(i64::from(self.proc.pid))),
             ("started_at", Json::Int(self.started_at)),
@@ -169,18 +182,32 @@ impl Holding {
                 Json::opt_str(self.path.as_ref().map(|p| p.display().to_string())),
             ),
             ("stoppable", Json::Bool(self.stoppable)),
+            (
+                "started_by",
+                self.started_by.as_ref().map_or(Json::Null, proc),
+            ),
+            (
+                "started",
+                Json::Arr(self.started.iter().map(proc).collect()),
+            ),
         ])
     }
 
-    /// One line for a person: name, pid, how it holds the volume, folder.
+    /// One line for a person: name, pid, how it holds the volume (or whom
+    /// it started), who started it, folder. A driver stopped for what it
+    /// started does not read as holding the volume itself.
     #[must_use]
     pub fn line(&self) -> String {
-        let mut line = format!(
-            "{} ({}) {}",
-            self.proc.name,
-            self.proc.pid,
-            self.mode.words()
-        );
+        let name = |p: &Proc| format!("{} ({})", p.name, p.pid);
+        let mut line = if self.started.is_empty() {
+            format!("{} {}", name(&self.proc), self.mode.words())
+        } else {
+            let started: Vec<String> = self.started.iter().map(name).collect();
+            format!("{}, which started {}", name(&self.proc), started.join(", "))
+        };
+        if let Some(by) = &self.started_by {
+            let _ = write!(line, ", started by {}", name(by));
+        }
         if let Some(folder) = &self.folder {
             let _ = write!(line, ", in {}", folder.display());
         }
@@ -305,11 +332,21 @@ pub fn survey(ctx: &Ctx<'_>, table: &[ProcInfo], holders: &Holders, running: &[P
             path,
             stoppable,
             folder: holders.cwd.get(&proc.pid).cloned(),
+            started_by: None,
+            started: Vec::new(),
         });
         if !stoppable {
             continue;
         }
         let main = driver(info, &by_pid, &guard);
+        if main.pid != proc.pid
+            && let Some(h) = survey.holders.last_mut()
+        {
+            h.started_by = Some(Proc {
+                pid: main.pid,
+                name: main.name().to_owned(),
+            });
+        }
         let wrote = matches!(mode, Mode::Write | Mode::Running) || DRIVERS.contains(&main.name());
         let holder = (proc.pid != main.pid).then(|| (proc.clone(), info.started_at));
         match survey.targets.iter_mut().find(|t| t.proc.pid == main.pid) {
@@ -342,6 +379,8 @@ pub fn survey(ctx: &Ctx<'_>, table: &[ProcInfo], holders: &Holders, running: &[P
                 path: None,
                 stoppable: true,
                 folder: t.folder.clone(),
+                started_by: None,
+                started: t.holders.iter().map(|(p, _)| p.clone()).collect(),
             });
         }
     }
@@ -437,8 +476,9 @@ pub struct Stopped {
 /// [`GRACE`] to work, while any of them runs. Only these processes are
 /// signalled, and only while they are the same ones (pid and start time).
 /// When `ps` fails, it ends there, and says what it signalled before.
+/// `by`, the command that stops them, names it in the log.
 #[must_use]
-pub fn stop(ctx: &Ctx<'_>, targets: &[Target]) -> Stopped {
+pub fn stop(ctx: &Ctx<'_>, targets: &[Target], by: &str) -> Stopped {
     let mut tracked = Tracked(
         targets
             .iter()
@@ -446,7 +486,7 @@ pub fn stop(ctx: &Ctx<'_>, targets: &[Target]) -> Stopped {
             .collect(),
     );
     let mut signalled = false;
-    let error = ladder(ctx, &mut tracked, &mut signalled).err();
+    let error = ladder(ctx, &mut tracked, &mut signalled, by).err();
     Stopped {
         followed: tracked.0.into_iter().map(|(p, _)| p).collect(),
         signalled,
@@ -454,7 +494,7 @@ pub fn stop(ctx: &Ctx<'_>, targets: &[Target]) -> Stopped {
     }
 }
 
-fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool) -> Result<()> {
+fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool, by: &str) -> Result<()> {
     for signal in [Signal::Int, Signal::Term, Signal::Kill] {
         let table = ctx.sys.process_table()?;
         let guard = Guard::new(ctx, &table_by_pid(&table));
@@ -475,7 +515,7 @@ fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool) -> Result<
             }
         }
         ctx.log(&format!(
-            "eject --force sent SIG{} to {}",
+            "{by} sent SIG{} to {}",
             signal.as_str(),
             describe_procs(&sent)
         ));

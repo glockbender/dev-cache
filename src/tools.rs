@@ -63,6 +63,12 @@ pub struct Tool {
     /// outputs from both. Go's caches are content-addressed, so mixing is
     /// safe; Cargo's build folder is not.
     pub unsafe_to_mix: bool,
+    /// Whether its processes may run on across a flip of the link: Go's
+    /// caches are content-addressed, and a command the flip catches may
+    /// fail once, then passes on retry (a host test shows it for one `go
+    /// build`). A forced switch neither waits for nor stops them, only the
+    /// other tools' processes.
+    pub crosses_flip: bool,
     /// Cleanup after an unclean disconnect.
     pub recovery: Recovery,
     /// The oldest version of the tool that reads the setting, if any.
@@ -130,6 +136,7 @@ pub const TOOLS: &[Tool] = &[
         value_suffix: "",
         writers: &["go"],
         unsafe_to_mix: false,
+        crosses_flip: true,
         recovery: Recovery {
             recent: &[""],
             leftovers: &[],
@@ -154,6 +161,7 @@ pub const TOOLS: &[Tool] = &[
         value_suffix: "",
         writers: &["go"],
         unsafe_to_mix: false,
+        crosses_flip: true,
         recovery: Recovery {
             recent: &["cache/download"],
             leftovers: &[("cache/download", ".lock"), ("cache/download", ".tmp")],
@@ -170,6 +178,7 @@ pub const TOOLS: &[Tool] = &[
         value_suffix: "/{workspace-path-hash}",
         writers: &["cargo", "rustc", "cargo-nextest", "cargo-llvm-cov"],
         unsafe_to_mix: true,
+        crosses_flip: false,
         // Final binaries stay in each workspace's target/. Cargo rebuilds a
         // unit whose output or fingerprint is missing, and rustc starts over
         // when its incremental state is incomplete.
@@ -198,6 +207,7 @@ pub const TOOLS: &[Tool] = &[
         value_suffix: "",
         writers: &["tart"],
         unsafe_to_mix: false,
+        crosses_flip: false,
         // VM disks are not cheap to rebuild; a VM recovers like after power loss.
         recovery: Recovery {
             recent: &[],
@@ -217,6 +227,7 @@ pub const TOOLS: &[Tool] = &[
         value_suffix: "/hub",
         writers: &[],
         unsafe_to_mix: false,
+        crosses_flip: true,
         // A blob written just before the disconnect may be cut short, so
         // every hub file written then goes: blobs and refs, not the snapshot
         // links. A dangling link makes the hub download that file again; a
@@ -243,6 +254,7 @@ pub const TOOLS: &[Tool] = &[
         value_suffix: "",
         writers: &[],
         unsafe_to_mix: false,
+        crosses_flip: true,
         // uv writes through temporary folders and renames; nothing to clean.
         recovery: Recovery {
             recent: &[],

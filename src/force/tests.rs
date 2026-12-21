@@ -177,7 +177,7 @@ fn a_build_script_left_behind_by_cargo_is_stopped_with_it() {
     );
     w.ends_at(302, Some(Signal::Int));
     let t = w.targets(&[(301, true)]);
-    let stopped = stop(&w.ctx(), &t);
+    let stopped = stop(&w.ctx(), &t, "eject --force");
     assert!(
         w.signals().contains(&(302, Signal::Int)),
         "{:?}",
@@ -211,7 +211,7 @@ fn a_process_started_by_a_build_that_then_ends_is_stopped() {
         ),
         (reads + 3, TableChange::End(300)),
     ]);
-    let _ = stop(&w.ctx(), &t);
+    let _ = stop(&w.ctx(), &t, "eject --force");
     assert!(
         w.signals().contains(&(303, Signal::Term)),
         "{:?}",
@@ -264,7 +264,15 @@ fn every_process_signalled_by_name_is_on_the_list_confirmed() {
     let signalled: Vec<u32> = s.targets().iter().map(|t| t.proc.pid).collect();
     assert_eq!(signalled, vec![300, 400]);
     assert_eq!(s.targets()[0].started_at, 1_000_300);
-    assert_eq!(s.holders[3].line(), "go (300) building, in /Users/me/proj");
+    // go holds nothing itself: it is named for what it started.
+    assert_eq!(
+        s.holders[3].line(),
+        "go (300), which started compile (301), in /Users/me/proj"
+    );
+    assert_eq!(
+        s.holders[0].line(),
+        "compile (301) writing, started by go (300)"
+    );
     assert_eq!(s.holders[1].line(), "vim (400) with a file mapped");
     let json = holdings_json(&s.holders);
     let Json::Arr(items) = &json else {
@@ -273,6 +281,19 @@ fn every_process_signalled_by_name_is_on_the_list_confirmed() {
     assert_eq!(items[1].get("mode").unwrap().as_str(), Some("mapped"));
     assert_eq!(items[1].get("path").unwrap().as_str(), Some("/v/400"));
     assert_eq!(items[3].get("path"), Some(&Json::Null));
+    // The JSON names the driver a compiler is stopped through, and whom a
+    // driver listed for others started.
+    let by = items[0].get("started_by").unwrap();
+    assert_eq!(by.get("pid"), Some(&Json::Int(300)));
+    assert_eq!(by.get("name").unwrap().as_str(), Some("go"));
+    assert_eq!(
+        items[0].get("started").unwrap().as_array().unwrap().len(),
+        0
+    );
+    assert_eq!(items[3].get("started_by"), Some(&Json::Null));
+    let started = items[3].get("started").unwrap().as_array().unwrap();
+    assert_eq!(started[0].get("pid"), Some(&Json::Int(301)));
+    assert_eq!(started[0].get("name").unwrap().as_str(), Some("compile"));
     // A driver working in the volume is stopped for its compiler, and
     // listed so.
     let s = w.survey(&[(301, Hold::Write), (300, Hold::Cwd)], &[]);
@@ -297,7 +318,7 @@ fn a_build_that_ends_at_sigint_gets_nothing_more() {
     build(&w);
     let t = w.targets(&[(301, true)]);
     let before = w.sys.now.get();
-    let stopped = stop(&w.ctx(), &t);
+    let stopped = stop(&w.ctx(), &t, "eject --force");
     assert!(stopped.signalled && stopped.error.is_none());
     assert_eq!(w.signals(), vec![(300, Signal::Int), (301, Signal::Int)]);
     assert!(w.sys.now.get().duration_since(before).unwrap() < GRACE);
@@ -315,7 +336,7 @@ fn the_ladder_waits_before_each_stronger_signal() {
     w.ends_at(301, Some(Signal::Term));
     let t = w.targets(&[(301, true)]);
     let before = w.sys.now.get();
-    let _ = stop(&w.ctx(), &t);
+    let _ = stop(&w.ctx(), &t, "eject --force");
     assert_eq!(
         w.signals(),
         vec![
@@ -337,7 +358,7 @@ fn what_a_build_started_is_stopped_after_it() {
     // The compiler outlives cargo, and every signal.
     w.ends_at(301, None);
     let t = w.targets(&[(301, true), (400, false)]);
-    let _ = stop(&w.ctx(), &t);
+    let _ = stop(&w.ctx(), &t, "eject --force");
     assert_eq!(
         w.signals(),
         vec![
@@ -359,7 +380,7 @@ fn only_what_the_guard_allows_is_followed() {
     w.sys.table.borrow_mut().last_mut().unwrap().uid = 0;
     w.ends_at(302, None);
     let t = w.targets(&[(301, true)]);
-    let _ = stop(&w.ctx(), &t);
+    let _ = stop(&w.ctx(), &t, "eject --force");
     assert!(w.signals().iter().all(|(pid, _)| *pid != 302));
 }
 
@@ -371,7 +392,7 @@ fn a_process_that_got_a_stopped_ones_pid_is_left_alone() {
     w.sys.table.borrow_mut().retain(|p| p.pid != 400);
     w.sys.run_proc(400, 1, "/usr/bin/vim");
     w.sys.table.borrow_mut().last_mut().unwrap().started_at = 1;
-    let _ = stop(&w.ctx(), &t);
+    let _ = stop(&w.ctx(), &t, "eject --force");
     assert!(w.signals().is_empty());
 }
 
@@ -381,7 +402,7 @@ fn a_failed_signal_is_logged_and_the_ladder_goes_on() {
     build(&w);
     let t = w.targets(&[(400, false)]);
     *w.sys.signal_error.borrow_mut() = Some("Operation not permitted".into());
-    let _ = stop(&w.ctx(), &t);
+    let _ = stop(&w.ctx(), &t, "eject --force");
     assert_eq!(w.signals().len(), 3);
     let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
     assert!(

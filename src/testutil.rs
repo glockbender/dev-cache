@@ -168,6 +168,8 @@ pub enum TableChange {
     Start(ProcInfo),
     /// A process ends on its own.
     End(u32),
+    /// `ps` fails from then on, with this message.
+    Fails(String),
 }
 
 /// The certificate a [`FakeSys`] program is signed with.
@@ -218,6 +220,8 @@ pub struct FakeSys {
     pub open_for_calls: Cell<usize>,
     /// Result of `open_files_under` (`lsof` failing to run).
     pub open_error: RefCell<Option<String>>,
+    /// How many times `lsof` ran: `open_files_under` and `holders`.
+    pub lsof_runs: Cell<usize>,
     /// Result of `verify_volume`.
     pub verify_error: RefCell<Option<String>>,
     /// Result of `unmount_volume`.
@@ -347,6 +351,7 @@ impl FakeSys {
             open_reading: RefCell::default(),
             open_for_calls: Cell::new(usize::MAX),
             open_error: RefCell::default(),
+            lsof_runs: Cell::new(0),
             procs_for_calls: Cell::new(usize::MAX),
             procs_start_after: Cell::new(0),
             procs_error: RefCell::default(),
@@ -621,6 +626,7 @@ impl Sys for FakeSys {
             .collect())
     }
     fn open_files_under(&self, dirs: &[&Path], written: &[&Path]) -> Result<Vec<Proc>> {
+        self.lsof_runs.set(self.lsof_runs.get() + 1);
         if let Some(e) = self.open_error.borrow().clone() {
             return Err(Error::new(e));
         }
@@ -670,6 +676,7 @@ impl Sys for FakeSys {
         Ok(())
     }
     fn holders(&self, mount: &Path) -> Result<Holders> {
+        self.lsof_runs.set(self.lsof_runs.get() + 1);
         if let Some(e) = self.open_error.borrow().clone() {
             return Err(Error::new(e));
         }
@@ -711,6 +718,7 @@ impl Sys for FakeSys {
             match change {
                 TableChange::Start(p) => self.table.borrow_mut().push(p),
                 TableChange::End(pid) => self.end(pid),
+                TableChange::Fails(why) => *self.table_error.borrow_mut() = Some(why),
             }
         }
         if let Some(e) = self.table_error.borrow().clone() {

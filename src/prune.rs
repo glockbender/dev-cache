@@ -22,6 +22,8 @@ use crate::switch;
 use crate::tools;
 use crate::volume::{self, Volume};
 
+pub mod local;
+
 /// The tool whose folders are pruned.
 const TOOL: &str = "cargo-build";
 const DAY: Duration = Duration::from_hours(24);

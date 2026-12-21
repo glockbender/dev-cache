@@ -475,11 +475,24 @@ fn a_pid_taken_or_freed_after_the_snapshot_is_not_signalled() {
 }
 
 #[test]
+fn a_ps_that_fails_inside_a_batch_logs_what_was_sent() {
+    let w = World::new();
+    build(&w);
+    let t = w.targets(&[(301, true)]);
+    w.sys.start_of_fails.borrow_mut().push(301);
+    let stopped = stop(&w.ctx(), &t, "eject --force");
+    assert_eq!(w.signals(), vec![(300, Signal::Int)]);
+    assert!(stopped.signalled && stopped.error.is_some());
+    let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
+    assert!(log.contains("sent SIGINT to cargo (300)"), "{log}");
+}
+
+#[test]
 fn a_ps_that_fails_right_before_a_signal_ends_the_stop() {
     let w = World::new();
     build(&w);
     let t = w.targets(&[(400, false)]);
-    w.sys.start_of_fails.set(true);
+    w.sys.start_of_fails.borrow_mut().push(400);
     let stopped = stop(&w.ctx(), &t, "eject --force");
     assert!(w.signals().is_empty());
     assert!(!stopped.signalled);

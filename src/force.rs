@@ -556,13 +556,21 @@ fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool, by: &str) 
             break;
         }
         let mut told = Vec::new();
+        let mut failed = None;
         for (p, start) in sent {
             // The snapshot is older than this signal by the survey and the
             // signals before it: a pid freed and taken since is another
             // process. Asked again right before, the window is one `ps`
             // long; macOS has no call that signals a process by identity.
             // A `ps` that fails ends the stop, as a failed table does.
-            if ctx.sys.start_of(p.pid)? != Some(start) {
+            let now = match ctx.sys.start_of(p.pid) {
+                Ok(now) => now,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            };
+            if now != Some(start) {
                 ctx.log(&format!(
                     "{} ({}) ended before SIG{}; not signalled",
                     p.name,
@@ -572,15 +580,15 @@ fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool, by: &str) 
                 continue;
             }
             *signalled = true;
-            if let Err(e) = ctx.sys.signal(p.pid, signal) {
-                ctx.log(&format!(
+            match ctx.sys.signal(p.pid, signal) {
+                Ok(()) => told.push(p),
+                Err(e) => ctx.log(&format!(
                     "could not send SIG{} to {} ({}): {e}",
                     signal.as_str(),
                     p.name,
                     p.pid
-                ));
+                )),
             }
-            told.push(p);
         }
         if !told.is_empty() {
             ctx.log(&format!(
@@ -588,6 +596,9 @@ fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool, by: &str) 
                 signal.as_str(),
                 describe_procs(&told)
             ));
+        }
+        if let Some(e) = failed {
+            return Err(e);
         }
         let deadline = ctx.sys.now() + GRACE;
         loop {

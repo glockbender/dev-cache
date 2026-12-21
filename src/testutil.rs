@@ -296,11 +296,14 @@ pub struct FakeSys {
     pub lsof_at_cancel: Cell<Option<usize>>,
     /// Open files that appear right before an eject's unmount.
     pub open_before_unmount: RefCell<Vec<(PathBuf, Proc)>>,
-    /// What `started_at` answers for a pid instead of the table: a process
+    /// What `start_of` answers for a pid instead of the table: a process
     /// that ended and whose pid another took after the last snapshot.
     pub started_since: RefCell<BTreeMap<u32, Option<i64>>>,
-    /// `start_of` fails as a `ps` that does not end would.
-    pub start_of_fails: Cell<bool>,
+    /// Pids for which `start_of` fails, as a `ps` that does not end would.
+    pub start_of_fails: RefCell<Vec<u32>>,
+    /// Pids that end right before an eject's unmount, each taken by another
+    /// process that works where it did.
+    pub reused_before_unmount: RefCell<Vec<u32>>,
     /// A cancel comes during the first listing of holders after the pause
     /// before the unmount: 1 asks for it, 2 arms it.
     pub cancel_in_last_listing: Cell<u8>,
@@ -474,7 +477,8 @@ impl FakeSys {
             cancel_at_signal: Cell::new(false),
             lsof_at_cancel: Cell::new(None),
             started_since: RefCell::default(),
-            start_of_fails: Cell::new(false),
+            start_of_fails: RefCell::default(),
+            reused_before_unmount: RefCell::default(),
             cancel_in_last_listing: Cell::new(0),
             open_before_unmount: RefCell::default(),
         }
@@ -733,6 +737,11 @@ impl Sys for FakeSys {
             if self.cancel_in_last_listing.get() == 1 {
                 self.cancel_in_last_listing.set(2);
             }
+            for pid in self.reused_before_unmount.borrow().iter() {
+                for p in self.table.borrow_mut().iter_mut().filter(|p| p.pid == *pid) {
+                    p.started_at += 1;
+                }
+            }
             self.open
                 .borrow_mut()
                 .append(&mut self.open_before_unmount.borrow_mut());
@@ -865,7 +874,7 @@ impl Sys for FakeSys {
         self.age.get()
     }
     fn start_of(&self, pid: u32) -> Result<Option<i64>> {
-        if self.start_of_fails.get() {
+        if self.start_of_fails.borrow().contains(&pid) {
             return Err(Error::new("ps -p did not end within 10s"));
         }
         if let Some(since) = self.started_since.borrow().get(&pid) {

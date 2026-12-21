@@ -873,6 +873,10 @@ fn unmount_when_closed(
         return Err(e);
     }
     if let Some((late, holders)) = late {
+        ctx.log(&format!(
+            "eject refused: {} came to hold the volume before its forced unmount",
+            describe_procs(&late)
+        ));
         if let Err(e) = put_back() {
             ctx.log(e.message());
         }
@@ -971,14 +975,7 @@ fn came_before_unmount(
     }
     let (now, found) = list_holders(ctx, mount)?;
     let late = not_left_running(&now, &found, forced);
-    if late.is_empty() {
-        return Ok(None);
-    }
-    ctx.log(&format!(
-        "eject refused: {} came to hold the volume before its forced unmount",
-        describe_procs(&late)
-    ));
-    Ok(Some((late, found.holders)))
+    Ok((!late.is_empty()).then_some((late, found.holders)))
 }
 
 /// Removes the dirty flag on the volume `uuid` at `mount`, whose text is
@@ -1983,6 +1980,27 @@ mod tests {
         assert!(!w.paths.cleared_flag().exists());
         let holders: Vec<u32> = e.detail().holders.iter().map(|h| h.proc.pid).collect();
         assert!(holders.contains(&6), "{holders:?}");
+    }
+
+    #[test]
+    fn a_pid_reused_before_a_forced_unmount_is_no_process_agreed_to() {
+        let w = World::new();
+        w.attach();
+        w.sys.run_proc(4, 1, "/bin/zsh");
+        w.sys
+            .working
+            .borrow_mut()
+            .push((w.mount().join("dev-cache/go-mod"), proc(4, "zsh")));
+        // The shell agreed to ends, and another takes its pid in the same
+        // folder, once every check before the unmount is done.
+        w.sys.reused_before_unmount.borrow_mut().push(4);
+        let asked = std::cell::Cell::new(0);
+        let e = forced_eject(&w, &yes_to_all(&asked));
+        assert!(
+            matches!(&e, Eject::Held(_, kept, _, _) if kept == &vec![proc(4, "zsh")]),
+            "{e:?}"
+        );
+        assert!(w.sys.forced.borrow().is_empty());
     }
 
     #[test]

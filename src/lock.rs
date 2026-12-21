@@ -261,11 +261,16 @@ mod tests {
     fn second_holder_times_out_and_release_frees_it() {
         let dir = TempDir::new();
         let paths = test_paths(&dir);
-        let sys = FakeSys::new(paths.home(), Steps::none());
+        let sys = RealSys::new(None);
         let first = acquire(&paths, &sys, Duration::ZERO).unwrap();
         let err = acquire(&paths, &sys, Duration::from_millis(150)).unwrap_err();
-        // The record is still valid when the lock is held.
-        assert!(err.message().contains("pid 10"), "{err}");
+        // This test process, named by its record: `ps` shows it started
+        // when the record says.
+        assert!(
+            err.message()
+                .contains(&format!("pid {}", std::process::id())),
+            "{err}"
+        );
         drop(first);
         assert!(!paths.lock_holder_file().exists());
         acquire(&paths, &sys, Duration::ZERO).unwrap();

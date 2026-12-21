@@ -1404,17 +1404,18 @@ fn finish_within(mut child: Child, what: &str) -> (bool, String) {
     }
 }
 
-/// Flips `link` between `sides` as `flips` says, until `ended`; `count`
-/// counts the flips made while the build ran.
+/// Flips `link` between `sides` as `flips` says, during the build that the
+/// `go` command `pid` runs, until `ended`; `count` counts the flips made
+/// while it ran.
 fn flip_during(
     flips: Flips,
+    pid: u32,
     link: &Path,
     sides: [PathBuf; 2],
     ended: &Arc<AtomicBool>,
     count: &Arc<AtomicUsize>,
 ) -> std::thread::JoinHandle<()> {
     let (ended, count, link) = (Arc::clone(ended), Arc::clone(count), link.to_path_buf());
-    let start = Instant::now();
     std::thread::spawn(move || {
         while !ended.load(Ordering::SeqCst) {
             sleep(Duration::from_millis(5));
@@ -1423,9 +1424,7 @@ fn flip_during(
                     sleep(every);
                     true
                 }
-                Flips::OnceAfter(after) => {
-                    count.load(Ordering::SeqCst) == 0 && start.elapsed() >= after
-                }
+                Flips::OnceCompiling => count.load(Ordering::SeqCst) == 0 && compiling(pid),
             };
             // Counted only while the build runs: one that ended meanwhile
             // saw no flip.
@@ -1438,12 +1437,21 @@ fn flip_during(
     })
 }
 
-/// How a link flips during a build: every so often, or once, that long
-/// after it started.
+/// Whether the `go` command `pid` runs a compiler now.
+fn compiling(pid: u32) -> bool {
+    Command::new("/usr/bin/pgrep")
+        .args(["-P", &pid.to_string(), "compile"])
+        .stdout(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// How a link flips during a build: every so often, or once, as soon as it
+/// compiles (whatever the load, never while it loads packages).
 #[derive(Clone, Copy)]
 enum Flips {
     Every(Duration),
-    OnceAfter(Duration),
+    OnceCompiling,
 }
 
 /// What `switch --force` relies on: a Go command caught across flips of
@@ -1453,8 +1461,9 @@ enum Flips {
 /// local folder and the volume), while `go build` downloads a module from a
 /// file proxy and compiles `net/http` and what it imports into a fresh
 /// cache: every 15 ms, which catches it while it loads packages (a single
-/// flip then fails it too), then once while it compiles, as a forced switch
-/// does.
+/// flip then fails it too), then once, as soon as it runs a compiler (it
+/// then fails if it has yet to compile the module it downloaded to the
+/// other side).
 #[test]
 fn a_go_build_across_flips_of_its_cache_link_fails_at_most_once_and_never_hangs() {
     let mut w = World::new();
@@ -1498,20 +1507,21 @@ fn a_go_build_across_flips_of_its_cache_link_fails_at_most_once_and_never_hangs(
     };
     for (round, flips) in [
         ("fast", Flips::Every(Duration::from_millis(15))),
-        ("once", Flips::OnceAfter(Duration::from_millis(1500))),
+        ("once", Flips::OnceCompiling),
     ] {
         flip_link(&link, &on_disk);
         let ended = Arc::new(AtomicBool::new(false));
         let count = Arc::new(AtomicUsize::new(0));
+        let started = Instant::now();
+        let child = build(round);
         let flipper = flip_during(
             flips,
+            child.id(),
             &link,
             [on_disk.clone(), on_image.clone()],
             &ended,
             &count,
         );
-        let started = Instant::now();
-        let child = build(round);
         let (first, stderr) = finish_within(child, "the build across flips");
         ended.store(true, Ordering::SeqCst);
         flipper.join().unwrap();
@@ -1525,8 +1535,8 @@ fn a_go_build_across_flips_of_its_cache_link_fails_at_most_once_and_never_hangs(
             eprintln!("{}", stderr.lines().take(5).collect::<Vec<_>>().join("\n"));
         }
         assert!(seen >= 1, "{round}: no flip landed mid-build");
-        if matches!(flips, Flips::OnceAfter(_)) {
-            // It compiled on both sides of the flip.
+        if matches!(flips, Flips::OnceCompiling) {
+            // It used the cache on both sides of the flip.
             for side in [&on_disk, &on_image] {
                 let cache = side.join(round).join("go-build");
                 assert!(entries(&cache) > 0, "nothing cached in {}", cache.display());

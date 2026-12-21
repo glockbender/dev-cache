@@ -150,7 +150,7 @@ pub fn run(ctx: &Ctx<'_>, confirm: Confirm<'_>) -> Result<Switch> {
         // Recorded as a switch that waits records it.
         Err(e) => {
             let refused = Err(e);
-            record(ctx, &state, &refused);
+            record(ctx, &state, &refused, By::Terminal);
             refused
         }
     }
@@ -168,7 +168,7 @@ pub fn force(ctx: &Ctx<'_>, state: &State, volume: Volume, confirm: Confirm<'_>)
             "not switched: {}; ~/dev-cache is left as it is",
             volume.describe()
         )));
-        record(ctx, state, &refused);
+        record(ctx, state, &refused, By::Terminal);
         return refused;
     }
     let mut detail = Detail::default();
@@ -219,7 +219,7 @@ pub fn force(ctx: &Ctx<'_>, state: &State, volume: Volume, confirm: Confirm<'_>)
         // Once a signal went out, an error still records what got it.
         Err(_) => eject::note_stopped(ctx, &detail.stopped),
     }
-    record(ctx, state, &switched);
+    record(ctx, state, &switched, By::Terminal);
     switched
 }
 

@@ -469,28 +469,28 @@ fn grant_access_needs_dev_cache_set_up_and_reads_no_answers() {
 
 #[test]
 fn grant_access_in_a_test_copy_is_done_at_once() {
-    let mut w = World::new();
-    State::new("devcache".to_owned())
-        .save(
-            &RealFs,
-            &Paths::from_env(|k| w.env.get(k).cloned()).unwrap(),
+    // Agent Watch's test copy, and dev-cache's own tests.
+    for var in [paths::ADAPTER_SANDBOX_ENV, "DEV_CACHE_SANDBOX"] {
+        let mut w = World::new();
+        State::new("devcache".to_owned())
+            .save(
+                &RealFs,
+                &Paths::from_env(|k| w.env.get(k).cloned()).unwrap(),
+            )
+            .unwrap();
+        w.set(var, &w.dir.path().join("sandbox").display().to_string());
+        let sys = FakeSys::new(&w.home(), Steps::none());
+        let out = w.run_in(&GRANT, &RealFs, &sys, &|line| panic!("progress {line:?}"));
+        assert_eq!(out.exit_code, 0, "{var}");
+        assert_eq!(field(result(&out), "outcome"), Some("done"), "{var}");
+        assert!(sys.jobs.borrow().is_empty(), "{var}");
+        let text = std::fs::read_to_string(
+            w.home()
+                .join("Library/Application Support/dev-cache/access.json"),
         )
         .unwrap();
-    w.set(
-        "DEV_CACHE_SANDBOX",
-        &w.dir.path().join("sandbox").display().to_string(),
-    );
-    let sys = FakeSys::new(&w.home(), Steps::none());
-    let out = w.run_in(&GRANT, &RealFs, &sys, &|line| panic!("progress {line:?}"));
-    assert_eq!(out.exit_code, 0);
-    assert_eq!(field(result(&out), "outcome"), Some("done"));
-    assert!(sys.jobs.borrow().is_empty());
-    let text = std::fs::read_to_string(
-        w.home()
-            .join("Library/Application Support/dev-cache/access.json"),
-    )
-    .unwrap();
-    assert!(text.contains("granted"), "{text}");
+        assert!(text.contains("granted"), "{var}: {text}");
+    }
 }
 
 #[test]

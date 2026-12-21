@@ -215,7 +215,8 @@ probe_job="gui/$(id -u)/$label.access-probe"
 state_dir="$HOME/Library/Application Support/dev-cache"
 dc adapter grant-access --json --contract 1 >"$work/grant.jsonl" 2>&1
 grant_code=$?
-probe_left=$(compgen -G "$state_dir/access-probe*")
+# The job's property list and result go; its lock (access-probe.lock) stays.
+probe_left=$(compgen -G "$state_dir/access-probe[.-]*" | grep -v '/access-probe\.lock$')
 if ((grant_code == 0)) && grep -q '"outcome":"done"' "$work/grant.jsonl" &&
     ! launchctl print "$probe_job" >/dev/null 2>&1 && [[ -z $probe_left ]] &&
     [[ $(aw access.state) == granted ]] &&

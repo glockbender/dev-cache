@@ -152,6 +152,12 @@ pub struct Holding {
     pub stoppable: bool,
     /// Its working folder (the project it works for), when known.
     pub folder: Option<PathBuf>,
+    /// The build driver it is stopped through, when not itself: the
+    /// nearest `cargo` or `go` above it.
+    pub started_by: Option<Proc>,
+    /// For a build driver listed only because it is stopped for others:
+    /// those it started.
+    pub started: Vec<Proc>,
 }
 
 impl Holding {
@@ -172,15 +178,21 @@ impl Holding {
         ])
     }
 
-    /// One line for a person: name, pid, how it holds the volume, folder.
+    /// One line for a person: name, pid, how it holds the volume (or whom
+    /// it started), who started it, folder. A driver stopped for what it
+    /// started does not read as holding the volume itself.
     #[must_use]
     pub fn line(&self) -> String {
-        let mut line = format!(
-            "{} ({}) {}",
-            self.proc.name,
-            self.proc.pid,
-            self.mode.words()
-        );
+        let name = |p: &Proc| format!("{} ({})", p.name, p.pid);
+        let mut line = if self.started.is_empty() {
+            format!("{} {}", name(&self.proc), self.mode.words())
+        } else {
+            let started: Vec<String> = self.started.iter().map(name).collect();
+            format!("{}, which started {}", name(&self.proc), started.join(", "))
+        };
+        if let Some(by) = &self.started_by {
+            let _ = write!(line, ", started by {}", name(by));
+        }
         if let Some(folder) = &self.folder {
             let _ = write!(line, ", in {}", folder.display());
         }
@@ -305,11 +317,21 @@ pub fn survey(ctx: &Ctx<'_>, table: &[ProcInfo], holders: &Holders, running: &[P
             path,
             stoppable,
             folder: holders.cwd.get(&proc.pid).cloned(),
+            started_by: None,
+            started: Vec::new(),
         });
         if !stoppable {
             continue;
         }
         let main = driver(info, &by_pid, &guard);
+        if main.pid != proc.pid
+            && let Some(h) = survey.holders.last_mut()
+        {
+            h.started_by = Some(Proc {
+                pid: main.pid,
+                name: main.name().to_owned(),
+            });
+        }
         let wrote = matches!(mode, Mode::Write | Mode::Running) || DRIVERS.contains(&main.name());
         let holder = (proc.pid != main.pid).then(|| (proc.clone(), info.started_at));
         match survey.targets.iter_mut().find(|t| t.proc.pid == main.pid) {
@@ -342,6 +364,8 @@ pub fn survey(ctx: &Ctx<'_>, table: &[ProcInfo], holders: &Holders, running: &[P
                 path: None,
                 stoppable: true,
                 folder: t.folder.clone(),
+                started_by: None,
+                started: t.holders.iter().map(|(p, _)| p.clone()).collect(),
             });
         }
     }

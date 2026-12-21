@@ -10,7 +10,10 @@
 use std::path::Path;
 use std::time::Duration;
 
-use super::{By, LOCK_TIMEOUT, Outcome, Switch, apply_with, holding_writers, reach, record};
+use super::{
+    By, LOCK_TIMEOUT, Outcome, Switch, apply_with, describe_procs, flipped_at, holding_writers,
+    procs_json, reach, record,
+};
 use crate::app::Ctx;
 use crate::eject::{self, Confirm, Detail, Stop};
 use crate::error::{Error, Result};
@@ -24,6 +27,9 @@ use crate::volume::Volume;
 
 /// The command, as logs and lines name it.
 const NAME: &str = "switch --force";
+
+/// What a process that started just before the flip may do.
+pub(super) const LATE: &str = "what it builds may mix both folders";
 
 /// How many times one forced switch stops what holds it: builds that keep
 /// starting refuse it after that.
@@ -41,6 +47,9 @@ pub struct Forced {
     /// unnoticed, for the Cargo builds that hold it: nothing was asked or
     /// stopped.
     pub waits: bool,
+    /// What would hold it, started after the last look and no later than
+    /// the flip: not stopped, and it may mix both folders.
+    pub late: Vec<Proc>,
 }
 
 impl Forced {
@@ -57,6 +66,7 @@ impl Forced {
             ),
             ("holders".to_owned(), holdings_json(&self.holders)),
             ("stopped".to_owned(), targets_json(&self.stopped)),
+            ("late".to_owned(), procs_json(&self.late)),
         ]
     }
 
@@ -67,6 +77,14 @@ impl Forced {
             let stopped: Vec<String> = self.stopped.iter().map(Target::line).collect();
             lines.push(format!("{NAME} stopped {}", stopped.join(", ")));
         }
+        if !self.late.is_empty() {
+            lines.push(format!(
+                "{NAME}: {} started just before the move and {} not stopped; {}",
+                describe_procs(&self.late),
+                if self.late.len() == 1 { "was" } else { "were" },
+                LATE
+            ));
+        }
         if self.waits {
             lines.push(format!(
                 "{NAME} stops no build for the recovery of a disk attached again unnoticed; \
@@ -75,10 +93,10 @@ impl Forced {
         } else if !self.holders.is_empty() {
             let held: Vec<String> = self.holders.iter().map(Holding::line).collect();
             lines.push(format!(
-                "not switched: {} still hold the move; {NAME} does not stop dev-cache itself or \
-                 what started it, another user's processes or the system's, and a process stuck \
-                 in the kernel outlives SIGKILL",
-                held.join(", ")
+                "not switched, these still hold the move: {}. {NAME} does not stop dev-cache \
+                 itself or what started it, another user's processes or the system's, and a \
+                 process stuck in the kernel outlives SIGKILL",
+                held.join("; ")
             ));
         }
         lines
@@ -138,10 +156,16 @@ pub fn force(ctx: &Ctx<'_>, state: &State, volume: Volume, confirm: Confirm<'_>)
                 Outcome::Deferred(procs) if waits => running(ctx, procs),
                 _ => detail.holders,
             };
+            let late = if s.outcome == Outcome::Flipped {
+                late(ctx, state)
+            } else {
+                Vec::new()
+            };
             s.forced = Some(Forced {
                 holders,
                 stopped: detail.stopped,
                 waits,
+                late,
             });
         }
         // Once a signal went out, an error still records what got it.
@@ -208,7 +232,7 @@ fn clear(
         if outlived || rounds == ROUNDS {
             ctx.log(&format!(
                 "{NAME} refused: {} still hold the move",
-                super::describe_procs(&procs)
+                describe_procs(&procs)
             ));
             refuse(ctx, result, procs, recovering);
             detail.holders = found.holders;
@@ -223,6 +247,28 @@ fn clear(
                 detail.holders = found.holders;
                 return Ok(false);
             }
+        }
+    }
+}
+
+/// What would hold the switch and started no later than its flip: after
+/// the last look, which found nothing, so it was not stopped.
+fn late(ctx: &Ctx<'_>, state: &State) -> Vec<Proc> {
+    let names = holding_writers(state);
+    match flipped_at(ctx).and_then(|flipped| Ok((flipped, ctx.sys.process_table()?))) {
+        Ok((flipped, table)) => table
+            .iter()
+            .filter(|p| names.contains(&p.name()) && p.started_at <= flipped)
+            .map(|p| Proc {
+                pid: p.pid,
+                name: p.name().to_owned(),
+            })
+            .collect(),
+        Err(e) => {
+            ctx.log(&format!(
+                "{NAME}: could not look for builds started just before the move: {e}"
+            ));
+            Vec::new()
         }
     }
 }

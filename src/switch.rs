@@ -13,6 +13,7 @@
 //! - `switch --force` → flip now, stopping what holds the flip once a person
 //!   agrees (see [`forced`]).
 
+use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -208,6 +209,29 @@ pub fn current_link(ctx: &Ctx<'_>) -> Result<Option<PathBuf>> {
             .map(Some)
             .map_err(|e| Error::io("read", &link, &e)),
     }
+}
+
+/// When the link last flipped, in whole seconds since 1970, rounded up, to
+/// compare with process starts from `ps`, which are whole seconds: a
+/// process started in the flip's second counts as started before it.
+/// Every flip creates the link anew, so its own time is the flip's, a few
+/// microseconds early.
+///
+/// # Errors
+/// When the link cannot be inspected.
+pub(crate) fn flipped_at(ctx: &Ctx<'_>) -> Result<i64> {
+    let link = ctx.paths.link();
+    Ok(ctx
+        .fs
+        .symlink_metadata(&link)
+        .and_then(|m| m.modified())
+        .map_err(|e| Error::io("inspect", &link, &e))?
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| {
+            i64::try_from(d.as_secs())
+                .unwrap_or(i64::MAX)
+                .saturating_add(i64::from(d.subsec_nanos() > 0))
+        }))
 }
 
 /// The target the link should point at for `volume`.
@@ -1144,14 +1168,24 @@ fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) 
             let forced = s.forced.as_ref().map_or_else(String::new, |f| {
                 let stopped: Vec<String> =
                     f.stopped.iter().map(crate::force::Target::line).collect();
-                if stopped.is_empty() {
+                let mut text = if stopped.is_empty() {
                     " It was moved by switch --force.".to_owned()
                 } else {
                     format!(
                         " It was moved by switch --force, which stopped {}.",
                         stopped.join(", ")
                     )
+                };
+                if !f.late.is_empty() {
+                    let _ = write!(
+                        text,
+                        " {} started just before the move and {} not stopped; {}.",
+                        describe_procs(&f.late),
+                        if f.late.len() == 1 { "was" } else { "were" },
+                        forced::LATE
+                    );
                 }
+                text
             });
             ev.record(
                 now,

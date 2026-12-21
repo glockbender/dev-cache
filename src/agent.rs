@@ -220,19 +220,17 @@ impl Rewatch {
         let plist = ctx.paths.agent_plist();
         match self {
             Self::Unchanged => None,
-            Self::Rewritten { loaded: true } => {
-                Some("the LaunchAgent now watches the added repositories' worktrees".to_owned())
-            }
+            Self::Rewritten { loaded: true } => Some(
+                "the LaunchAgent now watches the worktrees of the added repositories".to_owned(),
+            ),
             Self::Rewritten { loaded: false } => Some(format!(
-                "{} now watches the added repositories' worktrees; the LaunchAgent is not \
-                 loaded (`dev-cache doctor --fix` loads it)",
+                "{} now watches the worktrees of the added repositories; the LaunchAgent is \
+                 not loaded (`dev-cache doctor --fix` loads it)",
                 plist.display()
             )),
             Self::Loaded => Some("the LaunchAgent is loaded again".to_owned()),
             Self::Missing => Some(
-                "the LaunchAgent is not installed, so no worktree is linked on its own; \
-                 `dev-cache doctor --fix` installs it"
-                    .to_owned(),
+                "the LaunchAgent is not installed; `dev-cache doctor --fix` installs it".to_owned(),
             ),
             Self::Foreign => Some(format!(
                 "{} is not as dev-cache writes it and was left alone; `dev-cache doctor --fix` \
@@ -243,15 +241,32 @@ impl Rewatch {
     }
 }
 
+/// [`rewatch`], told as a line for people, a failure included: the commands
+/// that call it have changed their record by then, and must say so rather
+/// than fail.
+#[must_use]
+pub fn rewatch_note(ctx: &Ctx<'_>, load: bool) -> Option<String> {
+    match rewatch(ctx, load) {
+        Ok(r) => r.note(ctx),
+        Err(e) => {
+            ctx.log(&format!("LaunchAgent not updated: {}", e.message()));
+            Some(format!(
+                "the LaunchAgent was not updated: {}; `dev-cache doctor --fix` rewrites it",
+                e.message()
+            ))
+        }
+    }
+}
+
 /// Brings the installed property list's `WatchPaths` up to date, as `swiftpm
 /// add` and `remove` and `enable` and `disable swiftpm` change them.
 ///
 /// Unlike [`install`], which `init` and `doctor --fix` run to point the
-/// agent at the running program, it keeps the program the installed list
-/// runs, so that a test build running `swiftpm add` does not take the agent
-/// over, and writes nothing while the list watches what it should. It
-/// reloads the agent only when it is loaded, and loads it only when `load`
-/// asks for that.
+/// agent at the running program and its environment, it changes only the
+/// repositories' entries, so that a test build running `swiftpm add` does
+/// not take the agent over, and writes nothing while they are as they
+/// should be. It reloads the agent only when it is loaded, and loads it
+/// only when `load` asks for that.
 ///
 /// # Errors
 /// When the list cannot be read or written, or `launchctl` fails.
@@ -262,17 +277,12 @@ pub fn rewatch(ctx: &Ctx<'_>, load: bool) -> Result<Rewatch> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Rewatch::Missing),
         Err(e) => return Err(Error::io("read", &plist, &e)),
     };
-    let program = plist_strings(&current, "ProgramArguments").and_then(|a| a.into_iter().next());
-    let (Some(program), Some(watching)) = (program, plist_strings(&current, "WatchPaths")) else {
+    let watch = watched(ctx);
+    let Some((text, changed)) = with_watched(&current, &watch) else {
         return Ok(Rewatch::Foreign);
     };
-    let watch = watched(ctx);
-    let wanted: Vec<String> = std::iter::once(ctx.paths.volumes_dir())
-        .chain(watch.iter().map(PathBuf::as_path))
-        .map(|p| p.display().to_string())
-        .collect();
     let loaded = ctx.sys.agent_loaded()?;
-    if watching == wanted {
+    if !changed {
         if load && !loaded {
             ctx.sys.agent_load(&plist)?;
             ctx.log("loaded the LaunchAgent");
@@ -280,7 +290,6 @@ pub fn rewatch(ctx: &Ctx<'_>, load: bool) -> Result<Rewatch> {
         }
         return Ok(Rewatch::Unchanged);
     }
-    let text = plist_text(Path::new(&program), &ctx.paths, &watch);
     ctx.fs
         .write_atomic(&plist, text.as_bytes())
         .map_err(|e| Error::io("write", &plist, &e))?;
@@ -297,22 +306,49 @@ pub fn rewatch(ctx: &Ctx<'_>, load: bool) -> Result<Rewatch> {
     })
 }
 
-/// The text of each `<string>` in the `<array>` that follows `<key>key</key>`
-/// in a property list [`plist_text`] wrote; `None` when there is none.
-fn plist_strings(text: &str, key: &str) -> Option<Vec<String>> {
-    let (_, after) = text.split_once(&format!("<key>{key}</key>"))?;
-    let (array, _) = after
+/// The property list `installed`, as [`plist_text`] wrote it, watching
+/// `watch` besides the volumes folder, and whether that changed it; `None`
+/// when it has no `WatchPaths` array with the volumes folder first.
+///
+/// Only the entries after the first change: the program, the volumes
+/// folder, the environment and the log stay as the installed list has them,
+/// whatever the environment of the program that asks.
+fn with_watched(installed: &str, watch: &[PathBuf]) -> Option<(String, bool)> {
+    let key = "<key>WatchPaths</key>";
+    let (head, after) = installed.split_once(key)?;
+    let gap = &after[..after.len() - after.trim_start().len()];
+    let (array, tail) = after
         .trim_start()
         .strip_prefix("<array>")?
         .split_once("</array>")?;
-    let mut out = Vec::new();
+    let mut values = Vec::new();
     let mut rest = array;
-    while let Some((_, tail)) = rest.split_once("<string>") {
-        let (value, tail) = tail.split_once("</string>")?;
-        out.push(unxml(value));
-        rest = tail;
+    while let Some((_, more)) = rest.split_once("<string>") {
+        let (value, more) = more.split_once("</string>")?;
+        values.push(value);
+        rest = more;
     }
-    Some(out)
+    let (volumes, watching) = values.split_first()?;
+    let wanted: Vec<String> = watch
+        .iter()
+        .map(|p| xml(&p.display().to_string()))
+        .collect();
+    if watching
+        .iter()
+        .map(|w| unxml(w))
+        .eq(wanted.iter().map(|w| unxml(w)))
+    {
+        return Some((installed.to_owned(), false));
+    }
+    let mut out = format!("{head}{key}{gap}<array>\n        <string>{volumes}</string>\n");
+    for w in &wanted {
+        out.push_str("        <string>");
+        out.push_str(w);
+        out.push_str("</string>\n");
+    }
+    out.push_str("    </array>");
+    out.push_str(tail);
+    Some((out, true))
 }
 
 /// Undoes [`xml`]; `&amp;` last, so that `&amp;lt;` reads as `&lt;`.
@@ -574,6 +610,24 @@ mod tests {
         assert!(plist().contains("<string>/opt/bin/dev-cache &amp; co</string>"));
         assert!(plist().contains("<string>/r/.git/worktrees</string>"));
         assert!(!plist().contains("target/debug"));
+        assert!(plist_current(&installed));
+        // A test build with volumes of its own (a sandbox) leaves the
+        // installed volumes folder and environment as they are.
+        let sandboxed = Ctx {
+            paths: Paths::new(
+                paths.home().to_path_buf(),
+                "/sandbox/Volumes".into(),
+                "devcache".into(),
+            ),
+            ..with("/src/target/debug/dev-cache")
+        };
+        repos(&["/r", "/s"]);
+        assert_eq!(
+            rewatch(&sandboxed, false).unwrap(),
+            Rewatch::Rewritten { loaded: true }
+        );
+        assert!(!plist().contains("/sandbox"));
+        assert!(plist().contains("<string>/s/.git/worktrees</string>"));
         assert!(plist_current(&installed));
         // Not loaded: rewritten and left unloaded.
         sys.loaded.set(false);

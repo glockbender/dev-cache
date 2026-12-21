@@ -482,9 +482,25 @@ fn the_line_an_earlier_version_wrote_unescaped_goes_too() {
     fs::create_dir_all(&star).unwrap();
     let info = repo.join(".git/info/exclude");
     let before = fs::read_to_string(&info).unwrap();
-    fs::write(&info, format!("{before}{EXCLUDE_MARK}\n/a*b/.build\n")).unwrap();
+    let legacy = format!("{EXCLUDE_MARK}\n/a*b/.build\n");
+    let escaped = format!("{EXCLUDE_MARK}\n/a\\*b/.build\n");
+    fs::write(&info, format!("{before}{legacy}")).unwrap();
     unexclude(&w.ctx(), &star).unwrap();
     assert_eq!(fs::read_to_string(&info).unwrap(), before);
+    // `exclude` puts the escaped line in its place.
+    fs::write(&info, format!("{before}{legacy}")).unwrap();
+    assert!(exclude(&w.ctx(), &star).unwrap().is_some());
+    assert_eq!(
+        fs::read_to_string(&info).unwrap(),
+        format!("{before}{escaped}")
+    );
+    // Both there: the unescaped one goes, and nothing is added.
+    fs::write(&info, format!("{before}{escaped}{legacy}")).unwrap();
+    assert_eq!(exclude(&w.ctx(), &star).unwrap(), None);
+    assert_eq!(
+        fs::read_to_string(&info).unwrap(),
+        format!("{before}{escaped}")
+    );
 }
 
 #[test]
@@ -930,8 +946,15 @@ fn a_package_missing_longer_than_the_age_limit_counts_as_deleted() {
     }
     .save(&RealFs, &w.paths)
     .unwrap();
-    let start = w.sys.now.get();
-    let at = |days: u64| w.sys.now.set(start + Duration::from_secs(days * 86_400));
+    let days = |n: u64| Duration::from_secs(n * 86_400);
+    // The test's clock starts 100 days back, so that a folder made now by
+    // the file system's clock reads as made on day 100; its build is dated
+    // day 0.
+    let real = w.sys.now.get();
+    let start = real - days(100);
+    w.sys.now.set(start);
+    age(&w.folder(&away), days(100), real);
+    let at = |n: u64| w.sys.now.set(start + days(n));
     let prune = |dry_run: bool| {
         let mut p = Prune::new(30, dry_run);
         prune_swiftpm(&w.ctx(), &[w.paths.local_target().join(TOOL)], &mut p);
@@ -960,8 +983,15 @@ fn a_package_missing_longer_than_the_age_limit_counts_as_deleted() {
     assert!(!p.removed[0].package_gone);
     assert!(w.folder(&away).is_dir());
     assert_eq!(w.registry().packages, std::slice::from_ref(&away));
-    // Missing for longer than the limit: deleted, folder and record.
-    at(60);
+    // Missing for longer than the limit, but its folder was written lately
+    // (made again then, day 100 by the file system's clock): kept, as a
+    // build there may be recent.
+    at(100);
+    assert!(prune(false).removed.is_empty());
+    assert!(w.folder(&away).is_dir());
+    assert_eq!(w.registry().packages, std::slice::from_ref(&away));
+    // Missing and idle for longer than the limit: deleted, folder and record.
+    at(131);
     let p = prune(false);
     assert_eq!(p.removed.len(), 1);
     assert!(p.removed[0].package_gone);
@@ -970,21 +1000,47 @@ fn a_package_missing_longer_than_the_age_limit_counts_as_deleted() {
 }
 
 #[test]
-fn a_sweep_forgets_that_a_package_it_finds_was_missing() {
+fn a_sweep_or_a_link_forgets_that_a_package_was_missing() {
     let w = World::new();
     let pkg = w.package("p");
-    Registry {
+    let missing = Registry {
         packages: vec![pkg.clone()],
         missing: vec![(pkg.clone(), 1)],
         ..Default::default()
-    }
-    .save(&RealFs, &w.paths)
-    .unwrap();
+    };
+    missing.save(&RealFs, &w.paths).unwrap();
     assert_eq!(
         sweep(&w.ctx(), &state(true)).linked,
         std::slice::from_ref(&pkg)
     );
     assert_eq!(w.registry().missing_since(&pkg), None);
+    missing.save(&RealFs, &w.paths).unwrap();
+    link(&w.ctx(), &mut w.registry(), &pkg).unwrap();
+    assert_eq!(w.registry().missing_since(&pkg), None);
+}
+
+#[test]
+fn something_else_in_place_of_a_package_counts_as_missing() {
+    let w = World::new();
+    let file = w.dir.path().join("file");
+    fs::write(&file, "x").unwrap();
+    // A folder that became a file, and a package below it.
+    let below = file.join("p");
+    for p in [&file, &below] {
+        fs::create_dir_all(w.folder(p)).unwrap();
+    }
+    Registry {
+        packages: vec![file.clone(), below.clone()],
+        ..Default::default()
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    let mut p = Prune::new(30, false);
+    prune_swiftpm(&w.ctx(), &[w.paths.local_target().join(TOOL)], &mut p);
+    assert!(p.removed.is_empty(), "{p:?}");
+    let now = Some(crate::events::secs(w.sys.now.get()));
+    assert_eq!(w.registry().missing_since(&file), now);
+    assert_eq!(w.registry().missing_since(&below), now);
 }
 
 #[test]

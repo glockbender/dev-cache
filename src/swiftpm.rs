@@ -609,19 +609,21 @@ pub fn log_lines(ctx: &Ctx<'_>, swept: &Sweep) -> Vec<String> {
     }
     let saved = if failed.is_empty() {
         lines.push("swiftpm: nothing fails any more".to_owned());
-        ctx.fs.remove_file(&file).or_else(|e| match e.kind() {
-            ErrorKind::NotFound => Ok(()),
-            _ => Err(e),
-        })
+        match ctx.fs.remove_file(&file) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::io("remove", &file, &e)),
+            _ => Ok(()),
+        }
     } else {
         lines.extend(failed.iter().cloned());
         let json = Json::Arr(failed.into_iter().map(Json::Str).collect());
-        ctx.fs.write_atomic(&file, json.to_pretty().as_bytes())
+        ctx.fs
+            .write_atomic(&file, json.to_pretty().as_bytes())
+            .map_err(|e| Error::io("write", &file, &e))
     };
     if let Err(e) = saved {
         lines.push(format!(
-            "swiftpm: {}; the failures are logged again next run",
-            Error::io("write", &file, &e).message()
+            "swiftpm: {}; what fails is logged again next run",
+            e.message()
         ));
     }
     lines
@@ -808,10 +810,31 @@ fn bare(piece: &str) -> &str {
     piece.strip_suffix('\r').unwrap_or(piece)
 }
 
+/// `text` without each of `lines` that sits under [`EXCLUDE_MARK`], the
+/// mark with it, every other byte kept; `None` when there is none.
+fn without(text: &str, lines: &[&str]) -> Option<String> {
+    let pieces: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut kept = Vec::with_capacity(pieces.len());
+    let mut i = 0;
+    while let Some(piece) = pieces.get(i) {
+        let ours = pieces
+            .get(i + 1)
+            .is_some_and(|next| lines.contains(&bare(next)));
+        if bare(piece) == EXCLUDE_MARK && ours {
+            i += 2;
+            continue;
+        }
+        kept.push(*piece);
+        i += 1;
+    }
+    (kept.len() != pieces.len()).then(|| kept.concat())
+}
+
 /// Adds `package`'s line to its repository's `info/exclude`.
 ///
-/// Under [`EXCLUDE_MARK`], unless the line is there. Returns the file when
-/// it wrote it. The file keeps its line endings, and a link stays a link.
+/// Under [`EXCLUDE_MARK`], unless the line is there, and without the line
+/// an earlier dev-cache wrote unescaped. Returns the file when it added the
+/// line. The file keeps its line endings, and a link stays a link.
 ///
 /// # Errors
 /// When git fails or the file cannot be written.
@@ -826,11 +849,27 @@ pub fn exclude(ctx: &Ctx<'_>, package: &Path) -> Result<Option<PathBuf>> {
         Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
         Err(e) => return Err(Error::io("read", &file, &e)),
     };
-    if text.lines().any(|l| l.trim() == line) {
+    // The line an earlier dev-cache wrote unescaped is a pattern: it goes.
+    let unescaped = entry.unescaped();
+    let legacy = (unescaped != line)
+        .then(|| without(&text, &[&unescaped]))
+        .flatten();
+    let present = text.lines().any(|l| l.trim() == line);
+    if present && legacy.is_none() {
         return Ok(None);
     }
     let eol = line_ending(&text);
-    let mut updated = text;
+    let mut updated = legacy.unwrap_or(text);
+    if present {
+        ctx.fs
+            .write_atomic(&file, updated.as_bytes())
+            .map_err(|e| Error::io("write", &file, &e))?;
+        ctx.log(&format!(
+            "swiftpm: removed {unescaped} from {}",
+            file.display()
+        ));
+        return Ok(None);
+    }
     if !updated.is_empty() && !updated.ends_with('\n') {
         updated.push_str(eol);
     }
@@ -869,26 +908,11 @@ pub fn unexclude(ctx: &Ctx<'_>, package: &Path) -> Result<()> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(Error::io("read", &file, &e)),
     };
-    let pieces: Vec<&str> = text.split_inclusive('\n').collect();
-    let mut kept = Vec::with_capacity(pieces.len());
-    let mut i = 0;
-    while let Some(piece) = pieces.get(i) {
-        let ours = pieces
-            .get(i + 1)
-            .map(|p| bare(p))
-            .is_some_and(|l| l == line || l == unescaped);
-        if bare(piece) == EXCLUDE_MARK && ours {
-            i += 2;
-            continue;
-        }
-        kept.push(*piece);
-        i += 1;
-    }
-    if kept.len() == pieces.len() {
+    let Some(updated) = without(&text, &[&line, &unescaped]) else {
         return Ok(());
-    }
+    };
     ctx.fs
-        .write_atomic(&file, kept.concat().as_bytes())
+        .write_atomic(&file, updated.as_bytes())
         .map_err(|e| Error::io("write", &file, &e))?;
     ctx.log(&format!("swiftpm: removed {line} from {}", file.display()));
     Ok(())
@@ -1029,10 +1053,8 @@ pub fn run(ctx: &Ctx<'_>, command: Command, path: &Path) -> Result<(Vec<String>,
             let main = repository(ctx, &path).unwrap_or_else(|_| path.clone());
             registry.repos.retain(|r| *r != path && *r != main);
             registry.save(ctx.fs, &ctx.paths)?;
-            let mut lines: Vec<String> = crate::agent::rewatch(ctx, false)?
-                .note(ctx)
-                .into_iter()
-                .collect();
+            let mut lines: Vec<String> =
+                crate::agent::rewatch_note(ctx, false).into_iter().collect();
             lines.push(format!(
                 "{}: new worktrees are no longer linked; links made stay (`swiftpm unlink` removes one)",
                 path.display()
@@ -1101,7 +1123,7 @@ fn add(ctx: &Ctx<'_>, state: &State, registry: &mut Registry, path: &Path) -> Re
         lines.push(format!("added /.build to {}", file.display()));
     }
     // The agent is what links worktrees made later, so `add` loads it.
-    if let Some(note) = crate::agent::rewatch(ctx, true)?.note(ctx) {
+    if let Some(note) = crate::agent::rewatch_note(ctx, true) {
         lines.push(note);
     }
     let swept = sweep(ctx, state);
@@ -1130,7 +1152,8 @@ fn link(ctx: &Ctx<'_>, registry: &mut Registry, package: &Path) -> Result<Ran> {
             format!("{} is already linked", package.join(LINKED).display()),
         ),
     };
-    if registry.remember(package) {
+    // Both, not either: a package linked again is no longer missing.
+    if registry.remember(package) | registry.found(package) {
         registry.save(ctx.fs, &ctx.paths)?;
     }
     if let Some(file) = exclude(ctx, package)? {

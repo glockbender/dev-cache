@@ -13,8 +13,8 @@ use crate::error::{Error, Result};
 use crate::fs::{Fs, RealFs};
 use crate::paths::Paths;
 use crate::sys::{
-    AgentRun, Attachment, Hold, Holder, Holders, Probe, Proc, ProcInfo, Signal, Signature, Sys,
-    Toolchain,
+    AgentRun, Attachment, Designated, Hold, Holder, Holders, JobInfo, Probe, Proc, ProcInfo,
+    Signal, Signature, Sys, Toolchain,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -173,6 +173,20 @@ pub enum TableChange {
 /// The certificate a [`FakeSys`] program is signed with.
 pub const CERT: &str = "0123456789ABCDEF0123456789ABCDEF01234567";
 
+/// The designated requirement of a [`FakeSys`] program: as `make install`
+/// signs, with [`CERT`].
+pub const REQUIREMENT: &str = "identifier \"io.github.glockbender.dev-cache\" and certificate \
+                               leaf = H\"0123456789abcdef0123456789abcdef01234567\"";
+
+/// [`REQUIREMENT`] and [`CERT`], as `designated` gives them.
+#[must_use]
+pub fn designated() -> Designated {
+    Designated {
+        requirement: Some(REQUIREMENT.to_owned()),
+        certificate: Some(CERT.to_owned()),
+    }
+}
+
 /// A scripted operating system.
 #[derive(Debug)]
 pub struct FakeSys {
@@ -254,12 +268,22 @@ pub struct FakeSys {
     pub agent_run: RefCell<std::result::Result<Option<AgentRun>, String>>,
     /// Result of `signature`.
     pub signature: RefCell<std::result::Result<Signature, String>>,
-    /// Result of `certificate`.
-    pub certificate: RefCell<std::result::Result<Option<String>, String>>,
+    /// Result of `designated`.
+    pub designated: RefCell<std::result::Result<Designated, String>>,
     /// The property lists of the launchd jobs started, as they were then.
     pub jobs: RefCell<Vec<String>>,
-    /// What a job writes when it starts: (file, text).
-    pub job_writes: RefCell<Option<(PathBuf, String)>>,
+    /// What an access probe job answers when it starts, `(outcome, text)`,
+    /// with the token and into the file its arguments name; it ends then.
+    /// Without one it keeps running, as when macOS asks.
+    pub job_answer: RefCell<Option<(String, String)>>,
+    /// What `job_info` gives: `None` while no job is loaded. `job_start`
+    /// sets it as `job_answer` says, unless `job_started` or `job_dropped`
+    /// says otherwise; `job_stop` clears it.
+    pub job: RefCell<Option<JobInfo>>,
+    /// What `job_info` gives once a job started, instead.
+    pub job_started: RefCell<Option<JobInfo>>,
+    /// Makes launchd drop a job once started: `job_info` gives `None`.
+    pub job_dropped: Cell<bool>,
     /// Makes `job_start` fail.
     pub job_error: RefCell<Option<String>>,
     /// The labels of the jobs stopped.
@@ -354,9 +378,12 @@ impl FakeSys {
                 identifier: "io.github.glockbender.dev-cache".to_owned(),
                 authority: "dev-cache local signing".to_owned(),
             })),
-            certificate: RefCell::new(Ok(Some(CERT.to_owned()))),
+            designated: RefCell::new(Ok(designated())),
             jobs: RefCell::default(),
-            job_writes: RefCell::default(),
+            job_answer: RefCell::default(),
+            job: RefCell::default(),
+            job_started: RefCell::default(),
+            job_dropped: Cell::default(),
             job_error: RefCell::default(),
             jobs_stopped: RefCell::default(),
             job_stop_error: RefCell::default(),
@@ -499,26 +526,63 @@ impl Sys for FakeSys {
     fn signature(&self, _program: &Path) -> Result<Signature> {
         self.signature.borrow().clone().map_err(Error::new)
     }
-    fn certificate(&self, _program: &Path) -> Result<Option<String>> {
-        self.certificate.borrow().clone().map_err(Error::new)
+    fn designated(&self, _program: &Path) -> Result<Designated> {
+        self.designated.borrow().clone().map_err(Error::new)
     }
     fn job_start(&self, plist: &Path) -> Result<()> {
         if let Some(e) = self.job_error.borrow().clone() {
             return Err(Error::new(e));
         }
         let text = std::fs::read_to_string(plist).map_err(|e| Error::new(e.to_string()))?;
-        self.jobs.borrow_mut().push(text);
-        if let Some((file, text)) = self.job_writes.borrow().clone() {
-            std::fs::write(file, text).map_err(|e| Error::new(e.to_string()))?;
+        let answer = self.job_answer.borrow().clone();
+        if let Some((outcome, said)) = &answer {
+            // The probe's last two arguments: its result file and token.
+            let array = text
+                .split_once("<key>ProgramArguments</key>")
+                .and_then(|(_, rest)| rest.split_once("</array>"))
+                .map_or("", |(array, _)| array);
+            let args: Vec<&str> = array
+                .split("<string>")
+                .filter_map(|a| a.split_once("</string>").map(|(a, _)| a))
+                .collect();
+            let [.., file, token] = args.as_slice() else {
+                return Err(Error::new("the job names no result file"));
+            };
+            let json = crate::json::Json::obj([
+                ("token", crate::json::Json::str(*token)),
+                ("outcome", crate::json::Json::str(outcome.as_str())),
+                ("text", crate::json::Json::str(said.as_str())),
+            ]);
+            std::fs::write(file, json.to_pretty()).map_err(|e| Error::new(e.to_string()))?;
         }
+        self.jobs.borrow_mut().push(text);
+        let started = self
+            .job_started
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| JobInfo {
+                running: answer.is_none(),
+                runs: 1,
+                last_exit: if answer.is_some() {
+                    "0"
+                } else {
+                    "(never exited)"
+                }
+                .to_owned(),
+            });
+        *self.job.borrow_mut() = (!self.job_dropped.get()).then_some(started);
         Ok(())
     }
     fn job_stop(&self, label: &str) -> Result<()> {
         self.jobs_stopped.borrow_mut().push(label.to_owned());
-        self.job_stop_error
-            .borrow()
-            .clone()
-            .map_or(Ok(()), |e| Err(Error::new(e)))
+        if let Some(e) = self.job_stop_error.borrow().clone() {
+            return Err(Error::new(e));
+        }
+        *self.job.borrow_mut() = None;
+        Ok(())
+    }
+    fn job_info(&self, _label: &str) -> Result<Option<JobInfo>> {
+        Ok(self.job.borrow().clone())
     }
     fn processes_named(&self, names: &[&str]) -> Result<Vec<Proc>> {
         if let Some((calls, e)) = self.procs_error.borrow_mut().as_mut() {

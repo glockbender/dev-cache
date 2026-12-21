@@ -15,7 +15,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::access;
+use crate::access::{self, Gate};
 use crate::adapter::state as adapter;
 use crate::app::Ctx;
 use crate::error::{Error, Result};
@@ -812,23 +812,38 @@ pub fn run(ctx: &Ctx<'_>, wait: Duration) -> Result<Switch> {
     run_locked(ctx, &state, wait)
 }
 
-/// Switches with the lock already held, and records and shows what changed.
+/// Who switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    /// The LaunchAgent, which macOS asks about in dev-cache's own name.
+    Agent,
+    /// A command run from a terminal (`switch`, `init`, `doctor --fix`), or
+    /// by Agent Watch, which macOS asks about in that program's name.
+    Terminal,
+}
+
+/// Switches with the lock already held, as a command run from a terminal,
+/// and records and shows what changed. Without access (see
+/// [`crate::access`]) it refuses, changing nothing.
 ///
 /// # Errors
 /// When a step fails; recovery failure leaves the link on the local target.
 pub fn run_locked(ctx: &Ctx<'_>, state: &State, wait: Duration) -> Result<Switch> {
-    // Without access for the certificate dev-cache is signed with now,
-    // macOS would ask the LaunchAgent, maybe with nobody at the Mac:
-    // nothing of the volume is touched, and the link goes local. So too
-    // from a terminal, though macOS asks there in the terminal's name: the
-    // LaunchAgent's next run would move the link back, and each return to
-    // the volume costs a recovery.
-    let volume = if access::closed(ctx).is_some() {
-        volume::untouched(ctx.fs, &ctx.paths)
-    } else {
-        volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref())
-    };
-    let switched = apply(ctx, state, volume, wait);
+    run_as(ctx, state, wait, By::Terminal)
+}
+
+/// [`run_locked`] for the LaunchAgent, which waits for no process: without
+/// access it moves the link to the local folder, touching nothing of the
+/// volume.
+///
+/// # Errors
+/// As [`run_locked`], and when access cannot be told.
+pub fn run_for_agent(ctx: &Ctx<'_>, state: &State) -> Result<Switch> {
+    run_as(ctx, state, Duration::ZERO, By::Agent)
+}
+
+fn run_as(ctx: &Ctx<'_>, state: &State, wait: Duration, by: By) -> Result<Switch> {
+    let switched = reach(ctx, state, by).and_then(|volume| apply(ctx, state, volume, wait));
     if let Ok(s) = &switched {
         note(ctx, s);
     }
@@ -847,6 +862,64 @@ pub fn run_locked(ctx: &Ctx<'_>, state: &State, wait: Duration) -> Result<Switch
         },
     );
     switched
+}
+
+/// The volume as a switch `by` may find it, as [`crate::access::gate`]
+/// says.
+fn reach(ctx: &Ctx<'_>, state: &State, by: By) -> Result<Volume> {
+    let left = "~/dev-cache is left as it is";
+    match access::gate(ctx) {
+        Gate::Open => Ok(volume::probe(
+            ctx.fs,
+            ctx.sys,
+            &ctx.paths,
+            state.volume_uuid.as_deref(),
+        )),
+        // macOS would ask the LaunchAgent, maybe with nobody at the Mac:
+        // nothing of the volume is touched, and the link goes local.
+        Gate::Closed(_) if by == By::Agent => Ok(volume::untouched(ctx.fs, &ctx.paths)),
+        // macOS asks a terminal in its own name, but the LaunchAgent's next
+        // run would undo a move to the volume, with a recovery on each
+        // return; and this may be another build, which would move the link
+        // off a volume the LaunchAgent may reach.
+        Gate::Closed(why) => Err(Error::new(format!(
+            "{why}; {left}. `dev-cache adapter grant-access --json --contract 1`, run by the \
+             installed dev-cache, or Agent Watch asks for access"
+        ))),
+        // Leaving the volume would cost a recovery on the way back, and
+        // builds running would go on without the caches they had: a failed
+        // run costs nothing, and the next one looks again.
+        Gate::Unknown(why) => {
+            note_unknown(ctx, &why);
+            Err(Error::new(format!(
+                "{why}; {left}, and the LaunchAgent's next run looks again"
+            )))
+        }
+    }
+}
+
+/// Records in the event file since when, and why, a switch could not tell
+/// whether it may reach the volume.
+fn note_unknown(ctx: &Ctx<'_>, why: &str) {
+    watch::guarded(|| {
+        let mut ev = Events::load(ctx.fs, &ctx.paths);
+        if ev.from_newer_version() {
+            return;
+        }
+        let since = ev
+            .access_unknown
+            .as_ref()
+            .and_then(|u| u.get("since"))
+            .and_then(Json::as_i64)
+            .unwrap_or_else(|| events::secs(ctx.sys.now()));
+        ev.access_unknown = Some(Json::obj([
+            ("since", Json::Int(since)),
+            ("text", Json::str(why)),
+        ]));
+        if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
+            ctx.log(&format!("could not record that access cannot be told: {e}"));
+        }
+    });
 }
 
 /// Processes with how long each has run, for notifications.
@@ -955,6 +1028,8 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool) {
         ev.seen_in_use = Some(now);
     }
     ev.situation = Some(situation.to_owned());
+    // A switch made could tell whether it may reach the volume.
+    ev.access_unknown = None;
     ev.notify(ctx);
     if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
         ctx.log(&format!("could not record the switch: {e}"));
@@ -2806,57 +2881,159 @@ mod tests {
     }
 
     /// Records access to removable volumes as `state` for `certificate`.
-    fn access(w: &World, state: access::State, certificate: Option<&str>) {
+    fn access(w: &World, state: access::State, requirement: Option<&str>) {
         let file = w.paths.access_file();
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         let json = Json::obj([
             ("version", Json::Int(1)),
             ("state", Json::str(state.as_str())),
-            ("certificate_sha1", Json::opt_str(certificate)),
+            ("requirement", Json::opt_str(requirement)),
+            ("certificate_sha1", Json::Null),
             ("changed_at", Json::Int(5)),
         ]);
         fs::write(file, json.to_line()).unwrap();
     }
 
-    #[test]
-    fn without_access_a_switch_touches_nothing_of_the_volume() {
-        let w = World::new();
-        w.state.save(&RealFs, &w.paths).unwrap();
-        let ctx = w.ctx(&RealFs);
-        // The link on the volume, as before the certificate changed.
+    /// A LaunchAgent run's switch.
+    fn agent(w: &World) -> Result<Switch> {
+        let _lock = lock::acquire(&w.paths, &w.sys, LOCK_TIMEOUT).unwrap();
+        run_for_agent(&w.ctx(&RealFs), &w.state)
+    }
+
+    /// The status line Agent Watch's state file shows, with its level.
+    fn status(w: &World) -> (String, String) {
+        let doc = Json::parse(&fs::read_to_string(w.paths.adapter_state_file()).unwrap()).unwrap();
+        let status = doc.get("status").unwrap();
+        let text = |k| status.get(k).and_then(Json::as_str).unwrap().to_owned();
+        (text("level"), text("line"))
+    }
+
+    /// The link on the volume, as before access changed.
+    fn on_volume(w: &World) -> PathBuf {
         let mount = w.paths.volumes_dir().join("devcache");
         fs::create_dir_all(Paths::external_target(&mount)).unwrap();
-        flip(&ctx, &Paths::external_target(&mount)).unwrap();
-        access(&w, access::State::Granted, Some("0000"));
-        let s = run(&ctx, Duration::ZERO).unwrap();
+        flip(&w.ctx(&RealFs), &Paths::external_target(&mount)).unwrap();
+        mount
+    }
+
+    #[test]
+    fn without_access_the_launchagent_touches_nothing_of_the_volume() {
+        use crate::testutil::REQUIREMENT;
+        let w = World::new();
+        w.state.save(&RealFs, &w.paths).unwrap();
+        let mount = on_volume(&w);
+        access(&w, access::State::Granted, Some("cdhash H\"35cf\""));
+        let s = agent(&w).unwrap();
         // Not probed: macOS would ask, maybe with nobody at the Mac.
         assert_eq!(w.sys.probes.get(), 0);
         assert_eq!(s.volume, Volume::NoAccess { mount });
         assert_eq!(w.link(), Some(w.paths.local_target()));
         assert_eq!(w.events().situation.as_deref(), Some("no-access"));
-        let doc = Json::parse(&fs::read_to_string(w.paths.adapter_state_file()).unwrap()).unwrap();
-        let status = doc.get("status").unwrap();
         assert_eq!(
-            status.get("level").and_then(Json::as_str),
-            Some("attention")
-        );
-        assert_eq!(
-            status.get("line").and_then(Json::as_str),
-            Some("Caches: local — disk access needed")
+            status(&w),
+            (
+                "attention".to_owned(),
+                "Caches: local — disk access needed".to_owned()
+            )
         );
 
         // With nothing of its name listed, it is absent as ever, still
         // untouched.
         fs::remove_dir_all(w.paths.volumes_dir().join("devcache")).unwrap();
-        access(&w, access::State::Denied, Some(crate::testutil::CERT));
-        assert_eq!(run(&ctx, Duration::ZERO).unwrap().volume, Volume::Absent);
+        access(&w, access::State::Denied, Some(REQUIREMENT));
+        assert_eq!(agent(&w).unwrap().volume, Volume::Absent);
         assert_eq!(w.sys.probes.get(), 0);
 
-        // Granted for the certificate it is signed with: probed as before.
+        // Granted for the requirement it has: probed as before.
         fs::create_dir_all(w.paths.volumes_dir().join("devcache")).unwrap();
-        access(&w, access::State::Granted, Some(crate::testutil::CERT));
-        run(&ctx, Duration::ZERO).unwrap();
+        access(&w, access::State::Granted, Some(REQUIREMENT));
+        agent(&w).unwrap();
         assert_eq!(w.sys.probes.get(), 1);
+    }
+
+    #[test]
+    fn without_access_a_switch_from_a_terminal_refuses_and_changes_nothing() {
+        let w = World::new();
+        w.state.save(&RealFs, &w.paths).unwrap();
+        let ctx = w.ctx(&RealFs);
+        let mount = on_volume(&w);
+        // Another build, such as `cargo run`, or access not granted: the
+        // link stays where the LaunchAgent may keep it.
+        for (state, says) in [
+            (access::State::Granted, "/bin/dev-cache is signed otherwise"),
+            (access::State::Denied, "macOS denied"),
+        ] {
+            access(&w, state, Some("cdhash H\"35cf\""));
+            let err = run(&ctx, Duration::ZERO).unwrap_err();
+            assert!(err.message().contains(says), "{err:?}");
+            assert!(
+                err.message().contains("~/dev-cache is left as it is"),
+                "{err:?}"
+            );
+            assert!(err.message().contains("grant-access"), "{err:?}");
+            assert_eq!(w.sys.probes.get(), 0);
+            assert_eq!(w.link(), Some(Paths::external_target(&mount)));
+            assert_eq!(status(&w).1, "Caches: devcache — switch failed");
+        }
+    }
+
+    #[test]
+    fn when_access_cannot_be_told_no_switch_changes_anything() {
+        use crate::testutil::{REQUIREMENT, designated};
+        let w = World::new();
+        w.state.save(&RealFs, &w.paths).unwrap();
+        let ctx = w.ctx(&RealFs);
+        let mount = on_volume(&w);
+        access(&w, access::State::Granted, Some(REQUIREMENT));
+        *w.sys.designated.borrow_mut() = Err("codesign did not end within 5s".to_owned());
+        let start = events::secs(w.sys.now.get());
+        for by in [By::Agent, By::Terminal] {
+            let err = if by == By::Agent {
+                agent(&w)
+            } else {
+                run(&ctx, Duration::ZERO)
+            }
+            .unwrap_err();
+            assert!(err.message().contains("did not end within 5s"), "{err:?}");
+            assert!(err.message().contains("next run looks again"), "{err:?}");
+            // Nothing of the volume touched, and the link where it was:
+            // leaving costs a recovery on the way back.
+            assert_eq!(w.sys.probes.get(), 0, "{by:?}");
+            assert_eq!(w.link(), Some(Paths::external_target(&mount)), "{by:?}");
+            let unknown = w.events().access_unknown.unwrap();
+            assert_eq!(unknown.get("since").and_then(Json::as_i64), Some(start));
+            assert!(
+                unknown
+                    .get("text")
+                    .and_then(Json::as_str)
+                    .unwrap()
+                    .contains("did not end"),
+                "{unknown:?}"
+            );
+            assert_eq!(
+                status(&w),
+                (
+                    "problem".to_owned(),
+                    "Caches: devcache — cannot check disk access".to_owned()
+                )
+            );
+            w.sys.now.set(w.sys.now.get() + Duration::from_secs(60));
+        }
+        // A record that cannot be read tells nothing either.
+        *w.sys.designated.borrow_mut() = Ok(designated());
+        fs::remove_file(w.paths.access_file()).unwrap();
+        fs::create_dir(w.paths.access_file()).unwrap();
+        let err = agent(&w).unwrap_err();
+        assert!(err.message().contains("Is a directory"), "{err:?}");
+        assert_eq!(w.link(), Some(Paths::external_target(&mount)));
+        // Once it can be told, the next run switches as ever, and the
+        // record of it goes.
+        fs::remove_dir(w.paths.access_file()).unwrap();
+        access(&w, access::State::Granted, Some(REQUIREMENT));
+        agent(&w).unwrap();
+        assert_eq!(w.sys.probes.get(), 1);
+        assert_eq!(w.events().access_unknown, None);
+        assert_ne!(status(&w).1, "Caches: devcache — cannot check disk access");
     }
 
     #[test]

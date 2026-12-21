@@ -391,7 +391,9 @@ fn grant_access(env: &Env<'_>, progress: &dyn Fn(&Json)) -> Ran {
         ),
         Ok(Outcome::Busy) => (
             End::Busy,
-            "Another grant-access is waiting for an answer in the macOS dialog.".to_owned(),
+            "Another grant-access, or the macOS dialog an earlier one raised, is waiting for an \
+             answer."
+                .to_owned(),
         ),
         Err(e) => (End::Failed, e.message().to_owned()),
     };

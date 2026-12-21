@@ -246,6 +246,10 @@ fn eject(ctx: &Ctx<'_>, claimed: Option<&Claimed>, progress: &dyn Fn(&Json)) -> 
     // The holders no token covers, when a stop came to them.
     let again: RefCell<Option<Vec<Holding>>> = RefCell::new(None);
     let check = |holders: &[Holding]| -> Result<bool> {
+        // Cancelled, nothing is stopped: no `ps` to tell who is covered.
+        if ctx.sys.cancelled() {
+            return Ok(false);
+        }
         let shown = shown.unwrap_or_default();
         let uncovered = !uncovered(ctx, shown, holders)?.is_empty();
         if uncovered {
@@ -260,7 +264,10 @@ fn eject(ctx: &Ctx<'_>, claimed: Option<&Claimed>, progress: &dyn Fn(&Json)) -> 
             Ok(e) if cancel => cancelled(&e.lines().join("; ")),
             Ok(e) => again
                 .take()
-                .or_else(|| came_during_the_stop(ctx, shown?, &e.detail().holders))
+                .or_else(|| {
+                    let d = e.detail();
+                    came_during_the_stop(ctx, shown?, &d.holders, &d.followed)
+                })
                 .map_or_else(
                     || held(&e.lines().join("; "), &e.detail().holders),
                     |holders| needs_confirmation(ctx, &state, &holders),
@@ -282,14 +289,18 @@ fn eject(ctx: &Ctx<'_>, claimed: Option<&Claimed>, progress: &dyn Fn(&Json)) -> 
 
 /// The holders left after a confirmed stop, when one came that no token
 /// covers: they are asked about, as holders found before a stop are, unless
-/// one is never stopped, which ends it `held` as the asking step does.
+/// one is never stopped, which ends it `held` as the asking step does. One
+/// the stop followed is no newcomer: what a confirmed holder started and
+/// outlived SIGKILL (stuck in the kernel) hangs under launchd by then.
 fn came_during_the_stop(
     ctx: &Ctx<'_>,
     shown: &[Shown],
     holders: &[Holding],
+    followed: &[u32],
 ) -> Option<Vec<Holding>> {
     let kept = holders.iter().any(|h| !h.stoppable && h.mode != Mode::Cwd);
-    let fresh = uncovered(ctx, shown, holders).is_ok_and(|u| !u.is_empty());
+    let fresh = uncovered(ctx, shown, holders)
+        .is_ok_and(|u| u.iter().any(|h| !followed.contains(&h.proc.pid)));
     (fresh && !kept).then(|| holders.to_vec())
 }
 
@@ -298,10 +309,12 @@ fn came_during_the_stop(
 fn ask(ctx: &Ctx<'_>, state: &State) -> Ran {
     let mount = match volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref()) {
         Volume::Ready { mount, .. } => mount,
+        _ if ctx.sys.cancelled() => return cancelled("nothing was changed"),
         found => return not_ready(state, &found),
     };
     let survey = match eject::survey_now(ctx, state, &mount) {
         Ok(s) => s,
+        Err(_) if ctx.sys.cancelled() => return cancelled("nothing was changed"),
         Err(e) => return (End::Failed, e.message().to_owned(), Vec::new()),
     };
     // Asked while it looked: no question, and no token to forget.

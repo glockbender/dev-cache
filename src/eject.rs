@@ -431,7 +431,9 @@ pub fn eject_with(
             let found = survey(ctx, mount, busy)?;
             // Once a signal went out, an error still records what got it.
             let stop = stop_holders(ctx, confirm, &found, &mut forced, FORCE).and_then(|stop| {
-                if matches!(stop, Stop::Done) {
+                // Cancelled during the stop, no `ps` more: the builds count
+                // as running, and the eject ends there.
+                if matches!(stop, Stop::Done) && !ctx.sys.cancelled() {
                     builds = switch::wait_for_builds(ctx, &names, &external, ctx.sys.now())?;
                 }
                 Ok(stop)
@@ -738,6 +740,8 @@ fn force_open(
     match stop_holders(ctx, confirm, &found, forced, FORCE)? {
         Stop::Declined => Ok(Cleared::Declined),
         Stop::Protected(kept) => Ok(held(kept, found.holders, forced)),
+        // Cancelled during the stop, no `lsof` more: the eject ends there.
+        Stop::Done if ctx.sys.cancelled() => Ok(Cleared::Declined),
         Stop::Done => {
             // Done means only working folders agreed to be left running hold
             // it now, whatever ended: a holder not on the list, or one that
@@ -1243,6 +1247,29 @@ mod tests {
         assert_eq!(asked.get(), 0);
         assert!(w.sys.signals.borrow().is_empty());
         assert_eq!(w.link(), external);
+    }
+
+    #[test]
+    fn a_cancel_during_a_stop_lists_nobody_after_it() {
+        // After the flip: no `lsof` once the stop ends.
+        let w = World::new();
+        w.attach();
+        go_writing(&w);
+        w.sys.cancel_at_signal.set(true);
+        let asked = std::cell::Cell::new(0);
+        let e = forced_eject(&w, &yes_to_all(&asked));
+        assert!(!e.succeeded(), "{e:?}");
+        assert_eq!(w.sys.lsof_at_cancel.get(), Some(w.sys.lsof_runs.get()));
+        assert!(w.sys.unmounted.borrow().is_empty());
+        // Before the flip: no look for builds once the stop ends.
+        let w = World::with_tools(&["cargo-build"]);
+        w.attach();
+        cargo_building(&w);
+        w.sys.cancel_at_signal.set(true);
+        let e = forced_eject(&w, &yes_to_all(&asked));
+        assert!(matches!(e, Eject::Busy(..)), "{e:?}");
+        assert_eq!(w.sys.lsof_at_cancel.get(), Some(w.sys.lsof_runs.get()));
+        assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
     }
 
     #[test]

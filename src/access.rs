@@ -271,6 +271,9 @@ pub enum Outcome {
     /// Another `grant-access` runs, or the job an earlier one started still
     /// waits for an answer; nothing done.
     Busy,
+    /// macOS answered, but another dev-cache run held the lock for
+    /// [`WAIT`], and the answer is not recorded.
+    Unrecorded,
 }
 
 /// Asks macOS for access through the probe job and records the answer.
@@ -290,8 +293,11 @@ pub enum Outcome {
 pub fn grant(ctx: &Ctx<'_>, sandboxed: bool, waiting: &dyn Fn()) -> Result<Outcome> {
     let signed = ctx.sys.designated(&ctx.exe)?;
     if sandboxed {
-        record(ctx, State::Granted, signed)?;
-        return Ok(Outcome::Granted);
+        return Ok(if record(ctx, State::Granted, signed)? {
+            Outcome::Granted
+        } else {
+            Outcome::Unrecorded
+        });
     }
     // Held to the end: a second grant-access finds it taken, and touches
     // neither this one's job nor its files.
@@ -304,13 +310,16 @@ pub fn grant(ctx: &Ctx<'_>, sandboxed: bool, waiting: &dyn Fn()) -> Result<Outco
     let outcome = match ask(ctx, waiting)? {
         None => Outcome::Unanswered,
         Some((found, text)) => match found.as_str() {
-            "granted" => {
-                record(ctx, State::Granted, signed)?;
-                Outcome::Granted
-            }
-            "denied" => {
-                record(ctx, State::Denied, signed)?;
-                Outcome::Denied
+            "granted" | "denied" => {
+                let (state, outcome) = if found == "granted" {
+                    (State::Granted, Outcome::Granted)
+                } else {
+                    (State::Denied, Outcome::Denied)
+                };
+                if !record(ctx, state, signed)? {
+                    return Ok(Outcome::Unrecorded);
+                }
+                outcome
             }
             "no_volume" => return Ok(Outcome::NoVolume),
             _ => return Err(Error::new(text)),
@@ -627,8 +636,16 @@ fn read_result(fs: &dyn Fs, file: &Path, token: &str) -> Option<(String, String)
 /// Watch's state file with it. Under the lock, which it waits for up to
 /// [`WAIT`], not the usual limit: a LaunchAgent run that waits for the same
 /// answer holds it until then.
-fn record(ctx: &Ctx<'_>, state: State, signed: Designated) -> Result<()> {
-    let _lock = lock::acquire(&ctx.paths, ctx.sys, WAIT)?;
+/// Records `state` under the lock, which it waits for up to [`WAIT`]: a
+/// LaunchAgent run that waits for the same answer holds it until then.
+/// `false` when the lock stayed taken.
+fn record(ctx: &Ctx<'_>, state: State, signed: Designated) -> Result<bool> {
+    let Ok(_lock) = lock::acquire_while(&ctx.paths, ctx.sys, &mut |waited, _| {
+        (waited >= WAIT).then_some(())
+    })?
+    else {
+        return Ok(false);
+    };
     let now = events::secs(ctx.sys.now());
     let changed_at = match Record::load(ctx.fs, &ctx.paths) {
         Ok(Some(last)) if last.state == state => last.changed_at.or(Some(now)),
@@ -643,7 +660,7 @@ fn record(ctx: &Ctx<'_>, state: State, signed: Designated) -> Result<()> {
     .save(ctx.fs, &ctx.paths)?;
     ctx.log(&format!("access to removable volumes: {}", state.as_str()));
     adapter::write(ctx, &adapter::Update::default());
-    Ok(())
+    Ok(true)
 }
 
 fn write(fs: &dyn Fs, paths: &Paths, file: &Path, text: &str) -> Result<()> {

@@ -150,7 +150,7 @@ pub fn run(ctx: &Ctx<'_>, confirm: Confirm<'_>) -> Result<Switch> {
         // Recorded as a switch that waits records it.
         Err(e) => {
             let refused = Err(e);
-            record(ctx, &state, &refused);
+            record(ctx, &state, &refused, By::Terminal);
             refused
         }
     }
@@ -168,18 +168,20 @@ pub fn force(ctx: &Ctx<'_>, state: &State, volume: Volume, confirm: Confirm<'_>)
             "not switched: {}; ~/dev-cache is left as it is",
             volume.describe()
         )));
-        record(ctx, state, &refused);
+        record(ctx, state, &refused, By::Terminal);
         return refused;
     }
     let mut detail = Detail::default();
     // Whether it looked for holders before the flip and found none: with
     // the link missing or elsewhere, nothing is looked for.
     let mut looked = false;
+    // A build that starts just before the flip is told by `late`, after it.
     let mut switched = apply_with(
         ctx,
         state,
         volume,
         Duration::ZERO,
+        &[],
         &mut |result, recovering| {
             clear(
                 ctx,
@@ -217,7 +219,7 @@ pub fn force(ctx: &Ctx<'_>, state: &State, volume: Volume, confirm: Confirm<'_>)
         // Once a signal went out, an error still records what got it.
         Err(_) => eject::note_stopped(ctx, &detail.stopped),
     }
-    record(ctx, state, &switched);
+    record(ctx, state, &switched, By::Terminal);
     switched
 }
 
@@ -357,7 +359,7 @@ fn refuse(ctx: &Ctx<'_>, result: &mut Switch, mut procs: Vec<Proc>, recovering: 
 /// When `lsof` fails.
 fn writing_in(ctx: &Ctx<'_>, mount: &Path) -> Result<Holders> {
     let folder = Paths::external_target(mount);
-    let open = ctx.sys.open_files_under(&[], &[&folder])?;
+    let open = ctx.sys.open_files_under(&[], &[], &[&folder])?;
     Ok(Holders {
         list: open
             .into_iter()

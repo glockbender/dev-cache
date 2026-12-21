@@ -3,9 +3,10 @@
 //! A path is resolved on every file operation, so a tool that writes a
 //! temporary file and renames it can fail if the link flips in between:
 //! - volume gone → flip to local at once (nothing left to protect);
-//! - volume back → flip only when no writer of a set-up tool runs (see
-//!   [`writers`]) and nothing is open under the local target; until then work
-//!   continues locally;
+//! - volume back → flip only when no Cargo or tart process runs (see
+//!   [`awaited_writers`]) and nothing is open under the local target outside
+//!   Go's caches; until then work continues locally. Go commands run on
+//!   across the flip, and the switch names those that did (see [`Crossed`]);
 //! - volume back before any run saw it gone (the dirty flag names another
 //!   attachment of the disk) → once no Cargo build runs, flip to local and
 //!   go on as above, also waiting for files open for writing in the
@@ -28,7 +29,7 @@ use crate::lock;
 use crate::paths::{DIRTY_NAME, Paths};
 use crate::recovery;
 use crate::state::State;
-use crate::sys::{Attachment, Proc};
+use crate::sys::{Attachment, Proc, ProcInfo};
 use crate::tools::{self, Tool};
 use crate::volume::{self, Volume};
 use crate::watch;
@@ -76,6 +77,196 @@ pub struct Switch {
     pub recovery_waits: bool,
     /// What `switch --force` did; `None` for a switch that waits.
     pub forced: Option<forced::Forced>,
+    /// The Go commands that ran across a flip onto the volume from the
+    /// local folder; `None` when the switch made no such flip, or no tool
+    /// whose commands run on across it is set up.
+    pub crossed: Option<Crossed>,
+}
+
+/// The Go commands that ran across a flip onto the volume.
+///
+/// They are those of the set-up tools the switch does not wait for (see
+/// [`crate::tools::Tool::switch_waits`]). One the flip caught may have
+/// failed once, with an error of its own (`package fmt is not in std`, a
+/// file not found under `~/dev-cache`); run again, it passes. When the link
+/// left the volume earlier in the same run (for the recovery of a disk
+/// attached again unnoticed, or for an eject that then did not unmount),
+/// those that ran across that move are named too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Crossed {
+    /// When the link moved, in whole seconds since 1970, rounded up as
+    /// `flipped_at` gives it.
+    pub at: i64,
+    /// When the link left the volume earlier in the same run, as `at`.
+    pub left_at: Option<i64>,
+    /// What ran then, oldest first.
+    pub ran: Vec<ProcInfo>,
+    /// Why what ran is not known: a look failed, and none found a command.
+    /// One the failed look would have seen may have failed.
+    pub unknown: Option<String>,
+    /// `at` on this Mac's clock, `HH:MM:SS`, for people. Not in the JSON:
+    /// whoever reads the record back asks the clock again.
+    pub clock: Option<String>,
+}
+
+/// The move off the volume earlier in a run that then moves the link back:
+/// when, and what the look right before it saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Departure {
+    /// As [`Crossed::at`].
+    pub at: i64,
+    /// The Go commands the look right before it found, or why `ps` could
+    /// not list them.
+    pub ran: Seen,
+}
+
+/// What a look for the Go commands around a flip saw: those running, or
+/// why `ps` failed.
+pub type Seen = std::result::Result<Vec<ProcInfo>, String>;
+
+/// How many commands an event's text names: it is shown as a
+/// notification, and agent sessions can run a dozen at once.
+const NAMED: usize = 5;
+
+impl Crossed {
+    /// The JSON form, as the switch, eject, the event file and `status`
+    /// give it: `{at, left_at, processes, error}`, the processes `null` and
+    /// `error` saying why when what ran is not known.
+    #[must_use]
+    pub fn to_json(&self) -> Json {
+        Json::obj([
+            ("at", Json::Int(self.at)),
+            ("left_at", self.left_at.map_or(Json::Null, Json::Int)),
+            (
+                "processes",
+                if self.unknown.is_some() {
+                    Json::Null
+                } else {
+                    Json::Arr(
+                        self.ran
+                            .iter()
+                            .map(|p| {
+                                Json::obj([
+                                    ("pid", Json::Int(i64::from(p.pid))),
+                                    ("name", Json::str(p.name())),
+                                    ("started_at", Json::Int(p.started_at)),
+                                ])
+                            })
+                            .collect(),
+                    )
+                },
+            ),
+            ("error", Json::opt_str(self.unknown.clone())),
+        ])
+    }
+
+    /// Reads [`Self::to_json`] back; `None` for anything else.
+    #[must_use]
+    pub fn from_json(json: &Json) -> Option<Self> {
+        let at = json.get("at")?.as_i64()?;
+        let left_at = json.get("left_at").and_then(Json::as_i64);
+        let (ran, unknown) = match json.get("processes")? {
+            Json::Null => (
+                Vec::new(),
+                Some(
+                    json.get("error")
+                        .and_then(Json::as_str)
+                        .unwrap_or("ps failed")
+                        .to_owned(),
+                ),
+            ),
+            list => (
+                list.as_array()?
+                    .iter()
+                    .map(|p| {
+                        Some(ProcInfo {
+                            pid: u32::try_from(p.get("pid")?.as_i64()?).ok()?,
+                            ppid: 0,
+                            uid: 0,
+                            started_at: p.get("started_at")?.as_i64()?,
+                            path: p.get("name")?.as_str()?.to_owned(),
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+                None,
+            ),
+        };
+        Some(Self {
+            at,
+            left_at,
+            ran,
+            unknown,
+            clock: None,
+        })
+    }
+
+    /// The commands as `name (pid)`, at most `max` of them, the rest
+    /// counted.
+    fn named(procs: &[ProcInfo], max: usize) -> String {
+        let mut list: Vec<String> = procs
+            .iter()
+            .take(max)
+            .map(|p| format!("{} ({})", p.name(), p.pid))
+            .collect();
+        if procs.len() > max {
+            list.push(format!("and {} more", procs.len() - max));
+        }
+        list.join(", ")
+    }
+
+    /// The line for people that follows `lead`, the move and its time:
+    /// when the link left the volume first, and what ran.
+    #[must_use]
+    pub fn line(&self, lead: &str) -> String {
+        let after = self.left_at.map_or_else(String::new, |left| {
+            let secs = (self.at - left).max(0);
+            let span = if secs < 120 {
+                format!("{secs} s")
+            } else {
+                format!("{} min", secs / 60)
+            };
+            format!(", {span} after leaving the volume")
+        });
+        match (&self.unknown, self.ran.is_empty()) {
+            (Some(e), _) => format!(
+                "{lead}{after}; dev-cache could not list the Go commands running then ({e}); one \
+                 that failed then can simply be rerun"
+            ),
+            (None, true) => format!("{lead}{after}; no Go command ran then"),
+            (None, false) => format!(
+                "{lead}{after}{} while these Go commands ran: {}; one that failed then can \
+                 simply be rerun",
+                if after.is_empty() { "" } else { "," },
+                Self::named(&self.ran, usize::MAX)
+            ),
+        }
+    }
+
+    /// Whether a line names a command, or says what ran is not known.
+    #[must_use]
+    pub const fn tells(&self) -> bool {
+        !self.ran.is_empty() || self.unknown.is_some()
+    }
+
+    /// The sentence the `attached` event adds; `None` when nothing ran.
+    fn event_text(&self) -> Option<String> {
+        let moves = if self.left_at.is_some() {
+            "moves"
+        } else {
+            "move"
+        };
+        if self.unknown.is_some() {
+            return Some(format!(
+                "A Go command running across the {moves} may fail once; rerun it."
+            ));
+        }
+        (!self.ran.is_empty()).then(|| {
+            format!(
+                "Go commands that ran across the {moves} may fail once; rerun them: {}.",
+                Self::named(&self.ran, NAMED)
+            )
+        })
+    }
 }
 
 impl Switch {
@@ -104,6 +295,10 @@ impl Switch {
             ),
             ("reattached_unnoticed", Json::Bool(self.reattached)),
             ("lsof_failed", Json::opt_str(self.lsof_failed.clone())),
+            (
+                "crossed",
+                self.crossed.as_ref().map_or(Json::Null, Crossed::to_json),
+            ),
         ]);
         if let (Some(f), Json::Obj(pairs)) = (&self.forced, &mut json) {
             pairs.extend(f.json_fields(matches!(self.outcome, Outcome::Deferred(_))));
@@ -158,6 +353,17 @@ impl Switch {
                 )
             }
         });
+        if let Some(c) = &self.crossed
+            && c.tells()
+        {
+            lines.push(
+                c.line(
+                    &c.clock
+                        .as_ref()
+                        .map_or_else(|| "moved".to_owned(), |clock| format!("moved at {clock}")),
+                ),
+            );
+        }
         lines.push(format!("volume: {}", self.volume.describe()));
         lines
     }
@@ -706,6 +912,32 @@ pub fn holding_writers(state: &State) -> Vec<&'static str> {
     names(state, |t| !t.crosses_flip)
 }
 
+/// The writers the switch onto the volume waits for (see
+/// [`crate::tools::Tool::switch_waits`]): Cargo's and tart's.
+#[must_use]
+pub fn awaited_writers(state: &State) -> Vec<&'static str> {
+    names(state, |t| t.switch_waits)
+}
+
+/// The writers that run on across the switch onto the volume, Go's: it
+/// names those that ran across its flip.
+#[must_use]
+pub fn crossing_writers(state: &State) -> Vec<&'static str> {
+    names(state, |t| !t.switch_waits)
+}
+
+/// The folders under `local` where an open file holds no switch onto the
+/// volume: those of the tools whose commands run on across it, Go's
+/// content-addressed caches. A `go run` program run again is mapped from
+/// the build cache, and lives as long as it serves.
+fn crossing_folders(local: &Path) -> Vec<PathBuf> {
+    tools::TOOLS
+        .iter()
+        .filter(|t| !t.switch_waits)
+        .map(|t| local.join(t.id))
+        .collect()
+}
+
 fn names(state: &State, keep: impl Fn(&Tool) -> bool) -> Vec<&'static str> {
     let mut names: Vec<&'static str> = state
         .tools
@@ -765,39 +997,114 @@ pub fn wait_for_builds(
 /// Cargo builds that started since get up to `wait` to end first: like
 /// eject, this never moves the link under them, since a build that sees its
 /// folder change halfway can link outputs from both. Go builds may go on:
-/// Go's caches are content-addressed, and the wait for writers that follows
-/// holds the recovery until they end. Returns whether the link moved; when
-/// it did not, the outcome is set.
+/// Go's caches are content-addressed, and with the link local a Go command
+/// reaches the volume only through a file it already holds open, which the
+/// wait that follows looks for before the recovery. Returns the move, for
+/// the move back to name the Go commands that ran across it; when the link
+/// did not move, `None`, with the outcome set.
 fn leave_volume(
     ctx: &Ctx<'_>,
     state: &State,
     result: &mut Switch,
     local: &Path,
     wait: Duration,
-) -> Result<bool> {
+) -> Result<Option<Departure>> {
     let names = unmixable_writers(state);
+    let held = |result: &mut Switch, busy: Vec<Proc>| {
+        ctx.log(&format!(
+            "the recovery of a disk attached again waits for {}",
+            describe_procs(&busy)
+        ));
+        result.outcome = Outcome::Deferred(busy);
+        result.recovery_waits = true;
+    };
     if !names.is_empty() {
         match wait_for_builds(ctx, &names, &result.to, ctx.sys.now() + wait)? {
             Builds::Done => {}
             Builds::Running(busy) => {
-                ctx.log(&format!(
-                    "the recovery of a disk attached again waits for {}",
-                    describe_procs(&busy)
-                ));
-                result.outcome = Outcome::Deferred(busy);
-                result.recovery_waits = true;
-                return Ok(false);
+                held(result, busy);
+                return Ok(None);
             }
             Builds::VolumeGone => {
                 flip(ctx, local)?;
                 result.to = local.to_path_buf();
                 result.outcome = Outcome::Flipped;
-                return Ok(false);
+                return Ok(None);
             }
         }
     }
+    let ran = match look(ctx, &crossing_writers(state), &names)? {
+        Looked::Held(busy) => {
+            held(result, busy);
+            return Ok(None);
+        }
+        Looked::Clear(ran) => ran,
+    };
     flip(ctx, local)?;
-    Ok(true)
+    Ok(Some(Departure {
+        at: flip_time(ctx),
+        ran,
+    }))
+}
+
+/// What the look right before a flip found.
+pub(crate) enum Looked {
+    /// Nothing that holds the flip; these commands run on across it, or
+    /// why `ps` could not list them.
+    Clear(Seen),
+    /// These hold the flip: they started after the wait for them ended.
+    Held(Vec<Proc>),
+}
+
+/// Looks at the processes right before a flip of the link, for those named
+/// `crossing`, which run on across it (Go's: the move names them), and
+/// those named `holders`, which hold it. Reading the table for the first
+/// takes time, up to `ps`'s timeout, and a holder that starts meanwhile,
+/// after the wait for holders ended, would see its folder change halfway:
+/// so they are looked for after it, as the waits look for them. Between
+/// that and the flip come only making the target folder, writing the dirty
+/// flag, which reads the disk's attachment first, and writing the link. With
+/// nothing to name it reads nothing. A table that cannot be read is logged
+/// and fails nothing: it only names.
+///
+/// # Errors
+/// When `ps` fails for the holders: the flip waits for a look that works,
+/// as it waits for a wait that works.
+pub(crate) fn look(ctx: &Ctx<'_>, crossing: &[&str], holders: &[&str]) -> Result<Looked> {
+    if crossing.is_empty() {
+        return Ok(Looked::Clear(Ok(Vec::new())));
+    }
+    let table = ctx.sys.process_table().map_err(|e| {
+        ctx.log(&format!(
+            "could not list the Go commands running before the move: {e}"
+        ));
+        e.message().to_owned()
+    });
+    if !holders.is_empty() {
+        let mut held = ctx.sys.processes_named(holders)?;
+        if !held.is_empty() {
+            held.sort();
+            return Ok(Looked::Held(held));
+        }
+    }
+    Ok(Looked::Clear(table.map(|t| {
+        t.into_iter()
+            .filter(|p| crossing.contains(&p.name()))
+            .collect()
+    })))
+}
+
+/// When the link last moved, as `flipped_at` gives it, or now when its
+/// time cannot be read.
+pub(crate) fn flip_time(ctx: &Ctx<'_>) -> i64 {
+    flipped_at(ctx).unwrap_or_else(|_| {
+        seconds_up(
+            ctx.sys
+                .now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or(Duration::ZERO),
+        )
+    })
 }
 
 /// What keeps a flip to the volume waiting: processes, or an `lsof` that
@@ -821,23 +1128,29 @@ impl Busy {
 
 /// What keeps a flip to the volume waiting.
 ///
-/// These are writers of set-up tools, files open under the local target and,
-/// when the volume at `recovering` is about to be recovered, files open for
-/// writing in its `dev-cache` folder, which the recovery could delete while
-/// they are written (a disk attached again before any run noticed may have
-/// them). A reader there is no harm: it keeps a deleted file it holds. The
-/// dirty flag's temporary files at the volume root are written only by
-/// dev-cache itself, under the lock that this switch holds.
+/// These are the processes of set-up tools other than Go (see
+/// [`awaited_writers`]), files open under the local target outside Go's
+/// caches and, when the volume at `recovering` is about to be recovered,
+/// files open for writing in its `dev-cache` folder, which the recovery
+/// could delete while they are written (a disk attached again before any
+/// run noticed may have them). Those count whoever holds them, Go included:
+/// with the link local, as it is throughout a recovery, a Go command reaches
+/// the volume only through a file it already holds open. A reader there is
+/// no harm: it keeps a deleted file it holds. The dirty flag's temporary
+/// files at the volume root are written only by dev-cache itself, under the
+/// lock that this switch holds.
 ///
 /// A failed `lsof` is one of them, never "nothing open".
 ///
 /// # Errors
 /// When `ps` fails.
 pub fn busy(ctx: &Ctx<'_>, state: &State, local: &Path, recovering: Option<&Path>) -> Result<Busy> {
-    let mut procs = ctx.sys.processes_named(&writers(state))?;
+    let mut procs = ctx.sys.processes_named(&awaited_writers(state))?;
     let written = recovering.map(Paths::external_target);
     let written: Vec<&Path> = written.iter().map(PathBuf::as_path).collect();
-    let lsof_failed = match ctx.sys.open_files_under(&[local], &written) {
+    let crossing = crossing_folders(local);
+    let crossing: Vec<&Path> = crossing.iter().map(PathBuf::as_path).collect();
+    let lsof_failed = match ctx.sys.open_files_under(&[local], &crossing, &written) {
         Ok(open) => {
             for p in open {
                 if !procs.contains(&p) {
@@ -894,16 +1207,16 @@ pub fn run_for_agent(ctx: &Ctx<'_>, state: &State) -> Result<Switch> {
 
 fn run_as(ctx: &Ctx<'_>, state: &State, wait: Duration, by: By) -> Result<Switch> {
     let switched = reach(ctx, state, by).and_then(|volume| apply(ctx, state, volume, wait));
-    record(ctx, state, &switched);
+    record(ctx, state, &switched, by);
     switched
 }
 
 /// Records a switch in the event file and, whoever switched (the
 /// LaunchAgent, `switch`, `init` or `doctor --fix`), in Agent Watch's state
 /// file.
-fn record(ctx: &Ctx<'_>, state: &State, switched: &Result<Switch>) {
+fn record(ctx: &Ctx<'_>, state: &State, switched: &Result<Switch>, by: By) {
     if let Ok(s) = switched {
-        note(ctx, s);
+        note(ctx, s, by);
     }
     // What holds the volume now, in Agent Watch's state file, whoever
     // switched: the LaunchAgent, `switch`, `init` or `doctor --fix`.
@@ -1010,18 +1323,18 @@ fn holders(ctx: &Ctx<'_>, procs: &[Proc]) -> String {
 /// A repeat of the last situation (a switch still deferred
 /// a minute later, a volume still not answering) is not an event. Failures
 /// are logged: the switch itself is done.
-pub fn note(ctx: &Ctx<'_>, s: &Switch) {
+pub fn note(ctx: &Ctx<'_>, s: &Switch, by: By) {
     // Asked before the guarded section, which holds the watcher's lock.
     let left = match &s.volume {
         Volume::Hung { mount, .. } => watch::WATCH.has_left(mount),
         _ => false,
     };
-    watch::guarded(|| note_now(ctx, s, left));
+    watch::guarded(|| note_now(ctx, s, left, by));
 }
 
 /// [`note`]; `left`: this process moved the link off the volume that does
 /// not answer.
-fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool) {
+fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool, by: By) {
     let mut ev = Events::load(ctx.fs, &ctx.paths);
     if ev.from_newer_version() {
         ctx.log("the event file is from a newer dev-cache: this switch is not recorded");
@@ -1041,13 +1354,16 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool) {
                     left_volume: left
                         || s.from.as_deref() == Some(Paths::external_target(mount).as_path()),
                 });
+                // A grant is the LaunchAgent's: a terminal is asked in its
+                // own name.
+                let granted = by == By::Agent && access::granted(ctx.fs, &ctx.paths);
+                let why = volume::not_answering(granted);
                 ev.record(
                     now,
                     Kind::Hung,
                     format!(
-                        "{name} does not answer: macOS is likely waiting for an answer to a disk \
-                         access prompt, which may be behind other windows. Until it is \
-                         answered, ~/dev-cache points to the local folder."
+                        "{name} does not answer: {why}. Until it answers, ~/dev-cache points to \
+                         the local folder; builds running then may fail: rerun them."
                     ),
                 );
             }
@@ -1109,13 +1425,13 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool) {
     }
 }
 
-/// [`note`] for a volume that is ready; returns the situation.
-fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) -> &'static str {
+/// Records the detach without eject that `s` found the disk had gone
+/// through, unless a deferral told it already, and the recovery it ran.
+fn recovered(s: &Switch, ev: &mut Events, now: i64, name: &str) {
     let was_deferred = ev
         .situation
         .as_deref()
         .is_some_and(|s| s.starts_with("deferred"));
-    let lsof_was_failing = ev.situation.as_deref() == Some("deferred-lsof");
     if s.reattached && !was_deferred {
         ev.record(
             now,
@@ -1136,6 +1452,16 @@ fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) 
             ),
         );
     }
+}
+
+/// [`note`] for a volume that is ready; returns the situation.
+fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) -> &'static str {
+    let was_deferred = ev
+        .situation
+        .as_deref()
+        .is_some_and(|s| s.starts_with("deferred"));
+    let lsof_was_failing = ev.situation.as_deref() == Some("deferred-lsof");
+    recovered(s, ev, now, name);
     match &s.outcome {
         Outcome::Deferred(busy) => {
             // A deferral that a failed lsof starts or stops holding is
@@ -1190,10 +1516,18 @@ fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) 
                 }
                 text
             });
+            let crossed = s
+                .crossed
+                .as_ref()
+                .and_then(Crossed::event_text)
+                .map_or_else(String::new, |t| format!(" {t}"));
+            if let Some(c) = &s.crossed {
+                ev.crossed = Some(c.to_json());
+            }
             ev.record(
                 now,
                 Kind::Attached,
-                format!("{name}{again} ~/dev-cache points to it.{forced}"),
+                format!("{name}{again} ~/dev-cache points to it.{forced}{crossed}"),
             );
             "attached"
         }
@@ -1220,10 +1554,17 @@ pub fn apply(ctx: &Ctx<'_>, state: &State, volume: Volume, wait: Duration) -> Re
     // From the first wait on: a disk attached again unnoticed may first
     // wait for builds before the link leaves the volume.
     let mut deadline = None;
-    apply_with(ctx, state, volume, wait, &mut |result, recovering| {
-        let deadline = *deadline.get_or_insert_with(|| ctx.sys.now() + wait);
-        wait_until_idle(ctx, state, result, recovering, deadline)
-    })
+    apply_with(
+        ctx,
+        state,
+        volume,
+        wait,
+        &awaited_writers(state),
+        &mut |result, recovering| {
+            let deadline = *deadline.get_or_insert_with(|| ctx.sys.now() + wait);
+            wait_until_idle(ctx, state, result, recovering, deadline)
+        },
+    )
 }
 
 /// What clears the way for a flip onto the volume: given the switch so far
@@ -1233,12 +1574,14 @@ type Idle<'a> = dyn FnMut(&mut Switch, Option<&Path>) -> Result<bool> + 'a;
 
 /// [`apply`], with `idle` clearing the way for a flip onto the volume;
 /// `wait` bounds the wait for Cargo builds before the link leaves a disk
-/// attached again unnoticed.
+/// attached again unnoticed. Processes named `holders` that the look right
+/// before the flip finds, started after `idle` cleared the way, defer it.
 fn apply_with(
     ctx: &Ctx<'_>,
     state: &State,
     volume: Volume,
     wait: Duration,
+    holders: &[&str],
     idle: &mut Idle<'_>,
 ) -> Result<Switch> {
     let local = ctx.paths.local_target();
@@ -1255,6 +1598,7 @@ fn apply_with(
         lsof_failed: None,
         recovery_waits: false,
         forced: None,
+        crossed: None,
     };
 
     // Refused by macOS although the gate let the switch look: the link
@@ -1273,13 +1617,15 @@ fn apply_with(
     };
     let (mount, uuid) = (mount.clone(), uuid.clone());
     settle_cleared_flag(ctx, &mount, &uuid)?;
+    let mut departure = None;
     if from.as_deref() == Some(desired.as_path()) {
         ensure_target(ctx, &desired, state)?;
         if !mark_seen(ctx, &mount, &uuid)? {
             return Ok(result);
         }
         result.reattached = true;
-        if !leave_volume(ctx, state, &mut result, &local, wait)? {
+        departure = leave_volume(ctx, state, &mut result, &local, wait)?;
+        if departure.is_none() {
             return Ok(result);
         }
         from = Some(local.clone());
@@ -1322,15 +1668,133 @@ fn apply_with(
         }
         // A build that started during the recovery, which can take minutes,
         // resolved the link to the local folder.
-        if waits && !idle(&mut result, None)? {
+        if waits && !idle(&mut result, None).map_err(|e| kept(ctx, &result, e))? {
             return Ok(result);
         }
     }
-    ensure_target(ctx, &desired, state)?;
-    mark_dirty(ctx, &mount, &uuid)?;
-    flip(ctx, &desired)?;
+    // Go commands run on across the flip: a look on each side of it names
+    // them. Off the local folder only: with the link missing or elsewhere,
+    // no command used it. The look comes before the flag: a flip it defers
+    // leaves the volume as clean as it found it.
+    let names = if waits {
+        crossing_writers(state)
+    } else {
+        Vec::new()
+    };
+    let before = match look(ctx, &names, holders).map_err(|e| kept(ctx, &result, e))? {
+        Looked::Held(busy) => {
+            ctx.log(&format!(
+                "switch deferred: {} started just before the move",
+                describe_procs(&busy)
+            ));
+            result.to = local;
+            result.outcome = Outcome::Deferred(busy);
+            return Ok(result);
+        }
+        Looked::Clear(ran) => ran,
+    };
+    ensure_target(ctx, &desired, state)
+        .and_then(|()| mark_dirty(ctx, &mount, &uuid))
+        .and_then(|()| flip(ctx, &desired))
+        .map_err(|e| kept(ctx, &result, e))?;
     result.outcome = Outcome::Flipped;
+    if !names.is_empty() {
+        result.crossed = Some(crossed(ctx, &names, departure, before));
+    }
     Ok(result)
+}
+
+/// Passes on `e`, an error after a recovery ran in this switch, having
+/// recorded what the switch found and did up to then: a failed switch
+/// records no event, and the next run finds the volume clean, so nothing
+/// else would tell of the recovery.
+fn kept(ctx: &Ctx<'_>, s: &Switch, e: Error) -> Error {
+    if s.recovery.is_some() {
+        watch::guarded(|| {
+            let mut ev = Events::load(ctx.fs, &ctx.paths);
+            if ev.from_newer_version() {
+                return;
+            }
+            let name = ctx.paths.volume_name().to_owned();
+            recovered(s, &mut ev, events::secs(ctx.sys.now()), &name);
+            ev.notify(ctx);
+            if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
+                ctx.log(&format!("could not record the recovery: {e}"));
+            }
+        });
+    }
+    e
+}
+
+/// The commands named `names` that ran across the flip just made: those
+/// the look right `before` it found, or one read right after it found
+/// started no later than it, and those the look before the `departure`
+/// found, the move off the volume earlier in the same run. A command the
+/// flip made fail may be gone by then; one started in the flip's second
+/// counts, as in `flipped_at`. A read after the flip that fails is logged;
+/// when a look failed and none found a command, what ran is not known.
+pub(crate) fn crossed(
+    ctx: &Ctx<'_>,
+    names: &[&str],
+    departure: Option<Departure>,
+    before: Seen,
+) -> Crossed {
+    let at = flip_time(ctx);
+    let after = ctx.sys.process_table().map_err(|e| {
+        ctx.log(&format!(
+            "could not list the Go commands running after the move: {e}"
+        ));
+        e.message().to_owned()
+    });
+    let left_at = departure.as_ref().map(|d| d.at);
+    let mut ran: Vec<ProcInfo> = Vec::new();
+    let mut failed = None;
+    for seen in departure.map(|d| d.ran).into_iter().chain([before, after]) {
+        match seen {
+            Ok(table) => {
+                for p in table {
+                    let new = !ran
+                        .iter()
+                        .any(|r| r.pid == p.pid && r.started_at == p.started_at);
+                    if names.contains(&p.name()) && p.started_at <= at && new {
+                        ran.push(p);
+                    }
+                }
+            }
+            Err(e) => {
+                failed.get_or_insert(e);
+            }
+        }
+    }
+    ran.sort_by_key(|p| (p.started_at, p.pid));
+    let unknown = if ran.is_empty() { failed } else { None };
+    if !ran.is_empty() {
+        ctx.log(&format!(
+            "moved while these Go commands ran: {}",
+            Crossed::named(&ran, usize::MAX)
+        ));
+    }
+    Crossed {
+        clock: ctx.sys.local_clock(at),
+        at,
+        left_at,
+        ran,
+        unknown,
+    }
+}
+
+/// Keeps `crossed` in the event file, for `status`, from a move that
+/// records no event of its own (eject's move back).
+pub(crate) fn note_crossed(ctx: &Ctx<'_>, crossed: &Crossed) {
+    watch::guarded(|| {
+        let mut ev = Events::load(ctx.fs, &ctx.paths);
+        ev.crossed = Some(crossed.to_json());
+        if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
+            ctx.log(&format!(
+                "could not record the Go commands across the move: {e}"
+            ));
+        }
+    });
 }
 
 /// Waits until `deadline` for [`busy`] to find nothing. Returns whether it
@@ -1374,7 +1838,7 @@ mod tests {
     use super::*;
     use crate::fs::{Fs, RealFs};
     use crate::state::{Previous, Status, ToolRecord};
-    use crate::testutil::{FailFs, FakeSys, MtimeOnly, Steps, TempDir, test_paths};
+    use crate::testutil::{FailFs, FakeSys, MtimeOnly, Steps, TableChange, TempDir, test_paths};
     use std::fs::{self, File, FileTimes};
 
     const SEC: Duration = Duration::from_secs(1);
@@ -1501,12 +1965,17 @@ mod tests {
     }
 
     impl World {
-        /// A switch at `at` that records and shows its events.
+        /// A LaunchAgent switch at `at` that records and shows its events.
         fn noted(&self, at: SystemTime, volume: Volume) -> Switch {
+            self.noted_by(at, volume, By::Agent)
+        }
+
+        /// [`Self::noted`], by `by`.
+        fn noted_by(&self, at: SystemTime, volume: Volume, by: By) -> Switch {
             self.sys.now.set(at);
             let ctx = self.ctx(&MtimeOnly);
             let s = apply(&ctx, &self.state, volume, Duration::ZERO).unwrap();
-            note(&ctx, &s);
+            note(&ctx, &s, by);
             s
         }
 
@@ -1550,7 +2019,8 @@ mod tests {
         w.attach_at("B-1", t0);
         w.noted(t0, w.ready());
         let written = w.cache_file("written-d", t0 + MIN);
-        // macOS waits for an answer to a prompt: the link goes local.
+        // Without a grant, macOS may wait for an answer to dev-cache's own
+        // prompt, or the system may not answer: the link goes local.
         let s = w.noted(t0 + 2 * MIN, w.hung());
         assert_eq!(s.outcome, Outcome::Flipped);
         assert_eq!(w.link(), Some(w.paths.local_target()));
@@ -1558,11 +2028,14 @@ mod tests {
         assert!(hang.left_volume);
         assert_eq!(hang.since, events::secs(t0 + 2 * MIN));
         assert_eq!(w.kinds(), [Kind::Attached, Kind::Hung]);
-        assert!(
-            w.shown()[1].contains("disk access prompt"),
-            "{:?}",
-            w.shown()
-        );
+        let told = &w.shown()[1];
+        for part in [
+            "disk access prompt, which may be behind other windows",
+            "a system service is busy or restarting",
+            "builds running then may fail",
+        ] {
+            assert!(told.contains(part), "{part}: {told}");
+        }
         // Still waiting a minute later: nothing new to tell.
         w.noted(t0 + 3 * MIN, w.hung());
         assert_eq!(w.kinds(), [Kind::Attached, Kind::Hung]);
@@ -1576,6 +2049,38 @@ mod tests {
         assert!(w.events().hang.is_none());
         assert!(w.shown()[2].contains("answers again"), "{:?}", w.shown());
         assert!(w.log().contains("nothing to recover"), "{}", w.log());
+    }
+
+    #[test]
+    fn a_volume_that_stops_answering_with_access_granted_names_the_system_first() {
+        // macOS asks the LaunchAgent nothing once it granted access (seen
+        // 2026-12-22: a restarted fseventsd held up the whole system).
+        let w = World::new();
+        w.attach_at("B-1", w.sys.now.get());
+        access(&w, access::State::Granted, Some("req"));
+        w.noted(w.sys.now.get() + MIN, w.hung());
+        let told = &w.shown()[0];
+        assert!(
+            told.starts_with("devcache does not answer: the disk or macOS is not answering")
+                && told.contains("or a disk access prompt for another program is waiting")
+                && !told.contains("behind other windows"),
+            "{told}"
+        );
+        assert!(told.contains("builds running then may fail"), "{told}");
+    }
+
+    #[test]
+    fn a_grant_tells_nothing_of_a_prompt_for_a_command_from_a_terminal() {
+        // macOS asks about it in its terminal's name.
+        let w = World::new();
+        w.attach_at("B-1", w.sys.now.get());
+        access(&w, access::State::Granted, Some("req"));
+        w.noted_by(w.sys.now.get() + MIN, w.hung(), By::Terminal);
+        let told = &w.shown()[0];
+        assert!(
+            told.contains("behind other windows") && !told.contains("itself was granted"),
+            "{told}"
+        );
     }
 
     impl World {
@@ -1598,7 +2103,7 @@ mod tests {
 
     #[test]
     fn an_eject_cut_off_before_its_unmount_owes_a_recovery_once_the_disk_left() {
-        let w = World::new();
+        let w = World::new().with_cargo();
         let t0 = w.sys.now.get();
         w.attach_at("B-1", t0);
         w.noted(t0, w.ready());
@@ -1607,7 +2112,7 @@ mod tests {
         // A run held up by a build sets no flag: what eject saved stays.
         w.sys.procs.borrow_mut().push(Proc {
             pid: 7,
-            name: "go".into(),
+            name: "cargo".into(),
         });
         let s = w.noted(t0 + 2 * MIN, w.ready());
         assert!(matches!(s.outcome, Outcome::Deferred(_)));
@@ -1835,7 +2340,7 @@ mod tests {
             // Eject points the link to the local folder first.
             flip(&ctx, &w.paths.local_target()).unwrap();
             let s = apply(&ctx, &w.state, hung.clone(), Duration::ZERO).unwrap();
-            note(&ctx, &s);
+            note(&ctx, &s, By::Agent);
             watch::WATCH.release();
             let left = w.events().hang.unwrap().left_volume;
             Events::remove(&RealFs, &w.paths).unwrap();
@@ -1929,17 +2434,17 @@ mod tests {
 
     #[test]
     fn a_wait_that_lsof_starts_or_stops_holding_is_told_again() {
-        let w = World::new();
+        let w = World::new().with_cargo();
         let t0 = w.sys.now.get();
         w.noted(t0, Volume::Absent);
         w.sys.procs.borrow_mut().push(Proc {
             pid: 7,
-            name: "go".into(),
+            name: "cargo".into(),
         });
         w.noted(t0 + MIN, w.ready());
         assert_eq!(w.kinds(), [Kind::Deferred]);
         assert!(
-            w.shown()[0].ends_with("once these end: go (7)."),
+            w.shown()[0].ends_with("once these end: cargo (7)."),
             "{:?}",
             w.shown()
         );
@@ -1959,14 +2464,14 @@ mod tests {
         // lsof works again while another build runs.
         w.sys.procs.borrow_mut().push(Proc {
             pid: 8,
-            name: "go".into(),
+            name: "cargo".into(),
         });
         *w.sys.open_error.borrow_mut() = None;
         w.noted(t0 + 4 * MIN, w.ready());
         w.noted(t0 + 5 * MIN, w.ready());
         assert_eq!(w.kinds().len(), 3, "told once: {:?}", w.shown());
         assert!(
-            w.shown()[2].ends_with("once these end: go (8)."),
+            w.shown()[2].ends_with("once these end: cargo (8)."),
             "{:?}",
             w.shown()
         );
@@ -1977,7 +2482,7 @@ mod tests {
 
     #[test]
     fn each_change_is_told_once() {
-        let w = World::new();
+        let w = World::new().with_cargo();
         let t0 = w.sys.now.get();
         w.noted(t0, w.ready());
         w.cache_file("cut-d", t0 + MIN);
@@ -1987,14 +2492,14 @@ mod tests {
         // Back, but a build holds the local folder.
         w.sys.procs.borrow_mut().push(Proc {
             pid: 7,
-            name: "go".into(),
+            name: "cargo".into(),
         });
         w.sys.age.set(Some(47 * MIN));
         w.noted(t0 + 3 * MIN, w.ready());
         w.noted(t0 + 4 * MIN, w.ready());
         assert_eq!(w.kinds(), [Kind::Attached, Kind::Detached, Kind::Deferred]);
         assert!(
-            w.shown()[2].ends_with("moves to it once these end: go (7, running 47 min)."),
+            w.shown()[2].ends_with("moves to it once these end: cargo (7, running 47 min)."),
             "{:?}",
             w.shown()
         );
@@ -2035,6 +2540,76 @@ mod tests {
             ]
         );
         assert!(w.shown()[1].contains("attached again without eject"));
+    }
+
+    #[test]
+    fn a_build_the_look_finds_after_a_recovery_defers_the_flip_with_the_volume_clean() {
+        let w = World::new().with_cargo();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        w.attach_at("B-1", t0 + MIN);
+        // Unseen by the waits and the look before the move off the volume,
+        // and by the waits before and after the recovery: it started during
+        // the last one.
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 7,
+            name: "cargo".into(),
+        });
+        w.sys.procs_start_after.set(4);
+        let s = w.noted(t0 + 2 * MIN, w.ready());
+        assert!(s.recovery.is_some());
+        assert!(
+            matches!(&s.outcome, Outcome::Deferred(b) if b[0].pid == 7),
+            "{s:?}"
+        );
+        assert!(!s.recovery_waits);
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert!(
+            !dirty_flag(&w.mount()).exists(),
+            "recovered, and left clean"
+        );
+        assert_eq!(
+            w.kinds()[1..],
+            [Kind::Detached, Kind::Recovered, Kind::Deferred]
+        );
+        w.sys.procs.borrow_mut().clear();
+        let s = w.noted(t0 + 3 * MIN, w.ready());
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert!(s.recovery.is_none(), "nothing to recover again");
+    }
+
+    #[test]
+    fn a_failed_look_after_a_recovery_still_records_the_recovery() {
+        let w = World::new().with_cargo();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        w.attach_at("B-1", t0 + MIN);
+        // The move off the volume and the waits before and after the
+        // recovery work; the look right before the move back fails.
+        *w.sys.procs_error.borrow_mut() = Some((4, "ps failed".into()));
+        w.sys.now.set(t0 + 2 * MIN);
+        let e = w.switch(w.ready(), Duration::ZERO).unwrap_err();
+        assert!(e.message().contains("ps failed"), "{e}");
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert!(!dirty_flag(&w.mount()).exists(), "recovered");
+        assert_eq!(w.kinds()[1..], [Kind::Detached, Kind::Recovered]);
+    }
+
+    #[test]
+    fn with_cargo_set_up_a_failed_look_for_go_commands_lets_the_flip_go_ahead() {
+        let w = World::new().with_cargo();
+        let t0 = w.sys.now.get();
+        w.noted(t0, Volume::Absent);
+        *w.sys.table_error.borrow_mut() = Some("ps did not end within 10s".into());
+        let s = w.noted(t0 + MIN, w.ready());
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert_eq!(w.link(), Some(w.external()));
+        assert_eq!(
+            s.crossed.unwrap().unknown.as_deref(),
+            Some("ps did not end within 10s")
+        );
     }
 
     #[test]
@@ -2234,7 +2809,7 @@ mod tests {
     }
 
     #[test]
-    fn a_go_build_at_an_unnoticed_reattach_leaves_the_link_local_until_it_ends() {
+    fn a_go_build_at_an_unnoticed_reattach_holds_neither_the_move_nor_the_recovery() {
         let w = World::new();
         let t0 = w.sys.now.get();
         w.attach_at("B-1", t0);
@@ -2243,27 +2818,135 @@ mod tests {
         w.switch_at(seen, w.ready()).unwrap();
         let cut = w.cache_file("cut-d", seen + 20 * SEC);
         w.attach_at("B-1", seen + 40 * SEC);
-        let before = w.flag();
         // Go's caches are content-addressed: the link moves under the build,
-        // and the recovery waits for it, as after any reattach.
+        // and with the link local the build reaches the volume only through
+        // files it holds open, which hold nothing here.
         w.sys.procs.borrow_mut().push(Proc {
             pid: 8,
             name: "go".into(),
         });
+        w.sys.table.borrow_mut().push(go_info(8, 1_000));
+        let reads = w.sys.table_reads.get();
         let s = w.switch_at(seen + MIN, w.ready()).unwrap();
         assert!(s.reattached);
-        assert!(matches!(s.outcome, Outcome::Deferred(_)));
-        assert_eq!(s.to, w.paths.local_target());
-        assert_eq!(w.link(), Some(w.paths.local_target()));
-        assert!(s.recovery.is_none() && cut.exists());
-        assert_eq!(w.flag(), with_reattached(&before, secs(seen + 40 * SEC)));
-        // The next run sees an ordinary reattach.
-        w.sys.procs.borrow_mut().clear();
-        let s = w.switch_at(seen + 2 * MIN, w.ready()).unwrap();
-        assert!(!s.reattached);
         assert_eq!(s.outcome, Outcome::Flipped);
+        // Looked at before the move off the volume, before the move back
+        // and after it.
+        assert_eq!(
+            w.sys.table_links.borrow()[reads..],
+            [
+                Some(w.external()),
+                Some(w.paths.local_target()),
+                Some(w.external())
+            ]
+        );
+        assert_eq!(w.link(), Some(w.external()));
         assert_eq!(s.recovery.unwrap().recent, 1);
         assert!(!cut.exists());
+        let crossed = s.crossed.unwrap();
+        assert_eq!(crossed.ran, vec![go_info(8, 1_000)]);
+        assert!(crossed.left_at.is_some_and(|l| l <= crossed.at));
+    }
+
+    #[test]
+    fn a_go_command_that_ran_only_across_the_move_off_an_unnoticed_reattach_is_named() {
+        // It failed when the link left the volume, and ended before the
+        // move back: the record of the move back names it all the same.
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.switch_at(t0, w.ready()).unwrap();
+        let seen = t0 + DAY;
+        w.switch_at(seen, w.ready()).unwrap();
+        w.attach_at("B-1", seen + 40 * SEC);
+        w.sys.table.borrow_mut().push(go_info(8, 1_000));
+        let reads = w.sys.table_reads.get();
+        w.sys
+            .table_changes
+            .borrow_mut()
+            .push((reads + 2, TableChange::End(8)));
+        let s = w.switch_at(seen + MIN, w.ready()).unwrap();
+        assert_eq!(s.outcome, Outcome::Flipped);
+        let crossed = s.crossed.clone().unwrap();
+        assert_eq!(crossed.ran, vec![go_info(8, 1_000)]);
+        assert!(crossed.left_at.is_some());
+        // The first look came before the move off the volume, the second
+        // before the move back, the third after it.
+        let links = w.sys.table_links.borrow()[reads..].to_vec();
+        assert_eq!(
+            links,
+            vec![
+                Some(w.external()),
+                Some(w.paths.local_target()),
+                Some(w.external())
+            ]
+        );
+        assert!(
+            s.lines().iter().any(
+                |l| l.contains("after leaving the volume, while these Go commands ran: go (8)")
+            ),
+            "{:?}",
+            s.lines()
+        );
+    }
+
+    #[test]
+    fn a_cargo_build_the_look_before_leaving_an_unnoticed_reattach_finds_holds_it() {
+        let w = World::new().with_cargo();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.switch_at(t0, w.ready()).unwrap();
+        let seen = t0 + DAY;
+        w.switch_at(seen, w.ready()).unwrap();
+        w.attach_at("B-1", seen + 40 * SEC);
+        // Started after the wait for builds read `ps`.
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 6,
+            name: "cargo".into(),
+        });
+        w.sys.procs_start_after.set(1);
+        let s = w.switch_at(seen + MIN, w.ready()).unwrap();
+        assert_eq!(
+            s.outcome,
+            Outcome::Deferred(vec![Proc {
+                pid: 6,
+                name: "cargo".into()
+            }])
+        );
+        assert!(s.recovery_waits);
+        assert_eq!(w.link(), Some(w.external()));
+    }
+
+    #[test]
+    fn a_go_build_writing_on_a_volume_attached_again_unnoticed_holds_its_recovery() {
+        // A file it opened while the link was still on the volume: the
+        // recovery could delete it while it is written.
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.switch_at(t0, w.ready()).unwrap();
+        let seen = t0 + DAY;
+        w.switch_at(seen, w.ready()).unwrap();
+        let cut = w.cache_file("cut-d", seen + 20 * SEC);
+        w.attach_at("B-1", seen + 40 * SEC);
+        let held = w.cache_file("held-d", seen + 50 * SEC);
+        w.sys.open.borrow_mut().push((
+            held.clone(),
+            Proc {
+                pid: 8,
+                name: "go".into(),
+            },
+        ));
+        w.sys.open_for_calls.set(1);
+        let s = w.switch_at(seen + MIN, w.ready()).unwrap();
+        assert!(s.reattached);
+        assert!(matches!(&s.outcome, Outcome::Deferred(b) if b[0].name == "go"));
+        assert!(s.recovery_waits);
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert!(s.recovery.is_none() && cut.exists() && held.exists());
+        let s = w.switch_at(seen + 2 * MIN, w.ready()).unwrap();
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert_eq!(s.recovery.unwrap().recent, 2);
     }
 
     /// A world whose disk, seen in use a day in, was cut short 20 s later
@@ -2777,15 +3460,15 @@ mod tests {
 
     #[test]
     fn a_flag_awaiting_recovery_keeps_its_sighting() {
-        let w = World::new();
+        let w = World::new().with_cargo();
         let t0 = w.sys.now.get();
         w.switch_at(t0, w.ready()).unwrap();
         w.switch_at(t0 + MIN, Volume::Absent).unwrap();
         let before = w.flag();
-        // Back while a Go build runs locally: the switch waits.
+        // Back while a Cargo build runs locally: the switch waits.
         w.sys.procs.borrow_mut().push(Proc {
             pid: 7,
-            name: "go".into(),
+            name: "cargo".into(),
         });
         let s = w.switch_at(t0 + DAY, w.ready()).unwrap();
         assert!(matches!(s.outcome, Outcome::Deferred(_)));
@@ -2872,42 +3555,45 @@ mod tests {
     }
 
     #[test]
-    fn volume_back_waits_for_busy_processes() {
-        let w = World::new();
+    fn volume_back_waits_for_cargo_and_for_files_open_outside_gos_caches() {
+        let w = World::new().with_cargo();
         w.switch(Volume::Absent, Duration::ZERO).unwrap();
-        w.sys.procs.borrow_mut().push(Proc {
-            pid: 7,
-            name: "go".into(),
-        });
-        w.sys.open.borrow_mut().push((
-            w.paths.local_target().join("go-build/x"),
-            Proc {
-                pid: 9,
-                name: "vim".into(),
-            },
-        ));
-        // cargo is not set up here, so its build does not hold the switch.
-        w.sys.procs.borrow_mut().push(Proc {
-            pid: 8,
-            name: "cargo".into(),
-        });
+        let proc = |pid, name: &str| Proc {
+            pid,
+            name: name.into(),
+        };
+        w.sys
+            .procs
+            .borrow_mut()
+            .extend([proc(7, "go"), proc(8, "cargo")]);
+        let local = w.paths.local_target();
+        // A program `go run` started again runs mapped from the build cache
+        // (the case that held the switch for 24 minutes); Go's own
+        // files there, and a module a compiler reads, hold nothing either.
+        w.sys
+            .mapped
+            .borrow_mut()
+            .push((local.join("go-build/aa/aa-d/cli"), proc(11, "cli")));
+        w.sys.open.borrow_mut().extend([
+            (local.join("go-build/x"), proc(7, "go")),
+            (local.join("huggingface/hub/blob"), proc(9, "python3")),
+        ]);
+        w.sys
+            .open_reading
+            .borrow_mut()
+            .push((local.join("go-mod/m@v1/a.go"), proc(12, "compile")));
         let s = w.switch(w.ready(), Duration::from_secs(5)).unwrap();
         assert_eq!(
             s.outcome,
-            Outcome::Deferred(vec![
-                Proc {
-                    pid: 7,
-                    name: "go".into()
-                },
-                Proc {
-                    pid: 9,
-                    name: "vim".into()
-                }
-            ])
+            Outcome::Deferred(vec![proc(8, "cargo"), proc(9, "python3")])
         );
         assert_eq!(s.to, w.paths.local_target());
         assert_eq!(w.link(), Some(w.paths.local_target()));
-        assert!(s.lines().iter().any(|l| l.contains("go (7), vim (9)")));
+        assert!(
+            s.lines()
+                .iter()
+                .any(|l| l.contains("cargo (8), python3 (9)"))
+        );
         assert_eq!(
             s.to_json().get("busy").unwrap().as_array().unwrap().len(),
             2
@@ -2917,12 +3603,276 @@ mod tests {
             "nothing is written to the volume yet"
         );
 
-        // The probe frees up while waiting.
-        w.sys.procs.borrow_mut().clear();
-        w.sys.open_for_calls.set(1);
+        // The build and the download end; Go runs on, and the link moves
+        // under it.
+        w.sys.procs.borrow_mut().retain(|p| p.name == "go");
+        w.sys.open.borrow_mut().retain(|(_, p)| p.name == "go");
         let s = w.switch(w.ready(), Duration::from_secs(10)).unwrap();
         assert_eq!(s.outcome, Outcome::Flipped);
         assert_eq!(w.link(), Some(w.external()));
+    }
+
+    /// A `go` command as `ps` lists it, started at `started_at`.
+    fn go_info(pid: u32, started_at: i64) -> ProcInfo {
+        ProcInfo {
+            pid,
+            ppid: 1,
+            uid: 501,
+            started_at,
+            path: "/usr/local/go/bin/go".into(),
+        }
+    }
+
+    #[test]
+    fn the_go_commands_a_flip_onto_the_volume_crossed_are_named() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.noted(t0, Volume::Absent);
+        // The flip makes one fail at once: gone at the look after it. One
+        // started after the flip did not cross it; Cargo is not Go.
+        let later = ProcInfo {
+            started_at: 4_000_000_000,
+            ..go_info(9, 0)
+        };
+        let cargo = ProcInfo {
+            path: "/usr/local/bin/cargo".into(),
+            ..go_info(6, 500)
+        };
+        w.sys
+            .table
+            .borrow_mut()
+            .extend([go_info(8, 2_000), go_info(7, 1_000), cargo]);
+        // One that started before the flip, but that `ps` listed only
+        // after it.
+        w.sys.table_changes.borrow_mut().extend([
+            (2, TableChange::End(7)),
+            (2, TableChange::Start(later)),
+            (2, TableChange::Start(go_info(5, 1_500))),
+        ]);
+        let s = w.noted(t0 + MIN, w.ready());
+        assert_eq!(s.outcome, Outcome::Flipped);
+        // A look on each side of the flip.
+        assert_eq!(
+            *w.sys.table_links.borrow(),
+            vec![Some(w.paths.local_target()), Some(w.external())]
+        );
+        let crossed = s.crossed.clone().unwrap();
+        assert_eq!(
+            crossed.ran,
+            vec![go_info(7, 1_000), go_info(5, 1_500), go_info(8, 2_000)]
+        );
+        assert_eq!(crossed.at, flipped_at(&w.ctx(&RealFs)).unwrap());
+        assert_eq!(crossed.left_at, None);
+        let clock = crossed.clock.clone().unwrap();
+        assert!(
+            s.lines().contains(&format!(
+                "moved at {clock} while these Go commands ran: go (7), go (5), go (8); one that \
+                 failed then can simply be rerun"
+            )),
+            "{:?}",
+            s.lines()
+        );
+        let json = s.to_json();
+        let procs = json.get("crossed").unwrap().get("processes").unwrap();
+        assert_eq!(procs.as_array().unwrap().len(), 3);
+        assert_eq!(
+            procs.as_array().unwrap()[0]
+                .get("started_at")
+                .unwrap()
+                .as_i64(),
+            Some(1_000)
+        );
+        assert!(
+            w.shown().last().unwrap().ends_with(
+                "Go commands that ran across the move may fail once; rerun them: go (7), go (5), \
+                 go (8)."
+            ),
+            "{:?}",
+            w.shown()
+        );
+        assert_eq!(w.events().crossed, Some(crossed.to_json()));
+        // As status reads it back: only what the JSON keeps.
+        let back = Crossed::from_json(&crossed.to_json()).unwrap();
+        assert_eq!(back.to_json(), crossed.to_json());
+        assert!(
+            w.log()
+                .contains("moved while these Go commands ran: go (7), go (5), go (8)")
+        );
+    }
+
+    #[test]
+    fn a_long_list_of_go_commands_is_cut_short_in_the_notification() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.noted(t0, Volume::Absent);
+        w.sys
+            .table
+            .borrow_mut()
+            .extend((1..=12).map(|pid| go_info(pid, i64::from(pid))));
+        let s = w.noted(t0 + MIN, w.ready());
+        assert_eq!(s.crossed.unwrap().ran.len(), 12);
+        assert!(
+            w.shown()
+                .last()
+                .unwrap()
+                .ends_with("rerun them: go (1), go (2), go (3), go (4), go (5), and 7 more."),
+            "{:?}",
+            w.shown()
+        );
+    }
+
+    #[test]
+    fn with_ps_failing_for_the_go_commands_what_ran_is_not_known_and_the_switch_is_done() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.noted(t0, Volume::Absent);
+        *w.sys.table_error.borrow_mut() = Some("ps did not end within 10s".into());
+        let s = w.noted(t0 + MIN, w.ready());
+        assert_eq!(
+            s.outcome,
+            Outcome::Flipped,
+            "the switch is done all the same"
+        );
+        let crossed = s.crossed.clone().unwrap();
+        assert!(crossed.ran.is_empty());
+        assert_eq!(
+            crossed.unknown.as_deref(),
+            Some("ps did not end within 10s")
+        );
+        let json = s.to_json();
+        let record = json.get("crossed").unwrap();
+        assert_eq!(record.get("processes"), Some(&Json::Null));
+        assert_eq!(
+            record.get("error").unwrap().as_str(),
+            Some("ps did not end within 10s")
+        );
+        // Read back, as status reads it, with its reason.
+        assert_eq!(Crossed::from_json(record).unwrap().unknown, crossed.unknown);
+        assert!(
+            s.lines().iter().any(|l| l.contains(
+                "could not list the Go commands running then (ps did not end within 10s)"
+            )),
+            "{:?}",
+            s.lines()
+        );
+        assert!(
+            w.shown()
+                .last()
+                .unwrap()
+                .ends_with("may fail once; rerun it.")
+        );
+        assert!(
+            w.log()
+                .contains("could not list the Go commands running before the move")
+        );
+        // The look before the flip failed, the one after it worked and
+        // found one: that list stands.
+        w.noted(t0 + 2 * MIN, Volume::Absent);
+        w.sys.table.borrow_mut().push(go_info(7, 1_000));
+        let reads = w.sys.table_reads.get();
+        w.sys
+            .table_changes
+            .borrow_mut()
+            .push((reads + 2, TableChange::Works));
+        let s = w.noted(t0 + 3 * MIN, w.ready());
+        let crossed = s.crossed.unwrap();
+        assert_eq!(crossed.ran, vec![go_info(7, 1_000)]);
+        assert_eq!(crossed.unknown, None);
+        // The look after the flip failed: the one before it stands.
+        w.noted(t0 + 4 * MIN, Volume::Absent);
+        let reads = w.sys.table_reads.get();
+        w.sys
+            .table_changes
+            .borrow_mut()
+            .push((reads + 2, TableChange::Fails("ps failed".into())));
+        let s = w.noted(t0 + 5 * MIN, w.ready());
+        let crossed = s.crossed.unwrap();
+        assert_eq!(crossed.ran, vec![go_info(7, 1_000)]);
+        assert_eq!(crossed.unknown, None);
+        assert!(
+            w.log()
+                .contains("could not list the Go commands running after the move: ps failed")
+        );
+        // A look that worked and found nothing does not make up for one
+        // that failed: a command it missed may have failed at the flip.
+        w.noted(t0 + 6 * MIN, Volume::Absent);
+        *w.sys.table_error.borrow_mut() = Some("ps failed".into());
+        w.sys.table.borrow_mut().retain(|p| p.pid != 7);
+        let reads = w.sys.table_reads.get();
+        w.sys
+            .table_changes
+            .borrow_mut()
+            .push((reads + 2, TableChange::Works));
+        let s = w.noted(t0 + 7 * MIN, w.ready());
+        assert_eq!(s.crossed.unwrap().unknown.as_deref(), Some("ps failed"));
+    }
+
+    #[test]
+    fn a_failed_look_for_builds_right_before_the_flip_holds_it() {
+        // As a wait whose `ps` fails holds it: the volume is left as it was.
+        let w = World::new().with_cargo();
+        let t0 = w.sys.now.get();
+        w.noted(t0, Volume::Absent);
+        // The wait's `ps` works; the one right before the flip fails.
+        *w.sys.procs_error.borrow_mut() = Some((1, "ps failed".into()));
+        w.sys.now.set(t0 + MIN);
+        let e = w.switch(w.ready(), Duration::ZERO).unwrap_err();
+        assert!(e.message().contains("ps failed"), "{e}");
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert!(!dirty_flag(&w.mount()).exists());
+    }
+
+    #[test]
+    fn a_cargo_build_the_look_before_the_flip_finds_defers_it_and_leaves_the_volume_clean() {
+        // It started after the wait for builds read `ps`: the flip would
+        // change its folder halfway.
+        let w = World::new().with_cargo();
+        let t0 = w.sys.now.get();
+        w.noted(t0, Volume::Absent);
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 6,
+            name: "cargo".into(),
+        });
+        w.sys.procs_start_after.set(1);
+        let s = w.noted(t0 + MIN, w.ready());
+        assert_eq!(
+            s.outcome,
+            Outcome::Deferred(vec![Proc {
+                pid: 6,
+                name: "cargo".into()
+            }])
+        );
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert!(!dirty_flag(&w.mount()).exists());
+        assert!(
+            w.log()
+                .contains("switch deferred: cargo (6) started just before the move")
+        );
+        // Once it ends, the next run moves the link without a recovery.
+        w.sys.procs.borrow_mut().clear();
+        let s = w.noted(t0 + 2 * MIN, w.ready());
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert!(s.recovery.is_none());
+        assert_eq!(w.link(), Some(w.external()));
+    }
+
+    #[test]
+    fn without_go_set_up_nothing_is_looked_for_across_the_flip() {
+        let mut w = World::new().with_cargo();
+        w.state.tools.remove("go-build");
+        let t0 = w.sys.now.get();
+        w.noted(t0, Volume::Absent);
+        w.sys.table.borrow_mut().push(go_info(7, 1_000));
+        let s = w.noted(t0 + MIN, w.ready());
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert_eq!(s.crossed, None);
+        assert_eq!(w.sys.table_reads.get(), 0);
+        assert_eq!(s.to_json().get("crossed"), Some(&Json::Null));
+        // Nor on a flip that does not come from the local folder.
+        let w = World::new();
+        let s = w.noted(t0, w.ready());
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert_eq!(s.crossed, None);
     }
 
     #[test]
@@ -3045,6 +3995,33 @@ mod tests {
         fs::create_dir_all(Paths::external_target(&mount)).unwrap();
         flip(&w.ctx(&RealFs), &Paths::external_target(&mount)).unwrap();
         mount
+    }
+
+    #[test]
+    fn a_grant_puts_the_system_first_only_for_the_launchagent_s_own_hang() {
+        use crate::testutil::REQUIREMENT;
+        let told = |by: By| {
+            let w = World::new();
+            w.state.save(&RealFs, &w.paths).unwrap();
+            let mount = on_volume(&w);
+            access(&w, access::State::Granted, Some(REQUIREMENT));
+            w.sys.hung.borrow_mut().push(mount);
+            let s = if by == By::Agent {
+                agent(&w)
+            } else {
+                let _lock = lock::acquire(&w.paths, &w.sys, LOCK_TIMEOUT).unwrap();
+                run_locked(&w.ctx(&RealFs), &w.state, Duration::ZERO)
+            };
+            assert!(matches!(s.unwrap().volume, Volume::Hung { .. }));
+            w.shown().last().unwrap().clone()
+        };
+        let agent_told = told(By::Agent);
+        assert!(agent_told.contains("for another program"), "{agent_told}");
+        let terminal_told = told(By::Terminal);
+        assert!(
+            terminal_told.contains("behind other windows"),
+            "{terminal_told}"
+        );
     }
 
     #[test]
@@ -3203,7 +4180,7 @@ mod tests {
         let on = Paths::external_target(&mount);
         let denied = Volume::Denied { mount };
         let switched = w.switch(denied.clone(), Duration::ZERO);
-        record(&ctx, &w.state, &switched);
+        record(&ctx, &w.state, &switched, By::Terminal);
         let s = switched.unwrap();
         assert_eq!((s.outcome, &s.to), (Outcome::Unchanged, &on));
         assert_eq!(w.link(), Some(on));
@@ -3231,7 +4208,7 @@ mod tests {
         let local = w.paths.local_target();
         flip(&ctx, &local).unwrap();
         let switched = w.switch(denied, Duration::ZERO);
-        record(&ctx, &w.state, &switched);
+        record(&ctx, &w.state, &switched, By::Terminal);
         assert_eq!(switched.unwrap().outcome, Outcome::Unchanged);
         assert_eq!(w.link(), Some(local));
         assert_eq!(
@@ -3241,7 +4218,7 @@ mod tests {
 
         // A switch that may look again says what it finds.
         let switched = w.switch(Volume::Absent, Duration::ZERO);
-        record(&ctx, &w.state, &switched);
+        record(&ctx, &w.state, &switched, By::Terminal);
         assert_eq!(status(&w).1, "Caches: local — disk not attached".to_owned());
     }
 
@@ -3262,10 +4239,18 @@ mod tests {
         let no_access = Volume::NoAccess { mount: w.mount() };
         // Still waiting: the question is still on screen.
         w.sys.probe_still_waiting.set(true);
-        note(&ctx, &w.switch(no_access.clone(), Duration::ZERO).unwrap());
+        note(
+            &ctx,
+            &w.switch(no_access.clone(), Duration::ZERO).unwrap(),
+            By::Agent,
+        );
         assert!(w.events().hang.is_some());
         w.sys.probe_still_waiting.set(false);
-        note(&ctx, &w.switch(no_access, Duration::ZERO).unwrap());
+        note(
+            &ctx,
+            &w.switch(no_access, Duration::ZERO).unwrap(),
+            By::Agent,
+        );
         assert_eq!(w.events().hang, None);
         assert_eq!(w.events().situation.as_deref(), Some("no-access"));
     }

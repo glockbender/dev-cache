@@ -48,6 +48,9 @@ pub struct Status {
     pub last_detach: Option<Event>,
     /// Since when the volume has not answered, as the event file records.
     pub hung_since: Option<i64>,
+    /// The flip that put the link where it is now, onto the volume, while
+    /// the record of the Go commands that ran across it stands.
+    pub moved: Option<switch::Crossed>,
     /// The time of this status, in seconds since 1970.
     pub now: i64,
 }
@@ -146,6 +149,34 @@ pub(crate) fn cleared(ctx: &Ctx<'_>, volume: &Volume, expected: Option<&str>) ->
     })
 }
 
+impl Status {
+    /// When the link moved onto the volume, and what Go commands ran then:
+    /// what a session whose `go` command failed oddly looks for.
+    fn moved_line(&self, c: &switch::Crossed) -> String {
+        let ago = match self.now - c.at {
+            s if s < 120 => format!("{} s ago", s.max(0)),
+            _ => ago(self.now, c.at),
+        };
+        let when = c
+            .clock
+            .as_ref()
+            .map_or_else(|| ago.clone(), |clock| format!("at {clock} ({ago})"));
+        c.line(&format!("moved onto the volume {when}"))
+    }
+}
+
+/// The record of the Go commands that ran across the flip that put `link`
+/// where it is, onto a volume; `None` when the link is elsewhere, or moved
+/// since that record was made.
+fn crossed(ctx: &Ctx<'_>, ev: &Events, link: Option<&Path>) -> Option<switch::Crossed> {
+    let link = link?;
+    if link == ctx.paths.local_target() || ctx.paths.mount_of(link).is_none() {
+        return None;
+    }
+    let c = ev.crossed.as_ref().and_then(switch::Crossed::from_json)?;
+    (switch::flipped_at(ctx).ok()? == c.at).then_some(c)
+}
+
 /// When `secs` seconds since 1970 was, in words.
 fn ago(now: i64, secs: i64) -> String {
     let at = |s: i64| UNIX_EPOCH + Duration::from_secs(u64::try_from(s).unwrap_or(0));
@@ -202,6 +233,12 @@ impl Status {
             ),
             ("hung_since", self.hung_since.map_or(Json::Null, Json::Int)),
             (
+                "crossed",
+                self.moved
+                    .as_ref()
+                    .map_or(Json::Null, switch::Crossed::to_json),
+            ),
+            (
                 "tools",
                 Json::Arr(self.tools.iter().map(ToolView::to_json).collect()),
             ),
@@ -231,6 +268,9 @@ impl Status {
             ));
         }
         lines.push(format!("volume: {}", self.volume.describe()));
+        if let Some(m) = &self.moved {
+            lines.push(self.moved_line(m));
+        }
         if let Some(since) = self.hung_since {
             lines.push(format!("not answering since {}", ago(self.now, since)));
         }
@@ -289,9 +329,10 @@ pub(crate) fn reattached(ctx: &Ctx<'_>, mount: &Path, link: Option<&Path>) -> Op
 }
 
 /// What a switch to the volume waits for, as its own wait finds it (see
-/// [`switch::busy`]): writers of set-up tools, files open in the local
-/// folder and, with `recovering` the mount of a disk it recovers first,
-/// files open for writing in its dev-cache folder; or a failed `lsof`.
+/// [`switch::busy`]): Cargo and tart processes, files open in the local
+/// folder outside Go's caches and, with `recovering` the mount of a disk it
+/// recovers first, files open for writing in its dev-cache folder; or a
+/// failed `lsof`.
 /// Empty when not set up, or when `ps` fails.
 pub(crate) fn switch_waits(
     ctx: &Ctx<'_>,
@@ -310,15 +351,17 @@ pub(crate) fn owed_text(waits: &switch::Busy) -> String {
         .as_ref()
         .map(|e| format!("dev-cache can list open files ({e})"));
     match (waits.procs.is_empty(), lsof) {
-        (true, None) => "the next switch recovers it, unless by then a set-up tool writes, a file \
-                         is open in the local folder, or one is open for writing in the volume's \
-                         dev-cache folder"
-            .to_owned(),
+        (true, None) => {
+            "the next switch recovers it, unless by then Cargo or tart runs, a file is \
+                         open in the local folder outside Go's caches, or one is open for writing \
+                         in the volume's dev-cache folder"
+                .to_owned()
+        }
         (true, Some(lsof)) => format!("its recovery waits until {lsof}"),
         (false, lsof) => format!(
-            "its recovery waits for {} (set-up tools writing, files open in the local folder, \
-             or files open for writing in the volume's dev-cache folder){}; what Cargo builds \
-             write on the volume meanwhile goes too",
+            "its recovery waits for {} (Cargo or tart running, files open in the local folder \
+             outside Go's caches, or files open for writing in the volume's dev-cache folder){}; \
+             what Cargo builds write on the volume meanwhile goes too",
             switch::describe_procs(&waits.procs),
             lsof.map_or_else(String::new, |l| format!(", and until {l}"))
         ),
@@ -364,7 +407,12 @@ pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
         _ => switch::Busy::default(),
     };
     let ev = Events::load(ctx.fs, &ctx.paths);
+    let moved = crossed(ctx, &ev, link.as_deref()).map(|c| switch::Crossed {
+        clock: ctx.sys.local_clock(c.at),
+        ..c
+    });
     Ok(Status {
+        moved,
         last_detach: ev.last(Kind::Detached).cloned(),
         // Only while it does not answer: a record outlives that until the
         // next switch.
@@ -443,6 +491,110 @@ mod tests {
     }
 
     #[test]
+    fn names_the_go_commands_that_ran_across_the_move_while_the_link_stays() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let target = Paths::external_target(&paths.volumes_dir().join("devcache"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, paths.link()).unwrap();
+        let at = switch::flipped_at(&ctx).unwrap();
+        let go = |pid, started_at| crate::sys::ProcInfo {
+            pid,
+            ppid: 1,
+            uid: 501,
+            started_at,
+            path: "/usr/local/go/bin/go".into(),
+        };
+        let save = |c: switch::Crossed| {
+            Events {
+                crossed: Some(c.to_json()),
+                ..Events::default()
+            }
+            .save(&RealFs, &paths)
+            .unwrap();
+        };
+        let record = |ran: Vec<crate::sys::ProcInfo>, at: i64, left_at: Option<i64>| {
+            save(switch::Crossed {
+                at,
+                left_at,
+                ran,
+                unknown: None,
+                clock: None,
+            });
+        };
+        let later = |secs: i64| {
+            sys.now
+                .set(UNIX_EPOCH + Duration::from_secs(u64::try_from(at + secs).unwrap()));
+        };
+        let clock = crate::sys::Sys::local_clock(&sys, at).unwrap();
+        record(vec![go(7, 1), go(8, 2)], at, None);
+        later(95);
+        let s = run(&ctx).unwrap();
+        let line = format!(
+            "moved onto the volume at {clock} (95 s ago) while these Go commands ran: go (7), \
+             go (8); one that failed then can simply be rerun"
+        );
+        assert!(s.lines().contains(&line), "{:?}", s.lines());
+        let json = s.to_json();
+        let crossed = json.get("crossed").unwrap();
+        assert_eq!(crossed.get("at").unwrap().as_i64(), Some(at));
+        assert_eq!(
+            crossed.get("processes").unwrap().as_array().unwrap().len(),
+            2
+        );
+        // Nothing ran: the time still tells a session that a failure then
+        // had another cause.
+        record(Vec::new(), at, None);
+        later(600);
+        let line = format!("moved onto the volume at {clock} (10 min ago); no Go command ran then");
+        assert!(run(&ctx).unwrap().lines().contains(&line));
+        // What ran is not known: the reason stays.
+        save(switch::Crossed {
+            at,
+            left_at: None,
+            ran: Vec::new(),
+            unknown: Some("ps did not end within 10s".into()),
+            clock: None,
+        });
+        let line = format!(
+            "moved onto the volume at {clock} (10 min ago); dev-cache could not list the Go \
+             commands running then (ps did not end within 10s); one that failed then can simply \
+             be rerun"
+        );
+        assert!(run(&ctx).unwrap().lines().contains(&line));
+        // Left for a recovery first: those that ran across that move count.
+        record(vec![go(7, 1)], at, Some(at - 130));
+        let line = format!(
+            "moved onto the volume at {clock} (10 min ago), 2 min after leaving the volume, \
+             while these Go commands ran: go (7); one that failed then can simply be rerun"
+        );
+        assert!(run(&ctx).unwrap().lines().contains(&line));
+        record(Vec::new(), at, Some(at - 30));
+        let line = format!(
+            "moved onto the volume at {clock} (10 min ago), 30 s after leaving the volume; no \
+             Go command ran then"
+        );
+        assert!(run(&ctx).unwrap().lines().contains(&line));
+        // A record of another flip, or a link elsewhere, says nothing.
+        record(vec![go(7, 1)], at - 5, None);
+        assert_eq!(run(&ctx).unwrap().moved, None);
+        record(vec![go(7, 1)], at, None);
+        std::fs::remove_file(paths.link()).unwrap();
+        std::fs::create_dir_all(paths.local_target()).unwrap();
+        std::os::unix::fs::symlink(paths.local_target(), paths.link()).unwrap();
+        let s = run(&ctx).unwrap();
+        assert_eq!(s.moved, None);
+        assert_eq!(s.to_json().get("crossed"), Some(&Json::Null));
+    }
+
+    #[test]
     fn shows_a_volume_that_does_not_answer_and_the_last_detach() {
         let dir = TempDir::new();
         let paths = test_paths(&dir);
@@ -468,7 +620,7 @@ mod tests {
         ev.save(&RealFs, &paths).unwrap();
         let s = run(&ctx).unwrap();
         let lines = s.lines();
-        assert!(lines.iter().any(|l| l.contains("disk access prompt")));
+        assert!(lines.iter().any(|l| l.contains("behind other windows")));
         State::new("devcache".into()).save(&RealFs, &paths).unwrap();
         assert!(lines.contains(&"not answering since 2 min ago".to_owned()));
         assert!(lines.contains(&"last detach without eject: 60 min ago".to_owned()));
@@ -516,6 +668,7 @@ mod tests {
             agent_loaded: None,
             last_detach: None,
             hung_since: None,
+            moved: None,
             now: 0,
         };
         let lines = s.lines();
@@ -615,6 +768,7 @@ mod tests {
             agent_loaded: Some(true),
             last_detach: None,
             hung_since: None,
+            moved: None,
             now: 0,
         };
         let lines = |c: Cleared| with(c).lines().join("\n");
@@ -708,12 +862,14 @@ mod tests {
             agent_loaded: Some(true),
             last_detach: None,
             hung_since: None,
+            moved: None,
             now: 0,
         };
         assert!(
             s.lines()
                 .iter()
-                .any(|l| l.contains("the next switch recovers it, unless by then a set-up tool"))
+                .any(|l| l
+                    .contains("the next switch recovers it, unless by then Cargo or tart runs"))
         );
         assert_eq!(
             s.to_json().get("reattached_unnoticed").unwrap().as_bool(),
@@ -731,7 +887,7 @@ mod tests {
             waiting
                 .lines()
                 .iter()
-                .any(|l| l.contains("its recovery waits for cargo (7) (set-up tools writing"))
+                .any(|l| l.contains("its recovery waits for cargo (7) (Cargo or tart running"))
         );
         let json = waiting.to_json();
         let waits = json.get("recovery_waits_for").unwrap().as_array().unwrap();
@@ -758,6 +914,7 @@ mod tests {
             agent_loaded: Some(true),
             last_detach: None,
             hung_since: None,
+            moved: None,
             now: 0,
         };
         let lines = held.lines();
@@ -809,12 +966,15 @@ mod tests {
             );
         }
         let external = Paths::external_target(&mount);
-        // Writers of set-up tools, anything open in the local folder and a
-        // writer in the volume's dev-cache folder hold it; a reader there and
-        // a writer elsewhere on the volume do not.
+        // Cargo, anything open in the local folder outside Go's caches and a
+        // writer in the volume's dev-cache folder hold it, Go's included; a
+        // reader there, a writer elsewhere on the volume, Go running and a
+        // file open in Go's local caches do not.
         sys.open.borrow_mut().extend([
             (external.join("huggingface/x.incomplete"), proc(9, "hf")),
             (local.join("go-build/x"), proc(10, "go")),
+            (external.join("go-build/y"), proc(13, "go")),
+            (local.join("uv/z"), proc(14, "uv")),
             (mount.join("notes.txt"), proc(11, "vim")),
         ]);
         sys.open_reading
@@ -824,9 +984,9 @@ mod tests {
             switch_waits(&ctx, Some(&state), Some(&mount)).procs,
             [
                 proc(7, "cargo"),
-                proc(8, "go"),
                 proc(9, "hf"),
-                proc(10, "go")
+                proc(13, "go"),
+                proc(14, "uv")
             ]
         );
         assert!(switch_waits(&ctx, None, Some(&mount)).is_empty());
@@ -839,10 +999,10 @@ mod tests {
         );
         assert_eq!(
             owed_text(&waits),
-            "its recovery waits for cargo (7), go (8) (set-up tools writing, files open in the \
-             local folder, or files open for writing in the volume's dev-cache folder), and \
-             until dev-cache can list open files (lsof failed (exit status: 1)); what Cargo \
-             builds write on the volume meanwhile goes too"
+            "its recovery waits for cargo (7) (Cargo or tart running, files open in the local \
+             folder outside Go's caches, or files open for writing in the volume's dev-cache \
+             folder), and until dev-cache can list open files (lsof failed (exit status: 1)); \
+             what Cargo builds write on the volume meanwhile goes too"
         );
         sys.procs.borrow_mut().clear();
         let waits = switch_waits(&ctx, Some(&state), Some(&mount));

@@ -202,6 +202,8 @@ pub enum TableChange {
     End(u32),
     /// `ps` fails from then on, with this message.
     Fails(String),
+    /// `ps` works again.
+    Works,
 }
 
 /// The certificate a [`FakeSys`] program is signed with.
@@ -275,6 +277,10 @@ pub struct FakeSys {
     pub table_changes: RefCell<Vec<(usize, TableChange)>>,
     /// How many times `process_table` was read.
     pub table_reads: Cell<usize>,
+    /// Where `~/dev-cache` pointed at each read of `process_table`.
+    pub table_links: RefCell<Vec<Option<PathBuf>>>,
+    /// `~/dev-cache`.
+    link: PathBuf,
     /// Whether `process_table` fails once a signal was sent.
     pub ps_fails_after_a_signal: Cell<bool>,
     /// Working folders with nothing else open in them: (folder, process).
@@ -420,6 +426,8 @@ impl FakeSys {
             table_error: RefCell::default(),
             table_changes: RefCell::default(),
             table_reads: Cell::new(0),
+            table_links: RefCell::default(),
+            link: home.join("dev-cache"),
             ps_fails_after_a_signal: Cell::new(false),
             working: RefCell::default(),
             mapped: RefCell::default(),
@@ -686,7 +694,12 @@ impl Sys for FakeSys {
             .cloned()
             .collect())
     }
-    fn open_files_under(&self, dirs: &[&Path], written: &[&Path]) -> Result<Vec<Proc>> {
+    fn open_files_under(
+        &self,
+        dirs: &[&Path],
+        except: &[&Path],
+        written: &[&Path],
+    ) -> Result<Vec<Proc>> {
         self.lsof_runs.set(self.lsof_runs.get() + 1);
         if let Some(e) = self.open_error.borrow().clone() {
             return Err(Error::new(e));
@@ -697,16 +710,17 @@ impl Sys for FakeSys {
         }
         self.open_for_calls.set(left.saturating_sub(1));
         let under = |p: &Path, list: &[&Path]| list.iter().any(|d| p.starts_with(d));
+        let looked = |p: &Path| under(p, dirs) && !under(p, except);
         let writing = self.open.borrow();
         let reading = self.open_reading.borrow();
         let working = self.working.borrow();
         let mapped = self.mapped.borrow();
         let mut found: Vec<Proc> = writing
             .iter()
-            .filter(|(p, _)| under(p, dirs) || under(p, written))
-            .chain(reading.iter().filter(|(p, _)| under(p, dirs)))
-            .chain(working.iter().filter(|(p, _)| under(p, dirs)))
-            .chain(mapped.iter().filter(|(p, _)| under(p, dirs)))
+            .filter(|(p, _)| looked(p) || under(p, written))
+            .chain(reading.iter().filter(|(p, _)| looked(p)))
+            .chain(working.iter().filter(|(p, _)| looked(p)))
+            .chain(mapped.iter().filter(|(p, _)| looked(p)))
             .map(|(_, p)| p.clone())
             .collect();
         found.dedup();
@@ -768,6 +782,9 @@ impl Sys for FakeSys {
     fn process_table(&self) -> Result<Vec<ProcInfo>> {
         let read = self.table_reads.get() + 1;
         self.table_reads.set(read);
+        self.table_links
+            .borrow_mut()
+            .push(std::fs::read_link(&self.link).ok());
         let due: Vec<TableChange> = self
             .table_changes
             .borrow()
@@ -780,6 +797,7 @@ impl Sys for FakeSys {
                 TableChange::Start(p) => self.table.borrow_mut().push(p),
                 TableChange::End(pid) => self.end(pid),
                 TableChange::Fails(why) => *self.table_error.borrow_mut() = Some(why),
+                TableChange::Works => *self.table_error.borrow_mut() = None,
             }
         }
         if let Some(e) = self.table_error.borrow().clone() {
@@ -865,6 +883,16 @@ impl Sys for FakeSys {
             return true;
         }
         self.cancel.borrow().as_ref().is_some_and(CancelMark::seen)
+    }
+    fn local_clock(&self, secs: i64) -> Option<String> {
+        // UTC stands for the Mac's own zone.
+        let day = secs.rem_euclid(86_400);
+        Some(format!(
+            "{:02}:{:02}:{:02}",
+            day / 3600,
+            day % 3600 / 60,
+            day % 60
+        ))
     }
     fn notify(&self, title: &str, text: &str) -> Result<()> {
         self.notifications

@@ -163,7 +163,7 @@ fn clip(text: &str, max: usize) -> String {
 /// then, with exit 1.
 #[must_use]
 pub fn stopped() -> Json {
-    End::Failed.result(crate::watch::STOPPED)
+    End::Failed.result(&crate::watch::stopped())
 }
 
 /// The commands of the contract that this dev-cache does not have yet.

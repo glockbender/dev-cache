@@ -1423,6 +1423,56 @@ fn a_fresh_confirmation_without_a_stop_checks_where_the_link_ends() {
     }
 }
 
+#[test]
+fn a_renewed_question_without_a_token_fails_in_the_state_file_too() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, external) = mounted_volume(&paths, &sys);
+    let ctx = Ctx {
+        paths: paths.clone(),
+        fs: &fs,
+        sys: &sys,
+        exe: PathBuf::from("/a/dev-cache"),
+    };
+    std::fs::write(paths.adapter_state_file(), PREVIOUS_STATE).unwrap();
+    let (token, _) = token::issue(&ctx, "eject-force", &[]).unwrap();
+    sys.run_proc(30, 1, "/usr/local/go/bin/go");
+    sys.open.borrow_mut().push((
+        external.join("go-build/x"),
+        crate::sys::Proc {
+            pid: 30,
+            name: "go".to_owned(),
+        },
+    ));
+    let lock = std::cell::RefCell::new(Some(flock(&paths)));
+    let out = w.run_in(
+        &[
+            "run",
+            "eject-force",
+            "--confirm",
+            &token,
+            "--json",
+            "--contract",
+            "1",
+        ],
+        &fs,
+        &sys,
+        &|_| {
+            // The token is claimed by now: no new one can be stored.
+            let confirm = paths.state_dir().join("confirm");
+            std::fs::remove_dir_all(&confirm).unwrap();
+            std::fs::write(&confirm, "").unwrap();
+            lock.borrow_mut().take().unwrap().unlock().unwrap();
+        },
+    );
+    let reply = result(&out);
+    assert_eq!(field(reply, "outcome"), Some("failed"), "{out:?}");
+    let doc = Json::parse(&std::fs::read_to_string(paths.adapter_state_file()).unwrap()).unwrap();
+    let action = doc.get("last_action").unwrap();
+    assert_eq!(field(action, "outcome"), Some("failed"));
+    assert_eq!(field(action, "text"), field(reply, "text"));
+}
+
 struct HolderAfterFlip<'a> {
     mounted: &'a crate::testutil::Mounted,
     sys: &'a FakeSys,

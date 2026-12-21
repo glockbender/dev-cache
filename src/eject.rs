@@ -289,15 +289,26 @@ pub fn run(ctx: &Ctx<'_>, timeout: Duration, force: Option<Confirm<'_>>) -> Resu
     let state = ctx.require_state()?;
     let lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
     locked(ctx, &state, &lock, timeout, force, |result, _| {
-        (result, false)
+        (result, Record::Outcome)
     })
     .map_err(|found| Error::new(format!("nothing to eject: {}", found.describe())))?
 }
 
+/// What the state file records for a run, as `finish` replied to it.
+pub(crate) enum Record {
+    /// The run's own outcome.
+    Outcome,
+    /// The reply asks for confirmation again: the previous action stands
+    /// when the eject stopped nothing and left the link where it started.
+    AskedAgain,
+    /// The reply failed after the run, saying this: the state file must
+    /// not tell Agent Watch otherwise.
+    Failed(String),
+}
+
 /// [`run`] under `_lock`, with the volume as the error when there is
-/// nothing to eject. `finish` returns the reply and whether it asks for
-/// confirmation again, so the state file can keep the previous action
-/// when the eject stopped nothing and left the link where it started.
+/// nothing to eject. `finish` returns the reply and what of it the state
+/// file records.
 ///
 /// # Errors
 /// The probed volume when it is not ready.
@@ -307,7 +318,7 @@ pub(crate) fn locked<T>(
     _lock: &lock::Lock,
     timeout: Duration,
     force: Option<Confirm<'_>>,
-    finish: impl FnOnce(Result<Eject>, bool) -> (T, bool),
+    finish: impl FnOnce(Result<Eject>, bool) -> (T, Record),
 ) -> std::result::Result<T, Volume> {
     // In Agent Watch's state file as its actions, whoever runs it.
     let id = if force.is_some() {
@@ -351,14 +362,17 @@ pub(crate) fn locked<T>(
         update.held_by = Some(adapter::Held::Nothing);
     }
     let stopped_nothing = result.as_ref().is_ok_and(|e| e.detail().stopped.is_empty());
-    let (reply, confirm_again) = finish(result, cancelled);
-    if confirm_again
-        && stopped_nothing
-        && from.is_some_and(|from| switch::current_link(ctx).is_ok_and(|now| now == from))
-    {
-        adapter::restore_action(ctx, previous);
-    } else {
-        adapter::write(ctx, &update);
+    let (reply, record) = finish(result, cancelled);
+    match record {
+        Record::AskedAgain
+            if stopped_nothing
+                && from
+                    .is_some_and(|from| switch::current_link(ctx).is_ok_and(|now| now == from)) =>
+        {
+            adapter::restore_action(ctx, previous);
+        }
+        Record::Failed(text) => adapter::write(ctx, &action(Some((ended_at, "failed", text)))),
+        Record::Outcome | Record::AskedAgain => adapter::write(ctx, &update),
     }
     Ok(reply)
 }

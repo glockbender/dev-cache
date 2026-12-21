@@ -252,8 +252,14 @@ fn eject(ctx: &Ctx<'_>, claimed: Option<&Claimed>, progress: &dyn Fn(&Json)) -> 
             Err(e) if cancel => cancelled(e.message()),
             Err(e) => (End::Failed, e.message().to_owned(), Vec::new()),
         };
-        let confirm_again = matches!(ran.0, End::Confirm { .. });
-        (ran, confirm_again)
+        // A question that could not be asked again fails, in the state
+        // file too.
+        let record = match ran.0 {
+            End::Confirm { .. } => eject::Record::AskedAgain,
+            End::Failed => eject::Record::Failed(ran.1.clone()),
+            _ => eject::Record::Outcome,
+        };
+        (ran, record)
     })
     .unwrap_or_else(|found| not_ready(&state, &found))
 }

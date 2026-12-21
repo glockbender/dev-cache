@@ -92,7 +92,7 @@ pub struct Switch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Crossed {
     /// When the link moved, in whole seconds since 1970, rounded up as
-    /// [`flipped_at`] gives it.
+    /// `flipped_at` gives it.
     pub at: i64,
     /// What ran then.
     pub ran: Ran,

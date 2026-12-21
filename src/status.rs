@@ -527,9 +527,12 @@ mod tests {
             path: "/usr/local/go/bin/go".into(),
         };
         let record = |ran: switch::Ran, at: i64| {
-            let mut ev = Events::default();
-            ev.crossed = Some(switch::Crossed { at, ran }.to_json());
-            ev.save(&RealFs, &paths).unwrap();
+            Events {
+                crossed: Some(switch::Crossed { at, ran }.to_json()),
+                ..Events::default()
+            }
+            .save(&RealFs, &paths)
+            .unwrap();
         };
         let later = |secs: i64| {
             sys.now

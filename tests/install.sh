@@ -24,7 +24,10 @@ fail() {
 
 SIGN_IDENTITY=- INSTALL_DIR="$tmp/bin" "$root/scripts/install.sh" >"$tmp/out" 2>&1 ||
     fail "ad-hoc install failed: $(tail -3 "$tmp/out")"
-codesign -dv "$tmp/bin/dev-cache" 2>&1 | grep -qx 'Identifier=io.github.glockbender.dev-cache' ||
+# Read whole first: grep -q would stop at the match and close the pipe, and
+# codesign, still writing, would end with SIGPIPE, which pipefail fails.
+signature=$(codesign -dv "$tmp/bin/dev-cache" 2>&1) || fail "codesign cannot read the installed program"
+grep -qx 'Identifier=io.github.glockbender.dev-cache' <<<"$signature" ||
     fail "the installed program does not carry the fixed identifier"
 codesign --verify --strict "$tmp/bin/dev-cache" || fail "the installed program does not verify"
 "$tmp/bin/dev-cache" --version >/dev/null || fail "the installed program does not run"

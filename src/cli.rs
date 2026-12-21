@@ -649,6 +649,11 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
             Json::obj([("set_up", Json::Bool(false))]),
         ));
     };
+    // A probe job that a stopped `grant-access` left stays loaded; it is
+    // removed once its process, which may wait for an answer, ended.
+    if let Err(e) = crate::access::clean(ctx) {
+        ctx.log(&format!("agent: {e}"));
+    }
     let started_at = events::secs(ctx.sys.now());
     adapter::write(
         ctx,
@@ -658,7 +663,7 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
         },
     );
     let ran = agent::reapply_env(ctx, &state)
-        .and_then(|set| Ok((set, switch::run_locked(ctx, &state, Duration::ZERO)?)));
+        .and_then(|set| Ok((set, switch::run_for_agent(ctx, &state)?)));
     adapter::write(
         ctx,
         &adapter::Update {

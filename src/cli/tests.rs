@@ -462,3 +462,52 @@ fn eject_force_asks_through_the_prompt_unless_yes() {
         );
     }
 }
+
+#[test]
+fn an_agent_run_without_access_records_starts_nothing_for_them() {
+    let w = World::new();
+    let quiet = Script::new(false, &[]);
+    w.run("init --yes", &quiet).unwrap();
+    let looks = w.sys.access_looks.get();
+    w.run("agent", &quiet).unwrap();
+    // No access.json and no probe job: no codesign, no launchctl, and no
+    // lock file of grant-access's.
+    assert_eq!(w.sys.access_looks.get(), looks);
+    assert!(!w.paths.access_probe_lock().exists());
+}
+
+#[test]
+fn an_agent_run_removes_a_probe_job_left_behind_once_it_ended() {
+    use crate::sys::JobInfo;
+    let w = World::new();
+    let quiet = Script::new(false, &[]);
+    w.run("init --yes", &quiet).unwrap();
+    let [plist, _] = w.paths.access_probe_files();
+    std::fs::write(&plist, "plist").unwrap();
+    let job = |running: bool| {
+        Some(JobInfo {
+            running,
+            runs: 1,
+            last_exit: "0".to_owned(),
+        })
+    };
+    // Its process still waits for an answer: left, at the cost of a look,
+    // since launchd would wait for it to end.
+    *w.sys.job.borrow_mut() = job(true);
+    w.run("agent", &quiet).unwrap();
+    assert!(w.sys.jobs_stopped.borrow().is_empty());
+    assert!(plist.exists());
+    *w.sys.job.borrow_mut() = job(false);
+    w.run("agent", &quiet).unwrap();
+    assert_eq!(*w.sys.jobs_stopped.borrow(), [crate::access::probe_label()]);
+    assert!(!plist.exists());
+    // One that cannot be removed is logged, and the run goes on.
+    std::fs::write(&plist, "plist").unwrap();
+    *w.sys.job.borrow_mut() = job(false);
+    *w.sys.job_stop_error.borrow_mut() = Some("launchd still has it".to_owned());
+    w.run("agent", &quiet).unwrap();
+    let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
+    assert!(log.contains("agent: launchd still has it"), "{log}");
+    // Its property list stays with it, for the next run.
+    assert!(plist.exists());
+}

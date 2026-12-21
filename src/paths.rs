@@ -187,6 +187,31 @@ impl Paths {
         self.state_dir().join("agentwatch-state.json")
     }
 
+    /// The access dev-cache was granted to removable volumes (see
+    /// [`crate::access`]).
+    #[must_use]
+    pub fn access_file(&self) -> PathBuf {
+        self.state_dir().join("access.json")
+    }
+
+    /// The files of the access probe job: its property list, and what the
+    /// job found.
+    #[must_use]
+    pub fn access_probe_files(&self) -> [PathBuf; 2] {
+        let dir = self.state_dir();
+        [
+            dir.join("access-probe.plist"),
+            dir.join("access-probe-result.json"),
+        ]
+    }
+
+    /// The lock a `grant-access` holds while it runs. Never removed: a new
+    /// file would let a second holder in beside the first.
+    #[must_use]
+    pub fn access_probe_lock(&self) -> PathBuf {
+        self.state_dir().join("access-probe.lock")
+    }
+
     /// The dirty flag eject cleared before an unmount it has not seen
     /// through; see `switch::settle_cleared_flag`.
     #[must_use]

@@ -45,6 +45,9 @@ struct Shared {
     lock_file: Option<File>,
     /// The volumes this process found ready while it held the lock.
     mounts: Vec<PathBuf>,
+    /// Whether this process's switch found that it may reach the volume
+    /// while it held the lock; a LaunchAgent run's watcher looks only then.
+    may_reach: bool,
     /// The volumes this process moved the link off while it held the lock.
     left: Vec<PathBuf>,
     /// The volumes this process unmounted: a probe of one that ran into the
@@ -78,6 +81,7 @@ impl Watch {
                 holding: false,
                 lock_file: None,
                 mounts: Vec::new(),
+                may_reach: false,
                 left: Vec::new(),
                 unmounted: Vec::new(),
                 taker: None,
@@ -95,6 +99,7 @@ impl Watch {
         let mut s = self.lock();
         s.holding = true;
         s.lock_file = file;
+        s.may_reach = false;
     }
 
     /// The process is about to release the lock. Once another thread took
@@ -108,8 +113,18 @@ impl Watch {
         s.holding = false;
         s.lock_file = None;
         s.mounts.clear();
+        s.may_reach = false;
         s.left.clear();
         s.unmounted.clear();
+    }
+
+    /// The process's switch found that it may reach the volume: decided
+    /// once, until the lock is released.
+    pub fn may_reach(&self) {
+        let mut s = self.lock();
+        if s.holding {
+            s.may_reach = true;
+        }
     }
 
     /// The process found the volume at `mount` ready.
@@ -145,10 +160,16 @@ impl Watch {
         s.unmounted.push(mount.to_path_buf());
     }
 
-    /// The mounts to watch; `None` while the lock is not held.
-    fn watched(&self) -> Option<Vec<PathBuf>> {
+    /// The mounts to watch; `None` while the lock is not held, and for a
+    /// LaunchAgent run (`agent`) until its switch found that it may reach
+    /// the volume: without access for the requirement dev-cache has, or
+    /// when that cannot be told, the run touches nothing of the volume, and
+    /// nor may the watcher. macOS would ask in dev-cache's own name, maybe
+    /// with nobody at the Mac. A command run from a terminal is asked about
+    /// in the terminal's name.
+    pub(crate) fn watched(&self, agent: bool) -> Option<Vec<PathBuf>> {
         let s = self.lock();
-        s.holding.then(|| s.mounts.clone())
+        (s.holding && (!agent || s.may_reach)).then(|| s.mounts.clone())
     }
 
     /// Takes the process over for `mount`, which does not answer, unless
@@ -203,6 +224,17 @@ pub fn guarded<T>(f: impl FnOnce() -> T) -> T {
     WATCH.try_guarded(f).unwrap_or_else(|| wait_for_exit())
 }
 
+/// A volume among `mounts`, or the one the link points into, that does not
+/// answer.
+fn look(ctx: &Ctx<'_>, mut mounts: Vec<PathBuf>) -> Option<Volume> {
+    if let Some(m) = link_mount(ctx)
+        && !mounts.contains(&m)
+    {
+        mounts.push(m);
+    }
+    volume::unanswered_among(ctx.fs, ctx.sys, &ctx.paths, &mounts)
+}
+
 /// Starts the watcher. It probes only while the process holds the lock.
 /// `agent`: a LaunchAgent run, which ends quietly; another command reports
 /// [`STOPPED`] and fails.
@@ -210,7 +242,7 @@ pub fn start(paths: Paths, sys: RealSys, exe: PathBuf, json: bool, agent: bool) 
     thread::spawn(move || {
         loop {
             thread::sleep(EVERY);
-            let Some(mut mounts) = WATCH.watched() else {
+            let Some(mounts) = WATCH.watched(agent) else {
                 continue;
             };
             let ctx = Ctx {
@@ -219,12 +251,7 @@ pub fn start(paths: Paths, sys: RealSys, exe: PathBuf, json: bool, agent: bool) 
                 sys: &sys,
                 exe: exe.clone(),
             };
-            if let Some(m) = link_mount(&ctx)
-                && !mounts.contains(&m)
-            {
-                mounts.push(m);
-            }
-            let Some(hung) = volume::unanswered_among(ctx.fs, ctx.sys, &ctx.paths, &mounts) else {
+            let Some(hung) = look(&ctx, mounts) else {
                 continue;
             };
             let Volume::Hung { mount, .. } = &hung else {
@@ -313,6 +340,57 @@ mod tests {
     }
 
     #[test]
+    fn a_launchagent_run_is_watched_once_its_switch_may_reach_the_volume() {
+        let watch = Watch::new();
+        let mount = PathBuf::from("/Volumes/devcache");
+        // Not before the lock is held.
+        watch.may_reach();
+        watch.hold(None);
+        watch.reached(&mount);
+        // Until its switch found that it may: without access, or when that
+        // cannot be told, macOS would ask in dev-cache's own name.
+        assert_eq!(watch.watched(true), None);
+        // macOS asks a command run from a terminal in the terminal's name.
+        assert_eq!(watch.watched(false), Some(vec![mount.clone()]));
+        watch.may_reach();
+        assert_eq!(watch.watched(true), Some(vec![mount]));
+        // Decided for as long as the lock is held.
+        watch.release();
+        watch.hold(None);
+        assert_eq!(watch.watched(true), None);
+    }
+
+    #[test]
+    fn a_look_asks_nothing_of_access() {
+        use crate::testutil::{FakeSys, REQUIREMENT, Steps, TempDir, test_paths};
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/a/dev-cache"),
+        };
+        let mount = paths.volumes_dir().join("devcache");
+        std::fs::create_dir_all(&mount).unwrap();
+        sys.hung.borrow_mut().push(mount.clone());
+        // Once the run's switch decided: a binary replaced since, or
+        // codesign failing, does not keep the watcher from a volume that
+        // does not answer.
+        std::fs::create_dir_all(paths.state_dir()).unwrap();
+        let record = crate::json::Json::obj([
+            ("version", crate::json::Json::Int(1)),
+            ("state", crate::json::Json::str("granted")),
+            ("requirement", crate::json::Json::str(REQUIREMENT)),
+            ("changed_at", crate::json::Json::Int(1)),
+        ]);
+        std::fs::write(paths.access_file(), record.to_line()).unwrap();
+        *sys.designated.borrow_mut() = Err("codesign did not end within 5s".to_owned());
+        assert!(matches!(look(&ctx, vec![mount]), Some(Volume::Hung { .. })));
+    }
+
+    #[test]
     fn a_takeover_waits_for_a_guarded_section_and_shuts_the_others_out() {
         let watch = Arc::new(Watch::new());
         // Not holding the lock: nothing to take over.
@@ -351,13 +429,13 @@ mod tests {
     fn only_a_process_holding_the_lock_is_watched() {
         let watch = Watch::new();
         watch.reached(Path::new("/V/a"));
-        assert_eq!(watch.watched(), None);
+        assert_eq!(watch.watched(false), None);
         watch.hold(None);
         watch.reached(Path::new("/V/a"));
         watch.reached(Path::new("/V/a"));
-        assert_eq!(watch.watched(), Some(vec![PathBuf::from("/V/a")]));
+        assert_eq!(watch.watched(false), Some(vec![PathBuf::from("/V/a")]));
         watch.release();
-        assert_eq!(watch.watched(), None);
+        assert_eq!(watch.watched(false), None);
         assert!(!watch.take_over(v()));
     }
 
@@ -375,7 +453,7 @@ mod tests {
         assert!(!watch.has_left(Path::new("/V/b")));
         // A probe that ran into the process's own unmount takes nothing over.
         watch.unmounted(v());
-        assert_eq!(watch.watched(), Some(vec![PathBuf::from("/V/b")]));
+        assert_eq!(watch.watched(false), Some(vec![PathBuf::from("/V/b")]));
         assert!(!watch.take_over(v()));
         assert!(watch.take_over(Path::new("/V/b")));
         let fresh = Watch::new();
@@ -419,10 +497,10 @@ mod tests {
             }),
             parked
         );
-        assert_eq!(watch.watched(), Some(Vec::new()), "still held");
+        assert_eq!(watch.watched(false), Some(Vec::new()), "still held");
         // The taker itself goes on, and releases.
         watch.release();
-        assert_eq!(watch.watched(), None);
+        assert_eq!(watch.watched(false), None);
     }
 
     #[test]

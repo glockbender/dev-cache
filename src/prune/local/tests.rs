@@ -644,6 +644,7 @@ fn swiftpm_folders_go_a_module_at_a_time_and_a_recorded_one_comes_back_empty() {
     crate::swiftpm::Registry {
         repos: Vec::new(),
         packages: vec![package.clone()],
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();

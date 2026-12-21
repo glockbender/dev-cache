@@ -695,6 +695,7 @@ fn the_agent_logs_and_prints_a_sweep_failure_once() {
     crate::swiftpm::Registry {
         repos: vec![w.paths.home().join("gone")],
         packages: Vec::new(),
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();

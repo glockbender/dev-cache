@@ -252,6 +252,7 @@ fn folders_of_recorded_packages_are_made_in_any_target() {
     let reg = Registry {
         repos: Vec::new(),
         packages: vec![a.clone()],
+        ..Default::default()
     };
     reg.save(&RealFs, &w.paths).unwrap();
     ensure_folders(&w.ctx(), &target, &state(true)).unwrap();
@@ -272,9 +273,25 @@ fn the_record_round_trips_and_an_empty_one_is_removed() {
     let reg = Registry {
         repos: vec![PathBuf::from("/r")],
         packages: vec![PathBuf::from("/r"), PathBuf::from("/w")],
+        ..Default::default()
     };
     reg.save(&RealFs, &w.paths).unwrap();
     assert_eq!(w.registry(), reg);
+    // Missing times are kept for recorded packages only; one that cannot
+    // be read is dropped, not the record.
+    let with_missing = Registry {
+        missing: vec![(PathBuf::from("/w"), 7), (PathBuf::from("/x"), 8)],
+        ..reg
+    };
+    with_missing.save(&RealFs, &w.paths).unwrap();
+    assert_eq!(w.registry().missing, [(PathBuf::from("/w"), 7)]);
+    fs::write(
+        w.paths.swiftpm_file(),
+        r#"{"version": 1, "repos": [], "packages": ["/w"], "missing": [{"path": "/w"}, 3]}"#,
+    )
+    .unwrap();
+    assert_eq!(w.registry().packages, [PathBuf::from("/w")]);
+    assert!(w.registry().missing.is_empty());
     Registry::default().save(&RealFs, &w.paths).unwrap();
     assert!(!w.paths.swiftpm_file().exists());
     fs::write(
@@ -304,6 +321,7 @@ fn a_sweep_links_every_free_worktree_of_an_added_repository() {
     Registry {
         repos: vec![repo.clone()],
         packages: Vec::new(),
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -335,6 +353,7 @@ fn a_sweep_links_every_free_worktree_of_an_added_repository() {
     Registry {
         repos: vec![repo, w.dir.path().join("nothing")],
         packages: w.registry().packages,
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -481,6 +500,7 @@ fn unlinking_all_removes_only_dev_caches_links_and_keeps_the_builds() {
     Registry {
         repos: vec![a.clone()],
         packages: vec![a.clone(), b.clone(), gone],
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -564,6 +584,7 @@ fn the_agent_watches_the_worktree_records_of_each_added_repository() {
     Registry {
         repos: vec![PathBuf::from("/r")],
         packages: Vec::new(),
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -632,6 +653,7 @@ fn prune_removes_folders_of_packages_gone_and_empties_idle_ones() {
             gone.clone(),
             replaced.clone(),
         ],
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -682,6 +704,7 @@ fn prune_stops_while_a_swift_build_runs() {
     Registry {
         repos: Vec::new(),
         packages: vec![gone.clone()],
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -779,6 +802,7 @@ fn unlinking_one_worktree_keeps_the_line_the_others_need() {
     Registry {
         repos: vec![repo.clone()],
         packages: Vec::new(),
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -797,6 +821,7 @@ fn unlinking_one_worktree_keeps_the_line_the_others_need() {
     let mut registry = Registry {
         repos: Vec::new(),
         packages: vec![repo.clone(), wt.clone()],
+        ..Default::default()
     };
     unlink(&w.ctx(), &mut registry, &wt).unwrap();
     assert_eq!(untracked(&repo), "");
@@ -839,6 +864,7 @@ fn a_sweep_leaves_a_worktree_without_a_manifest_alone() {
     Registry {
         repos: vec![repo.clone()],
         packages: Vec::new(),
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -859,6 +885,7 @@ fn unlinking_all_keeps_the_record_of_a_package_it_cannot_read() {
     Registry {
         repos: Vec::new(),
         packages: vec![hidden.clone(), a.clone()],
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -879,6 +906,7 @@ fn prune_keeps_a_package_whose_disk_is_away() {
     Registry {
         repos: Vec::new(),
         packages: vec![away.clone()],
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -890,6 +918,76 @@ fn prune_keeps_a_package_whose_disk_is_away() {
 }
 
 #[test]
+fn a_package_missing_longer_than_the_age_limit_counts_as_deleted() {
+    let w = World::new();
+    let disk = w.dir.path().join("Volumes/away");
+    let away = disk.join("p");
+    fs::create_dir_all(w.folder(&away)).unwrap();
+    fs::write(w.folder(&away).join("build.db"), "x").unwrap();
+    Registry {
+        packages: vec![away.clone()],
+        ..Default::default()
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    let start = w.sys.now.get();
+    let at = |days: u64| w.sys.now.set(start + Duration::from_secs(days * 86_400));
+    let prune = |dry_run: bool| {
+        let mut p = Prune::new(30, dry_run);
+        prune_swiftpm(&w.ctx(), &[w.paths.local_target().join(TOOL)], &mut p);
+        assert!(p.failed.is_empty(), "{p:?}");
+        p
+    };
+    let since = || w.registry().missing_since(&away);
+    // A dry run records nothing; the first prune records the time.
+    assert!(prune(true).removed.is_empty());
+    assert_eq!(since(), None);
+    assert!(prune(false).removed.is_empty());
+    assert_eq!(since(), Some(crate::events::secs(start)));
+    at(29);
+    assert!(prune(false).removed.is_empty());
+    // Found again, then missing again: the time starts again.
+    fs::create_dir_all(&away).unwrap();
+    prune(false);
+    assert_eq!(since(), None);
+    fs::remove_dir_all(&disk).unwrap();
+    prune(false);
+    assert_eq!(since(), Some(crate::events::secs(w.sys.now.get())));
+    // Idle past the limit but missing for less: emptied, kept, made again.
+    at(40);
+    let p = prune(false);
+    assert_eq!(p.removed.len(), 1);
+    assert!(!p.removed[0].package_gone);
+    assert!(w.folder(&away).is_dir());
+    assert_eq!(w.registry().packages, std::slice::from_ref(&away));
+    // Missing for longer than the limit: deleted, folder and record.
+    at(60);
+    let p = prune(false);
+    assert_eq!(p.removed.len(), 1);
+    assert!(p.removed[0].package_gone);
+    assert!(!w.folder(&away).exists());
+    assert!(w.registry().packages.is_empty());
+}
+
+#[test]
+fn a_sweep_forgets_that_a_package_it_finds_was_missing() {
+    let w = World::new();
+    let pkg = w.package("p");
+    Registry {
+        packages: vec![pkg.clone()],
+        missing: vec![(pkg.clone(), 1)],
+        ..Default::default()
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    assert_eq!(
+        sweep(&w.ctx(), &state(true)).linked,
+        std::slice::from_ref(&pkg)
+    );
+    assert_eq!(w.registry().missing_since(&pkg), None);
+}
+
+#[test]
 fn status_reads_nothing_behind_a_link_to_the_volume() {
     let w = World::new();
     let pkg = w.package("p");
@@ -897,6 +995,7 @@ fn status_reads_nothing_behind_a_link_to_the_volume() {
     Registry {
         repos: Vec::new(),
         packages: vec![pkg.clone()],
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();

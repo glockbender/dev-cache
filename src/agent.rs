@@ -551,6 +551,7 @@ mod tests {
             crate::swiftpm::Registry {
                 repos: repos.iter().map(PathBuf::from).collect(),
                 packages: Vec::new(),
+                ..Default::default()
             }
             .save(&RealFs, &paths)
             .unwrap();

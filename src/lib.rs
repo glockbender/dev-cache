@@ -26,6 +26,7 @@ pub mod prune;
 pub mod recovery;
 pub mod state;
 pub mod status;
+pub mod swiftpm;
 pub mod switch;
 pub mod sys;
 pub mod tools;

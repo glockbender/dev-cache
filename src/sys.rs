@@ -549,6 +549,17 @@ pub trait Sys {
         std::process::id()
     }
 
+    /// When process `pid` started, in whole seconds since 1970, as `ps`
+    /// gives it (`lstart`), the same as [`ProcInfo::started_at`]; `None`
+    /// when it is gone or `ps` cannot tell.
+    fn started_at(&self, pid: u32) -> Option<i64>;
+
+    /// This process's arguments after the program's name: `agent` for the
+    /// LaunchAgent, `adapter run eject …` for Agent Watch.
+    fn own_args(&self) -> Vec<String> {
+        std::env::args().skip(1).collect()
+    }
+
     /// Which attachment of its disk the volume mounted at `mount` is.
     ///
     /// # Errors
@@ -1448,6 +1459,16 @@ impl Sys for RealSys {
 
     fn process_age(&self, pid: u32) -> Option<Duration> {
         self.process_elapsed(pid).ok().flatten()
+    }
+
+    fn started_at(&self, pid: u32) -> Option<i64> {
+        let out = self.ps(&["-o", "lstart=", "-p", &pid.to_string()]).ok()?;
+        // ps exits 1 and prints nothing when no such process runs.
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        lstart_secs(&text.split_whitespace().collect::<Vec<_>>())
     }
 
     fn notify(&self, title: &str, text: &str) -> Result<()> {

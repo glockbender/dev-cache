@@ -604,6 +604,30 @@ fn each_way_grant_access_ends_pairs_its_exit_code_with_its_outcome_and_code() {
     let out = w.run_in(&GRANT, &RealFs, &answers("failed"), &|_| ());
     assert_eq!(field(result(&out), "text"), Some("it said failed"));
 
+    // Answered, but another run keeps the lock for 5 minutes: busy, and
+    // the denial recorded before stays.
+    let held = crate::lock::acquire(
+        &paths,
+        &crate::sys::RealSys::new(None),
+        std::time::Duration::ZERO,
+    )
+    .unwrap();
+    let sys = answers("granted");
+    let before = sys.now.get();
+    let out = w.run_in(&GRANT, &RealFs, &sys, &|_| ());
+    let waited = sys.now.get().duration_since(before).unwrap().as_secs();
+    assert_eq!(waited, 300);
+    assert_eq!(out.exit_code, 75);
+    assert_eq!(field(result(&out), "code"), Some("busy"));
+    assert!(
+        field(result(&out), "text")
+            .unwrap()
+            .contains("not recorded")
+    );
+    drop(held);
+    let record = std::fs::read_to_string(paths.access_file()).unwrap();
+    assert!(record.contains("denied"), "{record}");
+
     // Nobody answers: told once that it waits, then given up.
     let told = std::cell::RefCell::new(Vec::new());
     let sys = FakeSys::new(&w.home(), Steps::none());

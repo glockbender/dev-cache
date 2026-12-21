@@ -398,6 +398,12 @@ fn grant_access(env: &Env<'_>, answers: Option<&Path>, progress: &dyn Fn(&Json))
              answer it, then allow access again."
                 .to_owned(),
         ),
+        Ok(Outcome::Unrecorded) => (
+            End::Busy,
+            "macOS answered, but another dev-cache run held its lock for 5 minutes, so the \
+             answer is not recorded: allow access again."
+                .to_owned(),
+        ),
         Ok(Outcome::Busy) => (
             End::Busy,
             "Another grant-access, or the macOS dialog an earlier one raised, is waiting for an \

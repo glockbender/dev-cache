@@ -258,6 +258,8 @@ pub struct FakeSys {
     pub signal_error: RefCell<Option<String>>,
     /// This process's id.
     pub own_pid: Cell<u32>,
+    /// This process's arguments.
+    pub own_args: RefCell<Vec<String>>,
     /// A `test_pause` point that panics: the process ends there.
     pub panic_at: RefCell<Option<&'static str>>,
     /// The clock; `sleep` advances it.
@@ -377,6 +379,7 @@ impl FakeSys {
             signals: RefCell::default(),
             signal_error: RefCell::default(),
             own_pid: Cell::new(10),
+            own_args: RefCell::new(vec!["switch".to_owned()]),
             panic_at: RefCell::default(),
             now: Cell::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007)),
             versions: RefCell::default(),
@@ -772,6 +775,16 @@ impl Sys for FakeSys {
     }
     fn process_age(&self, _pid: u32) -> Option<Duration> {
         self.age.get()
+    }
+    fn started_at(&self, pid: u32) -> Option<i64> {
+        self.table
+            .borrow()
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.started_at)
+    }
+    fn own_args(&self) -> Vec<String> {
+        self.own_args.borrow().clone()
     }
     fn notify(&self, title: &str, text: &str) -> Result<()> {
         self.notifications

@@ -357,7 +357,7 @@ fn refuse(ctx: &Ctx<'_>, result: &mut Switch, mut procs: Vec<Proc>, recovering: 
 /// When `lsof` fails.
 fn writing_in(ctx: &Ctx<'_>, mount: &Path) -> Result<Holders> {
     let folder = Paths::external_target(mount);
-    let open = ctx.sys.open_files_under(&[], &[&folder])?;
+    let open = ctx.sys.open_files_under(&[], &[], &[&folder])?;
     Ok(Holders {
         list: open
             .into_iter()

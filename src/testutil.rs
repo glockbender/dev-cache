@@ -625,7 +625,12 @@ impl Sys for FakeSys {
             .cloned()
             .collect())
     }
-    fn open_files_under(&self, dirs: &[&Path], written: &[&Path]) -> Result<Vec<Proc>> {
+    fn open_files_under(
+        &self,
+        dirs: &[&Path],
+        except: &[&Path],
+        written: &[&Path],
+    ) -> Result<Vec<Proc>> {
         self.lsof_runs.set(self.lsof_runs.get() + 1);
         if let Some(e) = self.open_error.borrow().clone() {
             return Err(Error::new(e));
@@ -636,16 +641,17 @@ impl Sys for FakeSys {
         }
         self.open_for_calls.set(left.saturating_sub(1));
         let under = |p: &Path, list: &[&Path]| list.iter().any(|d| p.starts_with(d));
+        let looked = |p: &Path| under(p, dirs) && !under(p, except);
         let writing = self.open.borrow();
         let reading = self.open_reading.borrow();
         let working = self.working.borrow();
         let mapped = self.mapped.borrow();
         let mut found: Vec<Proc> = writing
             .iter()
-            .filter(|(p, _)| under(p, dirs) || under(p, written))
-            .chain(reading.iter().filter(|(p, _)| under(p, dirs)))
-            .chain(working.iter().filter(|(p, _)| under(p, dirs)))
-            .chain(mapped.iter().filter(|(p, _)| under(p, dirs)))
+            .filter(|(p, _)| looked(p) || under(p, written))
+            .chain(reading.iter().filter(|(p, _)| looked(p)))
+            .chain(working.iter().filter(|(p, _)| looked(p)))
+            .chain(mapped.iter().filter(|(p, _)| looked(p)))
             .map(|(_, p)| p.clone())
             .collect();
         found.dedup();
@@ -772,6 +778,16 @@ impl Sys for FakeSys {
     }
     fn process_age(&self, _pid: u32) -> Option<Duration> {
         self.age.get()
+    }
+    fn local_clock(&self, secs: i64) -> Option<String> {
+        // UTC stands for the Mac's own zone.
+        let day = secs.rem_euclid(86_400);
+        Some(format!(
+            "{:02}:{:02}:{:02}",
+            day / 3600,
+            day % 3600 / 60,
+            day % 60
+        ))
     }
     fn notify(&self, title: &str, text: &str) -> Result<()> {
         self.notifications

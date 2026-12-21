@@ -321,8 +321,8 @@ fn flip_waits_text(state: &State, recovering: bool, lsof_failed: Option<&str>) -
     let waits = lsof_failed.map_or_else(
         || {
             format!(
-                "for {}files open under it{} to close",
-                match switch::writers(state).join(", ") {
+                "for {}files open under it outside Go's caches{} to close",
+                match switch::awaited_writers(state).join(", ") {
                     w if w.is_empty() => String::new(),
                     w => format!("{w} to finish and for "),
                 },
@@ -903,8 +903,26 @@ mod tests {
         let text = flip_waits_text(&state, true, None);
         assert!(
             text.contains(
-                "the switch waits for go to finish and for files open under it, or open \
-                           for writing in the volume's dev-cache folder"
+                "the switch waits for files open under it outside Go's caches, or open for \
+                 writing in the volume's dev-cache folder"
+            ),
+            "{text}"
+        );
+        // Go runs on across the switch; Cargo holds it.
+        state.tools.insert(
+            "cargo-build".into(),
+            ToolRecord {
+                status: Status::Enabled,
+                var: "CARGO_BUILD_BUILD_DIR".into(),
+                previous: crate::state::Previous::GoEnv { value: None },
+                enabled_at: None,
+            },
+        );
+        let text = flip_waits_text(&state, false, None);
+        assert!(
+            text.contains(
+                "the switch waits for cargo, cargo-llvm-cov, cargo-nextest, rustc to finish and \
+                 for files open under it outside Go's caches to close"
             ),
             "{text}"
         );

@@ -26,7 +26,9 @@ ln -sfn "$shared/rust" "$work/rust"
 export PATH="$work/bin:$work/go/bin:$work/rust/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export GOTOOLCHAIN=local GOFLAGS=-modcacherw CGO_ENABLED=0
 log_file="$HOME/Library/Logs/dev-cache.log"
-recoveries() { grep -c 'recovery:' "$log_file" 2>/dev/null || true; }
+# Recoveries made: the line each logs. The agent's closing line repeats it,
+# later, after the link is back, so it is not counted.
+recoveries() { grep -c '] recovery: deleted' "$log_file" 2>/dev/null || true; }
 dc() { dev-cache "$@"; }
 
 passed=() failed=()
@@ -495,7 +497,7 @@ if wait_for 90 recovered >/dev/null && wait_for 150 link_is "$external" >/dev/nu
     made_between "$second"; then
     pass "a detach and attach no agent run saw is recovered (old file kept, recent ones deleted)"
 else
-    fail "unnoticed detach and attach" "link $(link); attachment ${first:-?} -> ${second:-?} (attached $attach_from..$attach_to); noticed $(noticed) (was $noticed_before); old file $([[ -e $external/go-build/ff/unnoticed-old ]] && echo kept || echo gone); since file $([[ -e $since ]] && echo kept || echo gone); $(tail -5 "$log_file")"
+    fail "unnoticed detach and attach" "link $(link); attachment ${first:-?} -> ${second:-?} (attached $attach_from..$attach_to, now $(date +%s)); noticed $(noticed) (was $noticed_before); old file $([[ -e $external/go-build/ff/unnoticed-old ]] && echo kept || echo gone); since file $([[ -e $since ]] && echo kept || echo gone); $(tail -5 "$log_file"); agent: $(launchctl print "gui/$(id -u)/$label" 2>&1 | grep -E '^\s(state|runs|last exit code|pid) ' | tr -s '\t\n' ' '); its output: $(tail -5 "$HOME/Library/Logs/dev-cache.agent.log" 2>&1)"
 fi
 
 # 5f. Without a detach a run only records the sighting.

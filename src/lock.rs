@@ -77,12 +77,13 @@ impl Holder {
         self.words().first() == Some(&"adapter")
     }
 
-    /// An eject, from a terminal or from Agent Watch, forced or not.
+    /// An eject, from a terminal or from Agent Watch, forced or not. Agent
+    /// Watch's `eject-force` without `--confirm` only asks: it ejects nothing.
     #[must_use]
     pub fn is_eject(&self) -> bool {
         match self.words()[..] {
-            ["eject", ..] => true,
-            ["adapter", "run", action, ..] => action.starts_with("eject"),
+            ["eject", ..] | ["adapter", "run", "eject", ..] => true,
+            ["adapter", "run", "eject-force", ref rest @ ..] => rest.contains(&"--confirm"),
             _ => false,
         }
     }
@@ -377,7 +378,11 @@ mod tests {
         assert_eq!(service.describe(), "the service");
         for (args, eject) in [
             (&["adapter", "run", "eject", "--json"][..], true),
-            (&["adapter", "run", "eject-force"], true),
+            (
+                &["adapter", "run", "eject-force", "--confirm", "0a1b"],
+                true,
+            ),
+            (&["adapter", "run", "eject-force", "--json"], false),
             (&["adapter", "run", "doctor"], false),
             (&["adapter", "grant-access"], false),
         ] {

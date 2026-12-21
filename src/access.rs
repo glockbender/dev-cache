@@ -318,7 +318,10 @@ pub fn grant(ctx: &Ctx<'_>, sandboxed: bool, waiting: &dyn Fn()) -> Result<Outco
             _ => return Err(Error::new(text)),
         },
     };
-    if matches!(outcome, Outcome::Unrecorded | Outcome::OtherCopy(_)) {
+    if matches!(
+        outcome,
+        Outcome::Unrecorded | Outcome::OtherCopy(_) | Outcome::Cancelled
+    ) {
         return Ok(outcome);
     }
     if let Err(e) = ctx.sys.agent_kickstart() {

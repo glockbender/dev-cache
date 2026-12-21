@@ -341,9 +341,10 @@ pub fn unanswered_among(
 /// Checks `<name>` and `<name> N` mounts. A mount that does not answer a
 /// probe is not touched. The one `~/dev-cache` points into goes first: when
 /// it does not answer, the result is [`Volume::Hung`] at once, since builds
-/// wait on it, and when it is ready, no other mount is probed. Otherwise the
-/// first mount that is ready wins, then a denial of the linked one, then one
-/// that does not answer, then the first one found explains why not. The ready one is watched while the
+/// wait on it; when macOS refuses it, [`Volume::Denied`] at once, since the
+/// switch keeps the link there; and when it is ready, no other mount is
+/// probed. Otherwise the first mount that is ready wins, then one that does
+/// not answer, then the first one found explains why not. The ready one is watched while the
 /// lock is held (see [`crate::watch`]).
 #[must_use]
 pub fn probe(fs: &dyn Fs, sys: &dyn Sys, paths: &Paths, expected_uuid: Option<&str>) -> Volume {
@@ -369,14 +370,12 @@ pub fn probe(fs: &dyn Fs, sys: &dyn Sys, paths: &Paths, expected_uuid: Option<&s
             sys.test_pause("after-probe");
             return found;
         }
+        // Another mount that does not answer would lead the link to the
+        // local folder, and its probe would be left behind on every run.
+        if linked.as_ref() == Some(&mount) && matches!(found, Volume::Denied { .. }) {
+            return found;
+        }
         first.get_or_insert(found);
-    }
-    // The switch keeps the link on a volume macOS refuses: a mount that does
-    // not answer, which leads to the local folder, must not move it.
-    if let Some(Volume::Denied { mount }) = &first
-        && linked.as_ref() == Some(mount)
-    {
-        return first.unwrap_or(Volume::Absent);
     }
     hung.or(first).unwrap_or(Volume::Absent)
 }
@@ -665,10 +664,12 @@ mod tests {
             at_mount: true,
         };
         // A hung answer would lead the switch to move the link off it.
+        let probes = sys.probes.get();
         assert_eq!(
             probe(&fs, &sys, &paths, None),
             Volume::Denied { mount: linked }
         );
+        assert_eq!(sys.probes.get(), probes + 1, "the hung mount is not probed");
         // Linked to neither, the one that hangs explains it, as before.
         std::fs::remove_file(paths.link()).unwrap();
         assert!(matches!(

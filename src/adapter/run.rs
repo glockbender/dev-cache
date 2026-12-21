@@ -9,7 +9,7 @@
 //!
 //! `eject-force` asks first: run without `--confirm`, it lists who holds
 //! the volume and ends `needs_confirmation` with a token, changing nothing
-//! and waiting for nobody. Run again with that token, it ejects as
+//! and waiting for no holder, only for the lock. Run again with that token, it ejects as
 //! `eject --force` does, stopping only holders the token covers: those
 //! shown, each in the role shown (to stop, or to leave running), and what
 //! they started since. Anyone else means `needs_confirmation` again.
@@ -269,6 +269,10 @@ fn ask(ctx: &Ctx<'_>, state: &State) -> Ran {
         Ok(s) => s,
         Err(e) => return (End::Failed, e.message().to_owned(), Vec::new()),
     };
+    // Asked while it looked: no question, and no token to forget.
+    if ctx.sys.cancelled() {
+        return cancelled("nothing was changed");
+    }
     // No answer would let these be stopped.
     let kept = survey.protected();
     if !kept.is_empty() {

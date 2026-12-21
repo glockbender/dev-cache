@@ -111,7 +111,7 @@ pub struct Record {
     /// compares; `None` for a program not signed at all.
     pub requirement: Option<String>,
     /// The SHA-1 of the certificate that requirement names, for Agent
-    /// Watch's contract; `None` when it names none.
+    /// Watch to show; `None` when it names none.
     pub certificate: Option<String>,
     /// When `state` last changed, in seconds since 1970; `None` when the
     /// file cannot be read.
@@ -189,10 +189,13 @@ impl Record {
     }
 
     /// The contract's `access`, with since when the volume does not answer.
+    /// Agent Watch compares `requirement` with the one it verified the
+    /// program by, as the gate compares it with the one running.
     #[must_use]
     pub fn to_json(&self, not_answering_since: Option<i64>) -> Json {
         Json::obj([
             ("state", Json::str(self.state.as_str())),
+            ("requirement", Json::opt_str(self.requirement.clone())),
             ("certificate_sha1", Json::opt_str(self.certificate.clone())),
             ("changed_at", self.changed_at.map_or(Json::Null, Json::Int)),
             (

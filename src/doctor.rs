@@ -278,6 +278,13 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
         Ok(Some(p)) if *p == desired => {
             check("link", Level::Ok, format!("~/dev-cache -> {}", p.display()))
         }
+        // A switch leaves it where it is while macOS refuses: the volume
+        // line says why.
+        Ok(Some(p)) if matches!(volume, Volume::Denied { .. }) => check(
+            "link",
+            Level::Warn,
+            format!("~/dev-cache -> {}, left as it is", p.display()),
+        ),
         Ok(Some(p)) if *p == local => check(
             "link",
             Level::Warn,

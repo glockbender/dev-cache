@@ -361,7 +361,7 @@ fn document(ctx: &Ctx<'_>, state: &State, last: Option<&Json>, update: &Update) 
                     .as_ref()
                     .map_or(Json::Null, events::Unclean::to_json),
             ),
-            ("facts", facts(state, target.as_deref(), &held_by)),
+            ("facts", facts(state, target.as_deref(), &held_by, &ev)),
         ]),
     )
 }
@@ -402,6 +402,11 @@ fn status_line(
     } else {
         failed
     };
+    // macOS refused the last switch a look at the volume, which it left
+    // as it was: nothing is recorded, and the next run looks again.
+    let failed = failed.or_else(|| {
+        (ev.situation.as_deref() == Some("denied")).then_some("macOS denies disk access")
+    });
     if ctx.paths.mount_of(link).is_some() {
         if let Some(failed) = failed {
             return ("problem", format!("Caches: {name} — {failed}"));
@@ -522,7 +527,7 @@ fn action_json(action: &Action) -> Json {
 }
 
 /// Pairs for the page, which Agent Watch shows as they are.
-fn facts(state: &State, link: Option<&Path>, held_by: &Json) -> Json {
+fn facts(state: &State, link: Option<&Path>, held_by: &Json, ev: &Events) -> Json {
     let fact = |label: &str, value: String| {
         Json::obj([
             ("label", Json::str(label)),
@@ -547,6 +552,15 @@ fn facts(state: &State, link: Option<&Path>, held_by: &Json) -> Json {
     ];
     if let Some(e) = held_by.get("lsof_failed").and_then(Json::as_str) {
         list.push(fact("Waiting for", format!("a list of open files ({e})")));
+    }
+    if ev.situation.as_deref() == Some("denied") {
+        list.push(fact(
+            "Disk access",
+            "macOS refused dev-cache a look at the disk (EPERM); the link is left as it is. If \
+             access was turned off, allow it in System Settings > Privacy & Security > Files & \
+             Folders."
+                .to_owned(),
+        ));
     }
     Json::Arr(list)
 }

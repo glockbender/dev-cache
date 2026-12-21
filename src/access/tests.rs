@@ -154,6 +154,8 @@ fn a_record_that_cannot_be_read_tells_nothing() {
         let shown = Record::shown(ctx.fs, &paths).unwrap();
         assert_eq!(shown.state, State::Needed, "{text}");
         let json = shown.to_json(Some(9));
+        // No requirement Agent Watch could take for one granted.
+        assert_eq!(json.get("requirement"), Some(&Json::Null));
         assert_eq!(json.get("changed_at"), Some(&Json::Null));
         assert_eq!(json.get("not_answering_since"), Some(&Json::Int(9)));
     }
@@ -185,6 +187,10 @@ fn a_sandbox_records_access_at_once_without_a_job() {
     let doc = Json::parse(&std::fs::read_to_string(paths.adapter_state_file()).unwrap()).unwrap();
     let access = doc.get("access").unwrap();
     assert_eq!(access.get("state").and_then(Json::as_str), Some("granted"));
+    assert_eq!(
+        access.get("requirement").and_then(Json::as_str),
+        Some(REQUIREMENT)
+    );
     assert_eq!(
         access.get("certificate_sha1").and_then(Json::as_str),
         Some(CERT)

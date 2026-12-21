@@ -13,7 +13,7 @@
 
 pub mod state;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::access::{self, Outcome};
 use crate::app::Ctx;
@@ -115,7 +115,7 @@ pub fn run(args: &[String], env: &Env<'_>, progress: &dyn Fn(&Json)) -> Output {
         Err((end, text)) => (end, text, Vec::new()),
         Ok(Command::Describe) => describe(get, fs),
         Ok(Command::Status) => status(get, fs),
-        Ok(Command::GrantAccess) => grant_access(env, progress),
+        Ok(Command::GrantAccess { answers }) => grant_access(env, answers.as_deref(), progress),
     };
     lines.push(end.result(&text));
     Output {
@@ -124,11 +124,14 @@ pub fn run(args: &[String], env: &Env<'_>, progress: &dyn Fn(&Json)) -> Output {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Command {
     Describe,
     Status,
-    GrantAccess,
+    GrantAccess {
+        /// Agent Watch's answers file, which names the volume before setup.
+        answers: Option<PathBuf>,
+    },
 }
 
 /// `<command> --json --contract N`, in any order after the command.
@@ -139,6 +142,7 @@ fn parse(args: &[String]) -> Result<Command, (End, String)> {
     };
     let mut json = false;
     let mut contract = None;
+    let mut answers = None;
     // Told after the version: a newer Agent Watch's arguments are not
     // known here, and its version is what it must hear about.
     let mut unknown = None;
@@ -146,11 +150,11 @@ fn parse(args: &[String]) -> Result<Command, (End, String)> {
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--json" => json = true,
-            // Read before setup only, which this dev-cache does not have:
-            // set up, its volume is the one in its settings.
             "--answers" if name == "grant-access" => {
-                rest.next()
+                let file = rest
+                    .next()
                     .ok_or_else(|| usage("--answers needs a file".to_owned()))?;
+                answers = Some(PathBuf::from(file));
             }
             "--contract" => {
                 let n = rest
@@ -178,7 +182,7 @@ fn parse(args: &[String]) -> Result<Command, (End, String)> {
     let command = match name.as_str() {
         "describe" => Command::Describe,
         "status" => Command::Status,
-        "grant-access" => Command::GrantAccess,
+        "grant-access" => Command::GrantAccess { answers },
         n if NOT_YET.contains(&n) => {
             return Err(usage(format!("this dev-cache has no `adapter {n}` yet")));
         }
@@ -254,11 +258,7 @@ fn requirements(get: &dyn Fn(&str) -> Option<String>, fs: &dyn Fs, paths: &Paths
     let link = paths.link();
     // The real volumes folder too: a sandbox moves only the one dev-cache
     // uses, and a program on a real volume may still be in `PATH`.
-    let avoid = [
-        link.as_path(),
-        paths.volumes_dir(),
-        std::path::Path::new("/Volumes"),
-    ];
+    let avoid = [link.as_path(), paths.volumes_dir(), Path::new("/Volumes")];
     let ids = |keep: &dyn Fn(&crate::tools::Tool) -> bool| -> Vec<Json> {
         TOOLS
             .iter()
@@ -329,26 +329,38 @@ fn status(get: &dyn Fn(&str) -> Option<String>, fs: &dyn Fs) -> Ran {
 }
 
 /// Asks macOS for access to removable volumes through a probe job (see
-/// [`access::grant`]). Only once dev-cache is set up: its volume is then
-/// the one in its settings.
-fn grant_access(env: &Env<'_>, progress: &dyn Fn(&Json)) -> Ran {
+/// [`access::grant`]), on the volume the answers file names, else the one
+/// in dev-cache's settings. The access step comes before setup, which
+/// reads and writes the volume; the answers are then the ones setup takes,
+/// and with no volume among them, the name `init` uses by default.
+fn grant_access(env: &Env<'_>, answers: Option<&Path>, progress: &dyn Fn(&Json)) -> Ran {
     let paths = match env_paths(env.get) {
         Ok(p) => p,
         Err((end, text)) => return (end, text, Vec::new()),
     };
-    let state = match State::load(env.fs, &paths) {
-        Ok(Some(state)) => state,
-        Ok(None) => {
+    let answered = match answers.map(|file| answered_volume(env.fs, file)) {
+        Some(Err((end, text))) => return (end, text, Vec::new()),
+        Some(Ok(name)) => name,
+        None => None,
+    };
+    let set_up = match State::load(env.fs, &paths) {
+        Ok(state) => state.map(|s| s.volume_name),
+        Err(e) => return (End::Failed, e.message().to_owned(), Vec::new()),
+    };
+    let volume_name = match (answered, set_up, answers) {
+        (Some(name), _, _) | (None, Some(name), _) => name,
+        (None, None, Some(_)) => paths::DEFAULT_VOLUME_NAME.to_owned(),
+        (None, None, None) => {
             return (
                 End::Refused("not_set_up"),
-                "dev-cache is not set up: run `dev-cache init` first".to_owned(),
+                "dev-cache is not set up: run `dev-cache init`, or pass the answers file"
+                    .to_owned(),
                 Vec::new(),
             );
         }
-        Err(e) => return (End::Failed, e.message().to_owned(), Vec::new()),
     };
     let ctx = Ctx {
-        paths: paths.with_volume_name(&state.volume_name),
+        paths: paths.with_volume_name(&volume_name),
         fs: env.fs,
         sys: env.sys,
         exe: env.exe.clone(),
@@ -378,10 +390,7 @@ fn grant_access(env: &Env<'_>, progress: &dyn Fn(&Json)) -> Ran {
         ),
         Ok(Outcome::NoVolume) => (
             End::Refused("no_volume"),
-            format!(
-                "The {} disk is not attached: attach it, then allow access.",
-                state.volume_name
-            ),
+            format!("The {volume_name} disk is not attached: attach it, then allow access."),
         ),
         Ok(Outcome::Unanswered) => (
             End::FailedWith("unanswered"),
@@ -398,6 +407,26 @@ fn grant_access(env: &Env<'_>, progress: &dyn Fn(&Json)) -> Ran {
         Err(e) => (End::Failed, e.message().to_owned()),
     };
     (end, text, Vec::new())
+}
+
+/// The volume's name the answers file gives, `None` when it gives none.
+/// Other answers are setup's.
+fn answered_volume(fs: &dyn Fs, file: &Path) -> Result<Option<String>, (End, String)> {
+    let refuse = |why: String| (End::Refused("answers"), why);
+    let text = fs
+        .read_to_string(file)
+        .map_err(|e| refuse(Error::io("read", file, &e).message().to_owned()))?;
+    let Ok(Json::Obj(pairs)) = Json::parse(&text) else {
+        return Err(refuse(format!("{} is not a JSON object", file.display())));
+    };
+    let Some((_, value)) = pairs.iter().find(|(k, _)| k == "volume") else {
+        return Ok(None);
+    };
+    let name = value
+        .as_str()
+        .ok_or_else(|| refuse("Volume name: the answer is not text".to_owned()))?;
+    paths::check_volume_name(name).map_err(|why| refuse(format!("Volume name: {why}")))?;
+    Ok(Some(name.to_owned()))
 }
 
 /// [`status`] without a state file.

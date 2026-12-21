@@ -883,6 +883,7 @@ fn access_is_written_once_granted_with_since_when_the_volume_does_not_answer() {
         w.at_path(&["access"]),
         Json::obj([
             ("state", Json::str("granted")),
+            ("requirement", Json::str("x")),
             ("certificate_sha1", Json::str("ABC")),
             ("changed_at", Json::Int(7)),
             ("not_answering_since", Json::Null),

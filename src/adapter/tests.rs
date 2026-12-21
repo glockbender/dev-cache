@@ -435,21 +435,54 @@ fn every_line_is_one_line_of_json() {
 const GRANT: [&str; 4] = ["grant-access", "--json", "--contract", "1"];
 
 #[test]
-fn grant_access_needs_dev_cache_set_up_and_reads_no_answers() {
+fn grant_access_checks_its_answers_file_and_needs_one_before_setup() {
     let w = World::new();
     let out = w.run(&GRANT);
     assert_eq!(out.exit_code, 1);
     assert_eq!(field(result(&out), "code"), Some("not_set_up"));
-    // Its answers file is only for before setup.
-    let out = w.run(&[
+    let file = w.dir.path().join("answers.json");
+    let with_answers = [
         "grant-access",
         "--answers",
-        "/nonexistent/a.json",
+        file.to_str().unwrap(),
         "--json",
         "--contract",
         "1",
-    ]);
-    assert_eq!(field(result(&out), "code"), Some("not_set_up"));
+    ];
+    // Wrong answers are refused, naming the question; the file is only
+    // read, and nothing of the volumes is.
+    for (text, says) in [
+        (None, "answers.json"),
+        (Some("[1]"), "not a JSON object"),
+        (
+            Some("{\"volume\": 3}"),
+            "Volume name: the answer is not text",
+        ),
+        (Some("{\"volume\": \"\"}"), "Volume name: it is empty"),
+        (
+            Some("{\"volume\": \"..\"}"),
+            "Volume name: it cannot be `..`",
+        ),
+        (
+            Some("{\"volume\": \"a/b\"}"),
+            "Volume name: it cannot contain '/'",
+        ),
+    ] {
+        match text {
+            Some(text) => std::fs::write(&file, text).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(&file);
+            }
+        }
+        let out = w.run(&with_answers);
+        assert_eq!(out.exit_code, 1, "{text:?}");
+        assert_eq!(field(result(&out), "code"), Some("answers"), "{text:?}");
+        assert!(
+            field(result(&out), "text").unwrap().contains(says),
+            "{text:?}: {:?}",
+            field(result(&out), "text")
+        );
+    }
     for args in [
         &["grant-access", "--json", "--contract", "1", "--answers"][..],
         &[
@@ -465,6 +498,49 @@ fn grant_access_needs_dev_cache_set_up_and_reads_no_answers() {
         assert_eq!(out.exit_code, 2, "{args:?}");
         assert_eq!(field(result(&out), "code"), Some("arguments"));
     }
+}
+
+#[test]
+fn grant_access_asks_on_the_volume_the_answers_name_else_the_settings_one() {
+    let w = World::new();
+    let paths = Paths::from_env(|k| w.env.get(k).cloned()).unwrap();
+    let file = w.dir.path().join("answers.json");
+    let probed = |args: &[&str]| {
+        let sys = FakeSys::new(&w.home(), Steps::none());
+        *sys.job_answer.borrow_mut() = Some(("granted".to_owned(), "ok".to_owned()));
+        let out = w.run_in(args, &RealFs, &sys, &|_| ());
+        assert_eq!(field(result(&out), "outcome"), Some("done"), "{args:?}");
+        let jobs = sys.jobs.borrow();
+        let plist = jobs.last().unwrap();
+        plist
+            .split("<string>__access-probe</string>")
+            .nth(1)
+            .and_then(|rest| rest.split("<string>").nth(2))
+            .and_then(|arg| arg.split_once("</string>"))
+            .map(|(name, _)| name.to_owned())
+            .unwrap()
+    };
+    let with_answers = [
+        "grant-access",
+        "--answers",
+        file.to_str().unwrap(),
+        "--json",
+        "--contract",
+        "1",
+    ];
+    // Before setup: the step comes first, with setup's answers.
+    std::fs::write(&file, r#"{"tools": ["go-build"], "volume": "Ext & Co"}"#).unwrap();
+    assert_eq!(probed(&with_answers), "Ext &amp; Co");
+    assert!(paths.access_file().exists());
+    // Without the question answered, the name init takes by default.
+    std::fs::write(&file, "{}").unwrap();
+    assert_eq!(probed(&with_answers), "devcache");
+    // Set up: the settings' name, unless the answers change it.
+    State::new("mine".to_owned()).save(&RealFs, &paths).unwrap();
+    assert_eq!(probed(&GRANT), "mine");
+    assert_eq!(probed(&with_answers), "mine");
+    std::fs::write(&file, r#"{"volume": "next"}"#).unwrap();
+    assert_eq!(probed(&with_answers), "next");
 }
 
 #[test]

@@ -287,7 +287,23 @@ fn refused(mount: &Path, open: &[Proc]) -> String {
 /// When the volume is not attached and marked, or unmounting fails.
 pub fn run(ctx: &Ctx<'_>, timeout: Duration, force: Option<Confirm<'_>>) -> Result<Eject> {
     let state = ctx.require_state()?;
-    let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
+    let lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
+    locked(ctx, &state, &lock, timeout, force)?
+        .map_err(|found| Error::new(format!("nothing to eject: {}", found.describe())))
+}
+
+/// [`run`] under `_lock`: `Ok(Err(volume))` when there is nothing to
+/// eject, with the volume as found.
+///
+/// # Errors
+/// As [`run`].
+pub fn locked(
+    ctx: &Ctx<'_>,
+    state: &State,
+    _lock: &lock::Lock,
+    timeout: Duration,
+    force: Option<Confirm<'_>>,
+) -> Result<std::result::Result<Eject, Volume>> {
     // In Agent Watch's state file as its actions, whoever runs it.
     let id = if force.is_some() {
         "eject-force"
@@ -307,15 +323,10 @@ pub fn run(ctx: &Ctx<'_>, timeout: Duration, force: Option<Confirm<'_>>) -> Resu
     let (mount, uuid) =
         match volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref()) {
             Volume::Ready { mount, uuid } => (mount, uuid),
-            other => {
-                return Err(Error::new(format!(
-                    "nothing to eject: {}",
-                    other.describe()
-                )));
-            }
+            other => return Ok(Err(other)),
         };
     adapter::write(ctx, &action(None));
-    let result = eject_with(ctx, &state, &mount, &uuid, timeout, force);
+    let result = eject_with(ctx, state, &mount, &uuid, timeout, force);
     let ended_at = events::secs(ctx.sys.now());
     let (outcome, text) = match &result {
         Ok(e) if e.succeeded() => ("done", e.lines().join("; ")),
@@ -327,7 +338,7 @@ pub fn run(ctx: &Ctx<'_>, timeout: Duration, force: Option<Confirm<'_>>) -> Resu
         update.held_by = Some(adapter::Held::Nothing);
     }
     adapter::write(ctx, &update);
-    result
+    result.map(Ok)
 }
 
 /// Ejects the volume `uuid` at `mount`, with the lock held.

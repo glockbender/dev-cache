@@ -164,7 +164,13 @@ fn nothing_is_written_until_set_up_and_removing_it_twice_is_fine() {
     assert_eq!(w.at_path(&["contract"]), Json::Int(1));
     assert_eq!(w.at_path(&["program"]).as_str(), Some("/bin/dev-cache"));
     assert_eq!(w.at_path(&["setup"]).as_str(), Some("done"));
-    assert_eq!(w.at_path(&["actions"]), Json::Arr(Vec::new()));
+    assert_eq!(
+        w.at_path(&["actions"]),
+        Json::Arr(vec![
+            Json::obj([("id", Json::str("eject")), ("enabled", Json::Bool(true))]),
+            Json::obj([("id", Json::str("doctor")), ("enabled", Json::Bool(true))]),
+        ])
+    );
     remove(&w.ctx(&RealFs));
     assert!(!w.paths.adapter_state_file().exists());
     remove(&w.ctx(&RealFs));
@@ -901,5 +907,49 @@ fn access_is_written_once_granted_with_since_when_the_volume_does_not_answer() {
     assert_eq!(
         w.at_path(&["access", "not_answering_since"]),
         Json::Int(T0 - MIN)
+    );
+}
+
+#[test]
+fn eject_is_offered_as_the_last_switch_found_the_volume() {
+    let w = World::new();
+    w.state.save(&RealFs, &w.paths).unwrap();
+    let eject = |w: &World| {
+        let actions = w.at_path(&["actions"]);
+        let eject = &actions.as_array().unwrap()[0];
+        assert_eq!(eject.get("id").and_then(Json::as_str), Some("eject"));
+        let reason = eject
+            .get("reason")
+            .and_then(Json::as_str)
+            .map(str::to_owned);
+        assert_eq!(
+            eject.get("enabled"),
+            Some(&Json::Bool(reason.is_none())),
+            "{eject:?}"
+        );
+        reason
+    };
+    w.run(T0, w.ready());
+    assert_eq!(eject(&w), None);
+    w.run(T0, Volume::Absent);
+    assert_eq!(eject(&w).as_deref(), Some("The disk is not attached"));
+    w.run(T0, Volume::NoAccess { mount: w.mount() });
+    assert_eq!(eject(&w).as_deref(), Some("Disk access is needed"));
+    w.run(T0, w.ready());
+    w.run(T0, Volume::Denied { mount: w.mount() });
+    assert_eq!(eject(&w).as_deref(), Some("macOS denies disk access"));
+    w.run(
+        T0,
+        Volume::Hung {
+            mount: w.mount(),
+            probe: w.sys.hung_probe(),
+        },
+    );
+    assert_eq!(eject(&w).as_deref(), Some("The disk does not answer"));
+    // Checking the setup is always offered.
+    let actions = w.at_path(&["actions"]);
+    assert_eq!(
+        actions.as_array().unwrap()[1],
+        Json::obj([("id", Json::str("doctor")), ("enabled", Json::Bool(true))])
     );
 }

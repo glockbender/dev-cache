@@ -152,7 +152,7 @@ fn field<'a>(json: &'a Json, key: &str) -> Option<&'a str> {
 #[test]
 fn each_way_to_end_pairs_its_exit_code_with_its_outcome_and_code() {
     let w = World::new();
-    let cases: [(&[&str], u8, &str, Option<&str>); 12] = [
+    let cases: [(&[&str], u8, &str, Option<&str>); 15] = [
         (&["describe", "--json", "--contract", "1"], 0, "done", None),
         (&[], 2, "refused", Some("arguments")),
         (&["describe", "--json"], 2, "refused", Some("arguments")),
@@ -188,6 +188,24 @@ fn each_way_to_end_pairs_its_exit_code_with_its_outcome_and_code() {
         ),
         (
             &["run", "eject", "--json", "--contract", "1"],
+            1,
+            "refused",
+            Some("not_set_up"),
+        ),
+        (
+            &["run", "nope", "--json", "--contract", "1"],
+            2,
+            "refused",
+            Some("arguments"),
+        ),
+        (
+            &["run", "eject", "doctor", "--json", "--contract", "1"],
+            2,
+            "refused",
+            Some("arguments"),
+        ),
+        (
+            &["cancel", "--json", "--contract", "1"],
             2,
             "refused",
             Some("arguments"),
@@ -247,10 +265,25 @@ fn describe_names_the_programs_it_found_by_their_files() {
     );
     assert_eq!(d.get("sandbox").unwrap().as_bool(), Some(true));
     assert_eq!(field(d.get("service").unwrap(), "label"), Some(AGENT_LABEL));
-    assert_eq!(
-        d.get("actions").unwrap().as_array().map(<[Json]>::len),
-        Some(0)
-    );
+    // What `run` does, with the ids Agent Watch accepts.
+    let actions = d.get("actions").unwrap().as_array().unwrap();
+    let ids: Vec<&str> = actions.iter().filter_map(|a| field(a, "id")).collect();
+    assert_eq!(ids, ["eject", "doctor"]);
+    for a in actions {
+        let id = field(a, "id").unwrap();
+        assert!(
+            id.len() <= 32
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+            "{id}"
+        );
+        assert_eq!(a.get("touches_removable_volume"), Some(&Json::Bool(true)));
+        assert!(!field(a, "title").unwrap().is_empty());
+    }
+    assert_eq!(actions[0].get("deferrable"), Some(&Json::Bool(true)));
+    assert_eq!(actions[0].get("menu"), Some(&Json::Bool(true)));
+    assert_eq!(actions[1].get("deferrable"), None);
     // The access step `grant-access` takes; no setup step until dev-cache
     // backs one. The hook is optional, and left out.
     let access = d.get("access").unwrap();
@@ -663,4 +696,188 @@ fn each_way_grant_access_ends_pairs_its_exit_code_with_its_outcome_and_code() {
     assert_eq!(out.exit_code, 75);
     assert_eq!(field(result(&out), "code"), Some("busy"));
     assert!(field(result(&out), "text").unwrap().contains("earlier"));
+}
+
+const EJECT: [&str; 5] = ["run", "eject", "--json", "--contract", "1"];
+
+/// A world set up for the volume `devcache`, and its paths.
+fn set_up() -> (World, Paths) {
+    let w = World::new();
+    let paths = Paths::from_env(|k| w.env.get(k).cloned()).unwrap();
+    State::new("devcache".to_owned())
+        .save(&RealFs, &paths)
+        .unwrap();
+    (w, paths)
+}
+
+/// Writes who holds the lock, as one with `args` would, for the fake
+/// system's own process (pid 10).
+fn held_by(paths: &Paths, args: &[&str]) {
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    let record = Json::obj([
+        ("pid", Json::Int(10)),
+        ("started_at", Json::Int(sys.started_at(10).unwrap())),
+        (
+            "command",
+            Json::Arr(args.iter().map(|&a| Json::str(a)).collect()),
+        ),
+        ("since", Json::Int(1)),
+    ]);
+    std::fs::write(paths.lock_holder_file(), record.to_line()).unwrap();
+}
+
+/// The lock, taken as `flock(1)` would, without the hang watcher.
+fn flock(paths: &Paths) -> std::fs::File {
+    let file = std::fs::File::create(paths.lock_file()).unwrap();
+    file.lock().unwrap();
+    file
+}
+
+#[test]
+fn run_needs_setup_and_access_and_the_volume() {
+    let w = World::new();
+    let out = w.run(&EJECT);
+    assert_eq!(field(result(&out), "code"), Some("not_set_up"));
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    // No disk: nothing to eject.
+    let out = w.run_in(&EJECT, &RealFs, &sys, &|_| ());
+    assert_eq!(out.exit_code, 1);
+    assert_eq!(field(result(&out), "code"), Some("no_volume"));
+    // Without access for this program, macOS would ask in its name.
+    std::fs::create_dir_all(paths.state_dir()).unwrap();
+    for (record, end, code) in [
+        (
+            r#"{"version": 1, "state": "denied", "requirement": null, "certificate_sha1": null, "changed_at": 1}"#,
+            "refused",
+            Some("no_access"),
+        ),
+        (
+            r#"{"version": 1, "state": "granted", "requirement": "other", "certificate_sha1": null, "changed_at": 1}"#,
+            "refused",
+            Some("no_access"),
+        ),
+        ("not json", "failed", None),
+    ] {
+        std::fs::write(paths.access_file(), record).unwrap();
+        for args in [&EJECT[..], &["run", "doctor", "--json", "--contract", "1"]] {
+            let out = w.run_in(args, &RealFs, &sys, &|_| ());
+            assert_eq!(out.exit_code, 1, "{record}");
+            assert_eq!(field(result(&out), "outcome"), Some(end), "{record}");
+            assert_eq!(field(result(&out), "code"), code, "{record}");
+        }
+    }
+}
+
+#[test]
+fn run_doctor_tells_each_check_as_a_log_line() {
+    let (w, _) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let out = w.run_in(
+        &["run", "doctor", "--json", "--contract", "1"],
+        &RealFs,
+        &sys,
+        &|line| panic!("progress {line:?}"),
+    );
+    let (logs, last) = out.lines.split_at(out.lines.len() - 1);
+    assert!(!logs.is_empty());
+    for line in logs {
+        assert_eq!(field(line, "type"), Some("log"));
+        assert!(matches!(
+            field(line, "level"),
+            Some("info" | "warning" | "error")
+        ));
+    }
+    // No link yet: a check fails, and the result names it.
+    assert!(logs.iter().any(|l| field(l, "level") == Some("error")));
+    assert_eq!(field(&last[0], "outcome"), Some("failed"));
+    assert!(field(&last[0], "text").unwrap().starts_with("Failing: "));
+    assert_eq!(out.exit_code, 1);
+}
+
+#[test]
+fn run_eject_waits_for_the_lock_telling_whom_it_waits_for() {
+    let (w, paths) = set_up();
+    held_by(&paths, &["agent"]);
+    let lock = flock(&paths);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(lock);
+    });
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let told = std::cell::RefCell::new(Vec::new());
+    let out = w.run_in(&EJECT, &RealFs, &sys, &|line| {
+        told.borrow_mut().push(line.clone());
+    });
+    release.join().unwrap();
+    // Told once, though it looked again every second.
+    let told = told.borrow();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(field(&told[0], "type"), Some("progress"));
+    assert_eq!(
+        field(&told[0], "text"),
+        Some("Waiting for another dev-cache run: the service")
+    );
+    // Then it ran: no disk.
+    assert_eq!(field(result(&out), "code"), Some("no_volume"));
+}
+
+#[test]
+fn run_eject_does_not_wait_for_another_eject() {
+    let (w, paths) = set_up();
+    held_by(&paths, &["adapter", "run", "eject-force", "--json"]);
+    let _lock = flock(&paths);
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let out = w.run_in(&EJECT, &RealFs, &sys, &|line| panic!("progress {line:?}"));
+    assert_eq!(out.exit_code, 75);
+    assert_eq!(field(result(&out), "code"), Some("busy"));
+    assert_eq!(
+        field(result(&out), "text"),
+        Some("Another eject is running: another Agent Watch action, pid 10")
+    );
+}
+
+#[test]
+fn an_eject_refused_for_holders_gives_them_in_a_line_and_in_its_result() {
+    use crate::eject::{Detail, Eject};
+    use crate::force::{Holding, Mode};
+    use crate::sys::Proc;
+    let mount = PathBuf::from("/V/devcache");
+    let go = Proc {
+        pid: 7,
+        name: "go".to_owned(),
+    };
+    let holding = Holding {
+        proc: go.clone(),
+        started_at: 3,
+        mode: Mode::Write,
+        path: Some(mount.join("dev-cache/go-build/x")),
+        stoppable: true,
+        folder: None,
+        started_by: None,
+        started: Vec::new(),
+    };
+    let mut detail = Detail::default();
+    detail.holders = vec![holding; 150];
+    let (end, text, lines) = run::ended(&Eject::Busy(mount.clone(), vec![go], detail));
+    let End::Held(holders) = &end else {
+        panic!("{end:?}")
+    };
+    // At most 100: a line is at most 64 KB.
+    assert_eq!(holders.as_array().unwrap().len(), 100);
+    assert_eq!(
+        lines,
+        [Json::obj([
+            ("type", Json::str("holders")),
+            ("holders", holders.clone()),
+        ])]
+    );
+    let line = end.result(&text);
+    assert_eq!(field(&line, "outcome"), Some("refused"));
+    assert_eq!(field(&line, "code"), Some("held"));
+    assert_eq!(line.get("holders"), Some(holders));
+    assert!(line.to_line().len() < 64 * 1024);
+    assert_eq!(end.exit_code(), 1);
+    let (end, _, lines) = run::ended(&Eject::Ejected(mount, Detail::default()));
+    assert_eq!((end, lines), (End::Done, Vec::new()));
 }

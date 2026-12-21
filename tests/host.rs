@@ -1588,3 +1588,86 @@ fn a_go_build_across_flips_of_its_cache_link_may_fail_once_and_never_hangs() {
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42 200");
     }
 }
+
+const RUN_EJECT: [&str; 5] = ["run", "eject", "--json", "--contract", "1"];
+
+/// The contract's state file, `agentwatch-state.json`.
+fn agentwatch_state(w: &World) -> Json {
+    let file = w
+        .home
+        .join("Library/Application Support/dev-cache/agentwatch-state.json");
+    Json::parse(&fs::read_to_string(file).unwrap()).unwrap()
+}
+
+#[test]
+fn adapter_run_eject_names_who_holds_the_volume_and_ends_with_a_closed_output() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    // Held: a holders line, then the refusal with them, after its wait.
+    let held = fs::File::create(mount.join("dev-cache/go-build/held")).unwrap();
+    let (code, lines) = w.adapter(&RUN_EJECT, None);
+    assert_eq!(code, 1, "{lines:?}");
+    let [holders, result] = &lines[..] else {
+        panic!("{lines:?}")
+    };
+    assert_eq!(s(holders, &["type"]), "holders");
+    assert_eq!(s(result, &["code"]), "held");
+    assert_eq!(result.get("holders"), holders.get("holders"));
+    let me = i64::from(std::process::id());
+    assert!(
+        holders
+            .get("holders")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| {
+                h.get("pid").and_then(Json::as_i64) == Some(me)
+                    && h.get("mode").and_then(Json::as_str) == Some("write")
+            }),
+        "{lines:?}"
+    );
+    assert_eq!(w.link(), mount.join("dev-cache"));
+    drop(held);
+
+    // Nobody reads its output: it ejects all the same, and records how.
+    let mut child = w
+        .command(env!("CARGO_BIN_EXE_dev-cache"))
+        .arg("adapter")
+        .args(RUN_EJECT)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    drop(child.stderr.take());
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert_eq!(w.link(), w.local());
+    assert!(!mount.join("dev-cache").exists(), "unmounted");
+    let last = agentwatch_state(&w);
+    let last = last.get("last_action").unwrap();
+    assert_eq!(s(last, &["id"]), "eject");
+    assert_eq!(s(last, &["outcome"]), "done");
+}
+
+#[test]
+fn adapter_run_taken_over_by_the_watcher_ends_with_a_result_line() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    let hung = hang_mid_run(&w);
+    let (code, lines) = w.adapter(&RUN_EJECT, None);
+    hung.join().unwrap();
+    assert_eq!(code, 1, "{lines:?}");
+    let result = lines.last().unwrap();
+    assert_eq!(s(result, &["type"]), "result");
+    assert_eq!(s(result, &["outcome"]), "failed");
+    assert!(s(result, &["text"]).contains("stopped answering"));
+    assert_eq!(w.link(), w.local());
+    fs::remove_file(w.sandbox.join("volume-hangs")).unwrap();
+    w.ok(&["agent"]);
+    assert_eq!(w.link(), mount.join("dev-cache"));
+}

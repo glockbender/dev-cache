@@ -11,6 +11,7 @@
 //! never touch the volume; `grant-access` leaves that to its probe job (see
 //! [`crate::access`]).
 
+mod run;
 pub mod state;
 
 use std::path::{Path, PathBuf};
@@ -39,9 +40,11 @@ pub struct Output {
 }
 
 /// How a command ended: the contract's `outcome`, `code` and exit code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum End {
     Done,
+    /// `refused` with `code` `held` and the `holders`, exit 1.
+    Held(Json),
     /// `refused` with `code` `arguments`, exit 2.
     Arguments,
     /// `refused` with `code` `contract`, exit 64.
@@ -57,9 +60,10 @@ enum End {
 }
 
 impl End {
-    fn result(self, text: &str) -> Json {
-        let (outcome, code) = match self {
+    fn result(&self, text: &str) -> Json {
+        let (outcome, code) = match *self {
             Self::Done => ("done", None),
+            Self::Held(_) => ("refused", Some("held")),
             Self::Arguments => ("refused", Some("arguments")),
             Self::Contract => ("refused", Some("contract")),
             Self::Refused(code) => ("refused", Some(code)),
@@ -75,16 +79,19 @@ impl End {
         if let Some(code) = code {
             pairs.push(("code".to_owned(), Json::str(code)));
         }
+        if let Self::Held(holders) = self {
+            pairs.push(("holders".to_owned(), holders.clone()));
+        }
         Json::Obj(pairs)
     }
 
-    const fn exit_code(self) -> u8 {
+    const fn exit_code(&self) -> u8 {
         match self {
             Self::Done => 0,
             Self::Arguments => 2,
             Self::Contract => 64,
             Self::Busy => 75,
-            Self::Refused(_) | Self::Failed | Self::FailedWith(_) => 1,
+            Self::Held(_) | Self::Refused(_) | Self::Failed | Self::FailedWith(_) => 1,
         }
     }
 }
@@ -92,8 +99,15 @@ impl End {
 /// A command and the lines before its result.
 type Ran = (End, String, Vec<Json>);
 
+/// The `result` line of a command the hang watcher took over: it ends
+/// then, with exit 1.
+#[must_use]
+pub fn stopped() -> Json {
+    End::Failed.result(crate::watch::STOPPED)
+}
+
 /// The commands of the contract that this dev-cache does not have yet.
-const NOT_YET: [&str; 6] = ["setup", "repair", "uninstall", "start", "stop", "run"];
+const NOT_YET: [&str; 6] = ["setup", "repair", "uninstall", "start", "stop", "cancel"];
 
 /// What a command runs with.
 pub struct Env<'a> {
@@ -116,6 +130,7 @@ pub fn run(args: &[String], env: &Env<'_>, progress: &dyn Fn(&Json)) -> Output {
         Ok(Command::Describe) => describe(get, fs),
         Ok(Command::Status) => status(get, fs),
         Ok(Command::GrantAccess { answers }) => grant_access(env, answers.as_deref(), progress),
+        Ok(Command::Run { action }) => run::run(env, &action, progress),
     };
     lines.push(end.result(&text));
     Output {
@@ -132,6 +147,10 @@ enum Command {
         /// Agent Watch's answers file, which names the volume before setup.
         answers: Option<PathBuf>,
     },
+    Run {
+        /// One of [`run::ACTIONS`].
+        action: String,
+    },
 }
 
 /// `<command> --json --contract N`, in any order after the command.
@@ -143,6 +162,7 @@ fn parse(args: &[String]) -> Result<Command, (End, String)> {
     let mut json = false;
     let mut contract = None;
     let mut answers = None;
+    let mut action = None;
     // Told after the version: a newer Agent Watch's arguments are not
     // known here, and its version is what it must hear about.
     let mut unknown = None;
@@ -165,6 +185,9 @@ fn parse(args: &[String]) -> Result<Command, (End, String)> {
                         .map_err(|_| usage(format!("`{n}` is not a contract version")))?,
                 );
             }
+            other if name == "run" && action.is_none() && !other.starts_with('-') => {
+                action = Some(other.to_owned());
+            }
             other => {
                 unknown.get_or_insert_with(|| other.to_owned());
             }
@@ -183,6 +206,11 @@ fn parse(args: &[String]) -> Result<Command, (End, String)> {
         "describe" => Command::Describe,
         "status" => Command::Status,
         "grant-access" => Command::GrantAccess { answers },
+        "run" => match action {
+            Some(a) if run::ACTIONS.contains(&a.as_str()) => Command::Run { action: a },
+            Some(a) => return Err(usage(format!("unknown action `{a}`"))),
+            None => return Err(usage("run needs an action".to_owned())),
+        },
         n if NOT_YET.contains(&n) => {
             return Err(usage(format!("this dev-cache has no `adapter {n}` yet")));
         }
@@ -239,10 +267,9 @@ fn describe(get: &dyn Fn(&str) -> Option<String>, fs: &dyn Fs) -> Ran {
                 ("title", Json::str("Access to removable volumes")),
             ]),
         ),
-        // No setup step yet, and no actions: an action listed here would
-        // be offered, and `adapter run` does not exist.
+        // No setup step yet.
         ("setup", Json::Null),
-        ("actions", Json::Arr(Vec::new())),
+        ("actions", run::described()),
         ("rollback_floor", Json::Null),
     ]);
     (End::Done, format!("dev-cache {version}"), vec![line])

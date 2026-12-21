@@ -3985,6 +3985,33 @@ mod tests {
     }
 
     #[test]
+    fn a_grant_puts_the_system_first_only_for_the_launchagent_s_own_hang() {
+        use crate::testutil::REQUIREMENT;
+        let told = |by: By| {
+            let w = World::new();
+            w.state.save(&RealFs, &w.paths).unwrap();
+            let mount = on_volume(&w);
+            access(&w, access::State::Granted, Some(REQUIREMENT));
+            w.sys.hung.borrow_mut().push(mount);
+            let s = if by == By::Agent {
+                agent(&w)
+            } else {
+                let _lock = lock::acquire(&w.paths, &w.sys, LOCK_TIMEOUT).unwrap();
+                run_locked(&w.ctx(&RealFs), &w.state, Duration::ZERO)
+            };
+            assert!(matches!(s.unwrap().volume, Volume::Hung { .. }));
+            w.shown().last().unwrap().clone()
+        };
+        let agent_told = told(By::Agent);
+        assert!(agent_told.contains("for another program"), "{agent_told}");
+        let terminal_told = told(By::Terminal);
+        assert!(
+            terminal_told.contains("behind other windows"),
+            "{terminal_told}"
+        );
+    }
+
+    #[test]
     fn without_access_the_launchagent_touches_nothing_of_the_volume() {
         use crate::testutil::REQUIREMENT;
         let w = World::new();

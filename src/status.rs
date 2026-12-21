@@ -620,7 +620,7 @@ mod tests {
         ev.save(&RealFs, &paths).unwrap();
         let s = run(&ctx).unwrap();
         let lines = s.lines();
-        assert!(lines.iter().any(|l| l.contains("disk access prompt")));
+        assert!(lines.iter().any(|l| l.contains("behind other windows")));
         State::new("devcache".into()).save(&RealFs, &paths).unwrap();
         assert!(lines.contains(&"not answering since 2 min ago".to_owned()));
         assert!(lines.contains(&"last detach without eject: 60 min ago".to_owned()));

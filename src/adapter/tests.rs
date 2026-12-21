@@ -973,16 +973,19 @@ fn install_other_copy(paths: &Paths) {
 
 #[test]
 fn grant_access_checks_cancellation_before_a_copy_that_took_over_during_the_prompt() {
-    for (cancelled, exit, outcome, code) in [
-        (false, 1, "refused", Some("other_copy")),
-        (true, 130, "cancelled", None),
+    for (other, cancelled, exit, outcome, code) in [
+        (true, false, 1, "refused", Some("other_copy")),
+        (true, true, 130, "cancelled", None),
+        (false, true, 130, "cancelled", None),
     ] {
         let (w, paths) = set_up();
         let sys = FakeSys::new(&w.home(), Steps::none());
         let mark = paths.cancel_mark(10, 1_000_010);
         let out = w.run_in(&GRANT, &RealFs, &sys, &|_| {
             assert!(mark.with_extension("running").exists());
-            install_other_copy(&paths);
+            if other {
+                install_other_copy(&paths);
+            }
             if cancelled {
                 std::fs::write(&mark, "").unwrap();
             }
@@ -1003,8 +1006,9 @@ fn grant_access_checks_cancellation_before_a_copy_that_took_over_during_the_prom
         assert!(!paths.access_file().exists());
         assert!(!mark.with_extension("running").exists());
         assert_eq!(sys.jobs_stopped.borrow().len(), 1);
-        // Neither another copy's service nor a cancelled answer is started.
-        assert_eq!(sys.kickstarts.get(), 0);
+        // A cancel starts a run as no answer does; another copy's service
+        // is not this copy's to start.
+        assert_eq!(sys.kickstarts.get(), usize::from(!other));
     }
 }
 

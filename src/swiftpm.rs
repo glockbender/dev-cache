@@ -588,16 +588,51 @@ pub fn survey(ctx: &Ctx<'_>) -> Result<Survey> {
     Ok(s)
 }
 
-/// The line a repository's `info/exclude` needs for `package`'s link, and
-/// that file; `None` outside a git repository. `.gitignore`'s `.build/`
-/// matches only a folder, so git shows the link as an untracked file
-/// (checked with git 2.50), which a commit gate that wants a clean tree
-/// refuses. `info/exclude` is the repository's own and shared by its
-/// worktrees.
+/// Where a package's link is excluded from git: the repository's
+/// `info/exclude` and the package's folder within the worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExcludeEntry {
+    file: PathBuf,
+    /// `git rev-parse --show-prefix`: empty, or ending in `/`.
+    prefix: String,
+}
+
+impl ExcludeEntry {
+    /// The line that ignores exactly the link.
+    fn line(&self) -> String {
+        format!("/{}{LINKED}", glob_literal(&self.prefix))
+    }
+
+    /// The line an earlier dev-cache wrote, unescaped.
+    fn unescaped(&self) -> String {
+        format!("/{}{LINKED}", self.prefix)
+    }
+}
+
+/// `text` as a literal part of a gitignore pattern. Checked with git 2.50:
+/// unescaped, `/a*b/.build` also ignores `axb/.build`, and `/a[x]/.build`
+/// misses `a[x]/.build`. A space needs no escape: git drops only the spaces
+/// that end a line, and the line ends in `.build`.
+fn glob_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Where `package`'s link is excluded; `None` outside a git repository.
+/// `.gitignore`'s `.build/` matches only a folder, so git shows the link as
+/// an untracked file (checked with git 2.50), which a commit gate that
+/// wants a clean tree refuses. `info/exclude` is the repository's own and
+/// shared by its worktrees.
 ///
 /// # Errors
 /// When git fails for another reason than "not a git repository".
-fn exclude_entry(ctx: &Ctx<'_>, package: &Path) -> Result<Option<(PathBuf, String)>> {
+fn exclude_entry(ctx: &Ctx<'_>, package: &Path) -> Result<Option<ExcludeEntry>> {
     let args = [
         "rev-parse",
         "--path-format=absolute",
@@ -617,23 +652,65 @@ fn exclude_entry(ctx: &Ctx<'_>, package: &Path) -> Result<Option<(PathBuf, Strin
             package.display()
         )));
     };
-    let prefix = lines.next().unwrap_or("");
-    Ok(Some((
-        Path::new(common).join("info/exclude"),
-        format!("/{prefix}{LINKED}"),
+    let prefix = lines.next().unwrap_or("").to_owned();
+    Ok(Some(ExcludeEntry {
+        file: Path::new(common).join("info/exclude"),
+        prefix,
+    }))
+}
+
+/// The file a write to `path` replaces: `path`, or the file its link leads
+/// to. `write_atomic` renames over what it writes, which would put a plain
+/// file in place of a link (an `info/exclude` linked to a shared one).
+///
+/// # Errors
+/// When a link cannot be read, or leads through more than 40 links.
+fn through_links(fs: &dyn Fs, path: &Path) -> Result<PathBuf> {
+    let mut at = path.to_path_buf();
+    for _ in 0..40 {
+        if !fs
+            .symlink_metadata(&at)
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Ok(at);
+        }
+        let to = fs.read_link(&at).map_err(|e| Error::io("read", &at, &e))?;
+        // A relative link is read from its folder; `join` keeps an absolute one.
+        at = at.parent().map_or_else(|| to.clone(), |dir| dir.join(&to));
+    }
+    Err(Error::new(format!(
+        "{} leads through too many links",
+        path.display()
     )))
 }
 
-/// Adds `package`'s line to its repository's `info/exclude`, under
-/// [`EXCLUDE_MARK`], unless the line is there. Returns the file when it
-/// wrote it.
+/// The line ending `text` uses: that of its first line, `\n` for none.
+fn line_ending(text: &str) -> &'static str {
+    match text.find('\n') {
+        Some(i) if text[..i].ends_with('\r') => "\r\n",
+        _ => "\n",
+    }
+}
+
+/// `piece` of [`str::split_inclusive`] without its line ending.
+fn bare(piece: &str) -> &str {
+    let piece = piece.strip_suffix('\n').unwrap_or(piece);
+    piece.strip_suffix('\r').unwrap_or(piece)
+}
+
+/// Adds `package`'s line to its repository's `info/exclude`.
+///
+/// Under [`EXCLUDE_MARK`], unless the line is there. Returns the file when
+/// it wrote it. The file keeps its line endings, and a link stays a link.
 ///
 /// # Errors
 /// When git fails or the file cannot be written.
 pub fn exclude(ctx: &Ctx<'_>, package: &Path) -> Result<Option<PathBuf>> {
-    let Some((file, line)) = exclude_entry(ctx, package)? else {
+    let Some(entry) = exclude_entry(ctx, package)? else {
         return Ok(None);
     };
+    let line = entry.line();
+    let file = through_links(ctx.fs, &entry.file)?;
     let text = match ctx.fs.read_to_string(&file) {
         Ok(t) => t,
         Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
@@ -642,56 +719,66 @@ pub fn exclude(ctx: &Ctx<'_>, package: &Path) -> Result<Option<PathBuf>> {
     if text.lines().any(|l| l.trim() == line) {
         return Ok(None);
     }
+    let eol = line_ending(&text);
     let mut updated = text;
     if !updated.is_empty() && !updated.ends_with('\n') {
-        updated.push('\n');
+        updated.push_str(eol);
     }
-    for part in [EXCLUDE_MARK, "\n", &line, "\n"] {
+    for part in [EXCLUDE_MARK, eol, &line, eol] {
         updated.push_str(part);
     }
-    if let Some(dir) = file.parent() {
+    // Only the repository's own folder: the folder a link leads to is
+    // someone else's to make.
+    if file == entry.file
+        && let Some(dir) = file.parent()
+    {
         ctx.mkdir(dir)?;
     }
     ctx.fs
         .write_atomic(&file, updated.as_bytes())
         .map_err(|e| Error::io("write", &file, &e))?;
     ctx.log(&format!("swiftpm: added {line} to {}", file.display()));
-    Ok(Some(file))
+    Ok(Some(entry.file))
 }
 
 /// Removes the lines [`exclude`] added for `package`, its mark with them.
 ///
+/// Also those an earlier dev-cache wrote unescaped. Every other byte stays,
+/// line endings included, and a link stays a link.
+///
 /// # Errors
 /// When git fails or the file cannot be written.
 pub fn unexclude(ctx: &Ctx<'_>, package: &Path) -> Result<()> {
-    let Some((file, line)) = exclude_entry(ctx, package)? else {
+    let Some(entry) = exclude_entry(ctx, package)? else {
         return Ok(());
     };
+    let (line, unescaped) = (entry.line(), entry.unescaped());
+    let file = through_links(ctx.fs, &entry.file)?;
     let text = match ctx.fs.read_to_string(&file) {
         Ok(t) => t,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(Error::io("read", &file, &e)),
     };
-    let lines: Vec<&str> = text.lines().collect();
-    let mut kept = Vec::with_capacity(lines.len());
+    let pieces: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut kept = Vec::with_capacity(pieces.len());
     let mut i = 0;
-    while let Some(l) = lines.get(i) {
-        if *l == EXCLUDE_MARK && lines.get(i + 1) == Some(&line.as_str()) {
+    while let Some(piece) = pieces.get(i) {
+        let ours = pieces
+            .get(i + 1)
+            .map(|p| bare(p))
+            .is_some_and(|l| l == line || l == unescaped);
+        if bare(piece) == EXCLUDE_MARK && ours {
             i += 2;
             continue;
         }
-        kept.push(*l);
+        kept.push(*piece);
         i += 1;
     }
-    if kept.len() == lines.len() {
+    if kept.len() == pieces.len() {
         return Ok(());
     }
-    let mut updated = kept.join("\n");
-    if !updated.is_empty() {
-        updated.push('\n');
-    }
     ctx.fs
-        .write_atomic(&file, updated.as_bytes())
+        .write_atomic(&file, kept.concat().as_bytes())
         .map_err(|e| Error::io("write", &file, &e))?;
     ctx.log(&format!("swiftpm: removed {line} from {}", file.display()));
     Ok(())
@@ -851,13 +938,13 @@ type Ran = (Vec<String>, Vec<(String, Json)>);
 /// worktree: the sweep links each worktree's top `.build`, which would not
 /// be the package's.
 fn repository(ctx: &Ctx<'_>, path: &Path) -> Result<PathBuf> {
-    let Some((file, line)) = exclude_entry(ctx, path)? else {
+    let Some(entry) = exclude_entry(ctx, path)? else {
         return Err(Error::usage(format!(
             "{} is not in a git repository; `swiftpm link` links a package alone",
             path.display()
         )));
     };
-    if line != format!("/{LINKED}") {
+    if !entry.prefix.is_empty() {
         return Err(Error::usage(format!(
             "{} is not the top folder of its repository; `swiftpm add` takes the top \
              folder, and `swiftpm link` links a package in a subfolder",
@@ -868,7 +955,7 @@ fn repository(ctx: &Ctx<'_>, path: &Path) -> Result<PathBuf> {
     // checkout. Another (a bare repository, a separate git folder) has no
     // `.git/worktrees` to watch there, so the path stays and the minute
     // timer alone finds new worktrees.
-    let common = file.parent().and_then(Path::parent);
+    let common = entry.file.parent().and_then(Path::parent);
     Ok(match common {
         Some(c) if c.file_name().is_some_and(|n| n == ".git") => c
             .parent()

@@ -71,7 +71,9 @@ The LaunchAgent shows a notification when the volume is attached (or the
 switch to it waits for running builds), recovered, ejected, detached without
 eject, or does not answer. The latest events are in
 `~/Library/Application Support/dev-cache/events.json`; `dev-cache status`
-shows the last detach without eject.
+shows the last detach without eject. The switch onto the volume does not wait
+for Go: `dev-cache status` and the notification name the `go` commands that
+ran when the link moved, since one of them may fail once; rerun it.
 
 ### Signing identity
 

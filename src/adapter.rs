@@ -127,14 +127,17 @@ type Ran = (End, String, Vec<Json>);
 /// `refused` `other_copy` when the LaunchAgent runs another copy of
 /// dev-cache: what this one changes, the service would not use.
 fn other_copy(ctx: &Ctx<'_>) -> Option<Ran> {
-    let theirs = crate::agent::other_copy(ctx)?;
+    crate::agent::other_copy(ctx).map(|theirs| other_copy_refusal(ctx, &theirs))
+}
+
+fn other_copy_refusal(ctx: &Ctx<'_>, theirs: &Path) -> Ran {
     let text = format!(
         "The service runs another copy of dev-cache, {}; this one, {}, changes nothing until \
          `dev-cache init` run with it moves the service to it",
         theirs.display(),
         ctx.exe.display()
     );
-    Some((End::Refused("other_copy"), text, Vec::new()))
+    (End::Refused("other_copy"), text, Vec::new())
 }
 
 /// The most of a result's text that is printed: a line is at most 64 KB.
@@ -457,6 +460,7 @@ fn grant_access(env: &Env<'_>, answers: Option<&Path>, progress: &dyn Fn(&Json))
         Ok(p) => p,
         Err((end, text)) => return (end, text, Vec::new()),
     };
+    let _watch = cancel::watch(env, &paths);
     let answered = match answers.map(|file| answered_volume(env.fs, file)) {
         Some(Err((end, text))) => return (end, text, Vec::new()),
         Some(Ok(name)) => name,
@@ -501,9 +505,7 @@ fn grant_access(env: &Env<'_>, answers: Option<&Path>, progress: &dyn Fn(&Json))
             ),
         ]));
     };
-    let mark = cancel::watch(ctx.sys, &ctx.paths);
     let granted = access::grant(&ctx, sandboxed, &waiting);
-    cancel::forget(ctx.fs, mark.as_deref());
     let (end, text) = match granted {
         Ok(Outcome::Granted) => (
             End::Done,
@@ -531,6 +533,7 @@ fn grant_access(env: &Env<'_>, answers: Option<&Path>, progress: &dyn Fn(&Json))
              answer is not recorded: allow access again."
                 .to_owned(),
         ),
+        Ok(Outcome::OtherCopy(theirs)) => return other_copy_refusal(&ctx, &theirs),
         Ok(Outcome::Busy) => (
             End::Busy,
             "Another grant-access, or the macOS dialog an earlier one raised, is waiting for an \

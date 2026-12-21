@@ -138,7 +138,12 @@ pub fn program(ctx: &Ctx<'_>) -> Option<PathBuf> {
 /// one's: a link to this program is no other copy.
 #[must_use]
 pub fn other_copy(ctx: &Ctx<'_>) -> Option<PathBuf> {
-    program(ctx).filter(|p| std::fs::canonicalize(p).as_ref().unwrap_or(p) != &ctx.exe)
+    let installed = program(ctx)?;
+    let different = |p: &PathBuf| std::fs::canonicalize(p).as_ref().unwrap_or(p) != &ctx.exe;
+    // A failed reload can leave the old copy loaded after the plist changed.
+    Some(installed)
+        .filter(different)
+        .or_else(|| ctx.sys.agent_program().filter(different))
 }
 
 /// The property list for `exe`.

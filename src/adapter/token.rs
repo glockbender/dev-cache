@@ -24,6 +24,12 @@ pub(super) struct Shown {
     pub stoppable: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Claimed {
+    pub expires_at: i64,
+    pub holders: Vec<Shown>,
+}
+
 impl Shown {
     fn to_json(self) -> Json {
         Json::obj([
@@ -77,7 +83,7 @@ pub(super) fn issue(ctx: &Ctx<'_>, command: &str, holders: &[Holding]) -> Result
 /// Uses `token` for `command`: the holders it was shown with, if it is
 /// one this dev-cache handed out for `command` and it has not expired. It
 /// is gone afterwards, whether it was good or not.
-pub(super) fn take(ctx: &Ctx<'_>, token: &str, command: &str) -> Option<Vec<Shown>> {
+pub(super) fn take(ctx: &Ctx<'_>, token: &str, command: &str) -> Option<Claimed> {
     // Only what `issue` makes names a file: nothing else is read.
     if !published(token) {
         return None;
@@ -89,19 +95,20 @@ pub(super) fn take(ctx: &Ctx<'_>, token: &str, command: &str) -> Option<Vec<Show
     let text = ctx.fs.read_to_string(&claimed);
     let _ = ctx.fs.remove_file(&claimed);
     let doc = Json::parse(&text.ok()?).ok()?;
-    let good = doc.get("command").and_then(Json::as_str) == Some(command)
-        && doc
-            .get("expires_at")
-            .and_then(Json::as_i64)
-            .is_some_and(|at| secs(ctx.sys.now()) < at);
-    if !good {
+    let expires_at = doc.get("expires_at")?.as_i64()?;
+    if doc.get("command")?.as_str()? != command || secs(ctx.sys.now()) >= expires_at {
         return None;
     }
-    doc.get("holders")?
+    let holders = doc
+        .get("holders")?
         .as_array()?
         .iter()
         .map(Shown::from_json)
-        .collect()
+        .collect::<Option<_>>()?;
+    Some(Claimed {
+        expires_at,
+        holders,
+    })
 }
 
 fn published(name: &str) -> bool {

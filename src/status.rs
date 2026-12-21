@@ -512,21 +512,22 @@ mod tests {
             started_at,
             path: "/usr/local/go/bin/go".into(),
         };
-        let record = |ran: Vec<crate::sys::ProcInfo>, at: i64, left_at: Option<i64>| {
+        let save = |c: switch::Crossed| {
             Events {
-                crossed: Some(
-                    switch::Crossed {
-                        at,
-                        left_at,
-                        ran,
-                        clock: None,
-                    }
-                    .to_json(),
-                ),
+                crossed: Some(c.to_json()),
                 ..Events::default()
             }
             .save(&RealFs, &paths)
             .unwrap();
+        };
+        let record = |ran: Vec<crate::sys::ProcInfo>, at: i64, left_at: Option<i64>| {
+            save(switch::Crossed {
+                at,
+                left_at,
+                ran,
+                unknown: None,
+                clock: None,
+            });
         };
         let later = |secs: i64| {
             sys.now
@@ -553,6 +554,20 @@ mod tests {
         record(Vec::new(), at, None);
         later(600);
         let line = format!("moved onto the volume at {clock} (10 min ago); no Go command ran then");
+        assert!(run(&ctx).unwrap().lines().contains(&line));
+        // What ran is not known: the reason stays.
+        save(switch::Crossed {
+            at,
+            left_at: None,
+            ran: Vec::new(),
+            unknown: Some("ps did not end within 10s".into()),
+            clock: None,
+        });
+        let line = format!(
+            "moved onto the volume at {clock} (10 min ago); dev-cache could not list the Go \
+             commands running then (ps did not end within 10s); one that failed then can simply \
+             be rerun"
+        );
         assert!(run(&ctx).unwrap().lines().contains(&line));
         // Left for a recovery first: those that ran across that move count.
         record(vec![go(7, 1)], at, Some(at - 130));

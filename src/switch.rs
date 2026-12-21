@@ -101,20 +101,28 @@ pub struct Crossed {
     pub left_at: Option<i64>,
     /// What ran then, oldest first.
     pub ran: Vec<ProcInfo>,
+    /// Why what ran is not known: a look failed, and none found a command.
+    /// One the failed look would have seen may have failed.
+    pub unknown: Option<String>,
     /// `at` on this Mac's clock, `HH:MM:SS`, for people. Not in the JSON:
     /// whoever reads the record back asks the clock again.
     pub clock: Option<String>,
 }
 
 /// The move off the volume earlier in a run that then moves the link back:
-/// when, and the Go commands the look right before it found.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// when, and what the look right before it saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Departure {
     /// As [`Crossed::at`].
     pub at: i64,
-    /// As [`Crossed::ran`].
-    pub ran: Vec<ProcInfo>,
+    /// The Go commands the look right before it found, or why `ps` could
+    /// not list them.
+    pub ran: Seen,
 }
+
+/// What a look for the Go commands around a flip saw: those running, or
+/// why `ps` failed.
+pub type Seen = std::result::Result<Vec<ProcInfo>, String>;
 
 /// How many commands an event's text names: it is shown as a
 /// notification, and agent sessions can run a dozen at once.
@@ -122,7 +130,8 @@ const NAMED: usize = 5;
 
 impl Crossed {
     /// The JSON form, as the switch, eject, the event file and `status`
-    /// give it: `{at, left_at, processes}`.
+    /// give it: `{at, left_at, processes, error}`, the processes `null` and
+    /// `error` saying why when what ran is not known.
     #[must_use]
     pub fn to_json(&self) -> Json {
         Json::obj([
@@ -130,19 +139,24 @@ impl Crossed {
             ("left_at", self.left_at.map_or(Json::Null, Json::Int)),
             (
                 "processes",
-                Json::Arr(
-                    self.ran
-                        .iter()
-                        .map(|p| {
-                            Json::obj([
-                                ("pid", Json::Int(i64::from(p.pid))),
-                                ("name", Json::str(p.name())),
-                                ("started_at", Json::Int(p.started_at)),
-                            ])
-                        })
-                        .collect(),
-                ),
+                if self.unknown.is_some() {
+                    Json::Null
+                } else {
+                    Json::Arr(
+                        self.ran
+                            .iter()
+                            .map(|p| {
+                                Json::obj([
+                                    ("pid", Json::Int(i64::from(p.pid))),
+                                    ("name", Json::str(p.name())),
+                                    ("started_at", Json::Int(p.started_at)),
+                                ])
+                            })
+                            .collect(),
+                    )
+                },
             ),
+            ("error", Json::opt_str(self.unknown.clone())),
         ])
     }
 
@@ -151,24 +165,37 @@ impl Crossed {
     pub fn from_json(json: &Json) -> Option<Self> {
         let at = json.get("at")?.as_i64()?;
         let left_at = json.get("left_at").and_then(Json::as_i64);
-        let ran = json
-            .get("processes")?
-            .as_array()?
-            .iter()
-            .map(|p| {
-                Some(ProcInfo {
-                    pid: u32::try_from(p.get("pid")?.as_i64()?).ok()?,
-                    ppid: 0,
-                    uid: 0,
-                    started_at: p.get("started_at")?.as_i64()?,
-                    path: p.get("name")?.as_str()?.to_owned(),
-                })
-            })
-            .collect::<Option<Vec<_>>>()?;
+        let (ran, unknown) = match json.get("processes")? {
+            Json::Null => (
+                Vec::new(),
+                Some(
+                    json.get("error")
+                        .and_then(Json::as_str)
+                        .unwrap_or("ps failed")
+                        .to_owned(),
+                ),
+            ),
+            list => (
+                list.as_array()?
+                    .iter()
+                    .map(|p| {
+                        Some(ProcInfo {
+                            pid: u32::try_from(p.get("pid")?.as_i64()?).ok()?,
+                            ppid: 0,
+                            uid: 0,
+                            started_at: p.get("started_at")?.as_i64()?,
+                            path: p.get("name")?.as_str()?.to_owned(),
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+                None,
+            ),
+        };
         Some(Self {
             at,
             left_at,
             ran,
+            unknown,
             clock: None,
         })
     }
@@ -200,28 +227,42 @@ impl Crossed {
             };
             format!(", {span} after leaving the volume")
         });
-        if self.ran.is_empty() {
-            format!("{lead}{after}; no Go command ran then")
-        } else {
-            format!(
+        match (&self.unknown, self.ran.is_empty()) {
+            (Some(e), _) => format!(
+                "{lead}{after}; dev-cache could not list the Go commands running then ({e}); one \
+                 that failed then can simply be rerun"
+            ),
+            (None, true) => format!("{lead}{after}; no Go command ran then"),
+            (None, false) => format!(
                 "{lead}{after}{} while these Go commands ran: {}; one that failed then can \
                  simply be rerun",
                 if after.is_empty() { "" } else { "," },
                 Self::named(&self.ran, usize::MAX)
-            )
+            ),
         }
+    }
+
+    /// Whether a line names a command, or says what ran is not known.
+    #[must_use]
+    pub const fn tells(&self) -> bool {
+        !self.ran.is_empty() || self.unknown.is_some()
     }
 
     /// The sentence the `attached` event adds; `None` when nothing ran.
     fn event_text(&self) -> Option<String> {
+        let moves = if self.left_at.is_some() {
+            "moves"
+        } else {
+            "move"
+        };
+        if self.unknown.is_some() {
+            return Some(format!(
+                "A Go command running across the {moves} may fail once; rerun it."
+            ));
+        }
         (!self.ran.is_empty()).then(|| {
             format!(
-                "Go commands that ran across the {} may fail once; rerun them: {}.",
-                if self.left_at.is_some() {
-                    "moves"
-                } else {
-                    "move"
-                },
+                "Go commands that ran across the {moves} may fail once; rerun them: {}.",
                 Self::named(&self.ran, NAMED)
             )
         })
@@ -313,7 +354,7 @@ impl Switch {
             }
         });
         if let Some(c) = &self.crossed
-            && !c.ran.is_empty()
+            && c.tells()
         {
             lines.push(
                 c.line(
@@ -1005,8 +1046,9 @@ fn leave_volume(
 
 /// What the look right before a flip found.
 pub(crate) enum Looked {
-    /// Nothing that holds the flip; these commands run on across it.
-    Clear(Vec<ProcInfo>),
+    /// Nothing that holds the flip; these commands run on across it, or
+    /// why `ps` could not list them.
+    Clear(Seen),
     /// These hold the flip: they started after the wait for them ended.
     Held(Vec<Proc>),
 }
@@ -1018,16 +1060,22 @@ pub(crate) enum Looked {
 /// after the wait for holders ended, would see its folder change halfway:
 /// so they are looked for after it, as the waits look for them, and
 /// nothing but writing the link comes between that and the flip. With
-/// nothing to name it reads nothing.
+/// nothing to name it reads nothing. A table that cannot be read is logged
+/// and fails nothing: it only names.
 ///
 /// # Errors
-/// When `ps` fails: the flip waits for a look that works, as it waits for
-/// a wait that works.
+/// When `ps` fails for the holders: the flip waits for a look that works,
+/// as it waits for a wait that works.
 pub(crate) fn look(ctx: &Ctx<'_>, crossing: &[&str], holders: &[&str]) -> Result<Looked> {
     if crossing.is_empty() {
-        return Ok(Looked::Clear(Vec::new()));
+        return Ok(Looked::Clear(Ok(Vec::new())));
     }
-    let table = ctx.sys.process_table()?;
+    let table = ctx.sys.process_table().map_err(|e| {
+        ctx.log(&format!(
+            "could not list the Go commands running before the move: {e}"
+        ));
+        e.message().to_owned()
+    });
     if !holders.is_empty() {
         let mut held = ctx.sys.processes_named(holders)?;
         if !held.is_empty() {
@@ -1035,12 +1083,11 @@ pub(crate) fn look(ctx: &Ctx<'_>, crossing: &[&str], holders: &[&str]) -> Result
             return Ok(Looked::Held(held));
         }
     }
-    Ok(Looked::Clear(
-        table
-            .into_iter()
+    Ok(Looked::Clear(table.map(|t| {
+        t.into_iter()
             .filter(|p| crossing.contains(&p.name()))
-            .collect(),
-    ))
+            .collect()
+    })))
 }
 
 /// When the link last moved, as `flipped_at` gives it, or now when its
@@ -1634,36 +1681,43 @@ fn apply_with(
 /// started no later than it, and those the look before the `departure`
 /// found, the move off the volume earlier in the same run. A command the
 /// flip made fail may be gone by then; one started in the flip's second
-/// counts, as in `flipped_at`. A read after the flip that fails is logged:
-/// the look before it stands.
+/// counts, as in `flipped_at`. A read after the flip that fails is logged;
+/// when a look failed and none found a command, what ran is not known.
 pub(crate) fn crossed(
     ctx: &Ctx<'_>,
     names: &[&str],
     departure: Option<Departure>,
-    before: Vec<ProcInfo>,
+    before: Seen,
 ) -> Crossed {
     let at = flip_time(ctx);
-    let after = match ctx.sys.process_table() {
-        Ok(table) => table,
-        Err(e) => {
-            ctx.log(&format!(
-                "could not list the Go commands running after the move: {e}"
-            ));
-            Vec::new()
-        }
-    };
+    let after = ctx.sys.process_table().map_err(|e| {
+        ctx.log(&format!(
+            "could not list the Go commands running after the move: {e}"
+        ));
+        e.message().to_owned()
+    });
     let left_at = departure.as_ref().map(|d| d.at);
     let mut ran: Vec<ProcInfo> = Vec::new();
-    let earlier = departure.map(|d| d.ran).unwrap_or_default();
-    for p in earlier.into_iter().chain(before).chain(after) {
-        let new = !ran
-            .iter()
-            .any(|r| r.pid == p.pid && r.started_at == p.started_at);
-        if names.contains(&p.name()) && p.started_at <= at && new {
-            ran.push(p);
+    let mut failed = None;
+    for seen in departure.map(|d| d.ran).into_iter().chain([before, after]) {
+        match seen {
+            Ok(table) => {
+                for p in table {
+                    let new = !ran
+                        .iter()
+                        .any(|r| r.pid == p.pid && r.started_at == p.started_at);
+                    if names.contains(&p.name()) && p.started_at <= at && new {
+                        ran.push(p);
+                    }
+                }
+            }
+            Err(e) => {
+                failed.get_or_insert(e);
+            }
         }
     }
     ran.sort_by_key(|p| (p.started_at, p.pid));
+    let unknown = if ran.is_empty() { failed } else { None };
     if !ran.is_empty() {
         ctx.log(&format!(
             "moved while these Go commands ran: {}",
@@ -1675,6 +1729,7 @@ pub(crate) fn crossed(
         at,
         left_at,
         ran,
+        unknown,
     }
 }
 
@@ -3495,33 +3550,104 @@ mod tests {
     }
 
     #[test]
-    fn a_look_before_the_flip_that_fails_holds_it_and_one_after_it_does_not() {
+    fn with_ps_failing_for_the_go_commands_what_ran_is_not_known_and_the_switch_is_done() {
         let w = World::new();
         let t0 = w.sys.now.get();
         w.noted(t0, Volume::Absent);
         *w.sys.table_error.borrow_mut() = Some("ps did not end within 10s".into());
-        w.sys.now.set(t0 + MIN);
-        let e = w.switch(w.ready(), Duration::ZERO).unwrap_err();
-        assert!(e.message().contains("ps did not end within 10s"), "{e}");
-        assert_eq!(w.link(), Some(w.paths.local_target()));
-        assert!(
-            !dirty_flag(&w.mount()).exists(),
-            "the volume is left as it was found"
+        let s = w.noted(t0 + MIN, w.ready());
+        assert_eq!(
+            s.outcome,
+            Outcome::Flipped,
+            "the switch is done all the same"
         );
-        // A look that fails after the flip leaves the one before it.
-        *w.sys.table_error.borrow_mut() = None;
+        let crossed = s.crossed.clone().unwrap();
+        assert!(crossed.ran.is_empty());
+        assert_eq!(
+            crossed.unknown.as_deref(),
+            Some("ps did not end within 10s")
+        );
+        let json = s.to_json();
+        let record = json.get("crossed").unwrap();
+        assert_eq!(record.get("processes"), Some(&Json::Null));
+        assert_eq!(
+            record.get("error").unwrap().as_str(),
+            Some("ps did not end within 10s")
+        );
+        // Read back, as status reads it, with its reason.
+        assert_eq!(Crossed::from_json(record).unwrap().unknown, crossed.unknown);
+        assert!(
+            s.lines().iter().any(|l| l.contains(
+                "could not list the Go commands running then (ps did not end within 10s)"
+            )),
+            "{:?}",
+            s.lines()
+        );
+        assert!(
+            w.shown()
+                .last()
+                .unwrap()
+                .ends_with("may fail once; rerun it.")
+        );
+        assert!(
+            w.log()
+                .contains("could not list the Go commands running before the move")
+        );
+        // The look before the flip failed, the one after it worked and
+        // found one: that list stands.
+        w.noted(t0 + 2 * MIN, Volume::Absent);
         w.sys.table.borrow_mut().push(go_info(7, 1_000));
-        w.sys.table_changes.borrow_mut().push((
-            w.sys.table_reads.get() + 2,
-            TableChange::Fails("ps failed".into()),
-        ));
+        let reads = w.sys.table_reads.get();
+        w.sys
+            .table_changes
+            .borrow_mut()
+            .push((reads + 2, TableChange::Works));
         let s = w.noted(t0 + 3 * MIN, w.ready());
-        assert_eq!(s.outcome, Outcome::Flipped);
-        assert_eq!(s.crossed.unwrap().ran, vec![go_info(7, 1_000)]);
+        let crossed = s.crossed.unwrap();
+        assert_eq!(crossed.ran, vec![go_info(7, 1_000)]);
+        assert_eq!(crossed.unknown, None);
+        // The look after the flip failed: the one before it stands.
+        w.noted(t0 + 4 * MIN, Volume::Absent);
+        let reads = w.sys.table_reads.get();
+        w.sys
+            .table_changes
+            .borrow_mut()
+            .push((reads + 2, TableChange::Fails("ps failed".into())));
+        let s = w.noted(t0 + 5 * MIN, w.ready());
+        let crossed = s.crossed.unwrap();
+        assert_eq!(crossed.ran, vec![go_info(7, 1_000)]);
+        assert_eq!(crossed.unknown, None);
         assert!(
             w.log()
                 .contains("could not list the Go commands running after the move: ps failed")
         );
+        // A look that worked and found nothing does not make up for one
+        // that failed: a command it missed may have failed at the flip.
+        w.noted(t0 + 6 * MIN, Volume::Absent);
+        *w.sys.table_error.borrow_mut() = Some("ps failed".into());
+        w.sys.table.borrow_mut().retain(|p| p.pid != 7);
+        let reads = w.sys.table_reads.get();
+        w.sys
+            .table_changes
+            .borrow_mut()
+            .push((reads + 2, TableChange::Works));
+        let s = w.noted(t0 + 7 * MIN, w.ready());
+        assert_eq!(s.crossed.unwrap().unknown.as_deref(), Some("ps failed"));
+    }
+
+    #[test]
+    fn a_failed_look_for_builds_right_before_the_flip_holds_it() {
+        // As a wait whose `ps` fails holds it: the volume is left as it was.
+        let w = World::new().with_cargo();
+        let t0 = w.sys.now.get();
+        w.noted(t0, Volume::Absent);
+        // The wait's `ps` works; the one right before the flip fails.
+        *w.sys.procs_error.borrow_mut() = Some((1, "ps failed".into()));
+        w.sys.now.set(t0 + MIN);
+        let e = w.switch(w.ready(), Duration::ZERO).unwrap_err();
+        assert!(e.message().contains("ps failed"), "{e}");
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert!(!dirty_flag(&w.mount()).exists());
     }
 
     #[test]

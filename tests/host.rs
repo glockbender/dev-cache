@@ -1812,3 +1812,64 @@ fn adapter_cancel_stops_an_eject_waiting_for_open_files_and_points_the_link_back
     assert_eq!((code, s(&lines[0], &["code"])), (1, "not_running"));
     drop(held);
 }
+
+#[test]
+fn adapter_eject_force_asks_again_for_a_holder_its_token_does_not_cover() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    let ask = ["run", "eject-force", "--json", "--contract", "1"];
+    // Shown: a process only working in the volume.
+    let mut worker = Command::new("/bin/sleep")
+        .arg("120")
+        .current_dir(mount.join("dev-cache/go-build"))
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (code, lines) = w.adapter(&ask, None);
+    assert_eq!(code, 0, "{lines:?}");
+    let token = s(&lines[0], &["token"]).to_owned();
+    // Not shown: a writer that starts after the answer, which the token
+    // does not let it stop.
+    let file = mount.join("dev-cache/go-build/late");
+    let mut writer = Command::new("/bin/sh")
+        .args(["-c", "exec 3>\"$0\"; exec /bin/sleep 120"])
+        .arg(&file)
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !file.exists() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        sleep(Duration::from_millis(50));
+    }
+    let mut confirmed = ask.to_vec();
+    confirmed.extend(["--confirm", &token]);
+    let (code, lines) = w.adapter(&confirmed, None);
+    assert_eq!(code, 0, "{lines:?}");
+    let result = lines.last().unwrap();
+    assert_eq!(s(result, &["outcome"]), "needs_confirmation", "{lines:?}");
+    assert_ne!(s(result, &["token"]), token);
+    let writer_pid = i64::from(writer.id());
+    assert!(
+        result
+            .get("holders")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| {
+                h.get("pid").and_then(Json::as_i64) == Some(writer_pid)
+                    && h.get("stoppable").and_then(Json::as_bool) == Some(true)
+            }),
+        "{lines:?}"
+    );
+    assert!(!w.sandbox.join("signals").exists(), "nothing signalled");
+    assert!(writer.try_wait().unwrap().is_none(), "the writer runs");
+    assert_eq!(w.link(), mount.join("dev-cache"), "pointed back");
+    for child in [&mut worker, &mut writer] {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+}

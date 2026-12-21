@@ -830,14 +830,83 @@ fn unmount_when_closed(
     // here names its attachment or none, and none would come back at once.
     switch::settle_cleared_flag(ctx, mount, uuid)?;
 
-    // A flag found while the link points elsewhere is from an unclean
-    // disconnect whose recovery has not run yet; it must survive. So must
-    // one that names another attachment of the disk, or records when a run
-    // found one: it was detached and attached again before any run noticed,
-    // and its recovery is owed too. An attachment that cannot be read keeps
-    // it as well; that costs at most a needless recovery. So does one whose
-    // writers eject stopped (below): the recovery on the next attach
-    // removes what they left half written.
+    let unflagged = clear_flag_for_unmount(ctx, mount, uuid, on_volume, forced)?;
+    if forced.wrote() {
+        // Set when the link was elsewhere: the writers held files from
+        // before it moved.
+        switch::mark_dirty(ctx, mount, uuid)?;
+        ctx.log(&format!(
+            "eject keeps the dirty flag on {}: it stopped {}, which wrote to it",
+            mount.display(),
+            describe_procs(&forced.writers())
+        ));
+    }
+    ctx.sys.test_pause("before-unmount");
+    // The volume stays attached: the flag this run cleared goes back with
+    // the link. One an earlier eject saved stays as `settle_cleared_flag`
+    // left it: put on the volume with the link off it, it would start a
+    // needless recovery.
+    let put_back = || {
+        if unflagged {
+            switch::put_back_cleared_flag(ctx, mount, uuid)
+        } else {
+            Ok(())
+        }
+    };
+    if ctx.sys.cancelled() {
+        return Err(match put_back() {
+            Ok(()) => cancelled(),
+            Err(e) => cancelled().with_note(e.message()),
+        });
+    }
+    if let Some((late, holders)) = came_before_unmount(ctx, mount, &working)? {
+        if let Err(e) = put_back() {
+            ctx.log(e.message());
+        }
+        let mut detail = forced.clone();
+        detail.holders = holders;
+        return Ok(Eject::Held(mount.to_path_buf(), late, Left::Local, detail));
+    }
+    ctx.sys.unmount_volume(mount, !working.is_empty())?;
+    crate::watch::WATCH.unmounted(mount);
+    switch::drop_cleared_flag(ctx, uuid);
+    if working.is_empty() {
+        ctx.log(&format!("ejected {}", mount.display()));
+    } else {
+        ctx.log(&format!(
+            "ejected {} with force: {} worked in it",
+            mount.display(),
+            describe_procs(&working)
+        ));
+    }
+    forced.working = working;
+    note_ejected(ctx, &forced.stopped);
+    Ok(Eject::Ejected(mount.to_path_buf(), forced.clone()))
+}
+
+/// Clears the volume's dirty flag for the unmount, once saved (see
+/// [`unflag`]), where it may go.
+///
+/// A flag found while the link points elsewhere is from an unclean
+/// disconnect whose recovery has not run yet; it must survive. So must
+/// one that names another attachment of the disk, or records when a run
+/// found one: it was detached and attached again before any run noticed,
+/// and its recovery is owed too. An attachment that cannot be read keeps
+/// it as well; that costs at most a needless recovery. So does one whose
+/// writers eject stopped (the caller sets it then): the recovery on the
+/// next attach removes what they left half written.
+///
+/// Returns whether it cleared the flag itself.
+///
+/// # Errors
+/// When the flag cannot be saved or removed.
+fn clear_flag_for_unmount(
+    ctx: &Ctx<'_>,
+    mount: &Path,
+    uuid: &str,
+    on_volume: bool,
+    forced: &Detail,
+) -> Result<bool> {
     let mut unflagged = false;
     if on_volume {
         let current = switch::recorded_attachment(ctx, mount)
@@ -867,47 +936,40 @@ fn unmount_when_closed(
             }
         }
     }
-    if forced.wrote() {
-        // Set when the link was elsewhere: the writers held files from
-        // before it moved.
-        switch::mark_dirty(ctx, mount, uuid)?;
-        ctx.log(&format!(
-            "eject keeps the dirty flag on {}: it stopped {}, which wrote to it",
-            mount.display(),
-            describe_procs(&forced.writers())
-        ));
-    }
-    ctx.sys.test_pause("before-unmount");
-    if ctx.sys.cancelled() {
-        // The volume stays attached: the flag this run cleared goes back
-        // with the link. One an earlier eject saved stays as
-        // `settle_cleared_flag` left it: put on the volume with the link
-        // off it, it would start a needless recovery.
-        let back = if unflagged {
-            switch::put_back_cleared_flag(ctx, mount, uuid)
-        } else {
-            Ok(())
-        };
-        return Err(match back {
-            Ok(()) => cancelled(),
-            Err(e) => cancelled().with_note(e.message()),
-        });
-    }
-    ctx.sys.unmount_volume(mount, !working.is_empty())?;
-    crate::watch::WATCH.unmounted(mount);
-    switch::drop_cleared_flag(ctx, uuid);
+    Ok(unflagged)
+}
+
+/// What came to hold the volume since the list a forced unmount goes on
+/// under, `working`: the kernel would not refuse it, so it is looked for
+/// once more, as close to the unmount as `lsof` allows. The processes, and
+/// every holder for the reply; `None` when nothing came, or the unmount is
+/// not forced.
+///
+/// # Errors
+/// When `lsof` or `ps` fails.
+fn came_before_unmount(
+    ctx: &Ctx<'_>,
+    mount: &Path,
+    working: &[Proc],
+) -> Result<Option<(Vec<Proc>, Vec<Holding>)>> {
     if working.is_empty() {
-        ctx.log(&format!("ejected {}", mount.display()));
-    } else {
-        ctx.log(&format!(
-            "ejected {} with force: {} worked in it",
-            mount.display(),
-            describe_procs(&working)
-        ));
+        return Ok(None);
     }
-    forced.working = working;
-    note_ejected(ctx, &forced.stopped);
-    Ok(Eject::Ejected(mount.to_path_buf(), forced.clone()))
+    let (now, found) = list_holders(ctx, mount)?;
+    let late: Vec<Proc> = now
+        .list
+        .iter()
+        .filter(|h| h.hold > Hold::Cwd || !working.iter().any(|w| w.pid == h.proc.pid))
+        .map(|h| h.proc.clone())
+        .collect();
+    if late.is_empty() {
+        return Ok(None);
+    }
+    ctx.log(&format!(
+        "eject refused: {} came to hold the volume before its forced unmount",
+        describe_procs(&late)
+    ));
+    Ok(Some((late, found.holders)))
 }
 
 /// Removes the dirty flag on the volume `uuid` at `mount`, whose text is
@@ -1875,6 +1937,38 @@ mod tests {
         );
         // Nothing was stopped: no record.
         assert!(Events::load(&RealFs, &w.paths).stopped.is_none());
+    }
+
+    #[test]
+    fn a_holder_that_comes_right_before_a_forced_unmount_keeps_the_volume() {
+        let w = World::new();
+        w.attach();
+        let external = w.link();
+        let flag = switch::dirty_flag(&w.mount());
+        w.sys.run_proc(4, 1, "/bin/zsh");
+        w.sys.run_proc(6, 1, "/usr/bin/vim");
+        w.sys
+            .working
+            .borrow_mut()
+            .push((w.mount().join("dev-cache/go-mod"), proc(4, "zsh")));
+        // vim opens a file once every check before the unmount is done.
+        w.sys
+            .open_before_unmount
+            .borrow_mut()
+            .push((w.mount().join("dev-cache/go-build/x"), proc(6, "vim")));
+        let asked = std::cell::Cell::new(0);
+        let e = forced_eject(&w, &yes_to_all(&asked));
+        assert!(
+            matches!(&e, Eject::Held(_, kept, Left::Volume, _) if kept == &vec![proc(6, "vim")]),
+            "{e:?}"
+        );
+        assert!(w.sys.forced.borrow().is_empty());
+        assert!(w.sys.unmounted.borrow().is_empty());
+        assert_eq!(w.link(), external);
+        assert!(flag.exists(), "the flag goes back with the link");
+        assert!(!w.paths.cleared_flag().exists());
+        let holders: Vec<u32> = e.detail().holders.iter().map(|h| h.proc.pid).collect();
+        assert!(holders.contains(&6), "{holders:?}");
     }
 
     #[test]

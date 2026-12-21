@@ -32,7 +32,13 @@ rustroot=$(rustc --print sysroot)
 
 echo "cloning $base -> $name"
 tart clone "$base" "$name"
-tart run --no-graphics --dir="dc:$stage:ro" --dir="go:$goroot:ro" --dir="rust:$rustroot:ro" "$name" >"$stage/run.log" 2>&1 &
+# git for the swiftpm scenario, where the base VM has no Command Line Tools.
+dirs=(--dir="dc:$stage:ro" --dir="go:$goroot:ro" --dir="rust:$rustroot:ro")
+clt=/Library/Developer/CommandLineTools
+if [[ -x $clt/usr/bin/git ]]; then
+    dirs+=(--dir="clt:$clt:ro")
+fi
+tart run --no-graphics "${dirs[@]}" "$name" >"$stage/run.log" 2>&1 &
 
 echo "waiting for the guest agent"
 for _ in $(seq 1 120); do

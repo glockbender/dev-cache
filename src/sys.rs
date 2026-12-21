@@ -65,6 +65,10 @@ pub const NOTIFY_ARG: &str = "__notify";
 /// How long a notification may take to post before it is given up.
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long `date` gets to tell the time of day: a line of `status`
+/// waits for it.
+const CLOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// A volume probe that did not answer in time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Probe {
@@ -501,15 +505,21 @@ pub trait Sys {
     /// When `ps` fails.
     fn processes_named(&self, names: &[&str]) -> Result<Vec<Proc>>;
 
-    /// Processes with a file open under any of `dirs`, or open for writing
-    /// under any of `written`, from one `lsof` run.
+    /// Processes with a file open under any of `dirs` but not under any of
+    /// `except`, or open for writing under any of `written`, from one `lsof`
+    /// run.
     ///
     /// Under `written` a working folder, a mapped file or a file open only
     /// for reading does not count.
     ///
     /// # Errors
     /// When `lsof` fails.
-    fn open_files_under(&self, dirs: &[&Path], written: &[&Path]) -> Result<Vec<Proc>>;
+    fn open_files_under(
+        &self,
+        dirs: &[&Path],
+        except: &[&Path],
+        written: &[&Path],
+    ) -> Result<Vec<Proc>>;
 
     /// `diskutil verifyVolume`.
     ///
@@ -571,6 +581,10 @@ pub trait Sys {
     /// How long process `pid` has run; `None` when it is gone or `ps`
     /// cannot tell.
     fn process_age(&self, pid: u32) -> Option<Duration>;
+
+    /// `secs` seconds since 1970 as the time of day on this Mac's clock,
+    /// `HH:MM:SS`; `None` when it cannot be told.
+    fn local_clock(&self, secs: i64) -> Option<String>;
 
     /// Shows a macOS notification and does not wait for it.
     ///
@@ -1065,8 +1079,13 @@ fn holders_from(out: &Output, mount: &Path) -> Result<Holders> {
 }
 
 /// [`parse_lsof`] of a system-wide `lsof` run.
-fn open_files_from(out: &Output, dirs: &[PathBuf], written: &[PathBuf]) -> Result<Vec<Proc>> {
-    Ok(parse_lsof(&lsof_listing(out)?, dirs, written))
+fn open_files_from(
+    out: &Output,
+    dirs: &[PathBuf],
+    except: &[PathBuf],
+    written: &[PathBuf],
+) -> Result<Vec<Proc>> {
+    Ok(parse_lsof(&lsof_listing(out)?, dirs, except, written))
 }
 
 /// Seconds since 1970 of a UTC time `ps` shows as `Sun Dec 20 17:16:04
@@ -1156,12 +1175,18 @@ pub fn parse_holders(output: &str, mount: &Path) -> Holders {
 }
 
 /// Parses `lsof -F pcfan` output, keeping processes with a file under any
-/// of `dirs`, or one open for writing under any of `written`.
+/// of `dirs` and not under any of `except`, or one open for writing under
+/// any of `written`.
 ///
 /// A file's access is `w` (writing) or `u` (reading and writing, as a lock
 /// file is opened); a working folder, a program or a mapped file has none.
 #[must_use]
-pub fn parse_lsof(output: &str, dirs: &[PathBuf], written: &[PathBuf]) -> Vec<Proc> {
+pub fn parse_lsof(
+    output: &str,
+    dirs: &[PathBuf],
+    except: &[PathBuf],
+    written: &[PathBuf],
+) -> Vec<Proc> {
     let mut found = Vec::new();
     let mut pid = 0;
     let mut name = String::new();
@@ -1178,7 +1203,8 @@ pub fn parse_lsof(output: &str, dirs: &[PathBuf], written: &[PathBuf]) -> Vec<Pr
             Some('f') => writing = false,
             Some('a') => writing = matches!(chars.as_str(), "w" | "u"),
             Some('n')
-                if under(dirs, chars.as_str()) || (writing && under(written, chars.as_str())) =>
+                if (under(dirs, chars.as_str()) && !under(except, chars.as_str()))
+                    || (writing && under(written, chars.as_str())) =>
             {
                 let proc = Proc {
                     pid,
@@ -1450,6 +1476,18 @@ impl Sys for RealSys {
         self.process_elapsed(pid).ok().flatten()
     }
 
+    fn local_clock(&self, secs: i64) -> Option<String> {
+        // The standard library knows no time zone; date does.
+        let out = run_within(
+            Path::new("/bin/date"),
+            &["-r", &secs.to_string(), "+%H:%M:%S"],
+            CLOCK_TIMEOUT,
+        )
+        .ok()?;
+        let clock = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (out.status.success() && !clock.is_empty()).then_some(clock)
+    }
+
     fn notify(&self, title: &str, text: &str) -> Result<()> {
         if let Some(sandbox) = &self.sandbox {
             let file = sandbox.join("notifications");
@@ -1605,14 +1643,19 @@ impl Sys for RealSys {
         Ok(parse_ps(&listing, names))
     }
 
-    fn open_files_under(&self, dirs: &[&Path], written: &[&Path]) -> Result<Vec<Proc>> {
+    fn open_files_under(
+        &self,
+        dirs: &[&Path],
+        except: &[&Path],
+        written: &[&Path],
+    ) -> Result<Vec<Proc>> {
         // Resolve symlinks (`/tmp` → `/private/tmp`): lsof prints real paths.
         let real = |list: &[&Path]| -> Vec<PathBuf> {
             list.iter()
                 .map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()))
                 .collect()
         };
-        open_files_from(&self.lsof()?, &real(dirs), &real(written))
+        open_files_from(&self.lsof()?, &real(dirs), &real(except), &real(written))
     }
 
     fn verify_volume(&self, mount: &Path) -> Result<()> {
@@ -1982,13 +2025,14 @@ mod tests {
                    p13\nczsh\nf6\naw\nn/v/other.txt\nfcwd\nn/v/dev-cache\n\
                    p14\ncvim\nf7\nar\nn/l/file\n\
                    p15\nctart\nf8\naw\nn/elsewhere\n";
-        let pids = |dirs: &[&str], written: &[&str]| -> Vec<u32> {
+        let pids_but = |dirs: &[&str], except: &[&str], written: &[&str]| -> Vec<u32> {
             let list = |l: &[&str]| l.iter().map(PathBuf::from).collect::<Vec<_>>();
-            parse_lsof(out, &list(dirs), &list(written))
+            parse_lsof(out, &list(dirs), &list(except), &list(written))
                 .iter()
                 .map(|p| p.pid)
                 .collect()
         };
+        let pids = |dirs: &[&str], written: &[&str]| pids_but(dirs, &[], written);
         // Anything open counts under `dirs`, as eject needs.
         assert_eq!(pids(&["/v"], &[]), [10, 11, 12, 13]);
         assert_eq!(pids(&["/v/dev-cache", "/l"], &[]), [10, 11, 12, 13, 14]);
@@ -1996,7 +2040,27 @@ mod tests {
         // folders, the program, the reader or the writer outside it.
         assert_eq!(pids(&["/l"], &["/v/dev-cache"]), [11, 12, 14]);
         assert!(pids(&[], &[]).is_empty());
-        let named = parse_lsof(out, &[], &[PathBuf::from("/v/dev-cache")]);
+        // What lies under `except` does not count, the rest still does: go
+        // still counts for its file in cargo-build.
+        assert_eq!(
+            pids_but(&["/v/dev-cache"], &["/v/dev-cache/go-build"], &[]),
+            [10, 11, 12, 13]
+        );
+        assert_eq!(
+            pids_but(
+                &["/v/dev-cache"],
+                &["/v/dev-cache/go-build", "/v/dev-cache/cargo-build"],
+                &[]
+            ),
+            [11, 12, 13]
+        );
+        // `except` narrows `dirs` only: a file open for writing under
+        // `written` counts wherever it is.
+        assert_eq!(
+            pids_but(&[], &["/v/dev-cache/huggingface"], &["/v/dev-cache"]),
+            [11, 12]
+        );
+        let named = parse_lsof(out, &[], &[], &[PathBuf::from("/v/dev-cache")]);
         assert_eq!(
             named[0],
             Proc {
@@ -2043,6 +2107,21 @@ mod tests {
     }
 
     #[test]
+    fn the_clock_tells_the_time_of_day() {
+        let clock = RealSys::new(None).local_clock(1_797_874_746).unwrap();
+        let parts: Vec<&str> = clock.split(':').collect();
+        assert_eq!(parts.len(), 3, "{clock}");
+        assert!(
+            parts
+                .iter()
+                .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit())),
+            "{clock}"
+        );
+        // Whatever the zone, the seconds are those of UTC (17:39:06).
+        assert!(clock.ends_with(":06"), "{clock}");
+    }
+
+    #[test]
     fn a_waiting_probe_is_told_from_a_process_that_got_its_pid() {
         // A child of this test, not a probe: its arguments only look like
         // one's.
@@ -2086,7 +2165,7 @@ mod tests {
         let empty = TempDir::new();
         let sys = RealSys::new(None);
         let holds = |dirs: &[&Path], w: &[&Path]| {
-            let procs = sys.open_files_under(dirs, w).unwrap();
+            let procs = sys.open_files_under(dirs, &[], w).unwrap();
             procs.iter().any(|p| p.pid == std::process::id())
         };
         assert!(holds(&[empty.path(), written.path()], &[]));
@@ -2109,13 +2188,16 @@ mod tests {
         let listed = holders_from(&output(0), mount).unwrap();
         assert_eq!(listed.list.len(), 1);
         let dirs = [mount.to_path_buf()];
-        assert_eq!(open_files_from(&output(0), &dirs, &[]).unwrap().len(), 1);
+        assert_eq!(
+            open_files_from(&output(0), &dirs, &[], &[]).unwrap().len(),
+            1
+        );
         // Killed (SIGKILL) after printing a working folder alone, or ended
         // with status 1: the rest may be missing.
         for status in [9, 1 << 8] {
             let err = holders_from(&output(status), mount).unwrap_err();
             assert!(err.message().contains("lsof failed"), "{err}");
-            let err = open_files_from(&output(status), &dirs, &[]).unwrap_err();
+            let err = open_files_from(&output(status), &dirs, &[], &[]).unwrap_err();
             assert!(err.message().contains("lsof failed"), "{err}");
         }
     }
@@ -2145,7 +2227,7 @@ mod tests {
             ps: None,
             timeout: None,
         };
-        let err = sys.open_files_under(&[&held], &[]).unwrap_err();
+        let err = sys.open_files_under(&[&held], &[], &[]).unwrap_err();
         assert!(err.message().contains("lsof failed"), "{err}");
         let err = sys.holders(&held).unwrap_err();
         assert!(err.message().contains("lsof failed"), "{err}");
@@ -2168,7 +2250,7 @@ mod tests {
         };
         let start = Instant::now();
         let held = dir.path();
-        let err = sys.open_files_under(&[held], &[]).unwrap_err();
+        let err = sys.open_files_under(&[held], &[], &[]).unwrap_err();
         assert!(err.message().contains("did not end within 300ms"), "{err}");
         let err = sys.holders(held).unwrap_err();
         assert!(err.message().contains("did not end"), "{err}");

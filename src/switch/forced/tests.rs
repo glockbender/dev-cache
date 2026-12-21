@@ -144,9 +144,20 @@ fn it_stops_cargo_and_flips_while_go_runs_without_listing_open_files() {
     );
     let ev = w.events();
     let text = &ev.last(Kind::Attached).unwrap().text;
+    // go ran across the move: named, so that a failure it had is not
+    // chased as a bug.
     assert!(
-        text.ends_with("It was moved by switch --force, which stopped cargo (7), writing."),
+        text.ends_with(
+            "It was moved by switch --force, which stopped cargo (7), writing. Go commands \
+             that ran across the move may fail once; rerun them: go (3)."
+        ),
         "{text}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("moved while these Go commands ran: go (3);")),
+        "{lines:?}"
     );
     let stopped = ev.stopped.as_ref().unwrap();
     let first = &stopped.get("processes").unwrap().as_array().unwrap()[0];
@@ -162,7 +173,13 @@ fn with_nothing_holding_it_flips_unasked() {
     assert!(w.sys.signals.borrow().is_empty());
     let ev = w.events();
     let text = &ev.last(Kind::Attached).unwrap().text;
-    assert!(text.ends_with("It was moved by switch --force."), "{text}");
+    assert!(
+        text.ends_with(
+            "It was moved by switch --force. Go commands that ran across the move may fail once; \
+             rerun them: go (3)."
+        ),
+        "{text}"
+    );
     assert!(w.events().stopped.is_none());
 }
 

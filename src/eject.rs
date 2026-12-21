@@ -704,7 +704,7 @@ fn unmount_when_closed(
     forced: &mut Detail,
 ) -> Result<Eject> {
     let mut open = loop {
-        let open = ctx.sys.open_files_under(&[mount], &[])?;
+        let open = ctx.sys.open_files_under(&[mount], &[], &[])?;
         if open.is_empty() || ctx.sys.now() >= deadline {
             break open;
         }

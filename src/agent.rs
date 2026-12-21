@@ -133,9 +133,12 @@ pub fn program(ctx: &Ctx<'_>) -> Option<PathBuf> {
 
 /// Another copy of dev-cache than this one, which the LaunchAgent runs:
 /// this one then changes nothing the service relies on.
+///
+/// Told by the canonical path, as [`crate::cli::own_exe`] gives this
+/// one's: a link to this program is no other copy.
 #[must_use]
 pub fn other_copy(ctx: &Ctx<'_>) -> Option<PathBuf> {
-    program(ctx).filter(|p| *p != ctx.exe)
+    program(ctx).filter(|p| std::fs::canonicalize(p).as_ref().unwrap_or(p) != &ctx.exe)
 }
 
 /// The property list for `exe`.
@@ -378,6 +381,14 @@ mod tests {
         ctx.exe = theirs;
         assert_eq!(other_copy(&ctx), None);
         std::fs::write(paths.agent_plist(), "<plist/>").unwrap();
+        assert_eq!(other_copy(&ctx), None);
+        // A link to this program is this copy.
+        let real = dir.path().join("real-dev-cache");
+        std::fs::write(&real, "").unwrap();
+        let link = dir.path().join("dev-cache-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        std::fs::write(paths.agent_plist(), plist_text(&link, &paths)).unwrap();
+        ctx.exe = std::fs::canonicalize(&real).unwrap();
         assert_eq!(other_copy(&ctx), None);
     }
 

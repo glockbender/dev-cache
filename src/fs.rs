@@ -220,22 +220,33 @@ pub fn make_writable(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         other => other?,
     };
-    let mode = meta.permissions().mode();
-    if !meta.is_dir() || mode & 0o700 == 0o700 {
+    if !meta.is_dir() || meta.permissions().mode() & 0o700 == 0o700 {
         return Ok(());
     }
+    writable_as_seen(path, &meta)
+}
+
+/// Gives the owner full access to the folder `path`, looked at as `seen`,
+/// through a handle opened without following a link, once that handle is
+/// checked to be the folder looked at.
+///
+/// # Errors
+/// Any I/O error; `path` is a link, or another folder than `seen`.
+fn writable_as_seen(path: &Path, seen: &fs::Metadata) -> io::Result<()> {
     let dir = OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW)
         .open(path)?;
     let now = dir.metadata()?;
-    if (now.dev(), now.ino()) != (meta.dev(), meta.ino()) {
+    if (now.dev(), now.ino()) != (seen.dev(), seen.ino()) {
         return Err(io::Error::other(format!(
             "{} changed while it was made writable; left as it is",
             path.display()
         )));
     }
-    dir.set_permissions(fs::Permissions::from_mode(mode | 0o700))
+    dir.set_permissions(fs::Permissions::from_mode(
+        seen.permissions().mode() | 0o700,
+    ))
 }
 
 /// Makes every folder of the tree at `path` writable for its owner, each
@@ -377,6 +388,33 @@ mod tests {
         assert_eq!(mode(&folder), 0o755);
         // Nothing there is nothing to do.
         RealFs.make_writable(&dir.path().join("gone")).unwrap();
+    }
+
+    #[test]
+    fn a_folder_swapped_after_it_was_looked_at_is_left_as_it_is() {
+        let dir = TempDir::new();
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        let read_only = |name: &str| {
+            let p = dir.path().join(name);
+            fs::create_dir_all(&p).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o555)).unwrap();
+            p
+        };
+        // Now a link to the very folder looked at: not opened through it.
+        let folder = read_only("a");
+        let seen = fs::symlink_metadata(&folder).unwrap();
+        let link = dir.path().join("link");
+        symlink(&folder, &link).unwrap();
+        assert!(writable_as_seen(&link, &seen).is_err());
+        assert_eq!(mode(&folder), 0o555);
+        // Now another folder: not the one looked at.
+        let aside = dir.path().join("a.aside");
+        fs::rename(&folder, &aside).unwrap();
+        let other = read_only("a");
+        let err = writable_as_seen(&other, &seen).unwrap_err();
+        assert!(err.to_string().contains("changed while"), "{err}");
+        assert_eq!(mode(&other), 0o555);
+        assert_eq!(mode(&aside), 0o555);
     }
 
     #[test]

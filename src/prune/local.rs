@@ -404,10 +404,10 @@ fn units(tool: &str) -> Units {
             depth: 2,
             at: false,
         },
-        // <2 hex>/<14 hex>/<profile>/<deps, build, incremental...>/<entry>:
-        // one crate's output or state.
+        // <2 hex>/<14 hex>/[<target triple>/]<profile>/<deps, build,
+        // incremental...>/<entry>: one crate's output or state, or its parts.
         "cargo-build" => Units {
-            depth: 5,
+            depth: 6,
             at: false,
         },
         // Module paths vary in depth: a `<module>@<version>` folder, or the

@@ -569,6 +569,8 @@ fn each_unit_goes_in_a_guarded_step_of_its_own() {
             &format!("{build}/deps/x.rlib"),
             &format!("{build}/deps/y.rlib"),
             &format!("{build}/incremental/m-1/s-1/q.bin"),
+            // Built with --target: a level deeper.
+            "cargo-build/ab/cdef/aarch64-apple-darwin/debug/deps/z.rlib",
             &format!("{module}/go.mod"),
             &format!("{module}/sub/f.go"),
             "go-mod/cache/download/example.com/m/@v/v1.0.0.zip",
@@ -593,7 +595,7 @@ fn each_unit_goes_in_a_guarded_step_of_its_own() {
     assert_eq!(
         rec.paths("tree"),
         [
-            &format!("{build}/incremental/m-1"),
+            &format!("{build}/incremental/m-1/s-1"),
             "go-mod/cache/download/example.com/m/@v",
             "go-mod/cache/download/example.com/n/@v",
             module,
@@ -604,7 +606,12 @@ fn each_unit_goes_in_a_guarded_step_of_its_own() {
     for file in ["go-build/00/a", "go-build/00/b", "go-build/out"] {
         assert!(files.contains(&local.join(file)), "{file}: {files:?}");
     }
-    assert!(files.contains(&local.join(format!("{build}/deps/x.rlib"))));
+    for file in [
+        format!("{build}/deps/x.rlib"),
+        "cargo-build/ab/cdef/aarch64-apple-darwin/debug/deps/z.rlib".to_owned(),
+    ] {
+        assert!(files.contains(&local.join(&file)), "{file}: {files:?}");
+    }
     assert!(fs::read_dir(local.join("go-mod")).unwrap().next().is_none());
     assert!(w.outside().join("keep").exists());
 }

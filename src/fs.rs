@@ -55,6 +55,14 @@ pub trait Fs {
         fs::remove_dir(path)
     }
 
+    /// Sets the permission bits of `path`, following a final symlink.
+    ///
+    /// # Errors
+    /// Any I/O error.
+    fn set_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    }
+
     /// Renames `from` to `to`, replacing a file there.
     ///
     /// # Errors

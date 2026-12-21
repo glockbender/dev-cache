@@ -984,6 +984,16 @@ fn a_cancel_while_the_asking_step_looks_asks_nothing() {
     }
 }
 
+#[test]
+fn a_cancel_while_the_asking_step_finds_no_volume_ends_cancelled() {
+    let (w, _) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    // The looks before it: as the run starts, and once it holds the lock.
+    sys.cancel_from.set(Some(3));
+    let out = w.run_in(&ASK, &RealFs, &sys, &|_| ());
+    assert_eq!(field(result(&out), "outcome"), Some("cancelled"), "{out:?}");
+}
+
 fn install_other_copy(paths: &Paths) {
     std::fs::create_dir_all(paths.launch_agents_dir()).unwrap();
     std::fs::write(
@@ -1587,6 +1597,59 @@ fn came_during_the_stop(program: &str, outcome: &str) {
     assert_eq!(asked, [40]);
     assert_eq!(*sys.signals.borrow(), [(30, Signal::Int)]);
     assert!(sys.unmounted.borrow().is_empty());
+}
+
+#[test]
+fn what_a_confirmed_holder_started_and_outlived_the_stop_ends_held() {
+    use crate::sys::{Proc, Signal};
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, external) = mounted_volume(&paths, &sys);
+    sys.run_proc(30, 1, "/usr/local/go/bin/go");
+    sys.open.borrow_mut().push((
+        external.join("go-build/x"),
+        Proc {
+            pid: 30,
+            name: "go".to_owned(),
+        },
+    ));
+    let first = w.run_in(
+        &["run", "eject-force", "--json", "--contract", "1"],
+        &fs,
+        &sys,
+        &|_| (),
+    );
+    let token = field(result(&first), "token").unwrap();
+    // go starts a test binary after the question, which hangs in the
+    // kernel: no signal ends it, and launchd takes it when go ends.
+    sys.run_proc(31, 30, "/tmp/go-build1/b001/x.test");
+    sys.ends_at.borrow_mut().insert(31, None);
+    sys.open.borrow_mut().push((
+        external.join("go-build/y"),
+        Proc {
+            pid: 31,
+            name: "x.test".to_owned(),
+        },
+    ));
+    let out = w.run_in(
+        &[
+            "run",
+            "eject-force",
+            "--confirm",
+            token,
+            "--json",
+            "--contract",
+            "1",
+        ],
+        &fs,
+        &sys,
+        &|_| (),
+    );
+    let reply = result(&out);
+    assert_eq!(field(reply, "outcome"), Some("refused"), "{out:?}");
+    assert_eq!(field(reply, "code"), Some("held"));
+    let signals = sys.signals.borrow();
+    assert!(signals.contains(&(31, Signal::Kill)), "{signals:?}");
 }
 
 struct HolderAfterFlip<'a> {

@@ -289,6 +289,11 @@ pub struct FakeSys {
     /// Open files that appear once a signal goes out: a holder that comes
     /// during a stop.
     pub open_after_signal: RefCell<Vec<(PathBuf, Proc)>>,
+    /// A cancel comes with the first signal: from then on every look sees
+    /// it, looking for builds fails, and `lsof_at_cancel` notes `lsof_runs`.
+    pub cancel_at_signal: Cell<bool>,
+    /// `lsof_runs` when [`FakeSys::cancel_at_signal`] cancelled.
+    pub lsof_at_cancel: Cell<Option<usize>>,
     /// This process's id.
     pub own_pid: Cell<u32>,
     /// This process's arguments.
@@ -456,6 +461,8 @@ impl FakeSys {
             kickstart: Cell::new(false),
             kickstarts: Cell::new(0),
             open_after_signal: RefCell::default(),
+            cancel_at_signal: Cell::new(false),
+            lsof_at_cancel: Cell::new(None),
         }
     }
 
@@ -781,6 +788,11 @@ impl Sys for FakeSys {
     }
     fn signal(&self, pid: u32, signal: Signal) -> Result<()> {
         self.signals.borrow_mut().push((pid, signal));
+        if self.cancel_at_signal.get() && self.lsof_at_cancel.get().is_none() {
+            self.cancel_from.set(Some(self.cancel_looks.get() + 1));
+            self.lsof_at_cancel.set(Some(self.lsof_runs.get()));
+            *self.procs_error.borrow_mut() = Some((0, "looked for builds after a cancel".into()));
+        }
         self.open
             .borrow_mut()
             .append(&mut self.open_after_signal.borrow_mut());

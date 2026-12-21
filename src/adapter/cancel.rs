@@ -95,15 +95,17 @@ pub(super) fn watch<'a>(env: &Env<'a>, paths: &Paths) -> Option<Watching<'a>> {
     let running = registration(&mark);
     env.sys.cancel_on(mark.clone());
     env.fs.create_dir_all(&paths.cancel_dir()).ok()?;
+    env.fs.write_atomic(&running, b"").ok()?;
     // A command ended by SIGTERM or taken over leaves its registration:
-    // the next one clears it, with a `ps` only when something is there.
-    let left = env.fs.read_dir(&paths.cancel_dir()).unwrap_or_default();
+    // the next one clears it, once its own is there for `cancel` to find,
+    // with a `ps` only when something else is there.
+    let mut left = env.fs.read_dir(&paths.cancel_dir()).unwrap_or_default();
+    left.retain(|f| f != &running);
     if !left.is_empty()
         && let Ok(table) = env.sys.process_table()
     {
         sweep(env.fs, &left, &table);
     }
-    env.fs.write_atomic(&running, b"").ok()?;
     Some(Watching {
         fs: env.fs,
         mark,

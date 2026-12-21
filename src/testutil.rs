@@ -13,8 +13,8 @@ use crate::error::{Error, Result};
 use crate::fs::{Fs, RealFs};
 use crate::paths::Paths;
 use crate::sys::{
-    AgentRun, Attachment, Designated, Hold, Holder, Holders, JobInfo, Probe, Proc, ProcInfo,
-    Signal, Signature, Sys, Toolchain,
+    AgentRun, Attachment, CancelMark, Designated, Hold, Holder, Holders, JobInfo, Probe, Proc,
+    ProcInfo, Signal, Signature, Sys, Toolchain,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -231,6 +231,8 @@ pub struct FakeSys {
     pub launchctl: RefCell<BTreeMap<String, String>>,
     /// Whether the agent is loaded.
     pub loaded: Cell<bool>,
+    /// What launchd says the loaded LaunchAgent runs.
+    pub agent_program: RefCell<Option<PathBuf>>,
     /// Processes reported as running.
     pub procs: RefCell<Vec<Proc>>,
     /// How many more `processes_named` calls still see the processes.
@@ -289,7 +291,7 @@ pub struct FakeSys {
     /// This process's arguments.
     pub own_args: RefCell<Vec<String>>,
     /// The mark that cancels this process, once named.
-    pub cancel: RefCell<Option<PathBuf>>,
+    cancel: RefCell<Option<CancelMark>>,
     /// Cancelled from this look on, counted from 1, mark or not.
     pub cancel_from: Cell<Option<usize>>,
     /// How often it was asked whether it was cancelled.
@@ -382,6 +384,7 @@ impl FakeSys {
             go_defaults,
             launchctl: RefCell::default(),
             loaded: Cell::new(false),
+            agent_program: RefCell::default(),
             procs: RefCell::default(),
             open: RefCell::default(),
             open_reading: RefCell::default(),
@@ -565,6 +568,9 @@ impl Sys for FakeSys {
     }
     fn agent_loaded(&self) -> Result<bool> {
         Ok(self.loaded.get())
+    }
+    fn agent_program(&self) -> Option<PathBuf> {
+        self.agent_program.borrow().clone()
     }
     fn agent_run(&self) -> Result<Option<AgentRun>> {
         self.agent_run.borrow().clone().map_err(Error::new)
@@ -824,7 +830,7 @@ impl Sys for FakeSys {
         self.own_args.borrow().clone()
     }
     fn cancel_on(&self, mark: PathBuf) {
-        self.cancel.borrow_mut().get_or_insert(mark);
+        self.cancel.replace(Some(CancelMark::new(mark)));
     }
     fn cancelled(&self) -> bool {
         self.cancel_looks.set(self.cancel_looks.get() + 1);
@@ -835,10 +841,7 @@ impl Sys for FakeSys {
         {
             return true;
         }
-        self.cancel
-            .borrow()
-            .as_ref()
-            .is_some_and(|mark| mark.symlink_metadata().is_ok())
+        self.cancel.borrow().as_ref().is_some_and(CancelMark::seen)
     }
     fn notify(&self, title: &str, text: &str) -> Result<()> {
         self.notifications

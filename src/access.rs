@@ -258,7 +258,7 @@ pub fn gate(ctx: &Ctx<'_>) -> Gate {
 }
 
 /// What `grant-access` came to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// The job reached the volume; recorded as `granted`.
     Granted,
@@ -274,6 +274,8 @@ pub enum Outcome {
     /// macOS answered, but another dev-cache run held the lock for
     /// [`WAIT`], and the answer is not recorded.
     Unrecorded,
+    /// Another copy became the service while this command was waiting.
+    OtherCopy(PathBuf),
     /// `adapter cancel` asked while it waited: the job is removed, and
     /// nothing recorded.
     Cancelled,
@@ -296,11 +298,7 @@ pub enum Outcome {
 pub fn grant(ctx: &Ctx<'_>, sandboxed: bool, waiting: &dyn Fn()) -> Result<Outcome> {
     let signed = ctx.sys.designated(&ctx.exe)?;
     if sandboxed {
-        return Ok(if record(ctx, State::Granted, signed)? {
-            Outcome::Granted
-        } else {
-            Outcome::Unrecorded
-        });
+        return record(ctx, State::Granted, signed);
     }
     // Held to the end: a second grant-access finds it taken, and touches
     // neither this one's job nor its files.
@@ -314,25 +312,15 @@ pub fn grant(ctx: &Ctx<'_>, sandboxed: bool, waiting: &dyn Fn()) -> Result<Outco
         None if ctx.sys.cancelled() => Outcome::Cancelled,
         None => Outcome::Unanswered,
         Some((found, text)) => match found.as_str() {
-            "granted" | "denied" => {
-                let (state, outcome) = if found == "granted" {
-                    (State::Granted, Outcome::Granted)
-                } else {
-                    (State::Denied, Outcome::Denied)
-                };
-                if !record(ctx, state, signed)? {
-                    return Ok(if ctx.sys.cancelled() {
-                        Outcome::Cancelled
-                    } else {
-                        Outcome::Unrecorded
-                    });
-                }
-                outcome
-            }
+            "granted" => record(ctx, State::Granted, signed)?,
+            "denied" => record(ctx, State::Denied, signed)?,
             "no_volume" => return Ok(Outcome::NoVolume),
             _ => return Err(Error::new(text)),
         },
     };
+    if matches!(outcome, Outcome::Unrecorded | Outcome::OtherCopy(_)) {
+        return Ok(outcome);
+    }
     if let Err(e) = ctx.sys.agent_kickstart() {
         ctx.log(&format!("grant-access: {e}"));
     }
@@ -646,16 +634,23 @@ fn read_result(fs: &dyn Fs, file: &Path, token: &str) -> Option<(String, String)
 /// Watch's state file with it. Under the lock, which it waits for up to
 /// [`WAIT`], not the usual limit: a LaunchAgent run that waits for the same
 /// answer holds it until then.
-/// Records `state` under the lock, which it waits for up to [`WAIT`]: a
-/// LaunchAgent run that waits for the same answer holds it until then.
-/// `false` when the lock stayed taken.
-fn record(ctx: &Ctx<'_>, state: State, signed: Designated) -> Result<bool> {
+fn record(ctx: &Ctx<'_>, state: State, signed: Designated) -> Result<Outcome> {
     let Ok(_lock) = lock::acquire_while(&ctx.paths, ctx.sys, &mut |waited, _| {
         (waited >= WAIT || ctx.sys.cancelled()).then_some(())
     })?
     else {
-        return Ok(false);
+        return Ok(if ctx.sys.cancelled() {
+            Outcome::Cancelled
+        } else {
+            Outcome::Unrecorded
+        });
     };
+    if let Some(theirs) = agent::other_copy(ctx) {
+        return Ok(Outcome::OtherCopy(theirs));
+    }
+    if ctx.sys.cancelled() {
+        return Ok(Outcome::Cancelled);
+    }
     let now = events::secs(ctx.sys.now());
     let changed_at = match Record::load(ctx.fs, &ctx.paths) {
         Ok(Some(last)) if last.state == state => last.changed_at.or(Some(now)),
@@ -670,7 +665,11 @@ fn record(ctx: &Ctx<'_>, state: State, signed: Designated) -> Result<bool> {
     .save(ctx.fs, &ctx.paths)?;
     ctx.log(&format!("access to removable volumes: {}", state.as_str()));
     adapter::write(ctx, &adapter::Update::default());
-    Ok(true)
+    Ok(if state == State::Granted {
+        Outcome::Granted
+    } else {
+        Outcome::Denied
+    })
 }
 
 fn write(fs: &dyn Fs, paths: &Paths, file: &Path, text: &str) -> Result<()> {

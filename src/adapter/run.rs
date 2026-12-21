@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use super::token::{self, Shown};
+use super::token::{self, Claimed, Shown};
 use super::{End, Env, Ran, cancel, env_paths, other_copy};
 use crate::access::{self, Gate};
 use crate::app::Ctx;
@@ -86,16 +86,10 @@ pub(super) fn run(
         Ok(p) => p,
         Err((end, text)) => return (end, text, Vec::new()),
     };
-    let state = match State::load(env.fs, &paths) {
-        Ok(Some(state)) => state,
-        Ok(None) => {
-            return (
-                End::Refused("not_set_up"),
-                "dev-cache is not set up".to_owned(),
-                Vec::new(),
-            );
-        }
-        Err(e) => return (End::Failed, e.message().to_owned(), Vec::new()),
+    let _watch = cancel::watch(env, &paths);
+    let state = match load_state(env.fs, &paths) {
+        Ok(state) => state,
+        Err(ran) => return ran,
     };
     let ctx = Ctx {
         paths: paths.with_volume_name(&state.volume_name),
@@ -103,10 +97,22 @@ pub(super) fn run(
         sys: env.sys,
         exe: env.exe.clone(),
     };
-    let mark = cancel::watch(ctx.sys, &ctx.paths);
-    let ran = checked(&ctx, &state, action, confirm, progress);
-    cancel::forget(ctx.fs, mark.as_deref());
-    ran
+    checked(&ctx, &state, action, confirm, progress)
+}
+
+fn load_state(
+    fs: &dyn crate::fs::Fs,
+    paths: &crate::paths::Paths,
+) -> std::result::Result<State, Ran> {
+    match State::load(fs, paths) {
+        Ok(Some(state)) => Ok(state),
+        Ok(None) => Err((
+            End::Refused("not_set_up"),
+            "dev-cache is not set up".to_owned(),
+            Vec::new(),
+        )),
+        Err(e) => Err((End::Failed, e.message().to_owned(), Vec::new())),
+    }
 }
 
 /// [`run`], once this process looks for its cancel mark.
@@ -117,37 +123,36 @@ fn checked(
     confirm: Option<&str>,
     progress: &dyn Fn(&Json),
 ) -> Ran {
-    // Checking changes nothing.
-    if action != "doctor"
-        && let Some(ran) = other_copy(ctx)
-    {
+    if let Some(ran) = preflight(ctx, action != "doctor") {
         return ran;
-    }
-    match access::gate(ctx) {
-        Gate::Open => {}
-        Gate::Closed(why) => {
-            return (
-                End::Refused("no_access"),
-                format!("{why}: allow access first"),
-                Vec::new(),
-            );
-        }
-        Gate::Unknown(why) => return (End::Failed, why, Vec::new()),
     }
     if ctx.sys.cancelled() {
         return cancelled("nothing was changed");
     }
     match action {
         "doctor" => doctor(ctx),
-        "eject" => eject(ctx, state, None, progress),
-        // A token this dev-cache did not hand out, or one that expired,
-        // asks again.
+        "eject" => eject(ctx, None, progress),
         _ => confirm
             .and_then(|t| token::take(ctx, t, action))
             .map_or_else(
                 || ask(ctx, state),
-                |shown| eject(ctx, state, Some(&shown), progress),
+                |claimed| eject(ctx, Some(&claimed), progress),
             ),
+    }
+}
+
+fn preflight(ctx: &Ctx<'_>, check_copy: bool) -> Option<Ran> {
+    if check_copy && let Some(ran) = other_copy(ctx) {
+        return Some(ran);
+    }
+    match access::gate(ctx) {
+        Gate::Open => None,
+        Gate::Closed(why) => Some((
+            End::Refused("no_access"),
+            format!("{why}: allow access first"),
+            Vec::new(),
+        )),
+        Gate::Unknown(why) => Some((End::Failed, why, Vec::new())),
     }
 }
 
@@ -218,13 +223,35 @@ fn not_ready(state: &State, found: &Volume) -> Ran {
     }
 }
 
-/// `eject`, as in a terminal, once the lock is taken; with `shown`, the
-/// holders a confirmation covers, `eject --force`.
-fn eject(ctx: &Ctx<'_>, state: &State, shown: Option<&[Shown]>, progress: &dyn Fn(&Json)) -> Ran {
+/// `eject`, as in a terminal, once the lock is taken. A claimed
+/// confirmation allows a forced eject while it is still valid.
+fn eject(ctx: &Ctx<'_>, claimed: Option<&Claimed>, progress: &dyn Fn(&Json)) -> Ran {
     let lock = match wait_for_lock(ctx, progress) {
         Ok(lock) => lock,
         Err(ran) => return ran,
     };
+    // Setup, the access record and the service can change while we queue.
+    let state = match load_state(ctx.fs, &ctx.paths) {
+        Ok(state) => state,
+        Err(ran) => return ran,
+    };
+    let ctx = &Ctx {
+        paths: ctx.paths.clone().with_volume_name(&state.volume_name),
+        fs: ctx.fs,
+        sys: ctx.sys,
+        exe: ctx.exe.clone(),
+    };
+    if !ctx.sys.cancelled() {
+        if let Some(ran) = preflight(ctx, true) {
+            return ran;
+        }
+        if claimed.is_some_and(|c| crate::events::secs(ctx.sys.now()) >= c.expires_at)
+            && !ctx.sys.cancelled()
+        {
+            return ask(ctx, &state);
+        }
+    }
+    let shown = claimed.map(|c| c.holders.as_slice());
     // The holders no token covers, when a stop came to them.
     let again: RefCell<Option<Vec<Holding>>> = RefCell::new(None);
     let check = |holders: &[Holding]| -> Result<bool> {
@@ -236,13 +263,13 @@ fn eject(ctx: &Ctx<'_>, state: &State, shown: Option<&[Shown]>, progress: &dyn F
         Ok(!uncovered)
     };
     let force: Option<eject::Confirm<'_>> = shown.map(|_| &check as eject::Confirm<'_>);
-    eject::locked(ctx, state, &lock, EJECT_WAIT, force, |result, cancel| {
+    eject::locked(ctx, &state, &lock, EJECT_WAIT, force, |result, cancel| {
         let ran = match result {
             Ok(e) if e.succeeded() => (End::Done, e.lines().join("; "), Vec::new()),
             Ok(e) if cancel => cancelled(&e.lines().join("; ")),
             Ok(e) => again.take().map_or_else(
                 || held(&e.lines().join("; "), &e.detail().holders),
-                |holders| needs_confirmation(ctx, state, &holders),
+                |holders| needs_confirmation(ctx, &state, &holders),
             ),
             Err(e) if cancel => cancelled(e.message()),
             Err(e) => (End::Failed, e.message().to_owned(), Vec::new()),
@@ -250,7 +277,7 @@ fn eject(ctx: &Ctx<'_>, state: &State, shown: Option<&[Shown]>, progress: &dyn F
         let confirm_again = matches!(ran.0, End::Confirm { .. });
         (ran, confirm_again)
     })
-    .unwrap_or_else(|found| not_ready(state, &found))
+    .unwrap_or_else(|found| not_ready(&state, &found))
 }
 
 /// `eject-force`'s first step: who holds the volume now, and a token to

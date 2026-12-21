@@ -27,7 +27,7 @@ const RETRY: Duration = Duration::from_millis(100);
 /// take the process over (see [`crate::watch`]).
 #[derive(Debug)]
 pub struct Lock {
-    _file: File,
+    file: File,
     record: Option<HolderRecord>,
 }
 
@@ -37,6 +37,8 @@ impl Drop for Lock {
         if let Some(record) = &self.record {
             record.remove();
         }
+        // A child being launched can still have a copy of the descriptor.
+        let _ = self.file.unlock();
     }
 }
 
@@ -199,10 +201,7 @@ pub fn acquire_while<T>(
             Ok(()) => {
                 let record = record(paths, &own, sys.now());
                 crate::watch::WATCH.hold(file.try_clone().ok().map(|f| (f, record.clone())));
-                return Ok(Ok(Lock {
-                    _file: file,
-                    record,
-                }));
+                return Ok(Ok(Lock { file, record }));
             }
             Err(TryLockError::WouldBlock) => {
                 let waited = sys.now().duration_since(start).unwrap_or_default();
@@ -256,6 +255,19 @@ mod tests {
     use super::*;
     use crate::sys::RealSys;
     use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
+
+    #[test]
+    fn dropping_the_lock_releases_it_even_if_a_descriptor_survives() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let lock = acquire(&paths, &sys, Duration::ZERO).unwrap();
+        let inherited = lock.file.try_clone().unwrap();
+        drop(lock);
+        let next = acquire(&paths, &sys, Duration::ZERO);
+        drop(inherited);
+        assert!(next.is_ok(), "{next:?}");
+    }
 
     #[test]
     fn second_holder_times_out_and_release_frees_it() {

@@ -446,6 +446,9 @@ pub trait Sys {
     /// When `launchctl` cannot be run.
     fn agent_loaded(&self) -> Result<bool>;
 
+    /// The program named by the loaded LaunchAgent, when launchd can tell.
+    fn agent_program(&self) -> Option<PathBuf>;
+
     /// The LaunchAgent's process and how long it has run; `None` when it is
     /// not running or not loaded.
     ///
@@ -633,7 +636,33 @@ pub struct RealSys {
     /// tests.
     timeout: Option<Duration>,
     /// The mark that cancels this process, once named.
-    cancel: std::sync::OnceLock<PathBuf>,
+    cancel: std::sync::OnceLock<std::sync::Arc<CancelMark>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct CancelMark {
+    path: PathBuf,
+    seen: std::sync::atomic::AtomicBool,
+}
+
+impl CancelMark {
+    pub(crate) const fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            seen: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn seen(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.seen.load(Relaxed) {
+            return true;
+        }
+        if self.path.symlink_metadata().is_ok() {
+            self.seen.store(true, Relaxed);
+        }
+        self.seen.load(Relaxed)
+    }
 }
 
 impl RealSys {
@@ -1391,6 +1420,23 @@ impl Sys for RealSys {
         Ok(out.status.success())
     }
 
+    fn agent_program(&self) -> Option<PathBuf> {
+        if self.sandbox.is_some() {
+            return None;
+        }
+        let out = self
+            .launchctl(&["print", &format!("gui/{}/{AGENT_LABEL}", uid().ok()?)])
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| line.strip_prefix("\tprogram = "))
+            .find(|path| !path.is_empty())
+            .map(PathBuf::from)
+    }
+
     fn agent_run(&self) -> Result<Option<AgentRun>> {
         if self.sandbox.is_some() {
             return Ok(None);
@@ -1478,13 +1524,11 @@ impl Sys for RealSys {
 
     fn cancel_on(&self, mark: PathBuf) {
         // Named once, by the command at its start.
-        let _ = self.cancel.set(mark);
+        let _ = self.cancel.set(std::sync::Arc::new(CancelMark::new(mark)));
     }
 
     fn cancelled(&self) -> bool {
-        self.cancel
-            .get()
-            .is_some_and(|mark| mark.symlink_metadata().is_ok())
+        self.cancel.get().is_some_and(|mark| mark.seen())
     }
 
     fn started_at(&self, pid: u32) -> Option<i64> {

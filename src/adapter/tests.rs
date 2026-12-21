@@ -6,11 +6,11 @@ use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
-/// The real file system for reading, which fails the test on any write and
-/// on any read under the volumes folder or behind the link.
+/// Fails on writes outside the cancel directory and reads of the volume.
 struct Guard {
     volumes: PathBuf,
     link: PathBuf,
+    cancel_dir: Option<PathBuf>,
 }
 
 impl Guard {
@@ -29,16 +29,19 @@ impl Guard {
 
 impl Fs for Guard {
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
-        panic!("mkdir {}", path.display())
+        assert_eq!(self.cancel_dir.as_deref(), Some(path));
+        RealFs.create_dir_all(path)
     }
-    fn write_atomic(&self, path: &Path, _: &[u8]) -> io::Result<()> {
-        panic!("write {}", path.display())
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        assert_eq!(path.parent(), self.cancel_dir.as_deref());
+        RealFs.write_atomic(path, data)
     }
     fn replace_symlink(&self, _: &Path, link: &Path) -> io::Result<()> {
         panic!("symlink {}", link.display())
     }
     fn remove_file(&self, path: &Path) -> io::Result<()> {
-        panic!("rm {}", path.display())
+        assert_eq!(path.parent(), self.cancel_dir.as_deref());
+        RealFs.remove_file(path)
     }
     fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
         panic!("rmdir {}", path.display())
@@ -98,6 +101,9 @@ impl World {
         Guard {
             volumes: self.dir.path().join("volumes"),
             link: self.home().join("dev-cache"),
+            cancel_dir: Paths::from_env(|k| self.env.get(k).cloned())
+                .ok()
+                .map(|p| p.cancel_dir()),
         }
     }
 
@@ -390,6 +396,7 @@ fn a_sandbox_moves_the_volumes_folder_too() {
     let guard = Guard {
         volumes: sandbox.join("Volumes"),
         link: w.home().join("dev-cache"),
+        cancel_dir: None,
     };
     let out = w.run_with(&["describe", "--json", "--contract", "1"], &guard);
     let reqs = out.lines[0]
@@ -848,6 +855,94 @@ fn run_eject_does_not_wait_for_another_eject() {
 }
 
 #[test]
+fn a_queued_eject_uses_the_setup_access_and_copy_at_lock_acquisition() {
+    for (change, code, volume) in [
+        ("uninstall", "not_set_up", None),
+        ("new volume", "no_volume", Some("new-volume")),
+        ("denied", "no_access", None),
+        ("new copy", "other_copy", None),
+        ("loaded copy", "other_copy", None),
+    ] {
+        let (w, paths) = set_up();
+        let sys = FakeSys::new(&w.home(), Steps::none());
+        let lock = std::cell::RefCell::new(Some(flock(&paths)));
+        let out = w.run_in(&EJECT, &RealFs, &sys, &|_| {
+            match change {
+                "uninstall" => std::fs::remove_file(paths.state_file()).unwrap(),
+                "new volume" => State::new("new-volume".into())
+                    .save(&RealFs, &paths)
+                    .unwrap(),
+                "denied" => std::fs::write(
+                    paths.access_file(),
+                    r#"{"version":1,"state":"denied","requirement":null}"#,
+                )
+                .unwrap(),
+                "new copy" => install_other_copy(&paths),
+                _ => {
+                    std::fs::create_dir_all(paths.launch_agents_dir()).unwrap();
+                    std::fs::write(
+                        paths.agent_plist(),
+                        crate::agent::plist_text(Path::new("/a/dev-cache"), &paths),
+                    )
+                    .unwrap();
+                    *sys.agent_program.borrow_mut() = Some("/other/dev-cache".into());
+                }
+            }
+            lock.borrow_mut().take().unwrap().unlock().unwrap();
+        });
+        let result = result(&out);
+        assert_eq!(field(result, "code"), Some(code), "{change}");
+        if let Some(volume) = volume {
+            assert!(field(result, "text").unwrap().contains(volume));
+        }
+        assert!(sys.unmounted.borrow().is_empty());
+    }
+}
+
+fn install_other_copy(paths: &Paths) {
+    std::fs::create_dir_all(paths.launch_agents_dir()).unwrap();
+    std::fs::write(
+        paths.agent_plist(),
+        crate::agent::plist_text(Path::new("/other/dev-cache"), paths),
+    )
+    .unwrap();
+}
+
+#[test]
+fn grant_access_refuses_a_copy_that_took_over_during_the_prompt() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let out = w.run_in(&GRANT, &RealFs, &sys, &|_| {
+        assert!(
+            paths
+                .cancel_mark(10, 1_000_010)
+                .with_extension("running")
+                .exists()
+        );
+        install_other_copy(&paths);
+        let jobs = sys.jobs.borrow();
+        let (args, _) = jobs.last().unwrap().split_once("</array>").unwrap();
+        let (_, last) = args.rsplit_once("<string>").unwrap();
+        let (token, _) = last.split_once("</string>").unwrap();
+        let [_, answer] = paths.access_probe_files();
+        std::fs::write(
+            answer,
+            format!(r#"{{"token":"{token}","outcome":"granted","text":"ok"}}"#),
+        )
+        .unwrap();
+    });
+    assert_eq!(field(result(&out), "code"), Some("other_copy"));
+    assert!(!paths.access_file().exists());
+    assert!(
+        !paths
+            .cancel_mark(10, 1_000_010)
+            .with_extension("running")
+            .exists()
+    );
+    assert_eq!(sys.jobs_stopped.borrow().len(), 1);
+}
+
+#[test]
 fn an_eject_refused_for_holders_gives_them_in_a_line_and_in_its_result() {
     use crate::eject::{Detail, Eject};
     use crate::force::{Holding, Mode};
@@ -950,6 +1045,88 @@ fn cancel_args(pid: &str) -> [&str; 6] {
 }
 
 #[test]
+fn cancel_refuses_an_unregistered_command_and_a_reused_pid() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    sys.run_proc(20, 1, "/usr/local/bin/dev-cache");
+    for start in [None, Some(1_000_019)] {
+        if let Some(start) = start {
+            std::fs::create_dir_all(paths.cancel_dir()).unwrap();
+            std::fs::write(paths.cancel_mark(20, start).with_extension("running"), "").unwrap();
+        }
+        let out = w.run_in(&cancel_args("20"), &RealFs, &sys, &|_| ());
+        assert_eq!(
+            field(result(&out), "code"),
+            Some("not_running"),
+            "{start:?}"
+        );
+        assert!(!paths.cancel_mark(20, 1_000_020).exists());
+    }
+}
+
+#[test]
+fn a_process_stays_cancelled_after_observing_its_mark() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let mark = paths.cancel_mark(10, 1_000_010);
+    std::fs::create_dir_all(paths.cancel_dir()).unwrap();
+    sys.cancel_on(mark.clone());
+    assert!(!sys.cancelled());
+    std::fs::write(&mark, "").unwrap();
+    assert!(sys.cancelled());
+    std::fs::remove_file(mark).unwrap();
+    assert!(sys.cancelled());
+}
+
+struct OnCancelListing<F>(F);
+
+impl<F: Fn()> Fs for OnCancelListing<F> {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        RealFs.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        RealFs.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        RealFs.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        RealFs.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        RealFs.remove_dir_all(path)
+    }
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+        self.0();
+        RealFs.read_dir(path)
+    }
+}
+
+#[test]
+fn cancel_preserves_marks_published_during_listing_and_staging_files() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    sys.run_proc(20, 1, "/usr/local/bin/dev-cache");
+    std::fs::create_dir_all(paths.cancel_dir()).unwrap();
+    std::fs::write(
+        paths.cancel_mark(20, 1_000_020).with_extension("running"),
+        "",
+    )
+    .unwrap();
+    let staging = paths.cancel_dir().join(".30-1000030.tmp-20-0");
+    std::fs::write(&staging, "").unwrap();
+    let mark = paths.cancel_mark(30, 1_000_030);
+    let fs = OnCancelListing(|| {
+        sys.run_proc(30, 1, "/usr/local/bin/dev-cache");
+        std::fs::write(&mark, "").unwrap();
+    });
+    let out = w.run_in(&cancel_args("20"), &fs, &sys, &|_| ());
+    assert_eq!(field(result(&out), "outcome"), Some("done"));
+    assert!(mark.exists());
+    assert!(staging.exists());
+}
+
+#[test]
 fn cancel_marks_only_a_dev_cache_of_this_user_and_forgets_ended_ones() {
     let (w, paths) = set_up();
     let sys = FakeSys::new(&w.home(), Steps::none());
@@ -958,9 +1135,18 @@ fn cancel_marks_only_a_dev_cache_of_this_user_and_forgets_ended_ones() {
     sys.run_proc(22, 1, "/opt/other/dev-cache");
     sys.table.borrow_mut().last_mut().unwrap().uid = 0;
     let quiet = |_: &Json| panic!("progress");
-    // Marks of processes that ended, and what is no mark, go.
+    // Only published files of processes that ended go.
     std::fs::create_dir_all(paths.cancel_dir()).unwrap();
-    for name in ["30-5", "x", "20-1"] {
+    for name in [
+        "30-5",
+        "x",
+        "20-1",
+        "20-1.running",
+        "20-1000020.running",
+        "21-1000021.running",
+        "22-1000022.running",
+        "10-1000010.running",
+    ] {
         std::fs::write(paths.cancel_dir().join(name), "").unwrap();
     }
     let out = w.run_in(&cancel_args("20"), &RealFs, &sys, &quiet);
@@ -973,7 +1159,17 @@ fn cancel_marks_only_a_dev_cache_of_this_user_and_forgets_ended_ones() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     marks.sort();
-    assert_eq!(marks, ["20-1000020"]);
+    assert_eq!(
+        marks,
+        [
+            "10-1000010.running",
+            "20-1000020",
+            "20-1000020.running",
+            "21-1000021.running",
+            "22-1000022.running",
+            "x"
+        ]
+    );
     // Gone, another program, another user's, this very one.
     for pid in ["4242", "21", "22", "10"] {
         let out = w.run_in(&cancel_args(pid), &RealFs, &sys, &quiet);
@@ -1023,16 +1219,20 @@ fn a_run_waiting_for_the_lock_ends_when_cancelled() {
     let _lock = flock(&paths);
     let mark = paths.cancel_mark(10, 1_000_010);
     let sys = FakeSys::new(&w.home(), Steps::none());
+    let sender = FakeSys::new(&w.home(), Steps::none());
+    sender.run_proc(20, 1, "/usr/local/bin/dev-cache");
+    sender.own_pid.set(20);
     let told = std::cell::RefCell::new(Vec::new());
     let out = w.run_in(&EJECT, &RealFs, &sys, &|line| {
         told.borrow_mut().push(line.clone());
-        std::fs::create_dir_all(paths.cancel_dir()).unwrap();
-        std::fs::write(&mark, "").unwrap();
+        let out = w.run_in(&cancel_args("10"), &RealFs, &sender, &|_| ());
+        assert_eq!(field(result(&out), "outcome"), Some("done"));
     });
     assert_eq!(out.exit_code, 130, "{:?}", out.lines);
     assert_eq!(field(result(&out), "outcome"), Some("cancelled"));
     assert_eq!(told.borrow().len(), 1);
     assert!(!mark.exists());
+    assert!(!mark.with_extension("running").exists());
     assert_eq!(std::fs::read_to_string(file).unwrap(), PREVIOUS_STATE);
 }
 
@@ -1052,10 +1252,7 @@ fn an_eject_cancelled_after_taking_the_lock_records_cancelled() {
     assert!(action.get("ended_at").is_some());
 }
 
-#[test]
-fn a_fresh_confirmation_keeps_the_previous_last_action() {
-    let (w, paths) = set_up();
-    let sys = FakeSys::new(&w.home(), Steps::none());
+fn mounted_volume(paths: &Paths, sys: &FakeSys) -> (crate::testutil::Mounted, PathBuf) {
     let mount = paths.volumes_dir().join("devcache");
     let external = Paths::external_target(&mount);
     std::fs::create_dir_all(&external).unwrap();
@@ -1066,7 +1263,14 @@ fn a_fresh_confirmation_keeps_the_previous_last_action() {
     .unwrap();
     sys.uuids.borrow_mut().insert(mount.clone(), "U".to_owned());
     RealFs.replace_symlink(&external, &paths.link()).unwrap();
-    let fs = crate::testutil::Mounted(mount);
+    (crate::testutil::Mounted(mount), external)
+}
+
+#[test]
+fn a_fresh_confirmation_keeps_the_previous_last_action() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, external) = mounted_volume(&paths, &sys);
     let ctx = Ctx {
         paths: paths.clone(),
         fs: &fs,
@@ -1106,6 +1310,51 @@ fn a_fresh_confirmation_keeps_the_previous_last_action() {
 }
 
 #[test]
+fn a_confirmation_that_expires_waiting_for_the_lock_asks_again() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, external) = mounted_volume(&paths, &sys);
+    let state_file = paths.adapter_state_file();
+    std::fs::write(&state_file, PREVIOUS_STATE).unwrap();
+    let ctx = Ctx {
+        paths: paths.clone(),
+        fs: &fs,
+        sys: &sys,
+        exe: PathBuf::from("/a/dev-cache"),
+    };
+    let (token, expires_at) = token::issue(&ctx, "eject-force", &[]).unwrap();
+    let lock = std::cell::RefCell::new(Some(flock(&paths)));
+    let out = w.run_in(
+        &[
+            "run",
+            "eject-force",
+            "--confirm",
+            &token,
+            "--json",
+            "--contract",
+            "1",
+        ],
+        &fs,
+        &sys,
+        &|_| {
+            sys.now.set(
+                std::time::UNIX_EPOCH
+                    + std::time::Duration::from_secs(u64::try_from(expires_at).unwrap()),
+            );
+            lock.borrow_mut().take().unwrap().unlock().unwrap();
+        },
+    );
+    let result = result(&out);
+    assert_eq!(field(result, "outcome"), Some("needs_confirmation"));
+    assert_ne!(field(result, "token"), Some(token.as_str()));
+    assert_eq!(result.get("holders").unwrap().as_array().unwrap().len(), 0);
+    assert_eq!(std::fs::read_to_string(state_file).unwrap(), PREVIOUS_STATE);
+    assert_eq!(std::fs::read_link(paths.link()).unwrap(), external);
+    assert!(sys.signals.borrow().is_empty());
+    assert!(sys.unmounted.borrow().is_empty());
+}
+
+#[test]
 fn a_claimed_token_cannot_be_used_again_even_if_cleanup_fails() {
     let (w, paths) = set_up();
     let sys = FakeSys::new(&w.home(), Steps::none());
@@ -1118,7 +1367,12 @@ fn a_claimed_token_cannot_be_used_again_even_if_cleanup_fails() {
     let (token, _) = token::issue(&ctx, "eject-force", &[]).unwrap();
     let fs = crate::testutil::FailFs(Steps::failing_at(0));
     ctx.fs = &fs;
-    assert_eq!(token::take(&ctx, &token, "eject-force"), Some(Vec::new()));
+    assert!(
+        token::take(&ctx, &token, "eject-force")
+            .unwrap()
+            .holders
+            .is_empty()
+    );
     assert_eq!(token::take(&ctx, &token, "eject-force"), None);
 }
 
@@ -1177,7 +1431,11 @@ fn a_token_is_good_once_for_its_command_until_it_expires() {
     let (token, expires_at) = issue(&ctx, "eject-force", std::slice::from_ref(&holder)).unwrap();
     assert_eq!(token.len(), 32);
     assert_eq!(expires_at, crate::events::secs(sys.now()) + LIFE);
-    assert_eq!(take(&ctx, &token, "eject-force"), Some(vec![shown]));
+    let claimed = take(&ctx, &token, "eject-force").unwrap();
+    assert_eq!(
+        (claimed.expires_at, claimed.holders),
+        (expires_at, vec![shown])
+    );
     // Once.
     assert_eq!(take(&ctx, &token, "eject-force"), None);
     // For its command only, and used up by trying another.
@@ -1193,7 +1451,12 @@ fn a_token_is_good_once_for_its_command_until_it_expires() {
     sys.sleep(life);
     let (fresh, _) = issue(&ctx, "eject-force", &[]).unwrap();
     assert!(!paths.state_dir().join("confirm").join(&old).exists());
-    assert_eq!(take(&ctx, &fresh, "eject-force"), Some(Vec::new()));
+    assert!(
+        take(&ctx, &fresh, "eject-force")
+            .unwrap()
+            .holders
+            .is_empty()
+    );
     // Nothing but a token names a file.
     std::fs::write(paths.state_dir().join("x"), "{}").unwrap();
     for bad in ["../x", "", &"g".repeat(32), &"a".repeat(33)] {

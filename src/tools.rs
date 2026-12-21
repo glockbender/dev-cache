@@ -72,6 +72,15 @@ pub struct Tool {
     /// build`). A forced switch neither waits for nor stops them, only the
     /// other tools' processes.
     pub crosses_flip: bool,
+    /// Whether the switch onto the volume (the LaunchAgent's, `switch`'s)
+    /// waits for its processes, and for files open in its folder under the
+    /// local target. Go's do not hold it, for the reason [`Self::crosses_flip`]
+    /// gives: agent sessions run Go almost without pause, and a `go run`
+    /// program, mapped from the build cache, lives as long as it serves, so
+    /// the wait could last all day. Cargo and tart write in place, and a
+    /// Hugging Face or uv download renames into place: a flip under one
+    /// fails a large download.
+    pub switch_waits: bool,
     /// Cleanup after an unclean disconnect.
     pub recovery: Recovery,
     /// The oldest version of the tool that reads the setting, if any.
@@ -140,6 +149,7 @@ pub const TOOLS: &[Tool] = &[
         writers: &["go"],
         unsafe_to_mix: false,
         crosses_flip: true,
+        switch_waits: false,
         recovery: Recovery {
             recent: &[""],
             leftovers: &[],
@@ -165,6 +175,7 @@ pub const TOOLS: &[Tool] = &[
         writers: &["go"],
         unsafe_to_mix: false,
         crosses_flip: true,
+        switch_waits: false,
         recovery: Recovery {
             recent: &["cache/download"],
             leftovers: &[("cache/download", ".lock"), ("cache/download", ".tmp")],
@@ -182,6 +193,7 @@ pub const TOOLS: &[Tool] = &[
         writers: &["cargo", "rustc", "cargo-nextest", "cargo-llvm-cov"],
         unsafe_to_mix: true,
         crosses_flip: false,
+        switch_waits: true,
         // Final binaries stay in each workspace's target/. Cargo rebuilds a
         // unit whose output or fingerprint is missing, and rustc starts over
         // when its incremental state is incomplete.
@@ -211,6 +223,7 @@ pub const TOOLS: &[Tool] = &[
         writers: &["tart"],
         unsafe_to_mix: false,
         crosses_flip: false,
+        switch_waits: true,
         // VM disks are not cheap to rebuild; a VM recovers like after power loss.
         recovery: Recovery {
             recent: &[],
@@ -231,6 +244,7 @@ pub const TOOLS: &[Tool] = &[
         writers: &[],
         unsafe_to_mix: false,
         crosses_flip: true,
+        switch_waits: true,
         // A blob written just before the disconnect may be cut short, so
         // every hub file written then goes: blobs and refs, not the snapshot
         // links. A dangling link makes the hub download that file again; a
@@ -258,6 +272,7 @@ pub const TOOLS: &[Tool] = &[
         writers: &[],
         unsafe_to_mix: false,
         crosses_flip: true,
+        switch_waits: true,
         // uv writes through temporary folders and renames; nothing to clean.
         recovery: Recovery {
             recent: &[],
@@ -289,6 +304,8 @@ pub const TOOLS: &[Tool] = &[
         // Like Cargo's, a SwiftPM build folder is not content-addressed.
         unsafe_to_mix: true,
         crosses_flip: false,
+        // A build writes in place, as Cargo's does.
+        switch_waits: true,
         // A build rebuilds what is missing; a dependency clone in
         // `repositories/` cut short needs `swift package reset`, as it
         // would after any cut.
@@ -358,5 +375,17 @@ mod tests {
         let hf = find("huggingface").unwrap();
         assert_eq!(hf.mechanism, Mechanism::EnvVar("HF_HUB_CACHE"));
         assert_eq!(hf.value_suffix, "/hub");
+    }
+
+    #[test]
+    fn only_go_runs_on_across_a_switch_that_waits() {
+        let free: Vec<&str> = TOOLS
+            .iter()
+            .filter(|t| !t.switch_waits)
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(free, ["go-build", "go-mod"]);
+        // What the waiting switch lets through, a forced one does too.
+        assert!(TOOLS.iter().all(|t| t.switch_waits || t.crosses_flip));
     }
 }

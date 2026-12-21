@@ -189,11 +189,15 @@ impl Fs for RealFs {
 
     /// std's removal works through file descriptors and removes a link
     /// swapped in as a link; only a tree it cannot remove for lack of
-    /// permission is made writable, and removed again.
+    /// permission is made writable, and removed again. The pass and the
+    /// retry go on only while `path` is the folder it was when this began.
     fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        let seen = fs::symlink_metadata(path)?;
         match fs::remove_dir_all(path) {
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                make_tree_writable(path)?;
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && seen.is_dir() => {
+                let id = (seen.dev(), seen.ino());
+                writable_tree(path, Some(id), &mut Vec::new())?;
+                still(path, id)?;
                 fs::remove_dir_all(path)
             }
             other => other,
@@ -205,6 +209,14 @@ impl Fs for RealFs {
 /// systems use other values; this tool runs only on macOS.
 #[cfg(target_os = "macos")]
 const O_NOFOLLOW: i32 = 0x0100;
+
+/// `O_DIRECTORY` of macOS's `<fcntl.h>`: opening anything but a folder
+/// fails at once, so a named pipe swapped in cannot block the open.
+#[cfg(target_os = "macos")]
+const O_DIRECTORY: i32 = 0x0010_0000;
+
+/// A folder's device and inode.
+type Id = (u64, u64);
 
 /// Gives the owner full access to the folder `path` if it lacks it.
 ///
@@ -227,68 +239,80 @@ pub fn make_writable(path: &Path) -> io::Result<()> {
 }
 
 /// Gives the owner full access to the folder `path`, looked at as `seen`,
-/// through a handle opened without following a link, once that handle is
-/// checked to be the folder looked at.
+/// through a handle opened as a folder without following a link, once
+/// that handle is checked to be the folder looked at.
 ///
 /// # Errors
-/// Any I/O error; `path` is a link, or another folder than `seen`.
+/// Any I/O error; `path` is a link, not a folder, or another folder than
+/// `seen`.
 fn writable_as_seen(path: &Path, seen: &fs::Metadata) -> io::Result<()> {
     let dir = OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(O_NOFOLLOW | O_DIRECTORY)
         .open(path)?;
     let now = dir.metadata()?;
     if (now.dev(), now.ino()) != (seen.dev(), seen.ino()) {
-        return Err(io::Error::other(format!(
-            "{} changed while it was made writable; left as it is",
-            path.display()
-        )));
+        return Err(changed(path));
     }
     dir.set_permissions(fs::Permissions::from_mode(
         seen.permissions().mode() | 0o700,
     ))
 }
 
-/// Makes every folder of the tree at `path` writable for its owner, each
-/// as [`make_writable`] does. The tree is walked by name, and the folders
-/// above each one are checked, right before it is changed, to be those
-/// listed: a folder swapped for a link meanwhile stops the walk. Only a
-/// swap in the instant between that check and the change leads it outside,
-/// where it makes a folder writable for its owner and removes nothing.
-/// Entries that vanish meanwhile (a build deleting its temporary files)
-/// are skipped.
-fn make_tree_writable(path: &Path) -> io::Result<()> {
-    writable_tree(path, &mut Vec::new())
+/// Checks that `path` is still the folder `id`, not swapped meanwhile.
+fn still(path: &Path, id: Id) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() || (meta.dev(), meta.ino()) != id {
+        return Err(changed(path));
+    }
+    Ok(())
 }
 
-/// [`make_tree_writable`] for `path`, the folders above it being `above`
-/// with their device and inode.
-fn writable_tree(path: &Path, above: &mut Vec<(PathBuf, (u64, u64))>) -> io::Result<()> {
+fn changed(path: &Path) -> io::Error {
+    io::Error::other(format!(
+        "{} changed while it was made writable; left as it is",
+        path.display()
+    ))
+}
+
+/// Makes every folder of the tree at `path` writable for its owner, each
+/// as [`make_writable`] does; `path` must be the folder `expected`, when
+/// given. The tree is walked by name, and the folders above each one are
+/// checked, right before it is looked at, to be those listed: a folder
+/// swapped for a link or another folder meanwhile stops the walk. Only a
+/// swap in the instant between that check and the change leads it outside,
+/// where it makes a folder writable for its owner. Entries that vanish
+/// meanwhile (a build deleting its temporary files) are skipped.
+fn writable_tree(
+    path: &Path,
+    expected: Option<Id>,
+    above: &mut Vec<(PathBuf, Id)>,
+) -> io::Result<()> {
     let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
     for (dir, id) in above.iter() {
-        let meta = fs::symlink_metadata(dir)?;
-        if !meta.is_dir() || (meta.dev(), meta.ino()) != *id {
-            return Err(io::Error::other(format!(
-                "{} changed while it was made writable; left as it is",
-                dir.display()
-            )));
-        }
+        still(dir, *id)?;
     }
-    make_writable(path)?;
     let meta = match fs::symlink_metadata(path) {
         Err(e) if gone(&e) => return Ok(()),
         other => other?,
     };
+    let id = (meta.dev(), meta.ino());
+    if expected.is_some_and(|e| e != id) {
+        return Err(changed(path));
+    }
     if !meta.is_dir() {
         return Ok(());
+    }
+    if meta.permissions().mode() & 0o700 != 0o700 {
+        writable_as_seen(path, &meta)?;
     }
     let entries = match fs::read_dir(path) {
         Err(e) if gone(&e) => return Ok(()),
         other => other?,
     };
-    above.push((path.to_path_buf(), (meta.dev(), meta.ino())));
+    above.push((path.to_path_buf(), id));
     for entry in entries {
-        writable_tree(&entry?.path(), above)?;
+        writable_tree(&entry?.path(), None, above)?;
     }
     above.pop();
     Ok(())
@@ -388,6 +412,50 @@ mod tests {
         assert_eq!(mode(&folder), 0o755);
         // Nothing there is nothing to do.
         RealFs.make_writable(&dir.path().join("gone")).unwrap();
+    }
+
+    #[test]
+    fn the_writable_pass_stops_when_a_folder_is_not_the_one_listed() {
+        let dir = TempDir::new();
+        let tree = dir.path().join("tree");
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        fs::set_permissions(tree.join("sub"), fs::Permissions::from_mode(0o555)).unwrap();
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        // A folder above that is not the one listed.
+        let other = dir.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        let err = writable_tree(&tree.join("sub"), None, &mut vec![(other, (0, 0))]).unwrap_err();
+        assert!(err.to_string().contains("changed while"), "{err}");
+        assert_eq!(mode(&tree.join("sub")), 0o555);
+        // The tree itself not the folder expected.
+        let err = writable_tree(&tree, Some((0, 0)), &mut Vec::new()).unwrap_err();
+        assert!(err.to_string().contains("changed while"), "{err}");
+        assert_eq!(mode(&tree.join("sub")), 0o555);
+        writable_tree(&tree, None, &mut Vec::new()).unwrap();
+        assert_eq!(mode(&tree.join("sub")), 0o755);
+    }
+
+    #[test]
+    fn a_named_pipe_in_place_of_a_folder_fails_at_once() {
+        let dir = TempDir::new();
+        let folder = dir.path().join("a");
+        fs::create_dir_all(&folder).unwrap();
+        let seen = fs::symlink_metadata(&folder).unwrap();
+        let pipe = dir.path().join("pipe");
+        let made = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let opened = pipe.clone();
+        std::thread::spawn(move || tx.send(writable_as_seen(&opened, &seen).is_err()));
+        let Ok(failed) = rx.recv_timeout(Duration::from_secs(5)) else {
+            // Let the blocked open go, then fail.
+            drop(OpenOptions::new().write(true).open(&pipe));
+            panic!("opening a named pipe blocked");
+        };
+        assert!(failed);
     }
 
     #[test]

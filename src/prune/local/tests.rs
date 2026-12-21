@@ -575,6 +575,11 @@ fn each_unit_goes_in_a_guarded_step_of_its_own() {
             &format!("{module}/sub/f.go"),
             "go-mod/cache/download/example.com/m/@v/v1.0.0.zip",
             "go-mod/cache/download/example.com/n/@v/v1.0.0.zip",
+            // A module path of five parts: its downloads are eight levels down.
+            "go-mod/cache/download/github.com/aws/sdk/service/s3/@v/v1.0.0.zip",
+            // Three levels down for the other tools.
+            "huggingface/models--a--b/blobs/x",
+            "huggingface/models--a--b/snapshots/r/f",
         ],
     );
     // Go leaves an extracted module read-only.
@@ -598,12 +603,19 @@ fn each_unit_goes_in_a_guarded_step_of_its_own() {
             &format!("{build}/incremental/m-1/s-1"),
             "go-mod/cache/download/example.com/m/@v",
             "go-mod/cache/download/example.com/n/@v",
+            "go-mod/cache/download/github.com/aws/sdk/service/s3/@v",
             module,
+            "huggingface/models--a--b/snapshots/r",
         ]
         .map(|p| local.join(p))
     );
     let files = rec.paths("file");
-    for file in ["go-build/00/a", "go-build/00/b", "go-build/out"] {
+    for file in [
+        "go-build/00/a",
+        "go-build/00/b",
+        "go-build/out",
+        "huggingface/models--a--b/blobs/x",
+    ] {
         assert!(files.contains(&local.join(file)), "{file}: {files:?}");
     }
     for file in [
@@ -646,6 +658,33 @@ fn a_folder_swapped_for_a_link_while_emptied_leads_nowhere_outside() {
             cache.join("download"),
             "a link or a file, not followed".to_owned()
         )]
+    );
+}
+
+#[test]
+fn a_folder_swapped_for_another_while_emptied_is_left_alone() {
+    let w = World::new();
+    let local = w.paths.local_target();
+    let cache = local.join("go-mod/cache");
+    lay_out(&local, &["go-mod/cache/download/a.zip"]);
+    // Swapped, once listed and made writable, for a folder of the same
+    // shape: what it holds was never listed.
+    let rec = Recording::new(|what, path| {
+        if what == "writable" && path == cache {
+            swap_for_link(&cache, Path::new("unused"));
+            fs::remove_file(&cache).unwrap();
+            lay_out(&cache, &["download/new.zip"]);
+        }
+    });
+    let yes = |_: &[Size]| Ok(true);
+    let done = prune(&w.ctx_with(&rec), &w.state, &|| w.ready(), false, &yes).unwrap();
+    assert!(cache.join("download/new.zip").exists());
+    assert_eq!(done.failed.len(), 1, "{:?}", done.failed);
+    assert_eq!(done.failed[0].0, cache.join("download"));
+    assert!(
+        done.failed[0].1.contains("changed while it was emptied"),
+        "{:?}",
+        done.failed
     );
 }
 

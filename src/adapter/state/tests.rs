@@ -867,7 +867,7 @@ fn access_is_written_once_granted_with_since_when_the_volume_does_not_answer() {
     assert!(w.file().get("access").is_none());
     std::fs::write(
         w.paths.access_file(),
-        r#"{"version": 1, "state": "granted", "certificate_sha1": "ABC", "changed_at": 7}"#,
+        r#"{"version": 1, "state": "granted", "requirement": "x", "certificate_sha1": "ABC", "changed_at": 7}"#,
     )
     .unwrap();
     w.write(&Update::default());

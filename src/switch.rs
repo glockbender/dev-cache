@@ -869,12 +869,19 @@ fn run_as(ctx: &Ctx<'_>, state: &State, wait: Duration, by: By) -> Result<Switch
 fn reach(ctx: &Ctx<'_>, state: &State, by: By) -> Result<Volume> {
     let left = "~/dev-cache is left as it is";
     match access::gate(ctx) {
-        Gate::Open => Ok(volume::probe(
-            ctx.fs,
-            ctx.sys,
-            &ctx.paths,
-            state.volume_uuid.as_deref(),
-        )),
+        Gate::Open => {
+            // The hang watcher looks from now on, whatever the gate says
+            // later in this run: a binary replaced meanwhile, or codesign
+            // failing, must not keep it from leaving a volume this run
+            // may block on.
+            watch::WATCH.may_reach();
+            Ok(volume::probe(
+                ctx.fs,
+                ctx.sys,
+                &ctx.paths,
+                state.volume_uuid.as_deref(),
+            ))
+        }
         // macOS would ask the LaunchAgent, maybe with nobody at the Mac:
         // nothing of the volume is touched, and the link goes local.
         Gate::Closed(_) if by == By::Agent => Ok(volume::untouched(ctx.fs, &ctx.paths)),
@@ -882,15 +889,20 @@ fn reach(ctx: &Ctx<'_>, state: &State, by: By) -> Result<Volume> {
         // run would undo a move to the volume, with a recovery on each
         // return; and this may be another build, which would move the link
         // off a volume the LaunchAgent may reach.
-        Gate::Closed(why) => Err(Error::new(format!(
-            "{why}; {left}. `dev-cache adapter grant-access --json --contract 1`, run by the \
-             installed dev-cache, or Agent Watch asks for access"
-        ))),
+        Gate::Closed(why) => {
+            // Told now: the line says why the switch failed, not that
+            // access cannot be checked.
+            note_unknown(ctx, None);
+            Err(Error::new(format!(
+                "{why}; {left}. `dev-cache adapter grant-access --json --contract 1`, run by \
+                 the installed dev-cache, or Agent Watch asks for access"
+            )))
+        }
         // Leaving the volume would cost a recovery on the way back, and
         // builds running would go on without the caches they had: a failed
         // run costs nothing, and the next one looks again.
         Gate::Unknown(why) => {
-            note_unknown(ctx, &why);
+            note_unknown(ctx, Some(&why));
             Err(Error::new(format!(
                 "{why}; {left}, and the LaunchAgent's next run looks again"
             )))
@@ -899,11 +911,11 @@ fn reach(ctx: &Ctx<'_>, state: &State, by: By) -> Result<Volume> {
 }
 
 /// Records in the event file since when, and why, a switch could not tell
-/// whether it may reach the volume.
-fn note_unknown(ctx: &Ctx<'_>, why: &str) {
+/// whether it may reach the volume; with `None`, that it can tell again.
+fn note_unknown(ctx: &Ctx<'_>, why: Option<&str>) {
     watch::guarded(|| {
         let mut ev = Events::load(ctx.fs, &ctx.paths);
-        if ev.from_newer_version() {
+        if ev.from_newer_version() || (why.is_none() && ev.access_unknown.is_none()) {
             return;
         }
         let since = ev
@@ -912,10 +924,8 @@ fn note_unknown(ctx: &Ctx<'_>, why: &str) {
             .and_then(|u| u.get("since"))
             .and_then(Json::as_i64)
             .unwrap_or_else(|| events::secs(ctx.sys.now()));
-        ev.access_unknown = Some(Json::obj([
-            ("since", Json::Int(since)),
-            ("text", Json::str(why)),
-        ]));
+        ev.access_unknown =
+            why.map(|why| Json::obj([("since", Json::Int(since)), ("text", Json::str(why))]));
         if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
             ctx.log(&format!("could not record that access cannot be told: {e}"));
         }
@@ -2949,6 +2959,17 @@ mod tests {
         access(&w, access::State::Granted, Some(REQUIREMENT));
         agent(&w).unwrap();
         assert_eq!(w.sys.probes.get(), 1);
+
+        // The hang watcher looks only once the run's switch found that it
+        // may reach the volume.
+        let watched = |state| {
+            access(&w, state, Some(REQUIREMENT));
+            let _lock = lock::acquire(&w.paths, &w.sys, LOCK_TIMEOUT).unwrap();
+            run_for_agent(&w.ctx(&RealFs), &w.state).unwrap();
+            watch::WATCH.watched(true).is_some()
+        };
+        assert!(!watched(access::State::Denied));
+        assert!(watched(access::State::Granted));
     }
 
     #[test]
@@ -3026,6 +3047,16 @@ mod tests {
         let err = agent(&w).unwrap_err();
         assert!(err.message().contains("Is a directory"), "{err:?}");
         assert_eq!(w.link(), Some(Paths::external_target(&mount)));
+        // A refusal that can say why says that instead.
+        fs::remove_dir(w.paths.access_file()).unwrap();
+        access(&w, access::State::Denied, Some(REQUIREMENT));
+        run(&ctx, Duration::ZERO).unwrap_err();
+        assert_eq!(w.events().access_unknown, None);
+        assert_eq!(status(&w).1, "Caches: devcache — switch failed");
+        fs::remove_file(w.paths.access_file()).unwrap();
+        fs::create_dir(w.paths.access_file()).unwrap();
+        agent(&w).unwrap_err();
+        assert!(w.events().access_unknown.is_some());
         // Once it can be told, the next run switches as ever, and the
         // record of it goes.
         fs::remove_dir(w.paths.access_file()).unwrap();

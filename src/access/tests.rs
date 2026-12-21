@@ -126,14 +126,26 @@ fn a_record_that_cannot_be_read_tells_nothing() {
     let sys = FakeSys::new(paths.home(), Steps::none());
     let ctx = ctx(&paths, &sys);
     std::fs::create_dir_all(paths.state_dir()).unwrap();
-    for text in [
-        "not json",
-        r#"{"version": 2, "state": "granted", "requirement": null}"#,
-        r#"{"version": 1, "state": "maybe"}"#,
+    for (text, says) in [
+        ("not json", "not a record"),
+        (
+            r#"{"version": 2, "state": "granted", "requirement": null}"#,
+            "not a record",
+        ),
+        (
+            r#"{"version": 1, "state": "maybe", "requirement": null}"#,
+            "not a record",
+        ),
+        // Written before the requirement was compared: `null` would be a
+        // program not signed at all.
+        (
+            r#"{"version": 1, "state": "granted", "certificate_sha1": null, "changed_at": 1}"#,
+            "names no designated requirement",
+        ),
     ] {
         std::fs::write(paths.access_file(), text).unwrap();
         let why = Record::load(ctx.fs, &paths).unwrap_err();
-        assert!(why.contains("not a record"), "{why}");
+        assert!(why.contains(says), "{why}");
         match gate(&ctx) {
             Gate::Unknown(why) => assert!(why.contains("access.json"), "{why}"),
             other => panic!("{text}: {other:?}"),
@@ -282,21 +294,36 @@ fn only_the_answer_of_this_run_counts() {
 
 #[test]
 fn a_job_that_cannot_answer_fails_at_once() {
-    for (job, says, within) in [
+    let starting = JobInfo {
+        running: false,
+        runs: 1,
+        last_exit: "(never exited)".to_owned(),
+    };
+    for (job, says, from, within) in [
         // It ran and ended: it could not write, or did not get that far.
         (
             Some(ended(1, "1")),
             "ended without an answer (exit code 1)",
+            Duration::ZERO,
+            QUIET,
+        ),
+        (
+            Some(ended(1, "signal Killed: 9")),
+            "ended without an answer (signal Killed: 9)",
+            Duration::ZERO,
             QUIET,
         ),
         // launchd dropped it.
-        (None, "no longer has", QUIET),
-        // launchd never started it.
+        (None, "no longer has", Duration::ZERO, QUIET),
+        // launchd never started it, or did not get it running: no exit
+        // code yet, so not taken for one that ended.
         (
             Some(ended(0, "(never exited)")),
             "did not start",
+            START,
             START + QUIET,
         ),
+        (Some(starting), "did not start", START, START + QUIET),
     ] {
         let dir = TempDir::new();
         let paths = test_paths(&dir);
@@ -309,7 +336,7 @@ fn a_job_that_cannot_answer_fails_at_once() {
         let err = grant(&ctx, false, &|| ()).unwrap_err();
         assert!(err.message().contains(says), "{err:?}");
         let waited = sys.now.get().duration_since(start).unwrap();
-        assert!(waited < within, "{says}: {waited:?}");
+        assert!(from <= waited && waited < within, "{says}: {waited:?}");
         // The job it started, and only that, is removed.
         assert_eq!(*sys.jobs_stopped.borrow(), [probe_label()]);
         no_probe_files(&paths);
@@ -374,7 +401,15 @@ fn a_second_grant_access_leaves_the_first_ones_job_alone() {
     let [plist, result] = paths.access_probe_files();
     std::fs::write(&plist, "plist").unwrap();
     std::fs::write(&result, "{}").unwrap();
+    // It waits a moment, as a LaunchAgent run that removes a job left
+    // behind holds the claim that long, then gives up.
+    let start = sys.now.get();
     assert_eq!(grant(&ctx, false, &never).unwrap(), Outcome::Busy);
+    let waited = sys.now.get().duration_since(start).unwrap();
+    assert!(
+        CLAIM_WAIT <= waited && waited < CLAIM_WAIT + Duration::from_secs(1),
+        "{waited:?}"
+    );
     // Nor does a LaunchAgent run touch them.
     clean(&ctx).unwrap();
     assert!(sys.jobs.borrow().is_empty());
@@ -393,18 +428,21 @@ fn a_job_left_behind_is_removed_once_its_process_ended() {
     set_up(&ctx);
     let [plist, result] = paths.access_probe_files();
     std::fs::write(&plist, "plist").unwrap();
-    // Its process still waits for an answer: launchd would wait for it, so
-    // it is left, and a grant-access cannot start its own.
-    *sys.job.borrow_mut() = Some(JobInfo {
-        running: true,
-        runs: 1,
-        last_exit: "(never exited)".to_owned(),
-    });
-    clean(&ctx).unwrap();
-    assert_eq!(grant(&ctx, false, &never).unwrap(), Outcome::Busy);
-    assert!(sys.jobs.borrow().is_empty());
-    assert!(sys.jobs_stopped.borrow().is_empty());
-    assert!(plist.exists());
+    // Its process still waits for an answer, or launchd is starting it:
+    // launchd would wait for it, so it is left, and a grant-access cannot
+    // start its own.
+    for running in [true, false] {
+        *sys.job.borrow_mut() = Some(JobInfo {
+            running,
+            runs: 1,
+            last_exit: "(never exited)".to_owned(),
+        });
+        clean(&ctx).unwrap();
+        assert_eq!(grant(&ctx, false, &never).unwrap(), Outcome::Busy);
+        assert!(sys.jobs.borrow().is_empty());
+        assert!(sys.jobs_stopped.borrow().is_empty());
+        assert!(plist.exists());
+    }
     // Answered or not, once it ended it goes, with its files.
     *sys.job.borrow_mut() = Some(ended(1, "0"));
     std::fs::write(&result, "{}").unwrap();
@@ -416,6 +454,14 @@ fn a_job_left_behind_is_removed_once_its_process_ended() {
     clean(&ctx).unwrap();
     assert_eq!(sys.jobs_stopped.borrow().len(), 1);
     no_probe_files(&paths);
+    // Without the property list there is no job: nothing runs, and no
+    // lock file is made.
+    std::fs::remove_file(paths.access_probe_lock()).unwrap();
+    *sys.job.borrow_mut() = Some(ended(1, "0"));
+    let looks = sys.access_looks.get();
+    clean(&ctx).unwrap();
+    assert_eq!(sys.access_looks.get(), looks);
+    assert!(!paths.access_probe_lock().exists());
 }
 
 #[test]
@@ -449,6 +495,46 @@ fn the_probe_tells_a_denial_from_other_errors() {
     // A folder's own permissions give EACCES.
     let (outcome, text) = verdict(mount, Err(std::io::Error::from_raw_os_error(13)));
     assert_eq!(outcome, "failed", "{text}");
+
+    // Denied already at the mount point: not taken for a volume that is
+    // not there.
+    let dir = TempDir::new();
+    let paths = Paths::new(
+        PathBuf::from("/"),
+        dir.path().to_path_buf(),
+        "devcache".to_owned(),
+    );
+    let mount = dir.path().join("devcache");
+    std::fs::create_dir(&mount).unwrap();
+    let (outcome, text) = found(&Refused(mount), &paths);
+    assert_eq!(outcome, "denied", "{text}");
+}
+
+/// The real file system, where macOS refuses to look at `0`.
+struct Refused(PathBuf);
+
+impl Fs for Refused {
+    fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+        RealFs.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+        RealFs.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.remove_dir_all(path)
+    }
+    fn symlink_metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
+        if path == self.0 {
+            return Err(std::io::Error::from_raw_os_error(EPERM));
+        }
+        RealFs.symlink_metadata(path)
+    }
 }
 
 #[test]

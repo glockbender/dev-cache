@@ -284,6 +284,9 @@ pub struct FakeSys {
     pub job_started: RefCell<Option<JobInfo>>,
     /// Makes launchd drop a job once started: `job_info` gives `None`.
     pub job_dropped: Cell<bool>,
+    /// How many times `job_info` and `designated` ran: each is a
+    /// `launchctl` or `codesign` process on the real system.
+    pub access_looks: Cell<u32>,
     /// Makes `job_start` fail.
     pub job_error: RefCell<Option<String>>,
     /// The labels of the jobs stopped.
@@ -384,6 +387,7 @@ impl FakeSys {
             job: RefCell::default(),
             job_started: RefCell::default(),
             job_dropped: Cell::default(),
+            access_looks: Cell::default(),
             job_error: RefCell::default(),
             jobs_stopped: RefCell::default(),
             job_stop_error: RefCell::default(),
@@ -527,6 +531,7 @@ impl Sys for FakeSys {
         self.signature.borrow().clone().map_err(Error::new)
     }
     fn designated(&self, _program: &Path) -> Result<Designated> {
+        self.access_looks.set(self.access_looks.get() + 1);
         self.designated.borrow().clone().map_err(Error::new)
     }
     fn job_start(&self, plist: &Path) -> Result<()> {
@@ -582,6 +587,7 @@ impl Sys for FakeSys {
         Ok(())
     }
     fn job_info(&self, _label: &str) -> Result<Option<JobInfo>> {
+        self.access_looks.set(self.access_looks.get() + 1);
         Ok(self.job.borrow().clone())
     }
     fn processes_named(&self, names: &[&str]) -> Result<Vec<Proc>> {

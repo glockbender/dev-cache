@@ -2,7 +2,7 @@
 //! login and every minute (to finish a deferred switch).
 
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::app::Ctx;
@@ -109,6 +109,33 @@ pub fn xml(text: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+/// `text` read back from a property list: [`xml`] undone.
+fn unxml(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// The program the installed LaunchAgent runs, when its property list can
+/// be read and names one.
+#[must_use]
+pub fn program(ctx: &Ctx<'_>) -> Option<PathBuf> {
+    let text = ctx.fs.read_to_string(&ctx.paths.agent_plist()).ok()?;
+    let (_, rest) = text.split_once("<key>ProgramArguments</key>")?;
+    let (_, rest) = rest.split_once("<string>")?;
+    let (exe, _) = rest.split_once("</string>")?;
+    Some(PathBuf::from(unxml(exe)))
+}
+
+/// Another copy of dev-cache than this one, which the LaunchAgent runs:
+/// this one then changes nothing the service relies on.
+#[must_use]
+pub fn other_copy(ctx: &Ctx<'_>) -> Option<PathBuf> {
+    program(ctx).filter(|p| *p != ctx.exe)
 }
 
 /// The property list for `exe`.
@@ -334,6 +361,24 @@ mod tests {
         sys.kickstart.set(false);
         let r = first_access(&ctx, mount, &say);
         assert_eq!(r, "the LaunchAgent reached /V/devcache");
+    }
+
+    #[test]
+    fn another_copy_is_the_program_the_installed_plist_names() {
+        let dir = TempDir::new();
+        let (paths, sys) = setup(&dir);
+        let mut ctx = ctx(&paths, &sys);
+        // None installed: no copy is the service's.
+        assert_eq!(other_copy(&ctx), None);
+        let theirs = PathBuf::from("/opt/b <&> 'c' \"d\"/dev-cache");
+        std::fs::create_dir_all(paths.launch_agents_dir()).unwrap();
+        std::fs::write(paths.agent_plist(), plist_text(&theirs, &paths)).unwrap();
+        assert_eq!(program(&ctx), Some(theirs.clone()));
+        assert_eq!(other_copy(&ctx), Some(theirs.clone()));
+        ctx.exe = theirs;
+        assert_eq!(other_copy(&ctx), None);
+        std::fs::write(paths.agent_plist(), "<plist/>").unwrap();
+        assert_eq!(other_copy(&ctx), None);
     }
 
     #[test]

@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use super::{End, Env, Ran, env_paths};
+use super::{End, Env, Ran, env_paths, other_copy};
 use crate::access::{self, Gate};
 use crate::app::Ctx;
 use crate::doctor::{self, Level};
@@ -75,6 +75,12 @@ pub(super) fn run(env: &Env<'_>, action: &str, progress: &dyn Fn(&Json)) -> Ran 
         sys: env.sys,
         exe: env.exe.clone(),
     };
+    // Checking changes nothing.
+    if action != "doctor"
+        && let Some(ran) = other_copy(&ctx)
+    {
+        return ran;
+    }
     match access::gate(&ctx) {
         Gate::Open => {}
         Gate::Closed(why) => {

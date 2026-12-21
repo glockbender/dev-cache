@@ -894,3 +894,43 @@ fn a_long_text_is_cut_at_a_character() {
     let line = End::Failed.result(&"x".repeat(100_000)).to_line();
     assert!(line.len() < 5000, "{}", line.len());
 }
+
+#[test]
+fn a_copy_the_service_does_not_run_changes_nothing_but_checks() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    std::fs::create_dir_all(paths.launch_agents_dir()).unwrap();
+    let theirs = Path::new("/opt/homebrew/bin/dev-cache");
+    std::fs::write(
+        paths.agent_plist(),
+        crate::agent::plist_text(theirs, &paths),
+    )
+    .unwrap();
+    for args in [&EJECT[..], &["grant-access", "--json", "--contract", "1"]] {
+        let out = w.run_in(args, &RealFs, &sys, &|line| panic!("progress {line:?}"));
+        let r = result(&out);
+        assert_eq!(out.exit_code, 1, "{args:?}");
+        assert_eq!(field(r, "code"), Some("other_copy"), "{args:?}");
+        assert!(
+            field(r, "text")
+                .unwrap()
+                .contains("/opt/homebrew/bin/dev-cache")
+        );
+    }
+    // Checking is not refused.
+    let out = w.run_in(
+        &["run", "doctor", "--json", "--contract", "1"],
+        &RealFs,
+        &sys,
+        &|_| (),
+    );
+    assert_ne!(field(result(&out), "code"), Some("other_copy"));
+    // The service's own copy goes on: no disk.
+    std::fs::write(
+        paths.agent_plist(),
+        crate::agent::plist_text(Path::new("/a/dev-cache"), &paths),
+    )
+    .unwrap();
+    let out = w.run_in(&EJECT, &RealFs, &sys, &|_| ());
+    assert_eq!(field(result(&out), "code"), Some("no_volume"));
+}

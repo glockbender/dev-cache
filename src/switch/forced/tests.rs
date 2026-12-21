@@ -156,7 +156,8 @@ fn it_stops_cargo_and_flips_while_go_runs_without_listing_open_files() {
     assert!(
         lines
             .iter()
-            .any(|l| l.starts_with("moved while these Go commands ran: go (3);")),
+            .any(|l| l.starts_with("moved at ")
+                && l.contains(" while these Go commands ran: go (3);")),
         "{lines:?}"
     );
     let stopped = ev.stopped.as_ref().unwrap();

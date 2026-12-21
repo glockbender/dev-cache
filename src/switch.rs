@@ -96,6 +96,9 @@ pub struct Crossed {
     pub at: i64,
     /// What ran then.
     pub ran: Ran,
+    /// `at` on this Mac's clock, `HH:MM:SS`, for people. Not in the JSON:
+    /// whoever reads the record back asks the clock again.
+    pub clock: Option<String>,
 }
 
 /// What a look for the commands around a flip found.
@@ -160,7 +163,11 @@ impl Crossed {
                     .collect::<Option<Vec<_>>>()?,
             ),
         };
-        Some(Self { at, ran })
+        Some(Self {
+            at,
+            ran,
+            clock: None,
+        })
     }
 
     /// The commands as `name (pid)`, at most `max` of them, the rest
@@ -294,8 +301,13 @@ impl Switch {
                 )
             }
         });
-        if let Some(ran) = self.crossed.as_ref().and_then(Crossed::ran_text) {
-            lines.push(format!("moved {ran}"));
+        if let Some(c) = &self.crossed
+            && let Some(ran) = c.ran_text()
+        {
+            lines.push(c.clock.as_ref().map_or_else(
+                || format!("moved {ran}"),
+                |clock| format!("moved at {clock} {ran}"),
+            ));
         }
         lines.push(format!("volume: {}", self.volume.describe()));
         lines
@@ -1563,7 +1575,11 @@ fn crossed(ctx: &Ctx<'_>, names: &[&str], before: Result<Vec<ProcInfo>>) -> Cros
             Crossed::named(procs, usize::MAX)
         ));
     }
-    Crossed { at, ran }
+    Crossed {
+        clock: ctx.sys.local_clock(at),
+        at,
+        ran,
+    }
 }
 
 /// Waits until `deadline` for [`busy`] to find nothing. Returns whether it
@@ -3230,12 +3246,12 @@ mod tests {
             Ran::Listed(vec![go_info(7, 1_000), go_info(8, 2_000)])
         );
         assert_eq!(crossed.at, flipped_at(&w.ctx(&RealFs)).unwrap());
+        let clock = crossed.clock.clone().unwrap();
         assert!(
-            s.lines().contains(
-                &"moved while these Go commands ran: go (7), go (8); one that failed then can \
-                  simply be rerun"
-                    .to_owned()
-            ),
+            s.lines().contains(&format!(
+                "moved at {clock} while these Go commands ran: go (7), go (8); one that failed \
+                 then can simply be rerun"
+            )),
             "{:?}",
             s.lines()
         );

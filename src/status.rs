@@ -50,19 +50,9 @@ pub struct Status {
     pub hung_since: Option<i64>,
     /// The flip that put the link where it is now, onto the volume, while
     /// the record of the Go commands that ran across it stands.
-    pub moved: Option<Moved>,
+    pub moved: Option<switch::Crossed>,
     /// The time of this status, in seconds since 1970.
     pub now: i64,
-}
-
-/// The flip that put the link onto the volume, as the event file records
-/// it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Moved {
-    /// When, and the Go commands that ran across it.
-    pub crossed: switch::Crossed,
-    /// Its time on this Mac's clock, `HH:MM:SS`.
-    pub clock: Option<String>,
 }
 
 /// A dirty flag an eject cleared before an unmount it did not see through,
@@ -162,13 +152,12 @@ pub(crate) fn cleared(ctx: &Ctx<'_>, volume: &Volume, expected: Option<&str>) ->
 impl Status {
     /// When the link moved onto the volume, and what Go commands ran then:
     /// what a session whose `go` command failed oddly looks for.
-    fn moved_line(&self, m: &Moved) -> String {
-        let c = &m.crossed;
+    fn moved_line(&self, c: &switch::Crossed) -> String {
         let ago = match self.now - c.at {
             s if s < 120 => format!("{} s ago", s.max(0)),
             _ => ago(self.now, c.at),
         };
-        let when = m
+        let when = c
             .clock
             .as_ref()
             .map_or_else(|| ago.clone(), |clock| format!("at {clock} ({ago})"));
@@ -250,7 +239,7 @@ impl Status {
                 "crossed",
                 self.moved
                     .as_ref()
-                    .map_or(Json::Null, |m| m.crossed.to_json()),
+                    .map_or(Json::Null, switch::Crossed::to_json),
             ),
             (
                 "tools",
@@ -421,9 +410,9 @@ pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
         _ => switch::Busy::default(),
     };
     let ev = Events::load(ctx.fs, &ctx.paths);
-    let moved = crossed(ctx, &ev, link.as_deref()).map(|crossed| Moved {
-        clock: ctx.sys.local_clock(crossed.at),
-        crossed,
+    let moved = crossed(ctx, &ev, link.as_deref()).map(|c| switch::Crossed {
+        clock: ctx.sys.local_clock(c.at),
+        ..c
     });
     Ok(Status {
         moved,
@@ -528,7 +517,14 @@ mod tests {
         };
         let record = |ran: switch::Ran, at: i64| {
             Events {
-                crossed: Some(switch::Crossed { at, ran }.to_json()),
+                crossed: Some(
+                    switch::Crossed {
+                        at,
+                        ran,
+                        clock: None,
+                    }
+                    .to_json(),
+                ),
                 ..Events::default()
             }
             .save(&RealFs, &paths)

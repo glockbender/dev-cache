@@ -314,6 +314,32 @@ fn with_a_recovery_owed_a_writer_there_holds_it_until_stopped() {
 }
 
 #[test]
+fn with_a_recovery_owed_a_writer_ps_does_not_show_yet_is_looked_for_again() {
+    let w = World::new();
+    owing(&w);
+    // Found by lsof, missing from the table read before it.
+    w.sys.open.borrow_mut().push((
+        w.external().join("go-build/x"),
+        Proc {
+            pid: 3,
+            name: "go".into(),
+        },
+    ));
+    let before = w.sys.lsof_runs.get();
+    let s = w.force(&never).unwrap();
+    assert!(matches!(&s.outcome, Outcome::Deferred(p) if p[0].pid == 3));
+    assert_eq!(code(&s), Some("held".to_owned()));
+    assert!(s.recovery.is_none(), "nothing recovered under it");
+    assert_eq!(w.sys.lsof_runs.get() - before, ROUNDS + 1);
+    // Once ps shows it, it is asked about.
+    w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+    let asked = Cell::new(0);
+    let s = w.force(&answering(false, &asked)).unwrap();
+    assert_eq!(asked.get(), 1);
+    assert_eq!(s.forced.as_ref().unwrap().holders[0].proc.pid, 3);
+}
+
+#[test]
 fn on_the_volume_already_it_stops_nothing() {
     let w = World::new();
     switch::apply(&w.ctx(), &w.state, w.ready(), Duration::ZERO).unwrap();

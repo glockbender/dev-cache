@@ -166,11 +166,16 @@ fn clear(
             return Ok(true);
         }
         let found = force::survey(ctx, &table, &writing, &running);
-        if found.holders.is_empty() {
-            // All ended between `ps` and now.
-            return Ok(true);
-        }
-        let procs: Vec<Proc> = found.holders.iter().map(|h| h.proc.clone()).collect();
+        // A writer `lsof` found that started after `ps` ran is no holder of
+        // the survey: it is looked for again, as builds that keep starting.
+        let unseen: Vec<Proc> = writing
+            .list
+            .iter()
+            .filter(|h| !found.holders.iter().any(|f| f.proc.pid == h.proc.pid))
+            .map(|h| h.proc.clone())
+            .collect();
+        let mut procs: Vec<Proc> = found.holders.iter().map(|h| h.proc.clone()).collect();
+        procs.extend(unseen.iter().cloned());
         // What outlived a stop gets no second one.
         let outlived = procs.iter().any(|p| detail.followed.contains(&p.pid));
         if outlived || rounds == ROUNDS {
@@ -182,6 +187,8 @@ fn clear(
             detail.holders = found.holders;
             return Ok(false);
         }
+        // With only unseen ones, nothing is asked or stopped: the next round
+        // reads `ps` again.
         match eject::stop_holders(ctx, confirm, &found, detail, NAME)? {
             Stop::Done => rounds += 1,
             Stop::Declined | Stop::Protected(_) => {

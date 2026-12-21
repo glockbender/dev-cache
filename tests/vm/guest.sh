@@ -655,24 +655,26 @@ rm -f "$external/go-build/read-held"
 
 # 7d. switch --force moves the link onto the volume over a Cargo build
 #     that the LaunchAgent's switch waits for, stops the build, and leaves
-#     a Go command running. The build starts in the local folder, before
-#     the volume is attached again.
+#     a Go command running. The Go command starts in the local folder
+#     before the volume is attached again, and holds that switch for 40 s;
+#     the build starts once the switch waits, so it still runs at the force.
 dc eject >/dev/null 2>&1
 detach
+(cd "$work/sleeper" && exec go run .) >/dev/null 2>&1 &
+go_job=$!
+sleep 1
+attach "$work/main"
+deferred() { [[ $(event_field situation) == deferred* ]]; }
+wait_for 30 deferred >/dev/null
 rs_value 6
 set -m
 zcargo >/dev/null 2>&1 &
 cargo_job=$!
 set +m
-(cd "$work/sleeper" && exec go run .) >/dev/null 2>&1 &
-go_job=$!
 for _ in $(seq 1 600); do
     pgrep -f 'rustc.*--crate-name a ' >/dev/null && break
     sleep 0.1
 done
-attach "$work/main"
-deferred() { [[ $(event_field situation) == deferred* ]]; }
-wait_for 60 deferred >/dev/null
 out=$(dc switch --force </dev/null 2>&1)
 code=$?
 if ((code == 2)) && [[ $out == *"--yes"* ]] && link_is "$local_target"; then

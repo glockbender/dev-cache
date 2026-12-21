@@ -1,0 +1,133 @@
+//! The tokens of a two-step confirmation. `needs_confirmation` hands one
+//! out for a command and the holders it showed; the same command run again
+//! with `--confirm <token>` uses it once, within two minutes. A token is a
+//! file on the internal disk named by 16 random bytes in hex.
+
+use std::fmt::Write as _;
+use std::io::Read as _;
+
+use crate::app::Ctx;
+use crate::error::{Error, Result};
+use crate::events::secs;
+use crate::force::Holding;
+use crate::json::Json;
+
+/// How long a token is good for, in seconds: the contract's most.
+pub(super) const LIFE: i64 = 120;
+
+/// A holder as a confirmation showed it: the process, by pid and start,
+/// and whether it was to be stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Shown {
+    pub pid: u32,
+    pub started_at: i64,
+    pub stoppable: bool,
+}
+
+impl Shown {
+    fn to_json(self) -> Json {
+        Json::obj([
+            ("pid", Json::Int(i64::from(self.pid))),
+            ("started_at", Json::Int(self.started_at)),
+            ("stoppable", Json::Bool(self.stoppable)),
+        ])
+    }
+
+    fn from_json(json: &Json) -> Option<Self> {
+        Some(Self {
+            pid: u32::try_from(json.get("pid")?.as_i64()?).ok()?,
+            started_at: json.get("started_at")?.as_i64()?,
+            stoppable: json.get("stoppable")?.as_bool()?,
+        })
+    }
+}
+
+/// Stores a token for `command` and `holders`, as shown; returns it and
+/// when it expires. Tokens that expired are removed.
+///
+/// # Errors
+/// When no random bytes can be read, or the file cannot be written.
+pub(super) fn issue(ctx: &Ctx<'_>, command: &str, holders: &[Holding]) -> Result<(String, i64)> {
+    let now = secs(ctx.sys.now());
+    forget_expired(ctx, now);
+    let token = random_hex()?;
+    let expires_at = now + LIFE;
+    let shown = holders.iter().map(|h| {
+        Shown {
+            pid: h.proc.pid,
+            started_at: h.started_at,
+            stoppable: h.stoppable,
+        }
+        .to_json()
+    });
+    let doc = Json::obj([
+        ("command", Json::str(command)),
+        ("expires_at", Json::Int(expires_at)),
+        ("holders", Json::Arr(shown.collect())),
+    ]);
+    let dir = ctx.paths.state_dir().join("confirm");
+    let file = dir.join(&token);
+    ctx.fs
+        .create_dir_all(&dir)
+        .and_then(|()| ctx.fs.write_atomic(&file, doc.to_pretty().as_bytes()))
+        .map_err(|e| Error::io("write", &file, &e))?;
+    Ok((token, expires_at))
+}
+
+/// Uses `token` for `command`: the holders it was shown with, if it is
+/// one this dev-cache handed out for `command` and it has not expired. It
+/// is gone afterwards, whether it was good or not.
+pub(super) fn take(ctx: &Ctx<'_>, token: &str, command: &str) -> Option<Vec<Shown>> {
+    // Only what `issue` makes names a file: nothing else is read.
+    if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let file = ctx.paths.state_dir().join("confirm").join(token);
+    let text = ctx.fs.read_to_string(&file).ok()?;
+    let _ = ctx.fs.remove_file(&file);
+    let doc = Json::parse(&text).ok()?;
+    let good = doc.get("command").and_then(Json::as_str) == Some(command)
+        && doc
+            .get("expires_at")
+            .and_then(Json::as_i64)
+            .is_some_and(|at| secs(ctx.sys.now()) < at);
+    if !good {
+        return None;
+    }
+    doc.get("holders")?
+        .as_array()?
+        .iter()
+        .map(Shown::from_json)
+        .collect()
+}
+
+/// Removes the tokens that expired, and files that are no tokens.
+fn forget_expired(ctx: &Ctx<'_>, now: i64) {
+    let Ok(files) = ctx.fs.read_dir(&ctx.paths.state_dir().join("confirm")) else {
+        return;
+    };
+    for file in files {
+        let expired = ctx
+            .fs
+            .read_to_string(&file)
+            .ok()
+            .and_then(|t| Json::parse(&t).ok())
+            .and_then(|d| d.get("expires_at").and_then(Json::as_i64))
+            .is_none_or(|at| at <= now);
+        if expired {
+            let _ = ctx.fs.remove_file(&file);
+        }
+    }
+}
+
+/// 16 random bytes, in hex.
+fn random_hex() -> Result<String> {
+    let mut bytes = [0_u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|e| Error::new(format!("cannot read /dev/urandom: {e}")))?;
+    Ok(bytes.iter().fold(String::new(), |mut hex, b| {
+        let _ = write!(hex, "{b:02x}");
+        hex
+    }))
+}

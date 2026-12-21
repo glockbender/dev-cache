@@ -560,6 +560,18 @@ pub trait Sys {
         std::env::args().skip(1).collect()
     }
 
+    /// Makes [`Sys::cancelled`] look for `mark`, which `adapter cancel`
+    /// leaves for this process. Only a command Agent Watch may cancel calls
+    /// it: for any other, nothing is ever cancelled.
+    fn cancel_on(&self, _mark: PathBuf) {}
+
+    /// Whether `adapter cancel` asked this process to stop. A wait that may
+    /// take long ends then, as at its deadline, and nothing more is
+    /// stopped or started.
+    fn cancelled(&self) -> bool {
+        false
+    }
+
     /// Which attachment of its disk the volume mounted at `mount` is.
     ///
     /// # Errors
@@ -620,6 +632,8 @@ pub struct RealSys {
     /// [`CODESIGN_TIMEOUT`], [`LAUNCHCTL_TIMEOUT`] and [`PS_TIMEOUT`], for
     /// tests.
     timeout: Option<Duration>,
+    /// The mark that cancels this process, once named.
+    cancel: std::sync::OnceLock<PathBuf>,
 }
 
 impl RealSys {
@@ -633,6 +647,7 @@ impl RealSys {
             launchctl: None,
             ps: None,
             timeout: None,
+            cancel: std::sync::OnceLock::new(),
         }
     }
 
@@ -1461,6 +1476,17 @@ impl Sys for RealSys {
         self.process_elapsed(pid).ok().flatten()
     }
 
+    fn cancel_on(&self, mark: PathBuf) {
+        // Named once, by the command at its start.
+        let _ = self.cancel.set(mark);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .get()
+            .is_some_and(|mark| mark.symlink_metadata().is_ok())
+    }
+
     fn started_at(&self, pid: u32) -> Option<i64> {
         let out = self.ps(&["-o", "lstart=", "-p", &pid.to_string()]).ok()?;
         // ps exits 1 and prints nothing when no such process runs.
@@ -2165,6 +2191,7 @@ mod tests {
             launchctl: None,
             ps: None,
             timeout: None,
+            cancel: std::sync::OnceLock::new(),
         };
         let err = sys.open_files_under(&[&held], &[]).unwrap_err();
         assert!(err.message().contains("lsof failed"), "{err}");
@@ -2186,6 +2213,7 @@ mod tests {
             launchctl: None,
             ps: None,
             timeout: Some(Duration::from_millis(300)),
+            cancel: std::sync::OnceLock::new(),
         };
         let start = Instant::now();
         let held = dir.path();
@@ -2210,6 +2238,7 @@ mod tests {
             launchctl: None,
             ps: None,
             timeout: Some(Duration::from_millis(300)),
+            cancel: std::sync::OnceLock::new(),
         };
         let start = Instant::now();
         let err = sys.designated(Path::new("/bin/ls")).unwrap_err();
@@ -2249,6 +2278,7 @@ mod tests {
             launchctl: Some(launchctl),
             ps: None,
             timeout: Some(Duration::from_millis(300)),
+            cancel: std::sync::OnceLock::new(),
         };
         let start = Instant::now();
         let err = sys.job_info("x").unwrap_err();
@@ -2275,6 +2305,7 @@ mod tests {
             launchctl: None,
             ps: Some(ps),
             timeout: Some(Duration::from_millis(300)),
+            cancel: std::sync::OnceLock::new(),
         };
         let start = Instant::now();
         let err = sys.process_table().unwrap_err();

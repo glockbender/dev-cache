@@ -750,7 +750,8 @@ pub fn wait_for_builds(
         if busy.is_empty() {
             return Ok(Builds::Done);
         }
-        if ctx.sys.now() >= deadline {
+        // A cancelled command waits no longer, as at the deadline.
+        if ctx.sys.now() >= deadline || ctx.sys.cancelled() {
             return Ok(Builds::Running(busy));
         }
         ctx.sys.sleep(BUILD_POLL);

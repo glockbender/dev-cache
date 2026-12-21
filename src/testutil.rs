@@ -260,6 +260,12 @@ pub struct FakeSys {
     pub own_pid: Cell<u32>,
     /// This process's arguments.
     pub own_args: RefCell<Vec<String>>,
+    /// The mark that cancels this process, once named.
+    pub cancel: RefCell<Option<PathBuf>>,
+    /// Cancelled from this look on, counted from 1, mark or not.
+    pub cancel_from: Cell<Option<usize>>,
+    /// How often it was asked whether it was cancelled.
+    pub cancel_looks: Cell<usize>,
     /// A `test_pause` point that panics: the process ends there.
     pub panic_at: RefCell<Option<&'static str>>,
     /// The clock; `sleep` advances it.
@@ -380,6 +386,9 @@ impl FakeSys {
             signal_error: RefCell::default(),
             own_pid: Cell::new(10),
             own_args: RefCell::new(vec!["switch".to_owned()]),
+            cancel: RefCell::default(),
+            cancel_from: Cell::default(),
+            cancel_looks: Cell::default(),
             panic_at: RefCell::default(),
             now: Cell::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007)),
             versions: RefCell::default(),
@@ -785,6 +794,23 @@ impl Sys for FakeSys {
     }
     fn own_args(&self) -> Vec<String> {
         self.own_args.borrow().clone()
+    }
+    fn cancel_on(&self, mark: PathBuf) {
+        self.cancel.borrow_mut().get_or_insert(mark);
+    }
+    fn cancelled(&self) -> bool {
+        self.cancel_looks.set(self.cancel_looks.get() + 1);
+        if self
+            .cancel_from
+            .get()
+            .is_some_and(|n| self.cancel_looks.get() >= n)
+        {
+            return true;
+        }
+        self.cancel
+            .borrow()
+            .as_ref()
+            .is_some_and(|mark| mark.symlink_metadata().is_ok())
     }
     fn notify(&self, title: &str, text: &str) -> Result<()> {
         self.notifications

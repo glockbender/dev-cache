@@ -1671,3 +1671,144 @@ fn adapter_run_taken_over_by_the_watcher_ends_with_a_result_line() {
     w.ok(&["agent"]);
     assert_eq!(w.link(), mount.join("dev-cache"));
 }
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .cast_signed()
+}
+
+#[test]
+fn adapter_eject_force_asks_first_and_stops_only_what_its_token_covers() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    let ask = ["run", "eject-force", "--json", "--contract", "1"];
+    // This test started it: never stopped, so there is nothing to confirm.
+    let held = fs::File::create(mount.join("dev-cache/go-build/held")).unwrap();
+    let (code, lines) = w.adapter(&ask, None);
+    assert_eq!(code, 1, "{lines:?}");
+    let result = lines.last().unwrap();
+    assert_eq!(s(result, &["code"]), "held");
+    let me = i64::from(std::process::id());
+    let mine = result.get("holders").unwrap().as_array().unwrap();
+    assert!(mine.iter().any(|h| {
+        h.get("pid").and_then(Json::as_i64) == Some(me)
+            && h.get("stoppable").and_then(Json::as_bool) == Some(false)
+    }));
+    drop(held);
+
+    // A process only working in the volume is shown, and left running.
+    let mut worker = Command::new("/bin/sleep")
+        .arg("120")
+        .current_dir(mount.join("dev-cache/go-build"))
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (code, lines) = w.adapter(&ask, None);
+    assert_eq!(code, 0, "{lines:?}");
+    let [result] = &lines[..] else {
+        panic!("{lines:?}")
+    };
+    assert_eq!(s(result, &["outcome"]), "needs_confirmation");
+    let token = s(result, &["token"]).to_owned();
+    assert!(token.len() <= 256 && token.is_ascii(), "{token}");
+    let expires_at = result.get("expires_at").unwrap().as_i64().unwrap();
+    assert!(
+        (now_secs()..=now_secs() + 120).contains(&expires_at),
+        "{expires_at}"
+    );
+    let worker_pid = i64::from(worker.id());
+    let shown = result.get("holders").unwrap().as_array().unwrap();
+    assert!(
+        shown.iter().any(|h| {
+            h.get("pid").and_then(Json::as_i64) == Some(worker_pid)
+                && h.get("mode").and_then(Json::as_str) == Some("cwd")
+        }),
+        "{lines:?}"
+    );
+    // Asking changed nothing.
+    assert_eq!(w.link(), mount.join("dev-cache"));
+
+    // A token it did not hand out asks again.
+    let mut wrong = ask.to_vec();
+    wrong.extend(["--confirm", "00000000000000000000000000000000"]);
+    let (code, lines) = w.adapter(&wrong, None);
+    assert_eq!(code, 0);
+    assert_eq!(s(&lines[0], &["outcome"]), "needs_confirmation");
+    assert_ne!(s(&lines[0], &["token"]), token);
+
+    let mut confirmed = ask.to_vec();
+    confirmed.extend(["--confirm", &token]);
+    let (code, lines) = w.adapter(&confirmed, None);
+    assert_eq!(code, 0, "{lines:?}");
+    assert_eq!(s(lines.last().unwrap(), &["outcome"]), "done");
+    assert!(!mount.join(".dev-cache-volume").exists(), "unmounted");
+    assert!(worker.try_wait().unwrap().is_none(), "still running");
+    assert!(!w.sandbox.join("signals").exists(), "nothing signalled");
+    let state = agentwatch_state(&w);
+    assert_eq!(s(&state, &["last_action", "id"]), "eject-force");
+    assert_eq!(s(&state, &["last_action", "outcome"]), "done");
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+}
+
+#[test]
+fn adapter_cancel_stops_an_eject_waiting_for_open_files_and_points_the_link_back() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    let held = fs::File::create(mount.join("dev-cache/go-build/held")).unwrap();
+    let mut eject = w
+        .command(env!("CARGO_BIN_EXE_dev-cache"))
+        .arg("adapter")
+        .args(RUN_EJECT)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Off the volume, it waits for the open file.
+    let start = Instant::now();
+    while w.link() != w.local() {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "never moved the link"
+        );
+        sleep(Duration::from_millis(100));
+    }
+    let pid = eject.id().to_string();
+    let (code, lines) = w.adapter(
+        &["cancel", "--pid", &pid, "--json", "--contract", "1"],
+        None,
+    );
+    assert_eq!((code, s(&lines[0], &["outcome"])), (0, "done"), "{lines:?}");
+    let asked = Instant::now();
+    let status = eject.wait().unwrap();
+    // The contract's limit, from `done`.
+    assert!(
+        asked.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(status.code(), Some(130));
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut eject.stdout.take().unwrap(), &mut out).unwrap();
+    let last = Json::parse(out.lines().last().unwrap()).unwrap();
+    assert_eq!(s(&last, &["outcome"]), "cancelled", "{out}");
+    assert_eq!(w.link(), mount.join("dev-cache"), "pointed back");
+    let state = agentwatch_state(&w);
+    assert_eq!(s(&state, &["last_action", "outcome"]), "cancelled");
+    let marks = w.home.join("Library/Application Support/dev-cache/cancel");
+    assert_eq!(fs::read_dir(marks).unwrap().count(), 0, "its mark is gone");
+    // Nothing runs with that pid now.
+    let (code, lines) = w.adapter(
+        &["cancel", "--pid", &pid, "--json", "--contract", "1"],
+        None,
+    );
+    assert_eq!((code, s(&lines[0], &["code"])), (1, "not_running"));
+    drop(held);
+}

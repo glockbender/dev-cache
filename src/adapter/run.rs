@@ -4,25 +4,38 @@
 //! refused without access to removable volumes: macOS would ask, as it asks
 //! the LaunchAgent. An action that changes things waits for the lock
 //! without a limit, telling who holds it, unless another eject does: then
-//! there is nothing to wait for.
+//! there is nothing to wait for. `adapter cancel` stops each of them
+//! between its steps and in its waits.
+//!
+//! `eject-force` asks first: run without `--confirm`, it lists who holds
+//! the volume and ends `needs_confirmation` with a token, changing nothing
+//! and waiting for nobody. Run again with that token, it ejects as
+//! `eject --force` does, stopping only holders the token covers: those
+//! shown, each in the role shown (to stop, or to leave running), and what
+//! they started since. Anyone else means `needs_confirmation` again.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-use super::{End, Env, Ran, env_paths, other_copy};
+use super::token::{self, Shown};
+use super::{End, Env, Ran, cancel, env_paths, other_copy};
 use crate::access::{self, Gate};
 use crate::app::Ctx;
 use crate::doctor::{self, Level};
-use crate::eject::{self, Eject};
-use crate::force::Holding;
+use crate::eject;
+use crate::error::Result;
+use crate::force::{Holding, holdings_json};
 use crate::json::Json;
 use crate::lock::{self, Lock};
 use crate::state::State;
-use crate::volume::Volume;
+use crate::volume::{self, Volume};
 
 /// How long eject waits for builds and open files, as in a terminal.
 const EJECT_WAIT: Duration = Duration::from_secs(30);
 
-/// How often a wait for the lock asks who holds it.
+/// How often a wait for the lock asks who holds it, and whether it was
+/// cancelled.
 const LOOK: Duration = Duration::from_secs(1);
 
 /// The most bytes a list of holders takes in a line, which is at most
@@ -30,7 +43,10 @@ const LOOK: Duration = Duration::from_secs(1);
 const HOLDERS_BYTES: usize = 48 * 1024;
 
 /// The actions, as `describe` lists them.
-pub(super) const ACTIONS: [&str; 2] = ["eject", "doctor"];
+pub(super) const ACTIONS: [&str; 3] = ["eject", "eject-force", "doctor"];
+
+/// The actions that take `--confirm`.
+pub(super) const CONFIRMED: [&str; 1] = ["eject-force"];
 
 /// The actions for `describe`.
 pub(super) fn described() -> Json {
@@ -45,6 +61,13 @@ pub(super) fn described() -> Json {
             ("deferrable", Json::Bool(true)),
         ]),
         Json::obj([
+            ("id", Json::str("eject-force")),
+            ("title", Json::str("Force Eject Cache Disk")),
+            ("menu", Json::Bool(true)),
+            ("touches_removable_volume", Json::Bool(true)),
+            ("may_stop_processes", Json::Bool(true)),
+        ]),
+        Json::obj([
             ("id", Json::str("doctor")),
             ("title", Json::str("Check Setup")),
             ("touches_removable_volume", Json::Bool(true)),
@@ -52,8 +75,13 @@ pub(super) fn described() -> Json {
     ])
 }
 
-/// Runs `action`, one of [`ACTIONS`].
-pub(super) fn run(env: &Env<'_>, action: &str, progress: &dyn Fn(&Json)) -> Ran {
+/// Runs `action`, one of [`ACTIONS`], with the token of `--confirm`.
+pub(super) fn run(
+    env: &Env<'_>,
+    action: &str,
+    confirm: Option<&str>,
+    progress: &dyn Fn(&Json),
+) -> Ran {
     let paths = match env_paths(env.get) {
         Ok(p) => p,
         Err((end, text)) => return (end, text, Vec::new()),
@@ -75,13 +103,27 @@ pub(super) fn run(env: &Env<'_>, action: &str, progress: &dyn Fn(&Json)) -> Ran 
         sys: env.sys,
         exe: env.exe.clone(),
     };
+    let mark = cancel::watch(ctx.sys, &ctx.paths);
+    let ran = checked(&ctx, &state, action, confirm, progress);
+    cancel::forget(ctx.fs, mark.as_deref());
+    ran
+}
+
+/// [`run`], once this process looks for its cancel mark.
+fn checked(
+    ctx: &Ctx<'_>,
+    state: &State,
+    action: &str,
+    confirm: Option<&str>,
+    progress: &dyn Fn(&Json),
+) -> Ran {
     // Checking changes nothing.
     if action != "doctor"
-        && let Some(ran) = other_copy(&ctx)
+        && let Some(ran) = other_copy(ctx)
     {
         return ran;
     }
-    match access::gate(&ctx) {
+    match access::gate(ctx) {
         Gate::Open => {}
         Gate::Closed(why) => {
             return (
@@ -92,11 +134,26 @@ pub(super) fn run(env: &Env<'_>, action: &str, progress: &dyn Fn(&Json)) -> Ran 
         }
         Gate::Unknown(why) => return (End::Failed, why, Vec::new()),
     }
-    if action == "doctor" {
-        doctor(&ctx)
-    } else {
-        eject(&ctx, &state, progress)
+    if ctx.sys.cancelled() {
+        return cancelled("nothing was changed");
     }
+    match action {
+        "doctor" => doctor(ctx),
+        "eject" => eject(ctx, state, None, progress),
+        // A token this dev-cache did not hand out, or one that expired,
+        // asks again.
+        _ => confirm
+            .and_then(|t| token::take(ctx, t, action))
+            .map_or_else(
+                || ask(ctx, state),
+                |shown| eject(ctx, state, Some(&shown), progress),
+            ),
+    }
+}
+
+/// `cancelled`, saying where things were left.
+fn cancelled(left: &str) -> Ran {
+    (End::Cancelled, format!("Cancelled: {left}"), Vec::new())
 }
 
 /// The checks of `doctor`, each a `log` line, without repairs: it reads
@@ -144,60 +201,212 @@ fn doctor(ctx: &Ctx<'_>) -> Ran {
     (End::Done, text, lines)
 }
 
-/// `eject`, as in a terminal, once the lock is taken.
-fn eject(ctx: &Ctx<'_>, state: &State, progress: &dyn Fn(&Json)) -> Ran {
-    let lock = match wait_for_lock(ctx, progress) {
-        Ok(lock) => lock,
-        Err(ran) => return ran,
-    };
-    match eject::locked(ctx, state, &lock, EJECT_WAIT, None) {
-        Ok(Ok(e)) => ended(&e),
-        Ok(Err(Volume::Absent | Volume::NotMounted { .. })) => (
+/// How an eject that found nothing to eject ends, by the volume it found.
+fn not_ready(state: &State, found: &Volume) -> Ran {
+    match found {
+        Volume::Absent | Volume::NotMounted { .. } => (
             End::Refused("no_volume"),
             format!("The {} disk is not attached", state.volume_name),
             Vec::new(),
         ),
-        Ok(Err(found @ Volume::Denied { .. })) => {
-            (End::Refused("denied"), found.describe(), Vec::new())
-        }
-        Ok(Err(found)) => (
+        Volume::Denied { .. } => (End::Refused("denied"), found.describe(), Vec::new()),
+        _ => (
             End::Failed,
             format!("nothing to eject: {}", found.describe()),
             Vec::new(),
         ),
+    }
+}
+
+/// `eject`, as in a terminal, once the lock is taken; with `shown`, the
+/// holders a confirmation covers, `eject --force`.
+fn eject(ctx: &Ctx<'_>, state: &State, shown: Option<&[Shown]>, progress: &dyn Fn(&Json)) -> Ran {
+    let lock = match wait_for_lock(ctx, progress) {
+        Ok(lock) => lock,
+        Err(ran) => return ran,
+    };
+    if ctx.sys.cancelled() {
+        return cancelled("nothing was changed");
+    }
+    // The holders no token covers, when a stop came to them.
+    let again: RefCell<Option<Vec<Holding>>> = RefCell::new(None);
+    let check = |holders: &[Holding]| -> Result<bool> {
+        let shown = shown.unwrap_or_default();
+        let uncovered = !uncovered(ctx, shown, holders)?.is_empty();
+        if uncovered {
+            *again.borrow_mut() = Some(holders.to_vec());
+        }
+        Ok(!uncovered)
+    };
+    let force: Option<eject::Confirm<'_>> = shown.map(|_| &check as eject::Confirm<'_>);
+    let result = eject::locked(ctx, state, &lock, EJECT_WAIT, force);
+    drop(lock);
+    let cancel = ctx.sys.cancelled();
+    match result {
+        Ok(Ok(e)) if e.succeeded() => (End::Done, e.lines().join("; "), Vec::new()),
+        Ok(Ok(e)) if cancel => cancelled(&e.lines().join("; ")),
+        Ok(Ok(e)) => again.take().map_or_else(
+            || held(&e.lines().join("; "), &e.detail().holders),
+            |holders| needs_confirmation(ctx, state, &holders),
+        ),
+        Ok(Err(found)) => not_ready(state, &found),
+        Err(e) if cancel => cancelled(e.message()),
         Err(e) => (End::Failed, e.message().to_owned(), Vec::new()),
     }
 }
 
+/// `eject-force`'s first step: who holds the volume now, and a token to
+/// stop them. It changes nothing and waits for nobody.
+fn ask(ctx: &Ctx<'_>, state: &State) -> Ran {
+    let mount = match volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref()) {
+        Volume::Ready { mount, .. } => mount,
+        found => return not_ready(state, &found),
+    };
+    let survey = match eject::survey_now(ctx, state, &mount) {
+        Ok(s) => s,
+        Err(e) => return (End::Failed, e.message().to_owned(), Vec::new()),
+    };
+    // No answer would let these be stopped.
+    let kept = survey.protected();
+    if !kept.is_empty() {
+        let text = format!(
+            "not ejected: {} hold {} and are never stopped: dev-cache itself or what started \
+             it, another user's processes or the system's; close them and try again",
+            crate::switch::describe_procs(&kept),
+            mount.display()
+        );
+        return held(&text, &survey.holders);
+    }
+    needs_confirmation(ctx, state, &survey.holders)
+}
+
+/// `needs_confirmation` for `holders`, with a token covering those it
+/// shows.
+fn needs_confirmation(ctx: &Ctx<'_>, state: &State, holders: &[Holding]) -> Ran {
+    let shown = fitting(holders);
+    let (token, expires_at) = match token::issue(ctx, "eject-force", shown) {
+        Ok(t) => t,
+        Err(e) => return (End::Failed, e.message().to_owned(), Vec::new()),
+    };
+    let stopped = shown.iter().filter(|h| h.stoppable).count();
+    let left = shown.len() - stopped;
+    let name = &state.volume_name;
+    let text = match (stopped, left) {
+        (0, 0) => format!("Eject the {name} disk? Nothing holds it now."),
+        (n, 0) => format!("Eject the {name} disk, stopping {}?", count(n)),
+        (0, m) => format!(
+            "Eject the {name} disk, unmounting it under {} that only work in it?",
+            count(m)
+        ),
+        (n, m) => format!(
+            "Eject the {name} disk, stopping {} and unmounting it under {} that only work in \
+             it?",
+            count(n),
+            count(m)
+        ),
+    };
+    let end = End::Confirm {
+        token,
+        expires_at,
+        holders: holdings_json(shown),
+    };
+    (end, text, Vec::new())
+}
+
+/// "1 process", "2 processes".
+fn count(n: usize) -> String {
+    if n == 1 {
+        "1 process".to_owned()
+    } else {
+        format!("{n} processes")
+    }
+}
+
+/// `refused` `held`, the holders in a `holders` line too.
+fn held(text: &str, holders: &[Holding]) -> Ran {
+    let holders = holdings_json(fitting(holders));
+    let line = Json::obj([("type", Json::str("holders")), ("holders", holders.clone())]);
+    (End::Held(holders), text.to_owned(), vec![line])
+}
+
 /// How an eject ended: done, or refused for its holders, which a `holders`
 /// line gives too.
-pub(super) fn ended(e: &Eject) -> Ran {
+#[cfg(test)]
+pub(super) fn ended(e: &eject::Eject) -> Ran {
     let text = e.lines().join("; ");
     if e.succeeded() {
         return (End::Done, text, Vec::new());
     }
-    let holders = fitting(&e.detail().holders);
-    let line = Json::obj([("type", Json::str("holders")), ("holders", holders.clone())]);
-    (End::Held(holders), text, vec![line])
+    held(&text, &e.detail().holders)
+}
+
+/// The holders among `holders` that `shown` does not cover. One is
+/// covered when it, or the nearest process above it that was shown, was
+/// shown to be stopped, or it is not to be stopped now.
+///
+/// # Errors
+/// When `ps` fails.
+pub(super) fn uncovered(
+    ctx: &Ctx<'_>,
+    shown: &[Shown],
+    holders: &[Holding],
+) -> Result<Vec<Holding>> {
+    let table = ctx.sys.process_table()?;
+    let by_pid: BTreeMap<u32, _> = table.iter().map(|p| (p.pid, p)).collect();
+    let role = |pid: u32, started_at: i64| {
+        shown
+            .iter()
+            .find(|s| s.pid == pid && s.started_at == started_at)
+            .map(|s| s.stoppable)
+    };
+    let covered = |h: &Holding| {
+        let mut at = (h.proc.pid, h.started_at);
+        let mut seen = Vec::new();
+        loop {
+            if let Some(stoppable) = role(at.0, at.1) {
+                return stoppable || !h.stoppable;
+            }
+            seen.push(at.0);
+            // Above it, as `ps` shows it now.
+            let Some(parent) = by_pid.get(&at.0).map(|p| p.ppid) else {
+                return false;
+            };
+            let Some(info) = by_pid.get(&parent) else {
+                return false;
+            };
+            if parent <= 1 || seen.contains(&parent) {
+                return false;
+            }
+            at = (parent, info.started_at);
+        }
+    };
+    Ok(holders.iter().filter(|h| !covered(h)).cloned().collect())
 }
 
 /// As many of `holders` as fit in [`HOLDERS_BYTES`], in their order.
-pub(super) fn fitting(holders: &[Holding]) -> Json {
+pub(super) fn fitting(holders: &[Holding]) -> &[Holding] {
     let mut size = 2;
     let fit = holders
         .iter()
-        .map(Holding::to_json)
         .take_while(|h| {
-            size += h.to_line().len() + 1;
+            size += h.to_json().to_line().len() + 1;
             size <= HOLDERS_BYTES
         })
-        .collect();
-    Json::Arr(fit)
+        .count();
+    holders.get(..fit).unwrap_or_default()
+}
+
+/// How a wait for the lock ended without it.
+enum Waited {
+    /// Another eject holds it.
+    Eject(String),
+    /// `adapter cancel` asked.
+    Cancelled,
 }
 
 /// Takes the lock, waiting as long as it takes, and telling in `progress`
 /// who holds it each time that changes. Another eject is not waited for.
-fn wait_for_lock(ctx: &Ctx<'_>, progress: &dyn Fn(&Json)) -> Result<Lock, Ran> {
+fn wait_for_lock(ctx: &Ctx<'_>, progress: &dyn Fn(&Json)) -> std::result::Result<Lock, Ran> {
     let mut told = String::new();
     let mut next = Duration::ZERO;
     let waited = lock::acquire_while(&ctx.paths, ctx.sys, &mut |waited, holder| {
@@ -205,9 +414,15 @@ fn wait_for_lock(ctx: &Ctx<'_>, progress: &dyn Fn(&Json)) -> Result<Lock, Ran> {
             return None;
         }
         next = waited + LOOK;
+        if ctx.sys.cancelled() {
+            return Some(Waited::Cancelled);
+        }
         let holder = holder();
         if let Some(h) = holder.as_ref().filter(|h| h.is_eject()) {
-            return Some(format!("Another eject is running: {}", h.describe()));
+            return Some(Waited::Eject(format!(
+                "Another eject is running: {}",
+                h.describe()
+            )));
         }
         let text = format!(
             "Waiting for another dev-cache run: {}",
@@ -227,7 +442,8 @@ fn wait_for_lock(ctx: &Ctx<'_>, progress: &dyn Fn(&Json)) -> Result<Lock, Ran> {
     });
     match waited {
         Ok(Ok(lock)) => Ok(lock),
-        Ok(Err(text)) => Err((End::Busy, text, Vec::new())),
+        Ok(Err(Waited::Eject(text))) => Err((End::Busy, text, Vec::new())),
+        Ok(Err(Waited::Cancelled)) => Err(cancelled("nothing was changed")),
         Err(e) => Err((End::Failed, e.message().to_owned(), Vec::new())),
     }
 }

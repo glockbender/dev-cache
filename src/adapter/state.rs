@@ -400,7 +400,11 @@ fn actions(ctx: &Ctx<'_>, link: Option<&Path>, ev: &Events) -> Json {
         }
         Json::Obj(pairs)
     };
-    Json::Arr(vec![entry("eject", eject_off), entry("doctor", access_off)])
+    Json::Arr(vec![
+        entry("eject", eject_off),
+        entry("eject-force", eject_off),
+        entry("doctor", access_off),
+    ])
 }
 
 /// `doc` with `access` before `advice`, as the contract orders them, once

@@ -11,8 +11,10 @@
 //! never touch the volume; `grant-access` leaves that to its probe job (see
 //! [`crate::access`]).
 
+mod cancel;
 mod run;
 pub mod state;
+mod token;
 
 use std::path::{Path, PathBuf};
 
@@ -45,6 +47,15 @@ enum End {
     Done,
     /// `refused` with `code` `held` and the `holders`, exit 1.
     Held(Json),
+    /// `needs_confirmation`, with its `token`, `expires_at` and `holders`,
+    /// exit 0.
+    Confirm {
+        token: String,
+        expires_at: i64,
+        holders: Json,
+    },
+    /// `cancelled`: `adapter cancel` asked, exit 130.
+    Cancelled,
     /// `refused` with `code` `arguments`, exit 2.
     Arguments,
     /// `refused` with `code` `contract`, exit 64.
@@ -65,6 +76,8 @@ impl End {
         let (outcome, code) = match *self {
             Self::Done => ("done", None),
             Self::Held(_) => ("refused", Some("held")),
+            Self::Confirm { .. } => ("needs_confirmation", None),
+            Self::Cancelled => ("cancelled", None),
             Self::Arguments => ("refused", Some("arguments")),
             Self::Contract => ("refused", Some("contract")),
             Self::Refused(code) => ("refused", Some(code)),
@@ -80,15 +93,26 @@ impl End {
         if let Some(code) = code {
             pairs.push(("code".to_owned(), Json::str(code)));
         }
-        if let Self::Held(holders) = self {
-            pairs.push(("holders".to_owned(), holders.clone()));
+        match self {
+            Self::Held(holders) => pairs.push(("holders".to_owned(), holders.clone())),
+            Self::Confirm {
+                token,
+                expires_at,
+                holders,
+            } => pairs.extend([
+                ("token".to_owned(), Json::str(token)),
+                ("expires_at".to_owned(), Json::Int(*expires_at)),
+                ("holders".to_owned(), holders.clone()),
+            ]),
+            _ => {}
         }
         Json::Obj(pairs)
     }
 
     const fn exit_code(&self) -> u8 {
         match self {
-            Self::Done => 0,
+            Self::Done | Self::Confirm { .. } => 0,
+            Self::Cancelled => 130,
             Self::Arguments => 2,
             Self::Contract => 64,
             Self::Busy => 75,
@@ -140,7 +164,7 @@ pub fn stopped() -> Json {
 }
 
 /// The commands of the contract that this dev-cache does not have yet.
-const NOT_YET: [&str; 6] = ["setup", "repair", "uninstall", "start", "stop", "cancel"];
+const NOT_YET: [&str; 5] = ["setup", "repair", "uninstall", "start", "stop"];
 
 /// What a command runs with.
 pub struct Env<'a> {
@@ -163,7 +187,10 @@ pub fn run(args: &[String], env: &Env<'_>, progress: &dyn Fn(&Json)) -> Output {
         Ok(Command::Describe) => describe(get, fs),
         Ok(Command::Status) => status(get, fs),
         Ok(Command::GrantAccess { answers }) => grant_access(env, answers.as_deref(), progress),
-        Ok(Command::Run { action }) => run::run(env, &action, progress),
+        Ok(Command::Run { action, confirm }) => {
+            run::run(env, &action, confirm.as_deref(), progress)
+        }
+        Ok(Command::Cancel { pid }) => cancel::cancel(env, pid),
     };
     lines.push(end.result(&text));
     Output {
@@ -183,6 +210,12 @@ enum Command {
     Run {
         /// One of [`run::ACTIONS`].
         action: String,
+        /// The token of a confirmation, for `eject-force`.
+        confirm: Option<String>,
+    },
+    Cancel {
+        /// The process of the command to cancel.
+        pid: u32,
     },
 }
 
@@ -196,6 +229,8 @@ fn parse(args: &[String]) -> Result<Command, (End, String)> {
     let mut contract = None;
     let mut answers = None;
     let mut action = None;
+    let mut confirm = None;
+    let mut pid = None;
     // Told after the version: a newer Agent Watch's arguments are not
     // known here, and its version is what it must hear about.
     let mut unknown = None;
@@ -208,6 +243,23 @@ fn parse(args: &[String]) -> Result<Command, (End, String)> {
                     .next()
                     .ok_or_else(|| usage("--answers needs a file".to_owned()))?;
                 answers = Some(PathBuf::from(file));
+            }
+            "--confirm" if name == "run" => {
+                let token = rest
+                    .next()
+                    .ok_or_else(|| usage("--confirm needs a token".to_owned()))?;
+                confirm = Some(token.clone());
+            }
+            "--pid" if name == "cancel" => {
+                let n = rest
+                    .next()
+                    .ok_or_else(|| usage("--pid needs a process id".to_owned()))?;
+                pid = Some(
+                    n.parse::<u32>()
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| usage(format!("`{n}` is not a process id")))?,
+                );
             }
             "--contract" => {
                 let n = rest
@@ -240,9 +292,16 @@ fn parse(args: &[String]) -> Result<Command, (End, String)> {
         "status" => Command::Status,
         "grant-access" => Command::GrantAccess { answers },
         "run" => match action {
-            Some(a) if run::ACTIONS.contains(&a.as_str()) => Command::Run { action: a },
+            Some(a) if confirm.is_some() && !run::CONFIRMED.contains(&a.as_str()) => {
+                return Err(usage(format!("`{a}` takes no --confirm")));
+            }
+            Some(a) if run::ACTIONS.contains(&a.as_str()) => Command::Run { action: a, confirm },
             Some(a) => return Err(usage(format!("unknown action `{a}`"))),
             None => return Err(usage("run needs an action".to_owned())),
+        },
+        "cancel" => match pid {
+            Some(pid) => Command::Cancel { pid },
+            None => return Err(usage("cancel needs --pid".to_owned())),
         },
         n if NOT_YET.contains(&n) => {
             return Err(usage(format!("this dev-cache has no `adapter {n}` yet")));
@@ -442,7 +501,10 @@ fn grant_access(env: &Env<'_>, answers: Option<&Path>, progress: &dyn Fn(&Json))
             ),
         ]));
     };
-    let (end, text) = match access::grant(&ctx, sandboxed, &waiting) {
+    let mark = cancel::watch(ctx.sys, &ctx.paths);
+    let granted = access::grant(&ctx, sandboxed, &waiting);
+    cancel::forget(ctx.fs, mark.as_deref());
+    let (end, text) = match granted {
         Ok(Outcome::Granted) => (
             End::Done,
             "dev-cache may access removable volumes".to_owned(),
@@ -473,6 +535,12 @@ fn grant_access(env: &Env<'_>, answers: Option<&Path>, progress: &dyn Fn(&Json))
             End::Busy,
             "Another grant-access, or the macOS dialog an earlier one raised, is waiting for an \
              answer."
+                .to_owned(),
+        ),
+        Ok(Outcome::Cancelled) => (
+            End::Cancelled,
+            "Cancelled: nothing is recorded. If the macOS dialog is still on screen, answer it, \
+             then allow access again."
                 .to_owned(),
         ),
         Err(e) => (End::Failed, e.message().to_owned()),

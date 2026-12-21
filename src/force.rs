@@ -496,6 +496,11 @@ pub fn stop(ctx: &Ctx<'_>, targets: &[Target], by: &str) -> Stopped {
 
 fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool, by: &str) -> Result<()> {
     for signal in [Signal::Int, Signal::Term, Signal::Kill] {
+        // Cancelled, it signals no further: what it sent stands.
+        if *signalled && ctx.sys.cancelled() {
+            ctx.log(&format!("{by} was cancelled; it signals no further"));
+            break;
+        }
         let table = ctx.sys.process_table()?;
         let guard = Guard::new(ctx, &table_by_pid(&table));
         tracked.grow(&table, &guard);
@@ -525,7 +530,8 @@ fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool, by: &str) 
             // A process started just before its parent ended is caught
             // here, while the parent can still be told.
             tracked.grow(&table, &guard);
-            if tracked.alive(&table).is_empty() || ctx.sys.now() >= deadline {
+            if tracked.alive(&table).is_empty() || ctx.sys.now() >= deadline || ctx.sys.cancelled()
+            {
                 break;
             }
             ctx.sys.sleep(POLL);

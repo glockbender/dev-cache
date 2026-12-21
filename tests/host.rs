@@ -17,7 +17,8 @@ use std::fs;
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1341,4 +1342,201 @@ fn without_access_for_its_signature_the_agent_leaves_the_volume_alone() {
         "{}",
         back.to_pretty()
     );
+}
+
+/// A module `example.com/dep` v1.0.0 in a file proxy under `dir`; returns
+/// the proxy's URL.
+fn module_proxy(dir: &Path) -> String {
+    let staging = dir.join("staging");
+    let source = staging.join("example.com/dep@v1.0.0");
+    fs::create_dir_all(&source).unwrap();
+    let go_mod = "module example.com/dep\n\ngo 1.21\n";
+    fs::write(source.join("go.mod"), go_mod).unwrap();
+    fs::write(
+        source.join("dep.go"),
+        "package dep\n\n// Answer is the answer.\nfunc Answer() int { return 42 }\n",
+    )
+    .unwrap();
+    let versions = dir.join("proxy/example.com/dep/@v");
+    fs::create_dir_all(&versions).unwrap();
+    fs::write(versions.join("list"), "v1.0.0\n").unwrap();
+    fs::write(
+        versions.join("v1.0.0.info"),
+        r#"{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+    fs::write(versions.join("v1.0.0.mod"), go_mod).unwrap();
+    run(Command::new("/usr/bin/zip")
+        .args(["-qrDX"])
+        .arg(versions.join("v1.0.0.zip"))
+        .arg("example.com/dep@v1.0.0")
+        .current_dir(&staging));
+    format!("file://{}", dir.join("proxy").display())
+}
+
+/// Points `link` to `target` as dev-cache flips its link: a new link beside
+/// it, renamed over it.
+fn flip_link(link: &Path, target: &Path) {
+    let tmp = link.with_extension("new");
+    let _ = fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(target, &tmp).unwrap();
+    fs::rename(&tmp, link).unwrap();
+}
+
+/// Waits for `child` for at most 10 minutes, or kills it and fails: a hang.
+fn finish_within(mut child: Child, what: &str) -> (bool, String) {
+    const LIMIT: Duration = Duration::from_secs(600);
+    let start = Instant::now();
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            let out = child.wait_with_output().unwrap();
+            return (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            );
+        }
+        if start.elapsed() > LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{what} did not end within {LIMIT:?}");
+        }
+        sleep(Duration::from_millis(50));
+    }
+}
+
+/// Flips `link` between `sides` as `flips` says, until `ended`; `count`
+/// counts the flips made while the build ran.
+fn flip_during(
+    flips: Flips,
+    link: &Path,
+    sides: [PathBuf; 2],
+    ended: &Arc<AtomicBool>,
+    count: &Arc<AtomicUsize>,
+) -> std::thread::JoinHandle<()> {
+    let (ended, count, link) = (Arc::clone(ended), Arc::clone(count), link.to_path_buf());
+    let start = Instant::now();
+    std::thread::spawn(move || {
+        while !ended.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(5));
+            let due = match flips {
+                Flips::Every(every) => {
+                    sleep(every);
+                    true
+                }
+                Flips::OnceAfter(after) => {
+                    count.load(Ordering::SeqCst) == 0 && start.elapsed() >= after
+                }
+            };
+            // Counted only while the build runs: one that ended meanwhile
+            // saw no flip.
+            if due && !ended.load(Ordering::SeqCst) {
+                let n = count.load(Ordering::SeqCst) + 1;
+                flip_link(&link, &sides[n % 2]);
+                count.store(n, Ordering::SeqCst);
+            }
+        }
+    })
+}
+
+/// How a link flips during a build: every so often, or once, that long
+/// after it started.
+#[derive(Clone, Copy)]
+enum Flips {
+    Every(Duration),
+    OnceAfter(Duration),
+}
+
+/// What `switch --force` relies on: a Go command caught across flips of
+/// the link its caches resolve through fails at most once, never hangs, and
+/// the next run passes. The link flips between a folder on the test's disk
+/// and one on an APFS image (a rename between them fails, as between the
+/// local folder and the volume), while `go build` downloads a module from a
+/// file proxy and compiles `net/http` and what it imports into a fresh
+/// cache: every 15 ms, which catches it while it loads packages (a single
+/// flip then fails it too), then once while it compiles, as a forced switch
+/// does.
+#[test]
+fn a_go_build_across_flips_of_its_cache_link_fails_at_most_once_and_never_hangs() {
+    let mut w = World::new();
+    let i = w.image("flipvol");
+    let on_image = w.attach(i).join("dev-cache");
+    let on_disk = w.root.join("local");
+    let link = w.root.join("link");
+    let proxy = module_proxy(&w.root);
+    fs::write(
+        w.module.join("go.mod"),
+        "module example.com/hello\n\ngo 1.21\n\nrequire example.com/dep v1.0.0\n",
+    )
+    .unwrap();
+    fs::write(
+        w.module.join("main.go"),
+        "package main\n\nimport (\n\t\"fmt\"\n\t\"net/http\"\n\n\t\"example.com/dep\"\n)\n\n\
+         func main() { fmt.Println(dep.Answer(), http.StatusOK) }\n",
+    )
+    .unwrap();
+    let entries = |dir: &Path| fs::read_dir(dir).map_or(0, Iterator::count);
+    // A build with fresh caches named `round`, starting on the disk side.
+    let build = |round: &str| {
+        for side in [&on_disk, &on_image] {
+            fs::create_dir_all(side.join(round).join("go-build")).unwrap();
+            fs::create_dir_all(side.join(round).join("go-mod")).unwrap();
+        }
+        w.command("go")
+            .args(["build", "-o"])
+            .arg(w.root.join("hello"))
+            .arg(".")
+            .current_dir(&w.module)
+            .env("GOCACHE", link.join(round).join("go-build"))
+            .env("GOMODCACHE", link.join(round).join("go-mod"))
+            .env("GOPROXY", &proxy)
+            .env("GOSUMDB", "off")
+            .env("GOFLAGS", "-mod=mod")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    for (round, flips) in [
+        ("fast", Flips::Every(Duration::from_millis(15))),
+        ("once", Flips::OnceAfter(Duration::from_millis(1500))),
+    ] {
+        flip_link(&link, &on_disk);
+        let ended = Arc::new(AtomicBool::new(false));
+        let count = Arc::new(AtomicUsize::new(0));
+        let flipper = flip_during(
+            flips,
+            &link,
+            [on_disk.clone(), on_image.clone()],
+            &ended,
+            &count,
+        );
+        let started = Instant::now();
+        let child = build(round);
+        let (first, stderr) = finish_within(child, "the build across flips");
+        ended.store(true, Ordering::SeqCst);
+        flipper.join().unwrap();
+        let took = started.elapsed();
+        let seen = count.load(Ordering::SeqCst);
+        eprintln!(
+            "{round}: go build across {seen} flips in {took:?}: {}",
+            if first { "passed" } else { "failed" }
+        );
+        if !first {
+            eprintln!("{}", stderr.lines().take(5).collect::<Vec<_>>().join("\n"));
+        }
+        assert!(seen >= 1, "{round}: no flip landed mid-build");
+        if matches!(flips, Flips::OnceAfter(_)) {
+            // It compiled on both sides of the flip.
+            for side in [&on_disk, &on_image] {
+                let cache = side.join(round).join("go-build");
+                assert!(entries(&cache) > 0, "nothing cached in {}", cache.display());
+            }
+        }
+        // As after `switch --force`: the link stays on the volume.
+        flip_link(&link, &on_image);
+        let (again, stderr) = finish_within(build(round), "the build after the flips");
+        assert!(again, "{round}: the build after the flips failed: {stderr}");
+        let out = run(&mut Command::new(w.root.join("hello")));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42 200");
+    }
 }

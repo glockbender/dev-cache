@@ -124,6 +124,10 @@ impl Fs for FailFs {
         self.step("symlink", link)?;
         RealFs.replace_symlink(target, link)
     }
+    fn create_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        self.step("symlink", link)?;
+        RealFs.create_symlink(target, link)
+    }
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         self.step("rm", path)?;
         RealFs.remove_file(path)

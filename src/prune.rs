@@ -1,4 +1,5 @@
-//! Removing Cargo build folders that no build has used for a while.
+//! Removing Cargo and SwiftPM build folders that no build has used for a
+//! while, and SwiftPM ones whose package is gone.
 //!
 //! `{workspace-path-hash}` gives every workspace (and every worktree) its own
 //! folder `cargo-build/<2 hex>/<14 hex>`. Nothing in it records the
@@ -7,6 +8,12 @@
 //! folder: Cargo writes nothing there on a build without changes, so it is
 //! the last compile, not the last use. A folder removed too early only costs
 //! a full rebuild.
+//!
+//! SwiftPM's folders, `swiftpm/<16 hex>`, have their package recorded (see
+//! `swiftpm`), so a folder whose package is gone, or whose `.build` is no
+//! longer dev-cache's link, goes whatever its age. One whose package still
+//! links it is emptied rather than removed: a link to a folder that does
+//! not exist fails the next build.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -18,6 +25,7 @@ use crate::json::Json;
 use crate::lock;
 use crate::paths::Paths;
 use crate::recovery::times;
+use crate::swiftpm::{self, Found};
 use crate::switch;
 use crate::tools;
 use crate::volume::{self, Volume};
@@ -37,6 +45,8 @@ pub struct Folder {
     pub bytes: u64,
     /// Whole days since the newest write in it.
     pub idle_days: u64,
+    /// A SwiftPM folder whose package is gone or no longer links it.
+    pub package_gone: bool,
 }
 
 /// What a prune did, or would do with `dry_run`.
@@ -59,7 +69,9 @@ pub struct Prune {
 }
 
 impl Prune {
-    const fn new(older_than_days: u64, dry_run: bool) -> Self {
+    /// A report with nothing done yet.
+    #[must_use]
+    pub const fn new(older_than_days: u64, dry_run: bool) -> Self {
         Self {
             dry_run,
             older_than_days,
@@ -94,6 +106,7 @@ impl Prune {
                     ("path", Json::str(f.path.display().to_string())),
                     ("bytes", int(f.bytes)),
                     ("idle_days", int(f.idle_days)),
+                    ("package_gone", Json::Bool(f.package_gone)),
                 ])
             })
             .collect();
@@ -135,10 +148,14 @@ impl Prune {
             .iter()
             .map(|f| {
                 format!(
-                    "{verb} {} ({}, last build {} days ago)",
+                    "{verb} {} ({}, {})",
                     f.path.display(),
                     size(f.bytes),
-                    f.idle_days
+                    if f.package_gone {
+                        "its package is gone or no longer links it".to_owned()
+                    } else {
+                        format!("last build {} days ago", f.idle_days)
+                    }
                 )
             })
             .collect();
@@ -153,7 +170,7 @@ impl Prune {
             format!("nothing removed; {} younger folders kept", self.kept)
         } else if self.removed.is_empty() {
             format!(
-                "no Cargo build folder is older than {} days; {} kept",
+                "no build folder is older than {} days; {} kept",
                 self.older_than_days, self.kept
             )
         } else {
@@ -191,13 +208,23 @@ pub fn size(bytes: u64) -> String {
     format!("{bytes} B")
 }
 
-/// Processes that write into Cargo's build folders.
-fn cargo_writers() -> &'static [&'static str] {
-    tools::find(TOOL).map_or(&[], |t| t.writers)
+/// Processes that write into Cargo's and SwiftPM's build folders.
+fn cargo_writers() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = [TOOL, swiftpm::TOOL]
+        .iter()
+        .filter_map(|id| tools::find(id))
+        .flat_map(|t| t.writers.iter().copied())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
-/// Removes the workspace folders of `cargo-build` where nothing was written
-/// for `older_than_days`, in the local folder and on the volume if attached.
+/// Removes the idle build folders of `cargo-build` and `swiftpm`, in the
+/// local folder and on the volume if attached.
+///
+/// Idle: nothing written for `older_than_days`, or, for `swiftpm`, the
+/// package is gone.
 ///
 /// # Errors
 /// When not set up, the lock is held too long, or Cargo builds run (unless
@@ -211,15 +238,15 @@ pub fn run(ctx: &Ctx<'_>, older_than_days: u64, dry_run: bool) -> Result<Prune> 
         Some(lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?)
     };
     if !dry_run {
-        let busy = ctx.sys.processes_named(cargo_writers())?;
+        let busy = ctx.sys.processes_named(&cargo_writers())?;
         if !busy.is_empty() {
             return Err(Error::new(format!(
-                "Cargo builds are running ({}); prune again when they end",
+                "Cargo or SwiftPM builds are running ({}); prune again when they end",
                 switch::describe_procs(&busy)
             )));
         }
     }
-    let mut roots = vec![ctx.paths.local_target().join(TOOL)];
+    let mut targets = vec![ctx.paths.local_target()];
     let mut skipped = Vec::new();
     if let Volume::Ready { mount, uuid } =
         volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref())
@@ -236,14 +263,18 @@ pub fn run(ctx: &Ctx<'_>, older_than_days: u64, dry_run: bool) -> Result<Prune> 
                 mount.display()
             ));
         } else {
-            roots.push(Paths::external_target(&mount).join(TOOL));
+            targets.push(Paths::external_target(&mount));
         }
     }
-    let mut prune = prune_roots(ctx, &roots, older_than_days, dry_run);
+    let roots = |tool: &str| -> Vec<PathBuf> { targets.iter().map(|t| t.join(tool)).collect() };
+    let mut prune = prune_roots(ctx, &roots(TOOL), older_than_days, dry_run);
+    if prune.stopped.is_none() {
+        prune_swiftpm(ctx, &roots(swiftpm::TOOL), &mut prune);
+    }
     prune.skipped.splice(0..0, skipped);
     if !dry_run && (!prune.removed.is_empty() || !prune.complete()) {
         ctx.log(&format!(
-            "pruned {} Cargo build folders older than {older_than_days} days ({}); {} failed{}",
+            "pruned {} build folders older than {older_than_days} days or of packages gone ({}); {} failed{}",
             prune.removed.len(),
             size(prune.freed()),
             prune.failed.len(),
@@ -331,18 +362,18 @@ pub fn prune_roots(ctx: &Ctx<'_>, roots: &[PathBuf], older_than_days: u64, dry_r
                 }
                 if !dry_run {
                     // A build can start in an old folder at any time.
-                    match ctx.sys.processes_named(cargo_writers()) {
+                    match ctx.sys.processes_named(&cargo_writers()) {
                         Ok(busy) if busy.is_empty() => {}
                         Ok(busy) => {
                             prune.stopped = Some(format!(
-                                "stopped: Cargo builds started ({}); prune again when they end",
+                                "stopped: Cargo or SwiftPM builds started ({}); prune again when they end",
                                 switch::describe_procs(&busy)
                             ));
                             return prune;
                         }
                         Err(e) => {
                             prune.stopped = Some(format!(
-                                "stopped: cannot tell whether Cargo builds run ({}); prune again",
+                                "stopped: cannot tell whether builds run ({}); prune again",
                                 e.message()
                             ));
                             return prune;
@@ -363,6 +394,7 @@ pub fn prune_roots(ctx: &Ctx<'_>, roots: &[PathBuf], older_than_days: u64, dry_r
                     path: folder,
                     bytes,
                     idle_days: idle.as_secs() / DAY.as_secs(),
+                    package_gone: false,
                 });
             }
             // Only an empty group goes: never what Cargo just put in it.
@@ -392,6 +424,185 @@ pub fn prune_roots(ctx: &Ctx<'_>, roots: &[PathBuf], older_than_days: u64, dry_r
         }
     }
     prune
+}
+
+/// Whether nothing uses the folder of the recorded `package` any more: the
+/// package's folder is gone, or its `.build` is no longer dev-cache's link
+/// (a build folder or another link took its place). Anything that cannot
+/// be read counts as in use: only a clear sign removes a young folder.
+fn package_gone(ctx: &Ctx<'_>, package: &Path) -> bool {
+    match ctx.fs.symlink_metadata(package) {
+        // Gone only where its parent is still there: a package on a disk
+        // that is not mounted is missing, not gone.
+        Err(e) => {
+            e.kind() == ErrorKind::NotFound
+                && package
+                    .parent()
+                    .is_some_and(|p| ctx.fs.symlink_metadata(p).is_ok_and(|m| m.is_dir()))
+        }
+        Ok(m) if m.is_dir() => matches!(swiftpm::look(ctx, package), Ok(Found::Left(_))),
+        Ok(_) => false,
+    }
+}
+
+/// The work of [`run`] on the given `swiftpm` folders, added to `prune`.
+///
+/// `<16 hex>` folders whose recorded package is gone go whatever their
+/// age, the others once idle for `prune.older_than_days`. A removed folder
+/// whose package still links it is made again, empty. Packages whose folder
+/// went are forgotten; a dry run forgets nothing.
+pub fn prune_swiftpm(ctx: &Ctx<'_>, roots: &[PathBuf], prune: &mut Prune) {
+    let registry = match swiftpm::Registry::load(ctx.fs, &ctx.paths) {
+        Ok(r) => r,
+        Err(e) => {
+            prune
+                .failed
+                .push((ctx.paths.swiftpm_file(), e.message().to_owned()));
+            return;
+        }
+    };
+    let limit = DAY.saturating_mul(u32::try_from(prune.older_than_days).unwrap_or(u32::MAX));
+    let mut forget: Vec<PathBuf> = Vec::new();
+    let mut keep: Vec<PathBuf> = Vec::new();
+    let found: Vec<_> = roots.iter().map(|r| ctx.fs.symlink_metadata(r)).collect();
+    for (root, meta) in roots.iter().zip(found) {
+        if meta.as_ref().is_ok_and(|m| m.file_type().is_symlink()) {
+            prune.skipped.push(format!(
+                "{} is a symlink; prune does not follow it",
+                root.display()
+            ));
+            continue;
+        }
+        let folders = match dirs(ctx, root) {
+            Ok(f) => f,
+            Err(e) => {
+                prune.failed.push((root.clone(), e.message().to_owned()));
+                continue;
+            }
+        };
+        for folder in folders {
+            let Some(name) = folder
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| swiftpm::is_folder_name(n))
+            else {
+                continue;
+            };
+            let package = registry
+                .packages
+                .iter()
+                .find(|p| swiftpm::folder_name(p) == name);
+            let gone = package.is_some_and(|p| package_gone(ctx, p));
+            let failures = prune.failed.len();
+            if !swiftpm_folder(ctx, folder, package.is_some(), gone, limit, prune) {
+                break;
+            }
+            // Forgotten only once its folder went: one left behind keeps
+            // its record, so the next prune still sees the package gone.
+            if let (Some(p), true) = (package, gone) {
+                if prune.failed.len() == failures {
+                    forget.push(p.clone());
+                } else {
+                    keep.push(p.clone());
+                }
+            }
+        }
+        if prune.stopped.is_some() {
+            break;
+        }
+        if meta.is_ok() && ctx.fs.symlink_metadata(root).is_err() {
+            prune.stopped = Some(format!(
+                "stopped: {} disappeared during the run (disk disconnected?); \
+                 prune again when it is back",
+                root.display()
+            ));
+            break;
+        }
+    }
+    forget.retain(|p| !keep.contains(p));
+    if prune.dry_run || forget.is_empty() {
+        return;
+    }
+    // Read again: the record may have changed while folders were measured.
+    let saved = swiftpm::Registry::load(ctx.fs, &ctx.paths).and_then(|mut r| {
+        r.packages.retain(|p| !forget.contains(p));
+        r.save(ctx.fs, &ctx.paths)
+    });
+    if let Err(e) = saved {
+        prune
+            .failed
+            .push((ctx.paths.swiftpm_file(), e.message().to_owned()));
+    }
+}
+
+/// Prunes one `swiftpm` folder: `recorded` says a package is recorded for
+/// it, `gone` that the package no longer uses it. Returns false when the
+/// run must stop (builds started, or `ps` failed), with `prune.stopped` set.
+fn swiftpm_folder(
+    ctx: &Ctx<'_>,
+    folder: PathBuf,
+    recorded: bool,
+    gone: bool,
+    limit: Duration,
+    prune: &mut Prune,
+) -> bool {
+    let now = ctx.sys.now();
+    let (newest, bytes) = match measure(ctx, &folder, now) {
+        Ok(Some(m)) => m,
+        Ok(None) => return true,
+        Err(e) => {
+            prune.failed.push((folder, e.message().to_owned()));
+            return true;
+        }
+    };
+    let idle = now.duration_since(newest).unwrap_or(Duration::ZERO);
+    if !gone && idle < limit {
+        prune.kept += 1;
+        return true;
+    }
+    if !prune.dry_run {
+        match ctx.sys.processes_named(&cargo_writers()) {
+            Ok(busy) if busy.is_empty() => {}
+            Ok(busy) => {
+                prune.stopped = Some(format!(
+                    "stopped: Cargo or SwiftPM builds started ({}); prune again when they end",
+                    switch::describe_procs(&busy)
+                ));
+                return false;
+            }
+            Err(e) => {
+                prune.stopped = Some(format!(
+                    "stopped: cannot tell whether builds run ({}); prune again",
+                    e.message()
+                ));
+                return false;
+            }
+        }
+        match ctx.fs.remove_dir_all(&folder) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return true,
+            Err(e) => {
+                let reason = Error::io("remove", &folder, &e).message().to_owned();
+                prune.failed.push((folder, reason));
+                return true;
+            }
+        }
+        // Still linked: the next build must find its folder.
+        if recorded
+            && !gone
+            && let Err(e) = ctx.fs.create_dir_all(&folder)
+        {
+            let reason = Error::io("create", &folder, &e).message().to_owned();
+            prune.failed.push((folder.clone(), reason));
+        }
+    }
+    prune.removed.push(Folder {
+        path: folder,
+        bytes,
+        idle_days: idle.as_secs() / DAY.as_secs(),
+        package_gone: gone,
+    });
+    true
 }
 
 /// When a compile last wrote the file behind `meta`: its modification time
@@ -868,7 +1079,7 @@ mod tests {
         assert!(again.removed.is_empty());
         assert_eq!(
             again.lines(),
-            vec!["no Cargo build folder is older than 30 days; 0 kept".to_owned()]
+            vec!["no build folder is older than 30 days; 0 kept".to_owned()]
         );
     }
 

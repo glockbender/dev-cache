@@ -16,6 +16,7 @@ use crate::json::Json;
 use crate::lock;
 use crate::paths::MARKER_NAME;
 use crate::state::{Previous, State, Status, ToolRecord};
+use crate::swiftpm;
 use crate::switch::{self, Switch};
 use crate::tools::{Mechanism, TOOLS, Tool};
 use crate::volume::{self, Volume, marker_text};
@@ -90,6 +91,7 @@ pub fn tool_views(ctx: &Ctx<'_>, state: Option<&State>) -> Vec<ToolView> {
                     Ok(None) => format!("{var} unset (default {})", tool.default_location),
                     Err(e) => format!("cannot ask launchctl: {e}"),
                 },
+                Mechanism::Link(_) => link_view(ctx, tool),
             };
             let status = state.and_then(|s| s.tools.get(tool.id)).map(|r| r.status);
             ToolView {
@@ -99,6 +101,30 @@ pub fn tool_views(ctx: &Ctx<'_>, state: Option<&State>) -> Vec<ToolView> {
             }
         })
         .collect()
+}
+
+/// The `.build` links in words: how many, and how many worktrees are not
+/// linked (doctor says why).
+fn link_view(ctx: &Ctx<'_>, tool: &Tool) -> String {
+    match swiftpm::survey(ctx) {
+        Ok(s) if s.linked.is_empty() && s.repos.is_empty() && s.left.is_empty() => {
+            format!("no package linked (default {})", tool.default_location)
+        }
+        Ok(s) => {
+            let off = s.left.len() + s.free.len() + s.dangling.len() + s.failed.len();
+            format!(
+                "{} packages linked, {} repositories added{}",
+                s.linked.len(),
+                s.repos.len(),
+                if off > 0 {
+                    format!("; {off} not linked or broken (`dev-cache doctor` says why)")
+                } else {
+                    String::new()
+                }
+            )
+        }
+        Err(e) => e.message().to_owned(),
+    }
 }
 
 /// The real `~/.zshenv` to edit (following a dotfiles symlink), its text, and
@@ -163,6 +189,7 @@ pub fn enable(ctx: &Ctx<'_>, state: &mut State, tool: &'static Tool) -> Result<C
                     zshenv_line: zshenv::export_line(var, &value),
                 }
             }
+            Mechanism::Link(_) => Previous::Links,
         };
         state.tools.insert(
             tool.id.to_owned(),
@@ -200,6 +227,15 @@ pub fn enable(ctx: &Ctx<'_>, state: &mut State, tool: &'static Tool) -> Result<C
             if ctx.sys.launchctl_getenv(var)?.as_deref() != Some(value.as_str()) {
                 ctx.sys.launchctl_setenv(var, &value)?;
                 ctx.log(&format!("{}: launchctl setenv {var}", tool.id));
+            }
+        }
+        // Nothing global: `swiftpm add` and `swiftpm link` make the links.
+        // Their folders, for packages already recorded (re-applying).
+        Mechanism::Link(_) => {
+            let state_now = state.clone();
+            swiftpm::ensure_folders(ctx, &ctx.paths.local_target(), &state_now)?;
+            if let Some(target) = switch::current_link(ctx)?.filter(|t| t.is_dir()) {
+                swiftpm::ensure_folders(ctx, &target, &state_now)?;
             }
         }
     }
@@ -277,6 +313,12 @@ pub fn disable(ctx: &Ctx<'_>, state: &mut State, id: &str) -> Result<Change> {
                 Some(v) if now.as_ref() != Some(v) => ctx.sys.launchctl_setenv(var, v)?,
                 None if now.is_some() => ctx.sys.launchctl_unsetenv(var)?,
                 _ => {}
+            }
+        }
+        // Once ~/dev-cache is gone a link would break every build there.
+        Previous::Links => {
+            for package in swiftpm::unlink_all(ctx)? {
+                ctx.log(&format!("{id}: removed the link in {}", package.display()));
             }
         }
     }
@@ -372,6 +414,12 @@ pub fn change_lines(changes: &[(&str, Change)]) -> Vec<String> {
         .map(|(id, c)| {
             let note = match (c, crate::tools::find(id).map(|t| t.mechanism)) {
                 (Change::Enabled, Some(Mechanism::EnvVar(_))) => "; open a new shell, restart apps",
+                (Change::Enabled, Some(Mechanism::Link(_))) => {
+                    "; link packages with `dev-cache swiftpm add <repo>` or `swiftpm link <package>`"
+                }
+                (Change::Disabled, Some(Mechanism::Link(_))) => {
+                    "; links removed, the next build makes .build folders again"
+                }
                 (Change::Enabled | Change::Disabled, Some(Mechanism::GoEnv(_))) => {
                     "; every go command picks it up now"
                 }

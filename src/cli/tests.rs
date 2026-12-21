@@ -70,6 +70,23 @@ fn parses_every_command() {
         Command::Enable(vec![tool("go-build"), tool("uv")])
     );
     assert_eq!(parsed("disable tart"), Command::Disable(vec![tool("tart")]));
+    assert_eq!(
+        parsed("swiftpm add /r"),
+        Command::Swiftpm(crate::swiftpm::Command::Add, PathBuf::from("/r"))
+    );
+    assert_eq!(
+        parsed("swiftpm unlink ."),
+        Command::Swiftpm(crate::swiftpm::Command::Unlink, PathBuf::from("."))
+    );
+    for bad in [
+        "swiftpm",
+        "swiftpm add",
+        "swiftpm move /r",
+        "swiftpm add /r /s",
+        "swiftpm add /r --yes",
+    ] {
+        assert_eq!(parse(&args(bad)).unwrap_err().exit_code(), 2, "{bad}");
+    }
     assert_eq!(parsed("switch"), Command::Switch(Duration::ZERO));
     assert_eq!(
         parsed("switch --wait 9"),
@@ -285,7 +302,7 @@ fn commands_report_lines_and_json() {
             .get("version")
             .is_some()
     );
-    assert_eq!(w.run("tools", &quiet).unwrap().lines.len(), 6);
+    assert_eq!(w.run("tools", &quiet).unwrap().lines.len(), 7);
     assert_eq!(
         w.run("agent", &quiet)
             .unwrap()
@@ -627,4 +644,44 @@ fn an_agent_run_removes_a_probe_job_left_behind_once_it_ended() {
     assert!(log.contains("agent: launchd still has it"), "{log}");
     // Its property list stays with it, for the next run.
     assert!(plist.exists());
+}
+
+#[test]
+fn swiftpm_commands_need_the_tool_and_the_agent_sweeps() {
+    let w = World::new();
+    let quiet = Script::new(false, &[]);
+    w.run("init --enable go-build --yes", &quiet).unwrap();
+    let pkg = w.paths.home().join("pkg");
+    std::fs::create_dir_all(&pkg).unwrap();
+    let link = format!("swiftpm link {}", pkg.display());
+    let err = w.run(&link, &quiet).unwrap_err();
+    assert!(
+        err.message().contains("enable swiftpm"),
+        "{}",
+        err.message()
+    );
+    w.run("enable swiftpm", &quiet).unwrap();
+    let r = w.run(&link, &quiet).unwrap();
+    assert_eq!(r.json.get("outcome").and_then(Json::as_str), Some("linked"));
+    assert!(
+        std::fs::symlink_metadata(pkg.join(".build"))
+            .unwrap()
+            .is_symlink()
+    );
+    // A repository needs a Package.swift.
+    let add = format!("swiftpm add {}", pkg.display());
+    assert_eq!(w.run(&add, &quiet).unwrap_err().exit_code(), 2);
+    // The agent puts back a link `swift package reset` removed.
+    std::fs::remove_file(pkg.join(".build")).unwrap();
+    let r = w.run("agent", &quiet).unwrap();
+    let linked = r.json.get("swiftpm").unwrap().get("linked").unwrap();
+    assert_eq!(linked.as_array().unwrap().len(), 1);
+    let unlink = format!("swiftpm unlink {}", pkg.display());
+    let r = w.run(&unlink, &quiet).unwrap();
+    assert_eq!(r.json.get("removed"), Some(&Json::Bool(true)));
+    assert!(std::fs::symlink_metadata(pkg.join(".build")).is_err());
+    // Forgotten: the agent leaves it alone now.
+    let r = w.run("agent", &quiet).unwrap();
+    let linked = r.json.get("swiftpm").unwrap().get("linked").unwrap();
+    assert!(linked.as_array().unwrap().is_empty());
 }

@@ -439,7 +439,7 @@ fn a_job_left_behind_is_removed_once_its_process_ended() {
     let ctx = ctx(&paths, &sys);
     set_up(&ctx);
     let [plist, result] = paths.access_probe_files();
-    std::fs::write(&plist, "plist").unwrap();
+    written(&plist, sys.now.get());
     // Its process still waits for an answer, or launchd is starting it:
     // launchd would wait for it, so it is left, and a grant-access cannot
     // start its own.
@@ -474,6 +474,90 @@ fn a_job_left_behind_is_removed_once_its_process_ended() {
     clean(&ctx).unwrap();
     assert_eq!(sys.access_looks.get(), looks);
     assert!(!paths.access_probe_lock().exists());
+}
+
+/// Writes a probe job's property list, as if `at`.
+fn written(plist: &Path, at: std::time::SystemTime) {
+    std::fs::write(plist, "plist").unwrap();
+    File::options()
+        .write(true)
+        .open(plist)
+        .unwrap()
+        .set_modified(at)
+        .unwrap();
+}
+
+#[test]
+fn a_job_left_behind_that_never_ends_goes_once_nothing_waits_for_it() {
+    let dir = TempDir::new();
+    let paths = test_paths(&dir);
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    let ctx = ctx(&paths, &sys);
+    set_up(&ctx);
+    let [plist, _] = paths.access_probe_files();
+    let started = sys.now.get();
+    let waiting = || {
+        Some(JobInfo {
+            running: true,
+            runs: 1,
+            last_exit: "(never exited)".to_owned(),
+        })
+    };
+    // Within what a grant-access waits for it, it is left.
+    written(&plist, started);
+    *sys.job.borrow_mut() = waiting();
+    sys.now.set(started + WAIT - Duration::from_secs(1));
+    clean(&ctx).unwrap();
+    assert!(sys.jobs_stopped.borrow().is_empty());
+    // Past that, nothing waits for its answer: a LaunchAgent run removes
+    // it, with its files.
+    sys.now.set(started + WAIT);
+    clean(&ctx).unwrap();
+    assert_eq!(*sys.jobs_stopped.borrow(), [probe_label()]);
+    no_probe_files(&paths);
+    let log = std::fs::read_to_string(paths.log_file()).unwrap();
+    assert!(log.contains("which has not ended"), "{log}");
+    // And so does a grant-access, which then asks with a job of its own.
+    written(&plist, started);
+    *sys.job.borrow_mut() = waiting();
+    job_answers(&sys, "granted", "");
+    assert_eq!(grant(&ctx, false, &never).unwrap(), Outcome::Granted);
+    assert_eq!(
+        sys.jobs_stopped.borrow().len(),
+        3,
+        "the old job, then its own"
+    );
+    // One whose property list is gone: when it started is unknown.
+    *sys.job.borrow_mut() = waiting();
+    assert_eq!(grant(&ctx, false, &never).unwrap(), Outcome::Granted);
+}
+
+#[test]
+fn a_job_left_behind_that_cannot_be_stopped_is_tried_again_after_the_wait() {
+    let dir = TempDir::new();
+    let paths = test_paths(&dir);
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    // The property list is written anew on the real clock.
+    sys.now.set(std::time::SystemTime::now());
+    let ctx = ctx(&paths, &sys);
+    set_up(&ctx);
+    let [plist, _] = paths.access_probe_files();
+    written(&plist, sys.now.get() - WAIT);
+    *sys.job.borrow_mut() = Some(JobInfo {
+        running: true,
+        runs: 1,
+        last_exit: "(never exited)".to_owned(),
+    });
+    *sys.job_stop_error.borrow_mut() = Some("launchctl bootout did not end within 15s".to_owned());
+    clean(&ctx).unwrap_err();
+    assert_eq!(sys.jobs_stopped.borrow().len(), 1);
+    assert!(plist.exists());
+    // Not at every LaunchAgent run: each try may cost 15 s under the lock.
+    clean(&ctx).unwrap();
+    assert_eq!(sys.jobs_stopped.borrow().len(), 1);
+    sys.now.set(std::time::SystemTime::now() + WAIT);
+    clean(&ctx).unwrap_err();
+    assert_eq!(sys.jobs_stopped.borrow().len(), 2);
 }
 
 #[test]

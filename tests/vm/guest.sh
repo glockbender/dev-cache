@@ -653,6 +653,74 @@ else
 fi
 rm -f "$external/go-build/read-held"
 
+# 7d. switch --force moves the link onto the volume over a Cargo build
+#     that the LaunchAgent's switch waits for, stops the build, and leaves
+#     a Go command running. The Go command starts in the local folder
+#     before the volume is attached again, and holds that switch for 40 s;
+#     the build starts once the switch waits, so it still runs at the force.
+dc eject >/dev/null 2>&1
+detach
+(cd "$work/sleeper" && exec go run .) >/dev/null 2>&1 &
+go_job=$!
+sleep 1
+attach "$work/main"
+deferred() { [[ $(event_field situation) == deferred* ]]; }
+wait_for 30 deferred >/dev/null
+rs_value 6
+set -m
+zcargo >/dev/null 2>&1 &
+cargo_job=$!
+set +m
+for _ in $(seq 1 600); do
+    pgrep -f 'rustc.*--crate-name a ' >/dev/null && break
+    sleep 0.1
+done
+out=$(dc switch --force </dev/null 2>&1)
+code=$?
+if ((code == 2)) && [[ $out == *"--yes"* ]] && link_is "$local_target"; then
+    pass "switch --force without a terminal needs --yes"
+else
+    fail "switch --force without a terminal" "code $code, link $(link): $out"
+fi
+out=$(dc --json switch --force --yes 2>&1)
+code=$?
+wait "$cargo_job"
+cargo_exit=$?
+if kinds=$(event_kinds) && ((code == 0)) &&
+    [[ $out == *'"outcome": "flipped"'* && $out == *'"name": "cargo"'* ]] &&
+    link_is "$external" && ((cargo_exit != 0)) &&
+    ! pgrep -f 'rustc.*--crate-name a ' >/dev/null && kill -0 "$go_job" 2>/dev/null &&
+    [[ $(event_field stopped.processes.0.name) == cargo ]] &&
+    [[ $kinds == *"deferred attached" ]]; then
+    pass "switch --force stops a Cargo build the switch waits for, and leaves go running (build exit $cargo_exit)"
+else
+    fail "switch --force over a Cargo build" "code $code, build exit $cargo_exit, link $(link), go $(kill -0 "$go_job" 2>&1 && echo alive), events $(event_kinds): $out"
+fi
+
+# 7e. prune --local refuses while the Go command started before the flip
+#     runs, then deletes what the local folder holds and keeps its tool
+#     folders.
+dc --json prune --local --yes >"$work/prune.json" 2>&1
+code=$?
+prune_field() { plutil -extract "$1" raw -o - "$work/prune.json" 2>/dev/null; }
+if ((code == 1)) && [[ $(prune_field outcome) == refused && $(prune_field before_flip.0.name) == go ]] &&
+    [[ -n $(ls -A "$local_target/cargo-build") ]]; then
+    pass "prune --local refuses while a Go command from before the flip runs"
+else
+    fail "prune --local with a Go command from before the flip" "code $code: $(cat "$work/prune.json")"
+fi
+wait "$go_job"
+dc --json prune --local --yes >"$work/prune.json" 2>&1
+code=$?
+if ((code == 0)) && [[ $(prune_field outcome) == pruned ]] && link_is "$external" &&
+    [[ -d $local_target/cargo-build && -z $(ls -A "$local_target/cargo-build") ]] &&
+    [[ -d $local_target/go-build && -z $(ls -A "$local_target/go-build") ]] &&
+    [[ -n $(ls -A "$external/go-build") ]]; then
+    pass "prune --local empties the local tool folders once nothing from before the flip runs"
+else
+    fail "prune --local" "code $code, link $(link): $(cat "$work/prune.json"); $(ls -A "$local_target"/*)"
+fi
+
 # rollback <label>: uninstall, then compare with the state before any test.
 # A leftover here is recorded as "previous" by the next init, so check every
 # uninstall, not only the last one.

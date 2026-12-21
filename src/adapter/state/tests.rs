@@ -465,6 +465,8 @@ fn a_recovery_held_by_a_writer_says_so_and_since_when() {
                     ("mode", Json::str("running")),
                     ("path", Json::Null),
                     ("stoppable", Json::Bool(false)),
+                    ("started_by", Json::Null),
+                    ("started", Json::Arr(Vec::new())),
                 ])])
             ),
         ])

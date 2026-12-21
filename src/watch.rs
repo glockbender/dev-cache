@@ -201,10 +201,25 @@ impl Watch {
         if overruled(&s) {
             return None;
         }
+        #[cfg(test)]
+        let outer = SECTION.with(|now| now.replace(ENTERED.with(|n| n.get() + 1)));
+        #[cfg(test)]
+        ENTERED.with(|n| n.set(n.get() + 1));
         let out = f();
+        #[cfg(test)]
+        SECTION.with(|now| now.set(outer));
         drop(s);
         Some(out)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The guarded section this thread is in, numbered from 1 in the order
+    /// this thread entered them; 0 outside one.
+    pub static SECTION: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many guarded sections this thread entered.
+    static ENTERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn overruled(s: &Shared) -> bool {

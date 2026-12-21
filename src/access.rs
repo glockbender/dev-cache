@@ -434,7 +434,19 @@ fn check(ctx: &Ctx<'_>, result: &Path, token: &str, waited: Duration) -> Result<
 
 /// Removes the job and then its files.
 fn stop(ctx: &Ctx<'_>) -> Result<()> {
-    ctx.sys.job_stop(&probe_label())?;
+    if let Err(e) = ctx.sys.job_stop(&probe_label()) {
+        // Written anew, the property list makes a job that has not ended
+        // wait another [`WAIT`] before the next try: a process macOS blocks
+        // with a question may outlive its kill, and each try may cost a
+        // LaunchAgent run 15 s under the lock.
+        let [plist, _] = ctx.paths.access_probe_files();
+        if let Ok(text) = ctx.fs.read_to_string(&plist)
+            && let Err(e) = write(ctx.fs, &ctx.paths, &plist, &text)
+        {
+            ctx.log(&format!("grant-access: {e}"));
+        }
+        return Err(e);
+    }
     remove_files(ctx)
 }
 
@@ -489,14 +501,22 @@ fn claim(ctx: &Ctx<'_>) -> Result<Option<File>> {
 
 /// Removes a probe job that no `grant-access` waits for, and its files,
 /// once its process ended. Returns `false`, and leaves it, while the
-/// process runs or launchd starts it: macOS may still be asking, and
-/// launchd would wait for it. Call it holding [`claim`].
+/// process runs or launchd starts it, for up to [`WAIT`] after it was
+/// started: macOS may still be asking, and launchd would wait for it. Call
+/// it holding [`claim`].
 fn leftover(ctx: &Ctx<'_>) -> Result<bool> {
     match ctx.sys.job_info(&probe_label())? {
-        Some(job) if !job.ended() => Ok(false),
-        Some(_) => {
+        Some(job) if !job.ended() && !past_wait(ctx) => Ok(false),
+        Some(job) => {
+            let why = if job.ended() {
+                ""
+            } else {
+                // One that never ends would keep every later grant-access
+                // `busy` until logout.
+                ", which has not ended"
+            };
             ctx.log(&format!(
-                "removing {}, left by a grant-access that was stopped",
+                "removing {}{why}, left by a grant-access that was stopped",
                 probe_label()
             ));
             stop(ctx)?;
@@ -507,6 +527,20 @@ fn leftover(ctx: &Ctx<'_>) -> Result<bool> {
             Ok(true)
         }
     }
+}
+
+/// Whether the job left behind was started [`WAIT`] ago or longer, as the
+/// time its property list was written tells: no `grant-access` waits for
+/// its answer any more. Without the list, when it was started is unknown,
+/// and nothing waits for it either.
+fn past_wait(ctx: &Ctx<'_>) -> bool {
+    let [plist, _] = ctx.paths.access_probe_files();
+    ctx.fs
+        .metadata(&plist)
+        .and_then(|m| m.modified())
+        .map_or(true, |at| {
+            ctx.sys.now().duration_since(at).unwrap_or_default() >= WAIT
+        })
 }
 
 /// What each LaunchAgent run does: removes a probe job left behind.
@@ -561,6 +595,8 @@ fn plist_text(ctx: &Ctx<'_>, result: &Path, token: &str) -> String {
 {arguments}    </array>
     <key>RunAtLoad</key>
     <true/>
+    <key>ExitTimeOut</key>
+    <integer>5</integer>
     <key>StandardOutPath</key>
     <string>{log}</string>
     <key>StandardErrorPath</key>

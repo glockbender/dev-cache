@@ -342,8 +342,8 @@ pub fn unanswered_among(
 /// probe is not touched. The one `~/dev-cache` points into goes first: when
 /// it does not answer, the result is [`Volume::Hung`] at once, since builds
 /// wait on it, and when it is ready, no other mount is probed. Otherwise the
-/// first mount that is ready wins, then one that does not answer, then the
-/// first one found explains why not. The ready one is watched while the
+/// first mount that is ready wins, then a denial of the linked one, then one
+/// that does not answer, then the first one found explains why not. The ready one is watched while the
 /// lock is held (see [`crate::watch`]).
 #[must_use]
 pub fn probe(fs: &dyn Fs, sys: &dyn Sys, paths: &Paths, expected_uuid: Option<&str>) -> Volume {
@@ -370,6 +370,13 @@ pub fn probe(fs: &dyn Fs, sys: &dyn Sys, paths: &Paths, expected_uuid: Option<&s
             return found;
         }
         first.get_or_insert(found);
+    }
+    // The switch keeps the link on a volume macOS refuses: a mount that does
+    // not answer, which leads to the local folder, must not move it.
+    if let Some(Volume::Denied { mount }) = &first
+        && linked.as_ref() == Some(mount)
+    {
+        return first.unwrap_or(Volume::Absent);
     }
     hung.or(first).unwrap_or(Volume::Absent)
 }
@@ -639,6 +646,35 @@ mod tests {
         }
         // Its own permissions are not macOS refusing: EACCES is not EPERM.
         assert!(!denied(&std::io::Error::from_raw_os_error(13)));
+    }
+
+    #[test]
+    fn a_denial_of_the_linked_volume_outranks_another_mount_that_hangs() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let hung = paths.volumes_dir().join("devcache");
+        let linked = paths.volumes_dir().join("devcache 1");
+        for mount in [&hung, &linked] {
+            std::fs::create_dir(mount).unwrap();
+        }
+        sys.hung.borrow_mut().push(hung.clone());
+        std::os::unix::fs::symlink(Paths::external_target(&linked), paths.link()).unwrap();
+        let fs = Refusing {
+            mount: linked.clone(),
+            at_mount: true,
+        };
+        // A hung answer would lead the switch to move the link off it.
+        assert_eq!(
+            probe(&fs, &sys, &paths, None),
+            Volume::Denied { mount: linked }
+        );
+        // Linked to neither, the one that hangs explains it, as before.
+        std::fs::remove_file(paths.link()).unwrap();
+        assert!(matches!(
+            probe(&fs, &sys, &paths, None),
+            Volume::Hung { mount, .. } if mount == hung
+        ));
     }
 
     #[test]

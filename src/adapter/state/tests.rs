@@ -331,6 +331,34 @@ fn an_action_that_never_wrote_its_end_is_ended_as_failed_by_the_next_writer() {
 }
 
 #[test]
+fn restoring_an_action_that_never_ended_closes_it_as_failed() {
+    let w = World::new();
+    let ctx = w.ctx(&RealFs);
+    let starting = |id, started_at| Update {
+        action: Some(Action {
+            id,
+            started_at,
+            ended: None,
+        }),
+        ..Update::default()
+    };
+    w.at(T0);
+    w.write(&starting("eject", T0));
+    w.at(T0 + 30);
+    let previous = start_action(&ctx, &starting("eject-force", T0 + 30));
+    w.at(T0 + 60);
+    restore_action(&ctx, previous);
+
+    assert_eq!(w.at_path(&["last_action", "id"]).as_str(), Some("eject"));
+    assert_eq!(w.at_path(&["last_action", "started_at"]), Json::Int(T0));
+    assert_eq!(
+        w.at_path(&["last_action", "outcome"]).as_str(),
+        Some("failed")
+    );
+    assert_eq!(w.at_path(&["last_action", "ended_at"]), Json::Int(T0 + 60));
+}
+
+#[test]
 fn a_switch_rewrites_what_holds_the_volume_even_when_it_fails() {
     let w = World::new();
     w.held_long_ago();

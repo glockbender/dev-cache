@@ -87,10 +87,12 @@ pub fn run_main() -> ExitCode {
                 sys: &sys,
                 exe: cli::own_exe(),
             };
-            let out = adapter::run(rest, &env, &|line| {
-                output::emit_lines(std::slice::from_ref(line));
-            });
-            output::emit_lines(&out.lines);
+            let out = adapter::run_with_output(
+                rest,
+                &env,
+                &|line| output::emit_lines(std::slice::from_ref(line)),
+                output::emit_lines,
+            );
             return ExitCode::from(out.exit_code);
         }
         _ => {}

@@ -139,7 +139,7 @@ pub(crate) fn restore_action(ctx: &Ctx<'_>, previous: Option<Json>) {
         if let Some(Json::Obj(mut fields)) = read(ctx)
             && let Some((_, action)) = fields.iter_mut().find(|(key, _)| key == "last_action")
         {
-            *action = previous;
+            *action = closed(Some(&previous), events::secs(ctx.sys.now()));
             save(ctx, &Json::Obj(fields));
         }
     });

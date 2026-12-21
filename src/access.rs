@@ -645,11 +645,11 @@ fn record(ctx: &Ctx<'_>, state: State, signed: Designated) -> Result<Outcome> {
             Outcome::Unrecorded
         });
     };
-    if let Some(theirs) = agent::other_copy(ctx) {
-        return Ok(Outcome::OtherCopy(theirs));
-    }
     if ctx.sys.cancelled() {
         return Ok(Outcome::Cancelled);
+    }
+    if let Some(theirs) = agent::other_copy(ctx) {
+        return Ok(Outcome::OtherCopy(theirs));
     }
     let now = events::secs(ctx.sys.now());
     let changed_at = match Record::load(ctx.fs, &ctx.paths) {

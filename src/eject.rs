@@ -296,7 +296,8 @@ pub fn run(ctx: &Ctx<'_>, timeout: Duration, force: Option<Confirm<'_>>) -> Resu
 
 /// [`run`] under `_lock`, with the volume as the error when there is
 /// nothing to eject. `finish` returns the reply and whether it asks for
-/// confirmation again, so the state file can keep the previous action.
+/// confirmation again, so the state file can keep the previous action
+/// when the eject stopped nothing and left the link where it started.
 ///
 /// # Errors
 /// The probed volume when it is not ready.
@@ -326,14 +327,15 @@ pub(crate) fn locked<T>(
     // Nothing to eject changes nothing, and leaves the last action standing.
     let found = (!ctx.sys.cancelled())
         .then(|| volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref()));
-    let (result, previous) = match found {
+    let (result, previous, from) = match found {
         Some(Volume::Ready { mount, uuid }) => {
             let previous = adapter::start_action(ctx, &action(None));
+            let from = force.and_then(|_| switch::current_link(ctx).ok());
             let result = eject_with(ctx, state, &mount, &uuid, timeout, force);
-            (result, previous)
+            (result, previous, from)
         }
         Some(other) if !ctx.sys.cancelled() => return Err(other),
-        _ => (Err(Error::new("nothing was changed")), None),
+        _ => (Err(Error::new("nothing was changed")), None, None),
     };
     let ended_at = events::secs(ctx.sys.now());
     let cancelled = ctx.sys.cancelled();
@@ -348,8 +350,12 @@ pub(crate) fn locked<T>(
     if result.as_ref().is_ok_and(Eject::succeeded) {
         update.held_by = Some(adapter::Held::Nothing);
     }
+    let stopped_nothing = result.as_ref().is_ok_and(|e| e.detail().stopped.is_empty());
     let (reply, confirm_again) = finish(result, cancelled);
-    if confirm_again {
+    if confirm_again
+        && stopped_nothing
+        && from.is_some_and(|from| switch::current_link(ctx).is_ok_and(|now| now == from))
+    {
         adapter::restore_action(ctx, previous);
     } else {
         adapter::write(ctx, &update);

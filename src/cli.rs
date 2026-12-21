@@ -35,6 +35,10 @@ Commands:
   enable <tool>...   point tools at ~/dev-cache/<tool>
   disable <tool>...  restore the tools' previous settings
   switch [--wait S]  point ~/dev-cache at the right target (run by the LaunchAgent)
+  switch --force [--yes]
+                     move ~/dev-cache onto the attached volume now; stops
+                     Cargo builds and tart that hold the move (after a
+                     confirmation, or with --yes); Go runs on across it
   eject [--timeout S] [--force [--yes]]
                      wait for Cargo builds, flip to local, wait for open
                      files, unmount the volume; --force then stops what
@@ -72,6 +76,8 @@ pub enum Command {
     Disable(Vec<&'static Tool>),
     /// `switch`.
     Switch(Duration),
+    /// `switch --force`, with whether `--yes` was given.
+    SwitchForce(bool),
     /// `eject`.
     Eject {
         /// `--timeout`.
@@ -246,8 +252,17 @@ fn command(a: &Args<'_>) -> Result<Command> {
             }
         }
         "switch" => {
-            a.only(&["wait"], false)?;
-            Command::Switch(a.secs("wait", Duration::ZERO)?)
+            a.only(&["wait", "force", "yes"], false)?;
+            if a.flag("force") {
+                if a.value("wait").is_some() {
+                    return Err(Error::usage("`switch --force` takes no --wait"));
+                }
+                Command::SwitchForce(a.flag("yes"))
+            } else if a.flag("yes") {
+                return Err(Error::usage("`switch` takes --yes only with --force"));
+            } else {
+                Command::Switch(a.secs("wait", Duration::ZERO)?)
+            }
         }
         "prune" => {
             a.only(&["older-than", "dry-run"], false)?;
@@ -321,6 +336,9 @@ pub fn parse(args: &[String]) -> Result<Cli> {
         )
     {
         return Err(Error::usage("`eject --force --json` needs --yes"));
+    }
+    if json && command == Command::SwitchForce(false) {
+        return Err(Error::usage("`switch --force --json` needs --yes"));
     }
     Ok(Cli { json, command })
 }
@@ -639,6 +657,42 @@ fn confirm_stop(prompt: &dyn Prompt, holders: &[Holding]) -> Result<bool> {
     Ok(yes(&ask(prompt, question)?))
 }
 
+/// `switch --force`: what holds the move is confirmed through `prompt`
+/// unless `confirmed` (`--yes`).
+fn switch_force_cmd(ctx: &Ctx<'_>, confirmed: bool, prompt: &dyn Prompt) -> Result<Report> {
+    if !confirmed && !prompt.interactive() {
+        return Err(Error::usage("not a terminal: pass --yes to switch --force"));
+    }
+    let confirm = |holders: &[Holding]| -> Result<bool> {
+        if confirmed {
+            return Ok(true);
+        }
+        confirm_switch(prompt, holders)
+    };
+    let s = switch::forced::run(ctx, &confirm)?;
+    Ok(Report {
+        lines: s.lines(),
+        json: s.to_json(),
+        exit_code: u8::from(matches!(s.outcome, switch::Outcome::Deferred(_))),
+    })
+}
+
+/// Lists what holds the move of the link to the volume, each with what it
+/// started, and asks whether to stop it.
+fn confirm_switch(prompt: &dyn Prompt, holders: &[Holding]) -> Result<bool> {
+    prompt.say(
+        "These hold the move of ~/dev-cache to the volume; switch --force stops each with \
+         what it started:",
+    );
+    for h in holders {
+        prompt.say(&format!("  {}", h.line()));
+    }
+    Ok(yes(&ask(
+        prompt,
+        "Send them SIGINT, then SIGTERM and SIGKILL to what keeps running? [y/N] ",
+    )?))
+}
+
 fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
     // Under the lock, so it never re-applies a variable that uninstall or
     // disable is restoring at the same moment.
@@ -725,6 +779,7 @@ pub fn execute(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<
             let s = switch::run(ctx, *wait)?;
             Ok(Report::ok(s.lines(), s.to_json()))
         }
+        Command::SwitchForce(confirmed) => switch_force_cmd(ctx, *confirmed, prompt),
         Command::Eject {
             timeout,
             force,

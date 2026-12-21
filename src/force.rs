@@ -437,8 +437,9 @@ pub struct Stopped {
 /// [`GRACE`] to work, while any of them runs. Only these processes are
 /// signalled, and only while they are the same ones (pid and start time).
 /// When `ps` fails, it ends there, and says what it signalled before.
+/// `by`, the command that stops them, names it in the log.
 #[must_use]
-pub fn stop(ctx: &Ctx<'_>, targets: &[Target]) -> Stopped {
+pub fn stop(ctx: &Ctx<'_>, targets: &[Target], by: &str) -> Stopped {
     let mut tracked = Tracked(
         targets
             .iter()
@@ -446,7 +447,7 @@ pub fn stop(ctx: &Ctx<'_>, targets: &[Target]) -> Stopped {
             .collect(),
     );
     let mut signalled = false;
-    let error = ladder(ctx, &mut tracked, &mut signalled).err();
+    let error = ladder(ctx, &mut tracked, &mut signalled, by).err();
     Stopped {
         followed: tracked.0.into_iter().map(|(p, _)| p).collect(),
         signalled,
@@ -454,7 +455,7 @@ pub fn stop(ctx: &Ctx<'_>, targets: &[Target]) -> Stopped {
     }
 }
 
-fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool) -> Result<()> {
+fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool, by: &str) -> Result<()> {
     for signal in [Signal::Int, Signal::Term, Signal::Kill] {
         let table = ctx.sys.process_table()?;
         let guard = Guard::new(ctx, &table_by_pid(&table));
@@ -475,7 +476,7 @@ fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool) -> Result<
             }
         }
         ctx.log(&format!(
-            "eject --force sent SIG{} to {}",
+            "{by} sent SIG{} to {}",
             signal.as_str(),
             describe_procs(&sent)
         ));

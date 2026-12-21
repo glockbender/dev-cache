@@ -9,7 +9,9 @@
 //! - volume back before any run saw it gone (the dirty flag names another
 //!   attachment of the disk) → once no Cargo build runs, flip to local and
 //!   go on as above, also waiting for files open for writing in the
-//!   volume's dev-cache folder, since the recovery deletes recent ones.
+//!   volume's dev-cache folder, since the recovery deletes recent ones;
+//! - `switch --force` → flip now, stopping what holds the flip once a person
+//!   agrees (see [`forced`]).
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -29,6 +31,8 @@ use crate::sys::{Attachment, Proc};
 use crate::tools::{self, Tool};
 use crate::volume::{self, Volume};
 use crate::watch;
+
+pub mod forced;
 
 /// How long `switch` waits for the lock.
 pub const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -69,6 +73,8 @@ pub struct Switch {
     /// Deferred with a recovery owed: of a volume not ejected cleanly, which
     /// the flip waits to recover, or of a disk attached again unnoticed.
     pub recovery_waits: bool,
+    /// What `switch --force` did; `None` for a switch that waits.
+    pub forced: Option<forced::Forced>,
 }
 
 impl Switch {
@@ -80,7 +86,7 @@ impl Switch {
             Outcome::Flipped => ("flipped", Vec::new()),
             Outcome::Deferred(busy) => ("deferred", busy.clone()),
         };
-        Json::obj([
+        let mut json = Json::obj([
             ("outcome", Json::str(outcome)),
             (
                 "from",
@@ -97,7 +103,11 @@ impl Switch {
             ),
             ("reattached_unnoticed", Json::Bool(self.reattached)),
             ("lsof_failed", Json::opt_str(self.lsof_failed.clone())),
-        ])
+        ]);
+        if let (Some(f), Json::Obj(pairs)) = (&self.forced, &mut json) {
+            pairs.extend(f.json_fields(matches!(self.outcome, Outcome::Deferred(_))));
+        }
+        json
     }
 
     /// Lines for people.
@@ -122,6 +132,9 @@ impl Switch {
         }
         if let Some(r) = &self.recovery {
             lines.push(r.describe());
+        }
+        if let Some(f) = &self.forced {
+            lines.extend(f.lines());
         }
         lines.push(match &self.outcome {
             Outcome::Unchanged => format!("~/dev-cache already points to {}", self.to.display()),
@@ -657,6 +670,13 @@ pub fn unmixable_writers(state: &State) -> Vec<&'static str> {
     names(state, |t| t.unsafe_to_mix)
 }
 
+/// The writers that hold a forced switch: those whose processes may not
+/// run on across a flip.
+#[must_use]
+pub fn holding_writers(state: &State) -> Vec<&'static str> {
+    names(state, |t| !t.crosses_flip)
+}
+
 fn names(state: &State, keep: impl Fn(&Tool) -> bool) -> Vec<&'static str> {
     let mut names: Vec<&'static str> = state
         .tools
@@ -844,7 +864,15 @@ pub fn run_for_agent(ctx: &Ctx<'_>, state: &State) -> Result<Switch> {
 
 fn run_as(ctx: &Ctx<'_>, state: &State, wait: Duration, by: By) -> Result<Switch> {
     let switched = reach(ctx, state, by).and_then(|volume| apply(ctx, state, volume, wait));
-    if let Ok(s) = &switched {
+    record(ctx, state, &switched);
+    switched
+}
+
+/// Records a switch in the event file and, whoever switched (the
+/// LaunchAgent, `switch`, `init` or `doctor --fix`), in Agent Watch's state
+/// file.
+fn record(ctx: &Ctx<'_>, state: &State, switched: &Result<Switch>) {
+    if let Ok(s) = switched {
         note(ctx, s);
     }
     // What holds the volume now, in Agent Watch's state file, whoever
@@ -861,7 +889,6 @@ fn run_as(ctx: &Ctx<'_>, state: &State, wait: Duration, by: By) -> Result<Switch
             ..adapter::Update::default()
         },
     );
-    switched
 }
 
 /// The volume as a switch `by` may find it, as [`crate::access::gate`]
@@ -1031,6 +1058,9 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool) {
         }
         _ => "unusable",
     };
+    if let Some(f) = s.forced.as_ref().filter(|f| !f.stopped.is_empty()) {
+        crate::eject::record_stopped(ctx, &mut ev, &f.stopped);
+    }
     // After the events above: a detach noticed now was last seen before.
     if let Volume::Ready { mount, .. } = &s.volume
         && s.to == Paths::external_target(mount)
@@ -1109,10 +1139,24 @@ fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) 
             } else {
                 " is attached, and"
             };
+            // Forced: told in the same event, so that an older dev-cache
+            // reads the file.
+            let forced = s.forced.as_ref().map_or_else(String::new, |f| {
+                let stopped: Vec<String> =
+                    f.stopped.iter().map(crate::force::Target::line).collect();
+                if stopped.is_empty() {
+                    " It was moved by switch --force.".to_owned()
+                } else {
+                    format!(
+                        " It was moved by switch --force, which stopped {}.",
+                        stopped.join(", ")
+                    )
+                }
+            });
             ev.record(
                 now,
                 Kind::Attached,
-                format!("{name}{again} ~/dev-cache points to it."),
+                format!("{name}{again} ~/dev-cache points to it.{forced}"),
             );
             "attached"
         }
@@ -1136,6 +1180,30 @@ fn left_only_hung(ctx: &Ctx<'_>, mount: &Path) -> bool {
 /// # Errors
 /// When a step fails; recovery failure leaves the link where it was.
 pub fn apply(ctx: &Ctx<'_>, state: &State, volume: Volume, wait: Duration) -> Result<Switch> {
+    // From the first wait on: a disk attached again unnoticed may first
+    // wait for builds before the link leaves the volume.
+    let mut deadline = None;
+    apply_with(ctx, state, volume, wait, &mut |result, recovering| {
+        let deadline = *deadline.get_or_insert_with(|| ctx.sys.now() + wait);
+        wait_until_idle(ctx, state, result, recovering, deadline)
+    })
+}
+
+/// What clears the way for a flip onto the volume: given the switch so far
+/// and the volume about to be recovered, if any, it returns whether nothing
+/// holds the flip any more; when something does, it sets the outcome.
+type Idle<'a> = dyn FnMut(&mut Switch, Option<&Path>) -> Result<bool> + 'a;
+
+/// [`apply`], with `idle` clearing the way for a flip onto the volume;
+/// `wait` bounds the wait for Cargo builds before the link leaves a disk
+/// attached again unnoticed.
+fn apply_with(
+    ctx: &Ctx<'_>,
+    state: &State,
+    volume: Volume,
+    wait: Duration,
+    idle: &mut Idle<'_>,
+) -> Result<Switch> {
     let local = ctx.paths.local_target();
     ensure_target(ctx, &local, state)?;
     let desired = desired_target(&ctx.paths, &volume);
@@ -1149,6 +1217,7 @@ pub fn apply(ctx: &Ctx<'_>, state: &State, volume: Volume, wait: Duration) -> Re
         reattached: false,
         lsof_failed: None,
         recovery_waits: false,
+        forced: None,
     };
 
     let Volume::Ready { mount, uuid } = &result.volume else {
@@ -1185,8 +1254,7 @@ pub fn apply(ctx: &Ctx<'_>, state: &State, volume: Volume, wait: Duration) -> Re
         ));
         dirty = false;
     }
-    let deadline = ctx.sys.now() + wait;
-    if waits && !wait_until_idle(ctx, state, &mut result, dirty.then_some(&mount), deadline)? {
+    if waits && !idle(&mut result, dirty.then_some(&mount))? {
         return Ok(result);
     }
 
@@ -1210,7 +1278,7 @@ pub fn apply(ctx: &Ctx<'_>, state: &State, volume: Volume, wait: Duration) -> Re
         }
         // A build that started during the recovery, which can take minutes,
         // resolved the link to the local folder.
-        if waits && !wait_until_idle(ctx, state, &mut result, None, deadline)? {
+        if waits && !idle(&mut result, None)? {
             return Ok(result);
         }
     }

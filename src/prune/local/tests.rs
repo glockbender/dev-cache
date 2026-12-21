@@ -79,13 +79,15 @@ impl World {
     fn prune(&self, dry_run: bool, ask: Ask<'_>) -> Result<Local> {
         prune(&self.ctx(), &self.state, &self.ready(), dry_run, ask)
     }
-    /// The last flip's time, in whole seconds rounded down.
+    /// The last flip's time, in whole seconds rounded up.
     fn flipped(&self) -> i64 {
         let at = fs::symlink_metadata(self.paths.link())
             .unwrap()
             .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
             .unwrap();
-        i64::try_from(at.duration_since(UNIX_EPOCH).unwrap().as_secs()).unwrap()
+        i64::try_from(at.as_secs()).unwrap() + i64::from(at.subsec_nanos() > 0)
     }
     fn go_started_at(&self, pid: u32, started_at: i64) {
         self.sys.table.borrow_mut().push(ProcInfo {
@@ -223,7 +225,8 @@ fn it_refuses_while_files_are_open_there_or_cannot_be_listed() {
 fn it_refuses_while_a_tool_process_started_before_the_flip_runs() {
     let w = World::new();
     let flipped = w.flipped();
-    // Started in the flip's second: it may have resolved the old link.
+    // Started in the second the flip rounds up to: it may have resolved
+    // the old link.
     w.go_started_at(3, flipped);
     let l = w.prune(false, &never).unwrap();
     assert_eq!(outcome(&l), "refused");
@@ -236,7 +239,7 @@ fn it_refuses_while_a_tool_process_started_before_the_flip_runs() {
     );
     assert!(w.untouched());
     w.sys.table.borrow_mut().retain(|p| p.pid != 3);
-    w.go_started_at(4, flipped + 2);
+    w.go_started_at(4, flipped + 1);
     let asked = Cell::new(0);
     let l = w.prune(false, &answering(true, &asked)).unwrap();
     assert!(l.complete(), "{l:?}");

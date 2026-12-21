@@ -220,8 +220,11 @@ fn cargo_writers() -> Vec<&'static str> {
     names
 }
 
-/// Removes the workspace folders of `cargo-build` where nothing was written
-/// for `older_than_days`, in the local folder and on the volume if attached.
+/// Removes the idle build folders of `cargo-build` and `swiftpm`, in the
+/// local folder and on the volume if attached.
+///
+/// Idle: nothing written for `older_than_days`, or, for `swiftpm`, the
+/// package is gone.
 ///
 /// # Errors
 /// When not set up, the lock is held too long, or Cargo builds run (unless
@@ -429,7 +432,14 @@ pub fn prune_roots(ctx: &Ctx<'_>, roots: &[PathBuf], older_than_days: u64, dry_r
 /// be read counts as in use: only a clear sign removes a young folder.
 fn package_gone(ctx: &Ctx<'_>, package: &Path) -> bool {
     match ctx.fs.symlink_metadata(package) {
-        Err(e) => e.kind() == ErrorKind::NotFound,
+        // Gone only where its parent is still there: a package on a disk
+        // that is not mounted is missing, not gone.
+        Err(e) => {
+            e.kind() == ErrorKind::NotFound
+                && package
+                    .parent()
+                    .is_some_and(|p| ctx.fs.symlink_metadata(p).is_ok_and(|m| m.is_dir()))
+        }
         Ok(m) if m.is_dir() => matches!(swiftpm::look(ctx, package), Ok(Found::Left(_))),
         Ok(_) => false,
     }
@@ -453,6 +463,7 @@ pub fn prune_swiftpm(ctx: &Ctx<'_>, roots: &[PathBuf], prune: &mut Prune) {
     };
     let limit = DAY.saturating_mul(u32::try_from(prune.older_than_days).unwrap_or(u32::MAX));
     let mut forget: Vec<PathBuf> = Vec::new();
+    let mut keep: Vec<PathBuf> = Vec::new();
     let found: Vec<_> = roots.iter().map(|r| ctx.fs.symlink_metadata(r)).collect();
     for (root, meta) in roots.iter().zip(found) {
         if meta.as_ref().is_ok_and(|m| m.file_type().is_symlink()) {
@@ -482,11 +493,18 @@ pub fn prune_swiftpm(ctx: &Ctx<'_>, roots: &[PathBuf], prune: &mut Prune) {
                 .iter()
                 .find(|p| swiftpm::folder_name(p) == name);
             let gone = package.is_some_and(|p| package_gone(ctx, p));
+            let failures = prune.failed.len();
             if !swiftpm_folder(ctx, folder, package.is_some(), gone, limit, prune) {
                 break;
             }
+            // Forgotten only once its folder went: one left behind keeps
+            // its record, so the next prune still sees the package gone.
             if let (Some(p), true) = (package, gone) {
-                forget.push(p.clone());
+                if prune.failed.len() == failures {
+                    forget.push(p.clone());
+                } else {
+                    keep.push(p.clone());
+                }
             }
         }
         if prune.stopped.is_some() {
@@ -501,6 +519,7 @@ pub fn prune_swiftpm(ctx: &Ctx<'_>, roots: &[PathBuf], prune: &mut Prune) {
             break;
         }
     }
+    forget.retain(|p| !keep.contains(p));
     if prune.dry_run || forget.is_empty() {
         return;
     }

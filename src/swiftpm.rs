@@ -196,8 +196,13 @@ pub fn ensure_folders(ctx: &Ctx<'_>, target: &Path, state: &State) -> Result<()>
             return Ok(());
         }
     };
+    // Logged, not returned: one folder that cannot be made must not keep
+    // `~/dev-cache` from following the volume. Its builds fail until it is
+    // made, and doctor names it.
     for package in &registry.packages {
-        ctx.mkdir(&target.join(TOOL).join(folder_name(package)))?;
+        if let Err(e) = ctx.mkdir(&target.join(TOOL).join(folder_name(package))) {
+            ctx.log(&format!("swiftpm: {}", e.message()));
+        }
     }
     Ok(())
 }
@@ -490,6 +495,11 @@ pub fn sweep(ctx: &Ctx<'_>, state: &State) -> Sweep {
         if !ctx.fs.symlink_metadata(&package).is_ok_and(|m| m.is_dir()) {
             continue;
         }
+        // A worktree of an older branch may hold no package; its `.build`
+        // is none of SwiftPM's.
+        if !registry.packages.contains(&package) && !has_manifest(ctx, &package) {
+            continue;
+        }
         match link_one(ctx, &package) {
             Ok(Outcome::Linked) => {
                 changed |= registry.remember(&package);
@@ -507,6 +517,12 @@ pub fn sweep(ctx: &Ctx<'_>, state: &State) -> Sweep {
     done
 }
 
+fn has_manifest(ctx: &Ctx<'_>, package: &Path) -> bool {
+    ctx.fs
+        .symlink_metadata(&package.join("Package.swift"))
+        .is_ok_and(|m| m.is_file())
+}
+
 /// What `status` and `doctor` show, read without changing anything.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Survey {
@@ -518,8 +534,10 @@ pub struct Survey {
     pub free: Vec<PathBuf>,
     /// Packages left alone, with the reason.
     pub left: Vec<(PathBuf, String)>,
-    /// Linked packages whose folder is missing where `~/dev-cache` points:
-    /// their builds fail until it is made.
+    /// Linked packages whose folder is missing in the local folder while
+    /// `~/dev-cache` points there: their builds fail until it is made. The
+    /// volume is not looked at, so that `status` cannot hang on one that
+    /// stops answering; every switch to it makes the folders.
     pub dangling: Vec<PathBuf>,
     /// Recorded packages whose folder is gone.
     pub gone: Vec<PathBuf>,
@@ -537,6 +555,8 @@ pub fn survey(ctx: &Ctx<'_>) -> Result<Survey> {
         repos: registry.repos.clone(),
         ..Survey::default()
     };
+    let local = ctx.paths.local_target();
+    let on_local = switch::current_link(ctx).is_ok_and(|t| t.as_ref() == Some(&local));
     for package in candidates(ctx, &registry, &mut s.failed) {
         match ctx.fs.symlink_metadata(&package) {
             Ok(m) if m.is_dir() => {}
@@ -549,15 +569,11 @@ pub fn survey(ctx: &Ctx<'_>) -> Result<Survey> {
         }
         match look(ctx, &package) {
             Ok(Found::Linked) => {
-                // Followed: the link through ~/dev-cache to the folder.
-                if ctx
-                    .fs
-                    .metadata(&package.join(LINKED))
-                    .is_ok_and(|m| m.is_dir())
-                {
-                    s.linked.push(package);
-                } else {
+                let folder = local.join(TOOL).join(folder_name(&package));
+                if on_local && !ctx.fs.symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) {
                     s.dangling.push(package);
+                } else {
+                    s.linked.push(package);
                 }
             }
             Ok(Found::Free) => s.free.push(package),
@@ -584,6 +600,7 @@ fn exclude_entry(ctx: &Ctx<'_>, package: &Path) -> Result<Option<(PathBuf, Strin
         "--git-common-dir",
         "--show-prefix",
     ];
+    // git runs with `LC_ALL=C` (see `Sys::git`), so its words are English.
     let text = match ctx.sys.git(package, &args) {
         Ok(t) => t,
         Err(e) if e.message().contains("not a git repository") => return Ok(None),
@@ -687,15 +704,26 @@ pub fn unexclude(ctx: &Ctx<'_>, package: &Path) -> Result<()> {
 pub fn unlink_all(ctx: &Ctx<'_>) -> Result<Vec<PathBuf>> {
     let mut registry = Registry::load(ctx.fs, &ctx.paths)?;
     let mut removed = Vec::new();
+    let mut unreachable = Vec::new();
     for package in registry.packages.clone() {
-        if ctx.fs.symlink_metadata(&package).is_ok_and(|m| m.is_dir()) {
-            if unlink_one(ctx, &package)? {
-                removed.push(package.clone());
+        match ctx.fs.symlink_metadata(&package) {
+            Ok(m) if m.is_dir() => {
+                if unlink_one(ctx, &package)? {
+                    removed.push(package.clone());
+                }
+                // A repository that git cannot read keeps its line; it
+                // ignores a `.build` that is no longer there.
+                if let Err(e) = unexclude(ctx, &package) {
+                    ctx.log(&format!("swiftpm: {}", e.message()));
+                }
             }
-            // A repository that git cannot read keeps its line; it ignores
-            // a `.build` that is no longer there.
-            if let Err(e) = unexclude(ctx, &package) {
-                ctx.log(&format!("swiftpm: {}", e.message()));
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            // A disk that is not mounted or a folder that cannot be read:
+            // its link may still be there, so the record keeps it.
+            Err(e) => {
+                unreachable.push(Error::io("inspect", &package, &e).message().to_owned());
+                continue;
             }
         }
         registry.packages.retain(|p| *p != package);
@@ -703,6 +731,12 @@ pub fn unlink_all(ctx: &Ctx<'_>) -> Result<Vec<PathBuf>> {
     }
     registry.repos.clear();
     registry.save(ctx.fs, &ctx.paths)?;
+    if !unreachable.is_empty() {
+        return Err(Error::new(format!(
+            "{}; run it again once they can be read",
+            unreachable.join("; ")
+        )));
+    }
     Ok(removed)
 }
 
@@ -710,7 +744,8 @@ pub fn unlink_all(ctx: &Ctx<'_>) -> Result<Vec<PathBuf>> {
 ///
 /// Each added repository's `.git/worktrees`, which `git worktree add` changes,
 /// so that a new worktree is linked within seconds rather than at the next
-/// minute. A record that cannot be read adds none.
+/// minute. `swiftpm add` records the main checkout, where that folder is. A
+/// record that cannot be read adds none.
 #[must_use]
 pub fn watched(fs: &dyn Fs, paths: &Paths) -> Vec<PathBuf> {
     Registry::load(fs, paths)
@@ -783,7 +818,8 @@ pub fn run(ctx: &Ctx<'_>, command: Command, path: &Path) -> Result<(Vec<String>,
     let (lines, extra) = match command {
         Command::Add => add(ctx, &state, &mut registry, &path)?,
         Command::Remove => {
-            registry.repos.retain(|r| *r != path);
+            let main = repository(ctx, &path).unwrap_or_else(|_| path.clone());
+            registry.repos.retain(|r| *r != path && *r != main);
             registry.save(ctx.fs, &ctx.paths)?;
             crate::agent::install(ctx)?;
             let line = format!(
@@ -802,16 +838,52 @@ pub fn run(ctx: &Ctx<'_>, command: Command, path: &Path) -> Result<(Vec<String>,
 
 type Ran = (Vec<String>, Vec<(String, Json)>);
 
-fn add(ctx: &Ctx<'_>, state: &State, registry: &mut Registry, repo: &Path) -> Result<Ran> {
-    if !repo.join("Package.swift").is_file() {
+/// The folder `swiftpm add` records for `path`: the main checkout when
+/// `path` is the top folder of one of its worktrees, so that the
+/// LaunchAgent can watch `.git/worktrees` there.
+///
+/// # Errors
+/// When `path` is not in a git repository or is not the top folder of a
+/// worktree: the sweep links each worktree's top `.build`, which would not
+/// be the package's.
+fn repository(ctx: &Ctx<'_>, path: &Path) -> Result<PathBuf> {
+    let Some((file, line)) = exclude_entry(ctx, path)? else {
         return Err(Error::usage(format!(
-            "{} has no Package.swift",
-            repo.display()
+            "{} is not in a git repository; `swiftpm link` links a package alone",
+            path.display()
+        )));
+    };
+    if line != format!("/{LINKED}") {
+        return Err(Error::usage(format!(
+            "{} is not the top folder of its repository; `swiftpm add` takes the top \
+             folder, and `swiftpm link` links a package in a subfolder",
+            path.display()
         )));
     }
+    // `<common>/info/exclude`: a common folder named `.git` sits in the main
+    // checkout. Another (a bare repository, a separate git folder) has no
+    // `.git/worktrees` to watch there, so the path stays and the minute
+    // timer alone finds new worktrees.
+    let common = file.parent().and_then(Path::parent);
+    Ok(match common {
+        Some(c) if c.file_name().is_some_and(|n| n == ".git") => c
+            .parent()
+            .map_or_else(|| path.to_path_buf(), Path::to_path_buf),
+        _ => path.to_path_buf(),
+    })
+}
+
+fn add(ctx: &Ctx<'_>, state: &State, registry: &mut Registry, path: &Path) -> Result<Ran> {
+    if !path.join("Package.swift").is_file() {
+        return Err(Error::usage(format!(
+            "{} has no Package.swift",
+            path.display()
+        )));
+    }
+    let repo = &repository(ctx, path)?;
     let mut lines = Vec::new();
     if !registry.repos.iter().any(|r| r == repo) {
-        registry.repos.push(repo.to_path_buf());
+        registry.repos.push(repo.clone());
         registry.save(ctx.fs, &ctx.paths)?;
     }
     if let Some(file) = exclude(ctx, repo)? {
@@ -863,7 +935,11 @@ fn unlink(ctx: &Ctx<'_>, registry: &mut Registry, package: &Path) -> Result<Ran>
     if registry.packages.iter().any(|p| p == package) {
         registry.packages.retain(|p| p != package);
         registry.save(ctx.fs, &ctx.paths)?;
-        if let Err(e) = unexclude(ctx, package) {
+        if line_needed(ctx, registry, package) {
+            lines.push(
+                "info/exclude kept: other worktrees of the repository use its line".to_owned(),
+            );
+        } else if let Err(e) = unexclude(ctx, package) {
             lines.push(format!("info/exclude kept: {}", e.message()));
         }
     }
@@ -886,6 +962,23 @@ fn unlink(ctx: &Ctx<'_>, registry: &mut Registry, package: &Path) -> Result<Ran>
         )
     });
     Ok((lines, vec![("removed".to_owned(), Json::Bool(removed))]))
+}
+
+/// Whether a package dev-cache still links, or will, needs the line
+/// `package` has in `info/exclude`: the worktrees of one repository share
+/// the file and the line. `package` itself counts when it is a worktree of
+/// an added repository, which the sweep links again. When git cannot tell,
+/// the line stays: a spare line only ignores a `.build` that is not there.
+fn line_needed(ctx: &Ctx<'_>, registry: &Registry, package: &Path) -> bool {
+    let Ok(Some(mine)) = exclude_entry(ctx, package) else {
+        return false;
+    };
+    let mut failed = Vec::new();
+    let others = candidates(ctx, registry, &mut failed);
+    !failed.is_empty()
+        || others
+            .iter()
+            .any(|p| exclude_entry(ctx, p).map_or(true, |e| e.as_ref() == Some(&mine)))
 }
 
 fn worktree_of(ctx: &Ctx<'_>, repo: &Path, path: &Path) -> bool {

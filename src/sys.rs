@@ -515,7 +515,16 @@ pub trait Sys {
         let git = crate::programs::locate("git");
         let mut all = vec!["-C", path_arg(dir)?];
         all.extend_from_slice(args);
-        let out = run_within(&git, &all, GIT_TIMEOUT)?;
+        // English words, which callers match; and the repository of `dir`,
+        // not one a calling git hook names.
+        let env = [
+            ("LC_ALL", Some("C")),
+            ("GIT_DIR", None),
+            ("GIT_WORK_TREE", None),
+            ("GIT_COMMON_DIR", None),
+            ("GIT_INDEX_FILE", None),
+        ];
+        let out = run_within_env(&git, &all, &env, GIT_TIMEOUT)?;
         succeeded("git", &all, &out)
     }
 
@@ -671,7 +680,7 @@ impl RealSys {
         run_within_env(
             program,
             args,
-            &[("LC_ALL", "C"), ("TZ", "UTC")],
+            &[("LC_ALL", Some("C")), ("TZ", Some("UTC"))],
             self.timeout.unwrap_or(PS_TIMEOUT),
         )
     }
@@ -743,11 +752,12 @@ fn run_within(program: &Path, args: &[&str], timeout: Duration) -> Result<Output
     run_within_env(program, args, &[], timeout)
 }
 
-/// [`run_within`], with `env` added to the environment.
+/// [`run_within`], with `env` set in the environment, or taken out of it
+/// where the value is `None`.
 fn run_within_env(
     program: &Path,
     args: &[&str],
-    env: &[(&str, &str)],
+    env: &[(&str, Option<&str>)],
     timeout: Duration,
 ) -> Result<Output> {
     let name = program.file_name().map_or_else(
@@ -755,9 +765,15 @@ fn run_within_env(
         |n| n.to_string_lossy().into_owned(),
     );
     let cannot = |e: std::io::Error| Error::new(format!("cannot run {name}: {e}"));
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    for (key, value) in env {
+        match value {
+            Some(v) => command.env(key, v),
+            None => command.env_remove(key),
+        };
+    }
+    let mut child = command
         .args(args)
-        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -286,6 +286,9 @@ pub struct FakeSys {
     pub signals: RefCell<Vec<(u32, Signal)>>,
     /// Makes `signal` fail.
     pub signal_error: RefCell<Option<String>>,
+    /// Open files that appear once a signal goes out: a holder that comes
+    /// during a stop.
+    pub open_after_signal: RefCell<Vec<(PathBuf, Proc)>>,
     /// This process's id.
     pub own_pid: Cell<u32>,
     /// This process's arguments.
@@ -452,6 +455,7 @@ impl FakeSys {
             notifications: RefCell::default(),
             kickstart: Cell::new(false),
             kickstarts: Cell::new(0),
+            open_after_signal: RefCell::default(),
         }
     }
 
@@ -777,6 +781,9 @@ impl Sys for FakeSys {
     }
     fn signal(&self, pid: u32, signal: Signal) -> Result<()> {
         self.signals.borrow_mut().push((pid, signal));
+        self.open
+            .borrow_mut()
+            .append(&mut self.open_after_signal.borrow_mut());
         if let Some(e) = self.signal_error.borrow().clone() {
             return Err(Error::new(e));
         }

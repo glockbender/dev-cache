@@ -1498,6 +1498,75 @@ fn a_renewed_question_without_a_token_fails_in_the_state_file_too() {
     assert_eq!(field(action, "text"), field(reply, "text"));
 }
 
+#[test]
+fn a_holder_that_comes_during_the_stop_is_asked_about() {
+    // One never stopped ends it `held`, as the asking step does.
+    for (program, outcome) in [
+        ("/usr/bin/python3", "needs_confirmation"),
+        ("/usr/libexec/backupd", "refused"),
+    ] {
+        came_during_the_stop(program, outcome);
+    }
+}
+
+fn came_during_the_stop(program: &str, outcome: &str) {
+    use crate::sys::{Proc, Signal};
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, external) = mounted_volume(&paths, &sys);
+    std::fs::write(paths.adapter_state_file(), PREVIOUS_STATE).unwrap();
+    sys.run_proc(30, 1, "/usr/local/go/bin/go");
+    sys.open.borrow_mut().push((
+        external.join("go-build/x"),
+        Proc {
+            pid: 30,
+            name: "go".to_owned(),
+        },
+    ));
+    let first = w.run_in(
+        &["run", "eject-force", "--json", "--contract", "1"],
+        &fs,
+        &sys,
+        &|_| (),
+    );
+    let token = field(result(&first), "token").unwrap();
+    // Not shown, it starts writing while go is stopped.
+    sys.run_proc(40, 1, program);
+    sys.open_after_signal.borrow_mut().push((
+        external.join("go-mod/y"),
+        Proc {
+            pid: 40,
+            name: program.rsplit('/').next().unwrap().to_owned(),
+        },
+    ));
+    let out = w.run_in(
+        &[
+            "run",
+            "eject-force",
+            "--confirm",
+            token,
+            "--json",
+            "--contract",
+            "1",
+        ],
+        &fs,
+        &sys,
+        &|_| (),
+    );
+    let reply = result(&out);
+    assert_eq!(field(reply, "outcome"), Some(outcome), "{out:?}");
+    let asked: Vec<i64> = reply
+        .get("holders")
+        .and_then(Json::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|h| h.get("pid").and_then(Json::as_i64))
+        .collect();
+    assert_eq!(asked, [40]);
+    assert_eq!(*sys.signals.borrow(), [(30, Signal::Int)]);
+    assert!(sys.unmounted.borrow().is_empty());
+}
+
 struct HolderAfterFlip<'a> {
     mounted: &'a crate::testutil::Mounted,
     sys: &'a FakeSys,

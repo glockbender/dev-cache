@@ -25,7 +25,7 @@ use crate::app::Ctx;
 use crate::doctor::{self, Level};
 use crate::eject;
 use crate::error::Result;
-use crate::force::{Holding, holdings_json};
+use crate::force::{Holding, Mode, holdings_json};
 use crate::json::Json;
 use crate::lock::{self, Lock};
 use crate::paths::Paths;
@@ -253,10 +253,13 @@ fn eject(ctx: &Ctx<'_>, claimed: Option<&Claimed>, progress: &dyn Fn(&Json)) -> 
         let ran = match result {
             Ok(e) if e.succeeded() => (End::Done, e.lines().join("; "), Vec::new()),
             Ok(e) if cancel => cancelled(&e.lines().join("; ")),
-            Ok(e) => again.take().map_or_else(
-                || held(&e.lines().join("; "), &e.detail().holders),
-                |holders| needs_confirmation(ctx, &state, &holders),
-            ),
+            Ok(e) => again
+                .take()
+                .or_else(|| came_during_the_stop(ctx, shown?, &e.detail().holders))
+                .map_or_else(
+                    || held(&e.lines().join("; "), &e.detail().holders),
+                    |holders| needs_confirmation(ctx, &state, &holders),
+                ),
             Err(e) if cancel => cancelled(e.message()),
             Err(e) => (End::Failed, e.message().to_owned(), Vec::new()),
         };
@@ -270,6 +273,19 @@ fn eject(ctx: &Ctx<'_>, claimed: Option<&Claimed>, progress: &dyn Fn(&Json)) -> 
         (ran, record)
     })
     .unwrap_or_else(|found| not_ready(&state, &found))
+}
+
+/// The holders left after a confirmed stop, when one came that no token
+/// covers: they are asked about, as holders found before a stop are, unless
+/// one is never stopped, which ends it `held` as the asking step does.
+fn came_during_the_stop(
+    ctx: &Ctx<'_>,
+    shown: &[Shown],
+    holders: &[Holding],
+) -> Option<Vec<Holding>> {
+    let kept = holders.iter().any(|h| !h.stoppable && h.mode != Mode::Cwd);
+    let fresh = uncovered(ctx, shown, holders).is_ok_and(|u| !u.is_empty());
+    (fresh && !kept).then(|| holders.to_vec())
 }
 
 /// `eject-force`'s first step: who holds the volume now, and a token to

@@ -370,7 +370,7 @@ fn a_job_that_launchd_keeps_takes_nothing_from_the_answer() {
 }
 
 #[test]
-fn a_job_that_cannot_start_leaves_nothing_behind() {
+fn a_job_that_cannot_start_leaves_nothing_behind_but_a_job_launchd_has() {
     let dir = TempDir::new();
     let paths = test_paths(&dir);
     let sys = FakeSys::new(paths.home(), Steps::none());
@@ -381,6 +381,18 @@ fn a_job_that_cannot_start_leaves_nothing_behind() {
     assert!(err.message().contains("bootstrap failed"), "{err:?}");
     // Not started: no job of its own to remove.
     assert!(sys.jobs_stopped.borrow().is_empty());
+    no_probe_files(&paths);
+
+    // Given up on, but loaded all the same: the property list stays, and
+    // the next LaunchAgent run removes both once its process ended.
+    *sys.job_error.borrow_mut() = Some("launchctl did not end within 10s".to_owned());
+    *sys.job_started.borrow_mut() = Some(ended(1, "0"));
+    grant(&ctx, false, &never).unwrap_err();
+    assert!(sys.jobs_stopped.borrow().is_empty());
+    let [plist, _] = paths.access_probe_files();
+    assert!(plist.exists());
+    clean(&ctx).unwrap();
+    assert_eq!(*sys.jobs_stopped.borrow(), [probe_label()]);
     no_probe_files(&paths);
 }
 

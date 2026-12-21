@@ -2970,6 +2970,12 @@ mod tests {
         };
         assert!(!watched(access::State::Denied));
         assert!(watched(access::State::Granted));
+        // Nor when access cannot be told.
+        fs::write(w.paths.access_file(), "not a record").unwrap();
+        let lock = lock::acquire(&w.paths, &w.sys, LOCK_TIMEOUT).unwrap();
+        run_for_agent(&w.ctx(&RealFs), &w.state).unwrap_err();
+        assert_eq!(watch::WATCH.watched(true), None);
+        drop(lock);
     }
 
     #[test]

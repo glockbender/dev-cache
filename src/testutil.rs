@@ -287,7 +287,8 @@ pub struct FakeSys {
     /// How many times `job_info` and `designated` ran: each is a
     /// `launchctl` or `codesign` process on the real system.
     pub access_looks: Cell<u32>,
-    /// Makes `job_start` fail.
+    /// Makes `job_start` fail; with `job_started`, loading that job all
+    /// the same.
     pub job_error: RefCell<Option<String>>,
     /// The labels of the jobs stopped.
     pub jobs_stopped: RefCell<Vec<String>>,
@@ -536,6 +537,10 @@ impl Sys for FakeSys {
     }
     fn job_start(&self, plist: &Path) -> Result<()> {
         if let Some(e) = self.job_error.borrow().clone() {
+            // A `launchctl` given up on may have loaded it all the same.
+            if let Some(job) = self.job_started.borrow().clone() {
+                *self.job.borrow_mut() = Some(job);
+            }
             return Err(Error::new(e));
         }
         let text = std::fs::read_to_string(plist).map_err(|e| Error::new(e.to_string()))?;

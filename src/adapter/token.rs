@@ -10,6 +10,7 @@ use crate::app::Ctx;
 use crate::error::{Error, Result};
 use crate::events::secs;
 use crate::force::Holding;
+use crate::fs::staging_writer;
 use crate::json::Json;
 
 /// How long a token is good for, in seconds: the contract's most.
@@ -115,17 +116,25 @@ fn published(name: &str) -> bool {
     name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Removes expired published tokens without interfering with issue or take.
+/// Removes expired tokens, claimed or not, and staging files whose writer
+/// ended, without interfering with issue or take: a token taken after it
+/// expired is refused whether its file is there or not.
 fn forget_expired(ctx: &Ctx<'_>, now: i64) {
     let Ok(files) = ctx.fs.read_dir(&ctx.paths.state_dir().join("confirm")) else {
         return;
     };
+    let mut staging = Vec::new();
     for file in files {
-        if !file
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(published)
-        {
+        let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let token = name
+            .split_once(".claimed-")
+            .map_or(name, |(token, _)| token);
+        if !published(token) {
+            if let Some(pid) = staging_writer(&file) {
+                staging.push((file, pid));
+            }
             continue;
         }
         let expired = ctx
@@ -136,6 +145,18 @@ fn forget_expired(ctx: &Ctx<'_>, now: i64) {
             .and_then(|d| d.get("expires_at").and_then(Json::as_i64))
             .is_none_or(|at| at <= now);
         if expired {
+            let _ = ctx.fs.remove_file(&file);
+        }
+    }
+    // Listed before the snapshot: a writer that is not in it has ended.
+    if staging.is_empty() {
+        return;
+    }
+    let Ok(table) = ctx.sys.process_table() else {
+        return;
+    };
+    for (file, pid) in staging {
+        if !table.iter().any(|p| p.pid == pid) {
             let _ = ctx.fs.remove_file(&file);
         }
     }

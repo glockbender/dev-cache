@@ -1754,25 +1754,70 @@ fn a_claimed_token_cannot_be_used_again_even_if_cleanup_fails() {
 }
 
 #[test]
-fn the_token_sweep_leaves_staging_and_claimed_files_alone() {
+fn the_token_sweep_removes_only_what_ended_or_expired() {
     let (w, paths) = set_up();
     let sys = FakeSys::new(&w.home(), Steps::none());
+    sys.run_proc(20, 1, "/usr/local/bin/dev-cache");
     let ctx = Ctx {
         paths,
         fs: &RealFs,
         sys: &sys,
         exe: PathBuf::from("/a/dev-cache"),
     };
-    let (token, _) = token::issue(&ctx, "eject-force", &[]).unwrap();
+    let (token, expires_at) = token::issue(&ctx, "eject-force", &[]).unwrap();
     let dir = ctx.paths.state_dir().join("confirm");
-    let staging = dir.join(format!(".{token}.tmp-20-0"));
-    let claimed = dir.join(format!("{token}.claimed-20"));
-    for path in [&staging, &claimed] {
-        std::fs::write(path, "").unwrap();
+    let claimed =
+        |at: i64| format!(r#"{{"command":"eject-force","expires_at":{at},"holders":[]}}"#);
+    let kept = [
+        // Its writer, 20, still runs.
+        (dir.join(format!(".{token}.tmp-20-0")), String::new()),
+        // Being taken, and still good.
+        (dir.join(format!("{token}.claimed-20")), claimed(expires_at)),
+    ];
+    let other = "0123456789abcdef0123456789abcdef";
+    let gone = [
+        // Its writer, 21, ended mid-write.
+        (dir.join(format!(".{token}.tmp-21-3")), String::new()),
+        // Taken by a process that ended before removing it, and expired.
+        (
+            dir.join(format!("{other}.claimed-21")),
+            claimed(expires_at - token::LIFE),
+        ),
+    ];
+    for (path, text) in kept.iter().chain(&gone) {
+        std::fs::write(path, text).unwrap();
     }
     token::issue(&ctx, "eject-force", &[]).unwrap();
-    assert!(staging.exists());
-    assert!(claimed.exists());
+    for (path, _) in &kept {
+        assert!(path.exists(), "{}", path.display());
+    }
+    for (path, _) in &gone {
+        assert!(!path.exists(), "{}", path.display());
+    }
+}
+
+#[test]
+fn a_run_clears_what_ended_commands_left_in_the_cancel_folder() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    sys.run_proc(20, 1, "/usr/local/bin/dev-cache");
+    let dir = paths.cancel_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let kept = ["20-1000020.running", ".20-1000020.tmp-20-0", "x"];
+    // Ended by SIGTERM before removing its registration, a mark for it,
+    // and a mark whose writer ended mid-write.
+    let gone = ["30-5.running", "30-5", ".30-5.tmp-31-0"];
+    for name in kept.iter().chain(&gone) {
+        std::fs::write(dir.join(name), "").unwrap();
+    }
+    let out = w.run_in(&EJECT, &RealFs, &sys, &|_| ());
+    assert_eq!(field(result(&out), "code"), Some("no_volume"));
+    for name in kept {
+        assert!(dir.join(name).exists(), "{name}");
+    }
+    for name in gone {
+        assert!(!dir.join(name).exists(), "{name}");
+    }
 }
 
 #[test]

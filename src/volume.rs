@@ -378,7 +378,7 @@ pub fn probe(fs: &dyn Fs, sys: &dyn Sys, paths: &Paths, expected_uuid: Option<&s
 mod tests {
     use super::*;
     use crate::fs::RealFs;
-    use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
+    use crate::testutil::{FakeSys, Mounted, Steps, TempDir, test_paths};
     use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
@@ -421,35 +421,6 @@ mod tests {
             Volume::NotMounted { path: mount }
         );
         assert_eq!(sys.probes.get(), 2);
-    }
-
-    /// The real file system, where `mount` looks like a mount point.
-    struct Mounted(PathBuf);
-
-    impl Fs for Mounted {
-        fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
-            RealFs.create_dir_all(path)
-        }
-        fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
-            RealFs.write_atomic(path, data)
-        }
-        fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
-            RealFs.replace_symlink(target, link)
-        }
-        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
-            RealFs.remove_file(path)
-        }
-        fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
-            RealFs.remove_dir_all(path)
-        }
-        fn symlink_metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
-            // Another file system's folder.
-            RealFs.symlink_metadata(if path == self.0 {
-                Path::new("/dev")
-            } else {
-                path
-            })
-        }
     }
 
     #[test]

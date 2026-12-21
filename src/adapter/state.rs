@@ -98,34 +98,71 @@ pub enum Held {
 
 /// Writes the file. Call it with the lock held.
 pub fn write(ctx: &Ctx<'_>, update: &Update) {
-    // Never after the watcher took the process over and gave the lock up:
-    // another run may hold it by then.
-    watch::guarded(|| write_now(ctx, update));
+    let _ = write_guarded(ctx, update);
 }
 
-fn write_now(ctx: &Ctx<'_>, update: &Update) {
+/// Records an eject's start under the command lock and returns the previous
+/// action so it can be restored if the eject asks for confirmation again.
+pub(crate) fn start_action(ctx: &Ctx<'_>, update: &Update) -> Option<Json> {
+    write_guarded(ctx, update)
+}
+
+fn write_guarded(ctx: &Ctx<'_>, update: &Update) -> Option<Json> {
+    // Never after the watcher took the process over and gave the lock up:
+    // another run may hold it by then.
+    watch::guarded(|| write_now(ctx, update))
+}
+
+fn write_now(ctx: &Ctx<'_>, update: &Update) -> Option<Json> {
     let state = match State::load(ctx.fs, &ctx.paths) {
         Ok(Some(state)) => state,
-        Ok(None) => return,
+        Ok(None) => return None,
         Err(e) => {
             ctx.log(&format!("Agent Watch's state file is not written: {e}"));
-            return;
+            return None;
         }
     };
-    let file = ctx.paths.adapter_state_file();
-    let last = ctx
-        .fs
-        .read_to_string(&file)
-        .ok()
-        .and_then(|text| Json::parse(&text).ok());
+    let last = read(ctx);
     let doc = document(ctx, &state, last.as_ref(), update);
+    save(ctx, &doc).then(|| {
+        last.and_then(|last| last.get("last_action").cloned())
+            .unwrap_or(Json::Null)
+    })
+}
+
+/// Restores the previous action under the same command lock as the start.
+pub(crate) fn restore_action(ctx: &Ctx<'_>, previous: Option<Json>) {
+    let Some(previous) = previous else {
+        return;
+    };
+    watch::guarded(|| {
+        if let Some(Json::Obj(mut fields)) = read(ctx)
+            && let Some((_, action)) = fields.iter_mut().find(|(key, _)| key == "last_action")
+        {
+            *action = previous;
+            save(ctx, &Json::Obj(fields));
+        }
+    });
+}
+
+fn read(ctx: &Ctx<'_>) -> Option<Json> {
+    ctx.fs
+        .read_to_string(&ctx.paths.adapter_state_file())
+        .ok()
+        .and_then(|text| Json::parse(&text).ok())
+}
+
+fn save(ctx: &Ctx<'_>, doc: &Json) -> bool {
+    let file = ctx.paths.adapter_state_file();
     let written = ctx
         .fs
         .create_dir_all(&ctx.paths.state_dir())
         .and_then(|()| ctx.fs.write_atomic(&file, doc.to_pretty().as_bytes()));
     if let Err(e) = written {
         ctx.log(&format!("could not write {}: {e}", file.display()));
+        return false;
     }
+    true
 }
 
 /// Removes the file, for `uninstall`. One that cannot be removed is

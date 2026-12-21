@@ -161,6 +161,34 @@ impl Fs for MtimeOnly {
     }
 }
 
+/// A temporary folder that looks like a mount point to volume discovery.
+pub struct Mounted(pub PathBuf);
+
+impl Fs for Mounted {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        RealFs.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        RealFs.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        RealFs.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        RealFs.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        RealFs.remove_dir_all(path)
+    }
+    fn symlink_metadata(&self, path: &Path) -> io::Result<std::fs::Metadata> {
+        RealFs.symlink_metadata(if path == self.0 {
+            Path::new("/dev")
+        } else {
+            path
+        })
+    }
+}
+
 /// A change to [`FakeSys::table`] at one of its reads.
 #[derive(Debug, Clone)]
 pub enum TableChange {

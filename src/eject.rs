@@ -288,22 +288,26 @@ fn refused(mount: &Path, open: &[Proc]) -> String {
 pub fn run(ctx: &Ctx<'_>, timeout: Duration, force: Option<Confirm<'_>>) -> Result<Eject> {
     let state = ctx.require_state()?;
     let lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
-    locked(ctx, &state, &lock, timeout, force)?
-        .map_err(|found| Error::new(format!("nothing to eject: {}", found.describe())))
+    locked(ctx, &state, &lock, timeout, force, |result, _| {
+        (result, false)
+    })
+    .map_err(|found| Error::new(format!("nothing to eject: {}", found.describe())))?
 }
 
-/// [`run`] under `_lock`: `Ok(Err(volume))` when there is nothing to
-/// eject, with the volume as found.
+/// [`run`] under `_lock`, with the volume as the error when there is
+/// nothing to eject. `finish` returns the reply and whether it asks for
+/// confirmation again, so the state file can keep the previous action.
 ///
 /// # Errors
-/// As [`run`].
-pub fn locked(
+/// The probed volume when it is not ready.
+pub(crate) fn locked<T>(
     ctx: &Ctx<'_>,
     state: &State,
     _lock: &lock::Lock,
     timeout: Duration,
     force: Option<Confirm<'_>>,
-) -> Result<std::result::Result<Eject, Volume>> {
+    finish: impl FnOnce(Result<Eject>, bool) -> (T, bool),
+) -> std::result::Result<T, Volume> {
     // In Agent Watch's state file as its actions, whoever runs it.
     let id = if force.is_some() {
         "eject-force"
@@ -320,13 +324,17 @@ pub fn locked(
         ..adapter::Update::default()
     };
     // Nothing to eject changes nothing, and leaves the last action standing.
-    let (mount, uuid) =
-        match volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref()) {
-            Volume::Ready { mount, uuid } => (mount, uuid),
-            other => return Ok(Err(other)),
-        };
-    adapter::write(ctx, &action(None));
-    let result = eject_with(ctx, state, &mount, &uuid, timeout, force);
+    let found = (!ctx.sys.cancelled())
+        .then(|| volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref()));
+    let (result, previous) = match found {
+        Some(Volume::Ready { mount, uuid }) => {
+            let previous = adapter::start_action(ctx, &action(None));
+            let result = eject_with(ctx, state, &mount, &uuid, timeout, force);
+            (result, previous)
+        }
+        Some(other) if !ctx.sys.cancelled() => return Err(other),
+        _ => (Err(Error::new("nothing was changed")), None),
+    };
     let ended_at = events::secs(ctx.sys.now());
     let cancelled = ctx.sys.cancelled();
     let (outcome, text) = match &result {
@@ -340,8 +348,13 @@ pub fn locked(
     if result.as_ref().is_ok_and(Eject::succeeded) {
         update.held_by = Some(adapter::Held::Nothing);
     }
-    adapter::write(ctx, &update);
-    result.map(Ok)
+    let (reply, confirm_again) = finish(result, cancelled);
+    if confirm_again {
+        adapter::restore_action(ctx, previous);
+    } else {
+        adapter::write(ctx, &update);
+    }
+    Ok(reply)
 }
 
 /// Ejects the volume `uuid` at `mount`, with the lock held.
@@ -778,6 +791,10 @@ fn unmount_when_closed(
             forced.clone(),
         ));
     }
+    let cancelled = || Error::new("not ejected: cancelled before unmount");
+    if ctx.sys.cancelled() {
+        return Err(cancelled());
+    }
     // An earlier eject's flag, which the start found the disk still in, may
     // be owed since: the disk may have been pulled and attached again while
     // files were open. Before the flag below is cleared: a flag cleared
@@ -828,6 +845,13 @@ fn unmount_when_closed(
         ));
     }
     ctx.sys.test_pause("before-unmount");
+    if ctx.sys.cancelled() {
+        // The volume stays attached, so put back any flag cleared for unmount.
+        return Err(match switch::put_back_cleared_flag(ctx, mount, uuid) {
+            Ok(()) => cancelled(),
+            Err(e) => cancelled().with_note(e.message()),
+        });
+    }
     ctx.sys.unmount_volume(mount, !working.is_empty())?;
     crate::watch::WATCH.unmounted(mount);
     switch::drop_cleared_flag(ctx, uuid);
@@ -1179,6 +1203,59 @@ mod tests {
         assert_eq!(asked.get(), 0);
         assert!(w.sys.signals.borrow().is_empty());
         assert_eq!(w.link(), external);
+    }
+
+    #[test]
+    fn cancellation_during_confirmation_sends_no_first_signal() {
+        let w = World::new();
+        w.attach();
+        go_writing(&w);
+        let external = w.link();
+        let confirm = |_: &[Holding]| {
+            cancel(&w);
+            Ok(true)
+        };
+        let _ = eject_with(
+            &w.ctx(),
+            &w.state,
+            &w.mount(),
+            "U",
+            Duration::ZERO,
+            Some(&confirm),
+        );
+        assert!(w.sys.signals.borrow().is_empty());
+        assert!(w.sys.unmounted.borrow().is_empty());
+        assert_eq!(w.link(), external);
+    }
+
+    #[test]
+    fn cancellation_after_the_last_writer_closes_prevents_unmount() {
+        let w = World::new();
+        w.attach();
+        go_writing(&w);
+        let external = w.link();
+        w.sys.open_for_calls.set(1);
+        w.sys.cancel_from.set(Some(3));
+        let result = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(3));
+        assert!(result.unwrap_err().message().contains("cancelled"));
+        assert!(w.sys.unmounted.borrow().is_empty());
+        assert_eq!(w.link(), external);
+        assert!(switch::dirty_flag(&w.mount()).exists());
+    }
+
+    #[test]
+    fn cancellation_just_before_unmount_restores_the_cleared_flag() {
+        let w = World::new();
+        w.attach();
+        let external = w.link();
+        // The link moved and the dirty flag was saved for unmount.
+        w.sys.cancel_from.set(Some(4));
+        let result = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO);
+        assert!(result.unwrap_err().message().contains("cancelled"));
+        assert!(w.sys.unmounted.borrow().is_empty());
+        assert_eq!(w.link(), external);
+        assert!(switch::dirty_flag(&w.mount()).exists());
+        assert!(!w.paths.cleared_flag().exists());
     }
 
     #[test]

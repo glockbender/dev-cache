@@ -122,8 +122,9 @@ impl Record {
     /// The record; `None` without a file.
     ///
     /// # Errors
-    /// Why, when the file cannot be read, does not parse or is from a newer
-    /// dev-cache: whether access was granted cannot be told then.
+    /// Why, when the file cannot be read, does not parse, is from a newer
+    /// dev-cache or names no requirement: whether access was granted for
+    /// the program running cannot be told then.
     pub fn load(fs: &dyn Fs, paths: &Paths) -> std::result::Result<Option<Self>, String> {
         let file = paths.access_file();
         let text = match fs.read_to_string(&file) {
@@ -131,9 +132,19 @@ impl Record {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(Error::io("read", &file, &e).message().to_owned()),
         };
-        Json::parse(&text)
-            .ok()
-            .and_then(|json| Self::from_json(&json))
+        let json = Json::parse(&text).ok();
+        // `null` is a program not signed at all; no key, a record written
+        // before the requirement was compared.
+        if json
+            .as_ref()
+            .is_some_and(|j| j.get("requirement").is_none())
+        {
+            return Err(format!(
+                "{} names no designated requirement; `grant-access` writes it anew",
+                file.display()
+            ));
+        }
+        json.and_then(|json| Self::from_json(&json))
             .map(Some)
             .ok_or_else(|| format!("{} is not a record this dev-cache reads", file.display()))
     }
@@ -281,7 +292,7 @@ pub fn grant(ctx: &Ctx<'_>, sandboxed: bool, waiting: &dyn Fn()) -> Result<Outco
     }
     // Held to the end: a second grant-access finds it taken, and touches
     // neither this one's job nor its files.
-    let Some(_claim) = claim(ctx)? else {
+    let Some(_claim) = claim_within(ctx)? else {
         return Ok(Outcome::Busy);
     };
     if !leftover(ctx)? {
@@ -387,15 +398,21 @@ fn check(ctx: &Ctx<'_>, result: &Path, token: &str, waited: Duration) -> Result<
         ))),
         Some(job) if job.running => Ok(()),
         // It may have answered just before it ended: the next look finds
-        // that, and this one fails only once it did not.
-        Some(job) if job.runs > 0 => {
+        // that, and this one fails only once it did not. Only an exit code
+        // or a signal tells that it ended: launchd shows a job it is
+        // starting neither running nor ended.
+        Some(job) if job.ended() => {
             if read_result(ctx.fs, result, token).is_some() {
                 return Ok(());
             }
+            let how = if job.last_exit.starts_with("signal ") {
+                job.last_exit
+            } else {
+                format!("exit code {}", job.last_exit)
+            };
             Err(Error::new(format!(
-                "{} ended without an answer (exit code {}); {} tells why",
+                "{} ended without an answer ({how}); {} tells why",
                 probe_label(),
-                job.last_exit,
                 ctx.paths
                     .home()
                     .join("Library/Logs/dev-cache.agent.log")
@@ -423,6 +440,25 @@ fn remove_files(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
+/// How long `grant-access` waits for [`claim`] before it ends `busy`: a
+/// LaunchAgent run that removes a leftover job holds it for a
+/// `launchctl print`; another `grant-access` holds it for minutes.
+const CLAIM_WAIT: Duration = Duration::from_secs(2);
+
+/// [`claim`], waiting up to [`CLAIM_WAIT`].
+fn claim_within(ctx: &Ctx<'_>) -> Result<Option<File>> {
+    let start = ctx.sys.now();
+    loop {
+        if let Some(file) = claim(ctx)? {
+            return Ok(Some(file));
+        }
+        if ctx.sys.now().duration_since(start).unwrap_or_default() >= CLAIM_WAIT {
+            return Ok(None);
+        }
+        ctx.sys.sleep(Duration::from_millis(100));
+    }
+}
+
 /// Takes the lock a `grant-access` holds while it runs; `None` while
 /// another holds it. Released when the file is dropped, or the process
 /// ends however it ends.
@@ -448,11 +484,11 @@ fn claim(ctx: &Ctx<'_>) -> Result<Option<File>> {
 
 /// Removes a probe job that no `grant-access` waits for, and its files,
 /// once its process ended. Returns `false`, and leaves it, while the
-/// process runs: macOS may still be asking, and launchd would wait for it.
-/// Call it holding [`claim`].
+/// process runs or launchd starts it: macOS may still be asking, and
+/// launchd would wait for it. Call it holding [`claim`].
 fn leftover(ctx: &Ctx<'_>) -> Result<bool> {
     match ctx.sys.job_info(&probe_label())? {
-        Some(job) if job.running => Ok(false),
+        Some(job) if !job.ended() => Ok(false),
         Some(_) => {
             ctx.log(&format!(
                 "removing {}, left by a grant-access that was stopped",
@@ -468,13 +504,21 @@ fn leftover(ctx: &Ctx<'_>) -> Result<bool> {
     }
 }
 
-/// What each LaunchAgent run does: removes a probe job that a stopped
-/// `grant-access` left, once its process ended. While no `grant-access`
-/// runs and no job is left, that costs one `launchctl print`.
+/// What each LaunchAgent run does: removes a probe job left behind.
+///
+/// A job a stopped `grant-access` left goes once its process ended.
+/// Without the job's property list, which `grant-access` writes before it
+/// starts the job and removes only after it, there is none, and nothing
+/// runs: no lock file, no `launchctl`.
 ///
 /// # Errors
 /// When `launchctl` fails or a file cannot be removed.
 pub fn clean(ctx: &Ctx<'_>) -> Result<()> {
+    let [plist, _] = ctx.paths.access_probe_files();
+    match ctx.fs.symlink_metadata(&plist) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        _ => {}
+    }
     claim(ctx)?.map_or(Ok(()), |_claim| leftover(ctx).map(drop))
 }
 

@@ -45,6 +45,15 @@ pub const CODESIGN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long `launchctl bootout` of a job may take.
 const JOB_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long `launchctl` may take to look up, load or start a job, or to
+/// read or set a variable, and `id` to tell the user id. They take a
+/// fraction of a second; several run under the lock.
+pub const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long `launchctl bootout` of the LaunchAgent may take: past launchd's
+/// 20 s before it kills a process that does not end.
+const AGENT_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The hidden subcommand that shows a notification (see [`Sys::notify`]).
 pub const NOTIFY_ARG: &str = "__notify";
 
@@ -283,8 +292,19 @@ pub struct JobInfo {
     pub running: bool,
     /// How many times launchd started it.
     pub runs: u32,
-    /// How its last process ended, as launchd says it.
+    /// How its last process ended, as launchd says it: an exit code, or
+    /// `signal …`; `(never exited)` or empty while none did.
     pub last_exit: String,
+}
+
+impl JobInfo {
+    /// Whether a process of it ended and none runs now. launchd shows a
+    /// job it is starting neither running nor with an exit code.
+    #[must_use]
+    pub fn ended(&self) -> bool {
+        let code = self.last_exit.split(':').next().unwrap_or_default().trim();
+        !self.running && (code.parse::<i64>().is_ok() || self.last_exit.starts_with("signal "))
+    }
 }
 
 /// The LaunchAgent's process while launchd runs it.
@@ -576,8 +596,10 @@ pub struct RealSys {
     lsof: Option<PathBuf>,
     /// Another `codesign`, for tests.
     codesign: Option<PathBuf>,
-    /// Another time limit for them than [`LSOF_TIMEOUT`] and
-    /// [`CODESIGN_TIMEOUT`], for tests.
+    /// Another `launchctl`, for tests.
+    launchctl: Option<PathBuf>,
+    /// Another time limit for them than [`LSOF_TIMEOUT`],
+    /// [`CODESIGN_TIMEOUT`] and [`LAUNCHCTL_TIMEOUT`], for tests.
     timeout: Option<Duration>,
 }
 
@@ -589,6 +611,7 @@ impl RealSys {
             sandbox,
             lsof: None,
             codesign: None,
+            launchctl: None,
             timeout: None,
         }
     }
@@ -611,6 +634,26 @@ impl RealSys {
             .as_deref()
             .unwrap_or_else(|| Path::new("/usr/bin/codesign"));
         run_within(program, args, self.timeout.unwrap_or(CODESIGN_TIMEOUT))
+    }
+
+    fn launchctl_path(&self) -> &Path {
+        self.launchctl
+            .as_deref()
+            .unwrap_or_else(|| Path::new("/bin/launchctl"))
+    }
+
+    /// `launchctl` with `args`, within [`LAUNCHCTL_TIMEOUT`].
+    fn launchctl(&self, args: &[&str]) -> Result<Output> {
+        self.launchctl_within(args, LAUNCHCTL_TIMEOUT)
+    }
+
+    fn launchctl_within(&self, args: &[&str], limit: Duration) -> Result<Output> {
+        run_within(self.launchctl_path(), args, self.timeout.unwrap_or(limit))
+    }
+
+    /// [`Self::launchctl`], failed when it fails; its output.
+    fn launchctl_ok(&self, args: &[&str]) -> Result<String> {
+        succeeded("launchctl", args, &self.launchctl(args)?)
     }
 
     fn sandbox_env_file(&self, var: &str) -> Option<PathBuf> {
@@ -674,7 +717,11 @@ fn go() -> String {
 }
 
 fn run_ok(program: &str, args: &[&str]) -> Result<String> {
-    let out = run(program, args)?;
+    succeeded(program, args, &run(program, args)?)
+}
+
+/// The output of `program`, run with `args`, if it succeeded.
+fn succeeded(program: &str, args: &[&str], out: &Output) -> Result<String> {
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -687,7 +734,8 @@ fn run_ok(program: &str, args: &[&str]) -> Result<String> {
 }
 
 fn uid() -> Result<String> {
-    Ok(run_ok("/usr/bin/id", &["-u"])?.trim().to_owned())
+    let out = run_within(Path::new("/usr/bin/id"), &["-u"], LAUNCHCTL_TIMEOUT)?;
+    Ok(succeeded("/usr/bin/id", &["-u"], &out)?.trim().to_owned())
 }
 
 fn path_arg(path: &Path) -> Result<&str> {
@@ -776,14 +824,14 @@ pub fn parse_signature(text: &str) -> Signature {
 }
 
 /// The designated requirement in `codesign -d -r-` output, and the
-/// certificate SHA-1 it names, in capitals.
+/// certificate SHA-1 it names, in capitals; `None` without one.
 ///
 /// `codesign` prints the requirement as `designated => …`, and an ad-hoc
 /// signature's, which only the binary's hash makes, as a comment: `#
 /// designated => cdhash H"…"`. A certificate appears as `certificate leaf =
 /// H"…"`.
 #[must_use]
-pub fn parse_designated(text: &str) -> Designated {
+pub fn parse_designated(text: &str) -> Option<Designated> {
     let requirement = text.lines().find_map(|l| {
         l.strip_prefix("# ")
             .unwrap_or(l)
@@ -797,10 +845,10 @@ pub fn parse_designated(text: &str) -> Designated {
         (hex.len() == 40 && hex.chars().all(|c| c.is_ascii_hexdigit()))
             .then(|| hex.to_ascii_uppercase())
     });
-    Designated {
+    requirement.is_some().then_some(Designated {
         requirement,
         certificate,
-    }
+    })
 }
 
 /// A job from `launchctl print`: its own lines are indented by one tab,
@@ -814,10 +862,15 @@ pub fn parse_job_info(text: &str) -> JobInfo {
             (key == name).then(|| value.trim().to_owned())
         })
     };
+    let exit = field("last exit code").filter(|e| e != "(never exited)");
+    let signal = field("last terminating signal").map(|s| format!("signal {s}"));
     JobInfo {
         running: field("state").as_deref() == Some("running"),
         runs: field("runs").and_then(|r| r.parse().ok()).unwrap_or(0),
-        last_exit: field("last exit code").unwrap_or_default(),
+        last_exit: exit
+            .or(signal)
+            .or_else(|| field("last exit code"))
+            .unwrap_or_default(),
     }
 }
 
@@ -1196,7 +1249,7 @@ impl Sys for RealSys {
                 Err(e) => return Err(Error::io("read", &file, &e)),
             }
         } else {
-            run_ok("/bin/launchctl", &["getenv", var])?
+            self.launchctl_ok(&["getenv", var])?
         };
         let value = value.trim_end_matches('\n');
         Ok((!value.is_empty()).then(|| value.to_owned()))
@@ -1209,7 +1262,7 @@ impl Sys for RealSys {
             }
             return fs::write(&file, value).map_err(sandbox_io("write", &file));
         }
-        run_ok("/bin/launchctl", &["setenv", var, value]).map(drop)
+        self.launchctl_ok(&["setenv", var, value]).map(drop)
     }
 
     fn launchctl_unsetenv(&self, var: &str) -> Result<()> {
@@ -1221,7 +1274,7 @@ impl Sys for RealSys {
                 _ => Ok(()),
             };
         }
-        run_ok("/bin/launchctl", &["unsetenv", var]).map(drop)
+        self.launchctl_ok(&["unsetenv", var]).map(drop)
     }
 
     fn agent_load(&self, plist: &Path) -> Result<()> {
@@ -1232,10 +1285,7 @@ impl Sys for RealSys {
             }
             return fs::write(&file, path_arg(plist)?).map_err(sandbox_io("write", &file));
         }
-        match run_ok(
-            "/bin/launchctl",
-            &["bootstrap", &format!("gui/{}", uid()?), path_arg(plist)?],
-        ) {
+        match self.launchctl_ok(&["bootstrap", &format!("gui/{}", uid()?), path_arg(plist)?]) {
             // bootstrap fails with "5: Input/output error" when the job is
             // already loaded; that is the state we want.
             Err(_) if self.agent_loaded()? => Ok(()),
@@ -1256,9 +1306,12 @@ impl Sys for RealSys {
         if !self.agent_loaded()? {
             return Ok(());
         }
-        run_ok(
-            "/bin/launchctl",
-            &["bootout", &format!("gui/{}/{AGENT_LABEL}", uid()?)],
+        let target = format!("gui/{}/{AGENT_LABEL}", uid()?);
+        let args = ["bootout", target.as_str()];
+        succeeded(
+            "launchctl",
+            &args,
+            &self.launchctl_within(&args, AGENT_STOP_TIMEOUT)?,
         )?;
         // launchd finishes a bootout after the command returns; a bootstrap
         // issued before that fails, so wait (bounded) until the job is gone.
@@ -1275,10 +1328,7 @@ impl Sys for RealSys {
         if let Some(sandbox) = &self.sandbox {
             return Ok(sandbox.join("launchctl/loaded").exists());
         }
-        let out = run(
-            "/bin/launchctl",
-            &["print", &format!("gui/{}/{AGENT_LABEL}", uid()?)],
-        )?;
+        let out = self.launchctl(&["print", &format!("gui/{}/{AGENT_LABEL}", uid()?)])?;
         Ok(out.status.success())
     }
 
@@ -1286,10 +1336,7 @@ impl Sys for RealSys {
         if self.sandbox.is_some() {
             return Ok(None);
         }
-        let out = run(
-            "/bin/launchctl",
-            &["print", &format!("gui/{}/{AGENT_LABEL}", uid()?)],
-        )?;
+        let out = self.launchctl(&["print", &format!("gui/{}/{AGENT_LABEL}", uid()?)])?;
         let Some(pid) =
             parse_job_pid(&String::from_utf8_lossy(&out.stdout)).filter(|_| out.status.success())
         else {
@@ -1302,10 +1349,7 @@ impl Sys for RealSys {
         if self.sandbox.is_some() {
             return Ok(false);
         }
-        let out = run(
-            "/bin/launchctl",
-            &["kickstart", &format!("gui/{}/{AGENT_LABEL}", uid()?)],
-        )?;
+        let out = self.launchctl(&["kickstart", &format!("gui/{}/{AGENT_LABEL}", uid()?)])?;
         Ok(out.status.success())
     }
 
@@ -1431,7 +1475,14 @@ impl Sys for RealSys {
     fn designated(&self, program: &Path) -> Result<Designated> {
         let out = self.codesign(&["-d", "-r-", path_arg(program)?])?;
         if out.status.success() {
-            return Ok(parse_designated(&String::from_utf8_lossy(&out.stdout)));
+            // A signed program has one; without it, what macOS keeps its
+            // answer for cannot be told.
+            return parse_designated(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| {
+                Error::new(format!(
+                    "codesign printed no designated requirement for {}",
+                    program.display()
+                ))
+            });
         }
         let text = String::from_utf8_lossy(&out.stderr);
         if text.contains("code object is not signed at all") {
@@ -1452,11 +1503,8 @@ impl Sys for RealSys {
         if self.sandbox.is_some() {
             return Err(Error::new("a sandbox starts no launchd job"));
         }
-        run_ok(
-            "/bin/launchctl",
-            &["bootstrap", &format!("gui/{}", uid()?), path_arg(plist)?],
-        )
-        .map(drop)
+        self.launchctl_ok(&["bootstrap", &format!("gui/{}", uid()?), path_arg(plist)?])
+            .map(drop)
     }
 
     fn job_stop(&self, label: &str) -> Result<()> {
@@ -1464,13 +1512,16 @@ impl Sys for RealSys {
             return Ok(());
         }
         let target = format!("gui/{}/{label}", uid()?);
-        let loaded = || run("/bin/launchctl", &["print", &target]).map(|o| o.status.success());
+        let loaded = || {
+            self.launchctl(&["print", &target])
+                .map(|o| o.status.success())
+        };
         if !loaded()? {
             return Ok(());
         }
         // launchd may wait for the job's process to end, and one blocked
         // by macOS may not end until the question is answered.
-        let mut child = Command::new("/bin/launchctl")
+        let mut child = Command::new(self.launchctl_path())
             .args(["bootout", &target])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1500,7 +1551,7 @@ impl Sys for RealSys {
             return Ok(None);
         }
         let target = format!("gui/{}/{label}", uid()?);
-        let out = run("/bin/launchctl", &["print", &target])?;
+        let out = self.launchctl(&["print", &target])?;
         Ok(out
             .status
             .success()
@@ -1712,7 +1763,8 @@ mod tests {
         // `codesign -d -r-` output as for `make install`'s self-signed
         // certificate (a made-up hash), and the linker's ad-hoc signature.
         let requirement = "identifier \"io.github.glockbender.dev-cache\" and certificate leaf = H\"0123456789abcdef0123456789abcdef01234567\"";
-        let signed = parse_designated(&format!("Executable=/x\ndesignated => {requirement}\n"));
+        let signed =
+            parse_designated(&format!("Executable=/x\ndesignated => {requirement}\n")).unwrap();
         assert_eq!(signed.requirement.as_deref(), Some(requirement));
         assert_eq!(
             signed.certificate.as_deref(),
@@ -1720,7 +1772,8 @@ mod tests {
         );
         let adhoc = parse_designated(
             "# designated => cdhash H\"35cf4c2676058398cf84f195b7ceb0fd2a63092e\"\n",
-        );
+        )
+        .unwrap();
         assert_eq!(
             adhoc.requirement.as_deref(),
             Some("cdhash H\"35cf4c2676058398cf84f195b7ceb0fd2a63092e\"")
@@ -1728,14 +1781,15 @@ mod tests {
         assert_eq!(adhoc.certificate, None);
         // A Developer ID requirement names the team, not the certificate.
         let team = "identifier \"x\" and anchor apple generic and certificate leaf[subject.OU] = ABCDE12345";
-        let developer_id = parse_designated(&format!("designated => {team}\n"));
+        let developer_id = parse_designated(&format!("designated => {team}\n")).unwrap();
         assert_eq!(developer_id.requirement.as_deref(), Some(team));
         assert_eq!(developer_id.certificate, None);
-        let short = parse_designated("designated => certificate leaf = H\"01234567\"\n");
+        let short = parse_designated("designated => certificate leaf = H\"01234567\"\n").unwrap();
         assert_eq!(short.certificate, None);
         assert!(short.requirement.is_some());
-        let none = parse_designated("");
-        assert_eq!((none.requirement, none.certificate), (None, None));
+        // No requirement at all: what macOS keys its answer on is unknown.
+        assert_eq!(parse_designated(""), None);
+        assert_eq!(parse_designated("Executable=/x\ndesignated => \n"), None);
     }
 
     #[test]
@@ -1751,11 +1805,21 @@ mod tests {
                 last_exit: "78: EX_CONFIG".to_owned(),
             }
         );
+        assert!(parse_job_info(ended).ended());
         let running =
             "\tstate = running\n\truns = 1\n\tpid = 665\n\tlast exit code = (never exited)\n";
         let job = parse_job_info(running);
-        assert!(job.running);
+        assert!(job.running && !job.ended());
         assert_eq!(job.last_exit, "(never exited)");
+        // launchd starting it: started once, neither running nor ended.
+        let starting = "\tstate = spawn scheduled\n\truns = 1\n\tlast exit code = (never exited)\n";
+        let job = parse_job_info(starting);
+        assert!(!job.running && job.runs == 1 && !job.ended(), "{job:?}");
+        // Ended by a signal, with no exit code.
+        let killed = "\tstate = not running\n\truns = 1\n\tlast exit code = (never exited)\n\tlast terminating signal = Killed: 9\n";
+        let job = parse_job_info(killed);
+        assert_eq!(job.last_exit, "signal Killed: 9");
+        assert!(job.ended());
         assert_eq!(
             parse_job_info(""),
             JobInfo {
@@ -2050,6 +2114,7 @@ mod tests {
             sandbox: None,
             lsof: Some(lsof),
             codesign: None,
+            launchctl: None,
             timeout: None,
         };
         let err = sys.open_files_under(&[&held], &[]).unwrap_err();
@@ -2069,6 +2134,7 @@ mod tests {
             sandbox: None,
             lsof: Some(lsof),
             codesign: None,
+            launchctl: None,
             timeout: Some(Duration::from_millis(300)),
         };
         let start = Instant::now();
@@ -2090,7 +2156,8 @@ mod tests {
         let sys = RealSys {
             sandbox: None,
             lsof: None,
-            codesign: Some(codesign),
+            codesign: Some(codesign.clone()),
+            launchctl: None,
             timeout: Some(Duration::from_millis(300)),
         };
         let start = Instant::now();
@@ -2100,6 +2167,39 @@ mod tests {
             "{err}"
         );
         assert!(sys.signature(Path::new("/bin/ls")).is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
+
+        // One that ends well and prints no requirement tells nothing.
+        fs::write(&codesign, "#!/bin/sh\necho Executable=/bin/ls\n").unwrap();
+        let err = sys.designated(Path::new("/bin/ls")).unwrap_err();
+        assert!(
+            err.message().contains("printed no designated requirement"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_launchctl_that_does_not_end_is_given_up() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new();
+        let launchctl = dir.path().join("launchctl");
+        fs::write(&launchctl, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&launchctl, fs::Permissions::from_mode(0o755)).unwrap();
+        let sys = RealSys {
+            sandbox: None,
+            lsof: None,
+            codesign: None,
+            launchctl: Some(launchctl),
+            timeout: Some(Duration::from_millis(300)),
+        };
+        let start = Instant::now();
+        let err = sys.job_info("x").unwrap_err();
+        assert!(
+            err.message().contains("launchctl did not end within 300ms"),
+            "{err}"
+        );
+        assert!(sys.launchctl_getenv("X").is_err());
+        assert!(sys.agent_loaded().is_err());
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 

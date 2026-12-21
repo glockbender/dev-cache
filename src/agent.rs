@@ -274,7 +274,7 @@ mod tests {
         sys.kickstart.set(true);
         std::fs::write(
             paths.access_file(),
-            r#"{"version": 1, "state": "denied", "certificate_sha1": null, "changed_at": 1}"#,
+            r#"{"version": 1, "state": "denied", "requirement": null, "certificate_sha1": null, "changed_at": 1}"#,
         )
         .unwrap();
         let r = first_access(&ctx, Path::new("/V/devcache"), &|t| panic!("said {t}"));

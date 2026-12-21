@@ -70,8 +70,28 @@ fn state(on: bool) -> State {
     s
 }
 
+/// git for the test's own repositories. A git hook (the pre-push gate runs
+/// these tests) sets `GIT_DIR` and its kin to the repository being pushed:
+/// left in, `git init` here reinitialises that repository, and once made
+/// it bare.
+fn git_process() -> Process {
+    let mut p = Process::new("git");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    ] {
+        p.env_remove(key);
+    }
+    p
+}
+
 fn git(dir: &Path, args: &[&str]) {
-    let out = Process::new("git")
+    let out = git_process()
         .args([
             "-c",
             "user.name=t",
@@ -102,7 +122,7 @@ fn repo(w: &World, name: &str) -> PathBuf {
 }
 
 fn untracked(dir: &Path) -> String {
-    let out = Process::new("git")
+    let out = git_process()
         .arg("-C")
         .arg(dir)
         .args(["status", "--porcelain", "--untracked-files=all"])

@@ -523,6 +523,8 @@ pub trait Sys {
             ("GIT_WORK_TREE", None),
             ("GIT_COMMON_DIR", None),
             ("GIT_INDEX_FILE", None),
+            ("GIT_OBJECT_DIRECTORY", None),
+            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", None),
         ];
         let out = run_within_env(&git, &all, &env, GIT_TIMEOUT)?;
         succeeded("git", &all, &out)

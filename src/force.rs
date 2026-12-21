@@ -384,7 +384,40 @@ pub fn survey(ctx: &Ctx<'_>, table: &[ProcInfo], holders: &Holders, running: &[P
             });
         }
     }
+    list_followed(&mut survey, &by_pid, &guard);
     survey
+}
+
+/// A stop follows what the processes it signals started, at any depth the
+/// guard allows (see `Tracked::grow`): a holder among those that only
+/// works in the volume is stopped too, and is listed so, through them.
+fn list_followed(survey: &mut Survey, by_pid: &BTreeMap<u32, &ProcInfo>, guard: &Guard) {
+    let through: BTreeMap<u32, Proc> = survey
+        .targets
+        .iter()
+        .flat_map(|t| {
+            std::iter::once(t.proc.pid)
+                .chain(t.holders.iter().map(|(p, _)| p.pid))
+                .map(move |pid| (pid, t.proc.clone()))
+        })
+        .collect();
+    for h in survey.holders.iter_mut().filter(|h| !h.stoppable) {
+        let Some(info) = by_pid.get(&h.proc.pid).filter(|i| guard.allows(i)) else {
+            continue;
+        };
+        let mut at = info.ppid;
+        for _ in 0..64 {
+            if let Some(by) = through.get(&at) {
+                h.stoppable = true;
+                h.started_by.get_or_insert_with(|| by.clone());
+                break;
+            }
+            match by_pid.get(&at) {
+                Some(p) if guard.allows(p) => at = p.ppid,
+                _ => break,
+            }
+        }
+    }
 }
 
 /// The build driver that runs `start`, or `start` itself.

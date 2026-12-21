@@ -313,6 +313,48 @@ fn every_process_signalled_by_name_is_on_the_list_confirmed() {
 }
 
 #[test]
+fn what_works_in_the_volume_under_a_process_stopped_is_listed_as_stopped() {
+    let w = World::new();
+    w.sys.run_proc(200, 1, "/bin/zsh");
+    w.sys.run_proc(300, 200, "/usr/local/go/bin/go");
+    w.sys.run_proc(301, 300, "/usr/local/go/pkg/tool/compile");
+    // Under go, a test binary, and under it a shell it started; a pager
+    // the terminal started beside go.
+    w.sys.run_proc(310, 300, "/tmp/go-build1/b001/x.test");
+    w.sys.run_proc(311, 310, "/bin/sh");
+    w.sys.run_proc(500, 200, "/usr/bin/less");
+    let s = w.survey(
+        &[(301, Hold::Write), (311, Hold::Cwd), (500, Hold::Cwd)],
+        &[],
+    );
+    let listed: Vec<(u32, bool, Option<u32>)> = s
+        .holders
+        .iter()
+        .map(|h| {
+            (
+                h.proc.pid,
+                h.stoppable,
+                h.started_by.as_ref().map(|p| p.pid),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            (301, true, Some(300)),
+            // The stop reaches it through go: it is not left running.
+            (311, true, Some(300)),
+            (500, false, None),
+            (300, true, None),
+        ]
+    );
+    // And the stop does signal it, as listed.
+    let stopped = stop(&w.ctx(), s.targets(), "eject --force");
+    assert!(stopped.followed.iter().any(|p| p.pid == 311));
+    assert!(!stopped.followed.iter().any(|p| p.pid == 500));
+}
+
+#[test]
 fn a_build_that_ends_at_sigint_gets_nothing_more() {
     let w = World::new();
     build(&w);

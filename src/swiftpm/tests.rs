@@ -380,6 +380,95 @@ fn the_link_is_kept_out_of_git_status_and_the_line_goes_with_it() {
 }
 
 #[test]
+fn an_exclude_line_matches_only_its_own_link_whatever_the_folder_is_named() {
+    let w = World::new();
+    let repo = repo(&w, "repo");
+    // Each folder's name is a pattern for the one after it unless escaped;
+    // a trailing space ends no line, so it needs no escape.
+    let named = ["a*b", "a[x]", r"a\b", "q?", "sp "];
+    let decoys = ["axb", "ax", "qz", "sp"];
+    for name in named.iter().chain(&decoys) {
+        let dir = repo.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        link_one(&w.ctx(), &dir).unwrap();
+    }
+    for name in named {
+        assert!(exclude(&w.ctx(), &repo.join(name)).unwrap().is_some());
+    }
+    let mut seen: Vec<String> = untracked(&repo).lines().map(str::to_owned).collect();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            "?? ax/.build",
+            "?? axb/.build",
+            "?? qz/.build",
+            "?? sp/.build"
+        ]
+    );
+    for name in named {
+        unexclude(&w.ctx(), &repo.join(name)).unwrap();
+    }
+    let text = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+    assert!(!text.contains(EXCLUDE_MARK), "{text}");
+}
+
+#[test]
+fn a_linked_exclude_file_stays_a_link_and_keeps_its_line_endings() {
+    let w = World::new();
+    let repo = repo(&w, "repo");
+    link_one(&w.ctx(), &repo).unwrap();
+    let info = repo.join(".git/info/exclude");
+    let shared = repo.join(".git/shared-exclude");
+    let before = "# mine\r\n*.log\r\n";
+    fs::write(&shared, before).unwrap();
+    fs::remove_file(&info).unwrap();
+    std::os::unix::fs::symlink("../shared-exclude", &info).unwrap();
+    assert_eq!(exclude(&w.ctx(), &repo).unwrap(), Some(info.clone()));
+    assert!(fs::symlink_metadata(&info).unwrap().is_symlink());
+    assert_eq!(
+        fs::read_to_string(&shared).unwrap(),
+        format!("{before}{EXCLUDE_MARK}\r\n/.build\r\n")
+    );
+    assert_eq!(untracked(&repo), "");
+    // A line added after it stays as it was.
+    let mut text = fs::read_to_string(&shared).unwrap();
+    text.push_str("tail\r\n");
+    fs::write(&shared, text).unwrap();
+    unexclude(&w.ctx(), &repo).unwrap();
+    assert!(fs::symlink_metadata(&info).unwrap().is_symlink());
+    assert_eq!(
+        fs::read_to_string(&shared).unwrap(),
+        format!("{before}tail\r\n")
+    );
+    // A file that does not end its last line gets its own ending first.
+    fs::write(&shared, "# mine\r\n*.log").unwrap();
+    exclude(&w.ctx(), &repo).unwrap();
+    assert_eq!(
+        fs::read_to_string(&shared).unwrap(),
+        format!("{before}{EXCLUDE_MARK}\r\n/.build\r\n")
+    );
+    // A link that leads to itself is refused, not followed forever.
+    fs::remove_file(&info).unwrap();
+    std::os::unix::fs::symlink("exclude", &info).unwrap();
+    let e = exclude(&w.ctx(), &repo).unwrap_err();
+    assert!(e.message().contains("too many links"), "{e:?}");
+}
+
+#[test]
+fn the_line_an_earlier_version_wrote_unescaped_goes_too() {
+    let w = World::new();
+    let repo = repo(&w, "repo");
+    let star = repo.join("a*b");
+    fs::create_dir_all(&star).unwrap();
+    let info = repo.join(".git/info/exclude");
+    let before = fs::read_to_string(&info).unwrap();
+    fs::write(&info, format!("{before}{EXCLUDE_MARK}\n/a*b/.build\n")).unwrap();
+    unexclude(&w.ctx(), &star).unwrap();
+    assert_eq!(fs::read_to_string(&info).unwrap(), before);
+}
+
+#[test]
 fn unlinking_all_removes_only_dev_caches_links_and_keeps_the_builds() {
     let w = World::new();
     let a = w.package("a");

@@ -846,7 +846,13 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
     // After the switch, so the folders go where the link now points. It
     // never fails the run: a worktree it cannot link waits for the next.
     let swept = crate::swiftpm::sweep(ctx, &state);
-    for line in swept.lines() {
+    // Changes only: a worktree that holds a build is left alone at every
+    // run, and the log would get a line a minute for it.
+    let changed = crate::swiftpm::Sweep {
+        left: Vec::new(),
+        ..swept.clone()
+    };
+    for line in changed.lines() {
         ctx.log(&format!("agent: {line}"));
     }
     let mut lines = s.lines();

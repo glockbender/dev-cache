@@ -7,8 +7,8 @@
 //! has a file open under the local folder, and no process of a set-up tool
 //! that resolved the link before its last flip still runs.
 
-use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt as _;
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -186,8 +186,8 @@ fn int(bytes: u64) -> i64 {
     i64::try_from(bytes).unwrap_or(i64::MAX)
 }
 
-/// Takes the lock (unless `dry_run`) and empties the local folder's tool
-/// folders once `ask` agrees.
+/// Empties the local folder's tool folders once `ask` agrees, under the
+/// lock taken after the answer.
 ///
 /// # Errors
 /// When not set up, the lock is held too long, the link does not point to
@@ -195,18 +195,11 @@ fn int(bytes: u64) -> i64 {
 /// Refusals and what could not be deleted are in the report.
 pub fn run(ctx: &Ctx<'_>, dry_run: bool, ask: Ask<'_>) -> Result<Local> {
     let state = ctx.require_state()?;
-    // A dry run only reads, so it does not hold up a switch.
-    let _lock = if dry_run {
-        None
-    } else {
-        Some(lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?)
-    };
     let probe = || volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
     prune(ctx, &state, &probe, dry_run, ask)
 }
 
-/// [`run`] with the lock held unless `dry_run`; `probe` looks for the
-/// volume.
+/// [`run`], `probe` looking for the volume.
 ///
 /// # Errors
 /// As [`run`].
@@ -217,16 +210,9 @@ pub fn prune(
     dry_run: bool,
     ask: Ask<'_>,
 ) -> Result<Local> {
-    let folder = ctx.paths.local_target();
     let on = on_volume(ctx, &probe())?;
-    match ctx.fs.symlink_metadata(&folder) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => return Err(not(&format!("{} is not a folder", folder.display()))),
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(Error::io("inspect", &folder, &e)),
-    }
     let mut local = Local {
-        folder,
+        folder: ctx.paths.local_target(),
         dry_run,
         declined: false,
         sizes: Vec::new(),
@@ -241,15 +227,28 @@ pub fn prune(
     if local.refused() || dry_run {
         return Ok(local);
     }
+    // Asked before the lock: a question left open holds up no switch.
     if !ask(&local.sizes)? {
         local.declined = true;
         return Ok(local);
     }
-    // The disk may have gone while the person read the list: with the link
-    // leading nowhere, the local folder is the fallback.
+    let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
+    // Under the lock, all again. The disk may have gone while the person
+    // read the list: with the link leading nowhere, the local folder is the
+    // fallback.
     if on_volume(ctx, &probe())? != on {
         return Err(not("the volume changed meanwhile"));
     }
+    // A tool folder may be a link by now; only those agreed to go.
+    let agreed: Vec<&str> = local.sizes.iter().map(|s| s.tool).collect();
+    survey(ctx, &mut local)?;
+    for s in local.sizes.iter().filter(|s| !agreed.contains(&s.tool)) {
+        let path = local.folder.join(s.tool);
+        local
+            .skipped
+            .push(format!("{}: not on the list agreed to", path.display()));
+    }
+    local.sizes.retain(|s| agreed.contains(&s.tool));
     // What started while the person read the list counts too.
     check(ctx, state, &mut local)?;
     if local.refused() {
@@ -297,11 +296,16 @@ fn on_volume(ctx: &Ctx<'_>, volume: &Volume) -> Result<PathBuf> {
 /// tool folder that is a link, and what is not a tool's folder.
 ///
 /// # Errors
-/// When the folder cannot be read.
+/// When the local folder is a link or a file, or cannot be read.
 fn survey(ctx: &Ctx<'_>, local: &mut Local) -> Result<()> {
-    let entries = match ctx.fs.read_dir(&local.folder) {
+    local.sizes.clear();
+    local.skipped.clear();
+    let entries = match list(ctx, &local.folder) {
         Ok(e) => e,
         Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(e) if e.kind() == ErrorKind::NotADirectory => {
+            return Err(not(&format!("{} is not a folder", local.folder.display())));
+        }
         Err(e) => return Err(Error::io("read", &local.folder, &e)),
     };
     for path in entries {
@@ -372,7 +376,13 @@ fn check(ctx: &Ctx<'_>, state: &State, local: &mut Local) -> Result<()> {
                 .unwrap_or(i64::MAX)
                 .saturating_add(i64::from(d.subsec_nanos() > 0))
         });
-    let names = switch::writers(state);
+    let mut names = switch::writers(state);
+    // uv has no writers a switch waits for: it renames what it downloaded
+    // into place. Deleting under an install started before the flip could
+    // still take files from it.
+    if state.tools.contains_key("uv") {
+        names.push("uv");
+    }
     local.before_flip = ctx
         .sys
         .process_table()?
@@ -386,40 +396,67 @@ fn check(ctx: &Ctx<'_>, state: &State, local: &mut Local) -> Result<()> {
     Ok(())
 }
 
-/// Deletes what each measured tool folder holds, links as links. Each entry
-/// goes while the hang watcher cannot take the process over: once it has,
-/// the link points to the local folder again, and nothing more is deleted.
+/// Deletes what each measured tool folder holds, links as links.
 fn delete(ctx: &Ctx<'_>, local: &mut Local) {
     for s in &mut local.sizes {
         let dir = local.folder.join(s.tool);
-        let entries = match ctx.fs.read_dir(&dir) {
-            Ok(e) => e,
-            Err(e) => {
-                local.failed.push((dir, e.to_string()));
-                continue;
+        match list(ctx, &dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    if let Err(e) = remove(ctx, &entry) {
+                        local.failed.push((entry, e.to_string()));
+                    }
+                }
             }
-        };
-        for entry in entries {
-            if let Err(e) = watch::guarded(|| remove(ctx, &entry)) {
-                local.failed.push((entry, e.to_string()));
-            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => local.failed.push((dir.clone(), e.to_string())),
         }
         s.freed = Some(s.bytes.saturating_sub(allocated(ctx, &dir)));
     }
 }
 
-/// Removes `path` for good: a folder with all it holds, anything else (a
-/// link among them) as itself.
-fn remove(ctx: &Ctx<'_>, path: &Path) -> std::io::Result<()> {
-    let result = match ctx.fs.symlink_metadata(path) {
-        Ok(m) if m.is_dir() => ctx.fs.remove_dir_all(path),
-        Ok(_) => ctx.fs.remove_file(path),
-        Err(e) => Err(e),
-    };
-    match result {
+/// The entries of the folder `dir`, checked right before it is read to be
+/// a folder rather than a link to one: `NotADirectory` otherwise.
+fn list(ctx: &Ctx<'_>, dir: &Path) -> io::Result<Vec<PathBuf>> {
+    if !ctx.fs.symlink_metadata(dir)?.is_dir() {
+        return Err(io::Error::new(
+            ErrorKind::NotADirectory,
+            "a link or a file, not followed",
+        ));
+    }
+    ctx.fs.read_dir(dir)
+}
+
+/// Removes `path` for good, links as links. Each file, link and emptied
+/// folder goes in a step of its own while the hang watcher cannot take the
+/// process over, so a takeover waits for one removal at most: once it took
+/// over, the link points to the local folder again, and nothing more is
+/// deleted.
+fn remove(ctx: &Ctx<'_>, path: &Path) -> io::Result<()> {
+    let gone = |result: io::Result<()>| match result {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         other => other,
+    };
+    let meta = match ctx.fs.symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    if !meta.is_dir() {
+        return gone(watch::guarded(|| ctx.fs.remove_file(path)));
     }
+    // Go marks extracted modules read-only.
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        gone(watch::guarded(|| ctx.fs.set_mode(path, mode | 0o700)))?;
+    }
+    let entries = match list(ctx, path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    for entry in entries {
+        remove(ctx, &entry)?;
+    }
+    gone(watch::guarded(|| ctx.fs.remove_dir(path)))
 }
 
 #[cfg(test)]

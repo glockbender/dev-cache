@@ -129,7 +129,15 @@ fn outcome(l: &Local) -> String {
 
 #[test]
 fn it_empties_the_tool_folders_without_following_links_and_keeps_them() {
+    use std::os::unix::fs::PermissionsExt as _;
     let w = World::new();
+    // As Go leaves an extracted module: read-only folders.
+    let module = w.paths.local_target().join("go-build/mod@v1");
+    fs::create_dir_all(module.join("sub")).unwrap();
+    fs::write(module.join("sub/x.go"), "x").unwrap();
+    for dir in [module.join("sub"), module.clone()] {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    }
     let asked = Cell::new(0);
     let l = w.prune(false, &answering(true, &asked)).unwrap();
     assert_eq!(asked.get(), 1);
@@ -298,4 +306,137 @@ fn a_volume_gone_while_the_person_reads_the_list_deletes_nothing() {
     assert_eq!((asked.get(), looks.get()), (1, 2));
     assert!(e.message().starts_with("not pruned"), "{e}");
     assert!(w.untouched());
+}
+
+#[test]
+fn a_tool_folder_swapped_for_a_link_while_asked_is_not_followed() {
+    let w = World::new();
+    let local = w.paths.local_target();
+    let swap = |_: &[Size]| {
+        fs::rename(local.join("go-build"), w.dir.path().join("moved")).unwrap();
+        symlink(w.outside(), local.join("go-build")).unwrap();
+        Ok(true)
+    };
+    let l = w.prune(false, &swap).unwrap();
+    assert!(
+        w.outside().join("keep").exists(),
+        "the link is not followed"
+    );
+    assert!(
+        fs::symlink_metadata(local.join("go-build"))
+            .unwrap()
+            .is_symlink()
+    );
+    assert!(l.sizes.iter().all(|s| s.tool != "go-build"), "{l:?}");
+    assert!(
+        l.skipped
+            .iter()
+            .any(|x| x.contains("go-build: a link or a file, not followed")),
+        "{l:?}"
+    );
+    assert_eq!(
+        fs::read_dir(local.join("cargo-build")).unwrap().count(),
+        0,
+        "the others are emptied"
+    );
+}
+
+#[test]
+fn a_tool_folder_that_appears_while_asked_is_left_alone() {
+    let w = World::new();
+    let local = w.paths.local_target();
+    let add = |_: &[Size]| {
+        fs::create_dir_all(local.join("go-mod/x")).unwrap();
+        Ok(true)
+    };
+    let l = w.prune(false, &add).unwrap();
+    assert!(local.join("go-mod/x").exists());
+    assert!(
+        l.skipped
+            .iter()
+            .any(|x| x.contains("go-mod: not on the list agreed to")),
+        "{l:?}"
+    );
+}
+
+#[test]
+fn it_asks_before_it_takes_the_lock_and_looks_again_under_it() {
+    let w = World::new();
+    let held = || lock::acquire(&w.paths, &w.sys, Duration::ZERO).is_err();
+    let looks = Cell::new(0);
+    let probe = || {
+        looks.set(looks.get() + 1);
+        assert_eq!(held(), looks.get() == 2, "look {}", looks.get());
+        w.ready()
+    };
+    let ask = |_: &[Size]| {
+        assert!(!held(), "a question left open holds up no switch");
+        Ok(true)
+    };
+    let l = prune(&w.ctx(), &w.state, &probe, false, &ask).unwrap();
+    assert_eq!(looks.get(), 2);
+    assert_eq!(outcome(&l), "pruned");
+    assert!(!held(), "released at the end");
+}
+
+#[test]
+fn an_install_of_uv_started_before_the_flip_refuses_it() {
+    let mut w = World::new();
+    w.state.tools.insert(
+        "uv".into(),
+        ToolRecord {
+            status: Status::Enabled,
+            var: String::new(),
+            previous: Previous::GoEnv { value: None },
+            enabled_at: None,
+        },
+    );
+    w.sys.table.borrow_mut().push(ProcInfo {
+        pid: 5,
+        ppid: 1,
+        uid: 501,
+        started_at: w.flipped() - 1,
+        path: "/Users/me/.local/bin/uv".into(),
+    });
+    let l = w.prune(false, &never).unwrap();
+    assert_eq!(outcome(&l), "refused");
+    assert_eq!(l.before_flip[0].name, "uv");
+    assert!(w.untouched());
+}
+
+/// Once the watcher took the process over (the volume stopped answering,
+/// and the link points to the local folder again), nothing more is deleted:
+/// the deleting thread waits for the end of the process.
+#[test]
+fn once_taken_over_nothing_more_is_deleted() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let w = World::new();
+        tx.send(Some((w.dir.path().to_path_buf(), w.paths.local_target())))
+            .unwrap();
+        let looks = Cell::new(0);
+        // The second look, under the lock: the watcher takes over then.
+        let probe = || {
+            looks.set(looks.get() + 1);
+            if looks.get() == 2 {
+                let mount = w.mount();
+                let taken = std::thread::spawn(move || watch::WATCH.take_over(&mount));
+                assert!(taken.join().unwrap());
+            }
+            w.ready()
+        };
+        let yes = |_: &[Size]| Ok(true);
+        let _ = prune(&w.ctx(), &w.state, &probe, false, &yes);
+        tx.send(None).unwrap();
+    });
+    let (dir, local) = rx.recv().unwrap().unwrap();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_millis(500)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+        "it waits for the end of the process"
+    );
+    assert!(local.join("go-build/00/a").exists());
+    assert!(local.join("cargo-build/ab/cdef/lib.rlib").exists());
+    // The waiting thread never drops its world.
+    let _ = fs::remove_dir_all(dir);
 }

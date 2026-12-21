@@ -299,6 +299,11 @@ pub struct FakeSys {
     /// What `started_at` answers for a pid instead of the table: a process
     /// that ended and whose pid another took after the last snapshot.
     pub started_since: RefCell<BTreeMap<u32, Option<i64>>>,
+    /// `start_of` fails as a `ps` that does not end would.
+    pub start_of_fails: Cell<bool>,
+    /// A cancel comes during the first listing of holders after the pause
+    /// before the unmount: 1 asks for it, 2 arms it.
+    pub cancel_in_last_listing: Cell<u8>,
     /// This process's id.
     pub own_pid: Cell<u32>,
     /// This process's arguments.
@@ -469,6 +474,8 @@ impl FakeSys {
             cancel_at_signal: Cell::new(false),
             lsof_at_cancel: Cell::new(None),
             started_since: RefCell::default(),
+            start_of_fails: Cell::new(false),
+            cancel_in_last_listing: Cell::new(0),
             open_before_unmount: RefCell::default(),
         }
     }
@@ -723,6 +730,9 @@ impl Sys for FakeSys {
     }
     fn test_pause(&self, point: &str) {
         if point == "before-unmount" {
+            if self.cancel_in_last_listing.get() == 1 {
+                self.cancel_in_last_listing.set(2);
+            }
             self.open
                 .borrow_mut()
                 .append(&mut self.open_before_unmount.borrow_mut());
@@ -746,6 +756,10 @@ impl Sys for FakeSys {
     }
     fn holders(&self, mount: &Path) -> Result<Holders> {
         self.lsof_runs.set(self.lsof_runs.get() + 1);
+        if self.cancel_in_last_listing.get() == 2 {
+            self.cancel_in_last_listing.set(0);
+            self.cancel_from.set(Some(self.cancel_looks.get() + 1));
+        }
         if let Some(e) = self.open_error.borrow().clone() {
             return Err(Error::new(e));
         }
@@ -850,15 +864,19 @@ impl Sys for FakeSys {
     fn process_age(&self, _pid: u32) -> Option<Duration> {
         self.age.get()
     }
-    fn started_at(&self, pid: u32) -> Option<i64> {
-        if let Some(since) = self.started_since.borrow().get(&pid) {
-            return *since;
+    fn start_of(&self, pid: u32) -> Result<Option<i64>> {
+        if self.start_of_fails.get() {
+            return Err(Error::new("ps -p did not end within 10s"));
         }
-        self.table
+        if let Some(since) = self.started_since.borrow().get(&pid) {
+            return Ok(*since);
+        }
+        Ok(self
+            .table
             .borrow()
             .iter()
             .find(|p| p.pid == pid)
-            .map(|p| p.started_at)
+            .map(|p| p.started_at))
     }
     fn own_args(&self) -> Vec<String> {
         self.own_args.borrow().clone()

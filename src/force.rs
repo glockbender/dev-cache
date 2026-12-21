@@ -148,12 +148,13 @@ pub struct Holding {
     pub path: Option<PathBuf>,
     /// Whether `eject --force` stops it once the list is confirmed. A
     /// process only working in the volume is left running, and the volume
-    /// unmounted under it, unless it runs a build that holds files there.
+    /// unmounted under it, unless it runs a build that holds files there
+    /// or runs under a process that is stopped, which the stop follows.
     pub stoppable: bool,
     /// Its working folder (the project it works for), when known.
     pub folder: Option<PathBuf>,
-    /// The build driver it is stopped through, when not itself: the
-    /// nearest `cargo` or `go` above it.
+    /// What it is stopped through, when not itself: the nearest `cargo`
+    /// or `go` above it, or a process above it that is stopped.
     pub started_by: Option<Proc>,
     /// For a build driver listed only because it is stopped for others:
     /// those it started.
@@ -305,7 +306,7 @@ fn table_by_pid(table: &[ProcInfo]) -> BTreeMap<u32, &ProcInfo> {
 /// processes [`stop`] never signals; such a driver that holds nothing
 /// itself is listed as a running build. A holder that is never signalled,
 /// or one that only works in the volume, is not stoppable, unless it is
-/// such a driver.
+/// such a driver or runs under a process that is stopped.
 #[must_use]
 pub fn survey(ctx: &Ctx<'_>, table: &[ProcInfo], holders: &Holders, running: &[Proc]) -> Survey {
     let by_pid = table_by_pid(table);
@@ -554,13 +555,14 @@ fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool, by: &str) 
             ctx.log(&format!("{by} was cancelled; it signals no further"));
             break;
         }
-        *signalled = true;
-        for (p, start) in &sent {
+        let mut told = Vec::new();
+        for (p, start) in sent {
             // The snapshot is older than this signal by the survey and the
             // signals before it: a pid freed and taken since is another
             // process. Asked again right before, the window is one `ps`
             // long; macOS has no call that signals a process by identity.
-            if ctx.sys.started_at(p.pid) != Some(*start) {
+            // A `ps` that fails ends the stop, as a failed table does.
+            if ctx.sys.start_of(p.pid)? != Some(start) {
                 ctx.log(&format!(
                     "{} ({}) ended before SIG{}; not signalled",
                     p.name,
@@ -569,6 +571,7 @@ fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool, by: &str) 
                 ));
                 continue;
             }
+            *signalled = true;
             if let Err(e) = ctx.sys.signal(p.pid, signal) {
                 ctx.log(&format!(
                     "could not send SIG{} to {} ({}): {e}",
@@ -577,13 +580,15 @@ fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool, by: &str) 
                     p.pid
                 ));
             }
+            told.push(p);
         }
-        let sent: Vec<Proc> = sent.into_iter().map(|(p, _)| p).collect();
-        ctx.log(&format!(
-            "{by} sent SIG{} to {}",
-            signal.as_str(),
-            describe_procs(&sent)
-        ));
+        if !told.is_empty() {
+            ctx.log(&format!(
+                "{by} sent SIG{} to {}",
+                signal.as_str(),
+                describe_procs(&told)
+            ));
+        }
         let deadline = ctx.sys.now() + GRACE;
         loop {
             let table = ctx.sys.process_table()?;

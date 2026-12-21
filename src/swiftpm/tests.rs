@@ -1,0 +1,528 @@
+use super::*;
+use crate::fs::RealFs;
+use crate::prune::{Prune, prune_swiftpm};
+use crate::state::{Previous, ToolRecord};
+use crate::testutil::{FailFs, FakeSys, Steps, TempDir, test_paths};
+use std::fs::{self, File, FileTimes};
+use std::process::Command as Process;
+use std::time::{Duration, SystemTime};
+
+struct World {
+    dir: TempDir,
+    sys: FakeSys,
+    paths: Paths,
+}
+
+impl World {
+    /// Set up, with `~/dev-cache` pointing at the local folder.
+    fn new() -> Self {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        sys.now.set(SystemTime::now());
+        fs::create_dir_all(paths.local_target()).unwrap();
+        std::os::unix::fs::symlink(paths.local_target(), paths.link()).unwrap();
+        Self { dir, sys, paths }
+    }
+    fn ctx_with<'a>(&'a self, fs: &'a dyn Fs) -> Ctx<'a> {
+        Ctx {
+            paths: self.paths.clone(),
+            fs,
+            sys: &self.sys,
+            exe: PathBuf::from("/x"),
+        }
+    }
+    fn ctx(&self) -> Ctx<'_> {
+        self.ctx_with(&RealFs)
+    }
+    fn package(&self, name: &str) -> PathBuf {
+        let p = self.dir.path().join(name);
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("Package.swift"), "// swift-tools-version:5.9\n").unwrap();
+        p
+    }
+    fn folder(&self, package: &Path) -> PathBuf {
+        self.paths
+            .local_target()
+            .join(TOOL)
+            .join(folder_name(package))
+    }
+    fn registry(&self) -> Registry {
+        Registry::load(&RealFs, &self.paths).unwrap()
+    }
+}
+
+fn state(on: bool) -> State {
+    let mut s = State::new("devcache".into());
+    s.tools.insert(
+        TOOL.into(),
+        ToolRecord {
+            status: if on {
+                Status::Enabled
+            } else {
+                Status::Applying
+            },
+            var: LINKED.into(),
+            previous: Previous::Links,
+            enabled_at: None,
+        },
+    );
+    s
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Process::new("git")
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+        ])
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+/// A repository holding a package, with one commit and `.build/` ignored
+/// as Agent Watch ignores it.
+fn repo(w: &World, name: &str) -> PathBuf {
+    let repo = w.package(name);
+    fs::write(repo.join(".gitignore"), ".build/\n").unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    repo
+}
+
+fn untracked(dir: &Path) -> String {
+    let out = Process::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn folder_names_are_stable_and_recognised() {
+    // FNV-1a, 64 bits: the same on every Rust release.
+    assert_eq!(folder_name(Path::new("/Users/a/pkg")), "b02206e03f187ef3");
+    assert_ne!(
+        folder_name(Path::new("/Users/a/pkg")),
+        folder_name(Path::new("/Users/a/pkh"))
+    );
+    assert!(is_folder_name("b02206e03f187ef3"));
+    assert!(!is_folder_name("B02206E03F187EF3"));
+    assert!(!is_folder_name("b02206e03f187ef"));
+    assert!(!is_folder_name("ab"));
+}
+
+#[test]
+fn worktree_lists_leave_out_bare_and_prunable_entries() {
+    let text = "worktree /r\nHEAD 1\nbranch refs/heads/main\n\n\
+                worktree /r/.claude/worktrees/a\nHEAD 2\ndetached\nlocked\n\n\
+                worktree /gone\nHEAD 3\nprunable gitdir file points to non-existent location\n\n\
+                worktree /bare.git\nbare\n";
+    assert_eq!(
+        parse_worktrees(text),
+        vec![PathBuf::from("/r"), PathBuf::from("/r/.claude/worktrees/a")]
+    );
+}
+
+#[test]
+fn a_missing_build_folder_becomes_the_link_and_its_folder_exists() {
+    let w = World::new();
+    let pkg = w.package("p");
+    assert_eq!(link_one(&w.ctx(), &pkg).unwrap(), Outcome::Linked);
+    let build = pkg.join(LINKED);
+    assert_eq!(fs::read_link(&build).unwrap(), link_value(&w.paths, &pkg));
+    assert!(w.folder(&pkg).is_dir());
+    // Followed through ~/dev-cache, it is that folder.
+    assert!(fs::metadata(&build).unwrap().is_dir());
+    assert_eq!(link_one(&w.ctx(), &pkg).unwrap(), Outcome::Already);
+    assert_eq!(look(&w.ctx(), &pkg).unwrap(), Found::Linked);
+}
+
+#[test]
+fn an_empty_build_folder_is_replaced() {
+    let w = World::new();
+    let pkg = w.package("p");
+    fs::create_dir(pkg.join(LINKED)).unwrap();
+    assert_eq!(look(&w.ctx(), &pkg).unwrap(), Found::Free);
+    assert_eq!(link_one(&w.ctx(), &pkg).unwrap(), Outcome::Linked);
+    assert!(fs::symlink_metadata(pkg.join(LINKED)).unwrap().is_symlink());
+}
+
+#[test]
+fn a_build_folder_with_files_another_link_or_a_file_is_left_alone() {
+    let w = World::new();
+    let held = w.package("held");
+    fs::create_dir_all(pkg_build(&held).join("debug")).unwrap();
+    fs::write(pkg_build(&held).join("build.db"), "x").unwrap();
+    assert_eq!(
+        link_one(&w.ctx(), &held).unwrap(),
+        Outcome::Left(HOLDS_A_BUILD.to_owned())
+    );
+    assert!(pkg_build(&held).join("build.db").is_file());
+    // No folder is made for a package that is not linked.
+    assert!(!w.folder(&held).exists());
+
+    let other = w.package("other");
+    std::os::unix::fs::symlink("/elsewhere", pkg_build(&other)).unwrap();
+    assert!(
+        matches!(link_one(&w.ctx(), &other).unwrap(), Outcome::Left(why) if why.contains("/elsewhere"))
+    );
+    assert_eq!(
+        fs::read_link(pkg_build(&other)).unwrap(),
+        PathBuf::from("/elsewhere")
+    );
+
+    let file = w.package("file");
+    fs::write(pkg_build(&file), "x").unwrap();
+    assert!(matches!(
+        link_one(&w.ctx(), &file).unwrap(),
+        Outcome::Left(_)
+    ));
+    assert_eq!(fs::read_to_string(pkg_build(&file)).unwrap(), "x");
+}
+
+fn pkg_build(pkg: &Path) -> PathBuf {
+    pkg.join(LINKED)
+}
+
+#[test]
+fn a_link_that_fails_leaves_no_build_entry_and_a_rerun_links() {
+    let w = World::new();
+    let pkg = w.package("p");
+    fs::create_dir(pkg_build(&pkg)).unwrap();
+    // Steps: mkdir local, mkdir current, symlink.
+    for n in 0..3 {
+        let steps = Steps::failing_at(n);
+        let failing = FailFs(steps);
+        assert!(link_one(&w.ctx_with(&failing), &pkg).is_err(), "step {n}");
+        let meta = fs::symlink_metadata(pkg_build(&pkg));
+        // Never a link that leads nowhere.
+        if let Ok(m) = &meta
+            && m.is_symlink()
+        {
+            assert!(fs::metadata(pkg_build(&pkg)).is_ok(), "step {n}");
+        }
+        assert_eq!(
+            link_one(&w.ctx(), &pkg).unwrap(),
+            Outcome::Linked,
+            "step {n}"
+        );
+        fs::remove_file(pkg_build(&pkg)).unwrap();
+    }
+}
+
+#[test]
+fn folders_of_recorded_packages_are_made_in_any_target() {
+    let w = World::new();
+    let target = w.dir.path().join("vol/dev-cache");
+    let a = w.package("a");
+    let reg = Registry {
+        repos: Vec::new(),
+        packages: vec![a.clone()],
+    };
+    reg.save(&RealFs, &w.paths).unwrap();
+    ensure_folders(&w.ctx(), &target, &state(true)).unwrap();
+    assert!(target.join(TOOL).join(folder_name(&a)).is_dir());
+    // Not set up: nothing.
+    let other = w.dir.path().join("other");
+    ensure_folders(&w.ctx(), &other, &State::new("devcache".into())).unwrap();
+    assert!(!other.exists());
+    // A record that cannot be read holds up no switch.
+    fs::write(w.paths.swiftpm_file(), "{").unwrap();
+    ensure_folders(&w.ctx(), &other, &state(true)).unwrap();
+}
+
+#[test]
+fn the_record_round_trips_and_an_empty_one_is_removed() {
+    let w = World::new();
+    assert_eq!(w.registry(), Registry::default());
+    let reg = Registry {
+        repos: vec![PathBuf::from("/r")],
+        packages: vec![PathBuf::from("/r"), PathBuf::from("/w")],
+    };
+    reg.save(&RealFs, &w.paths).unwrap();
+    assert_eq!(w.registry(), reg);
+    Registry::default().save(&RealFs, &w.paths).unwrap();
+    assert!(!w.paths.swiftpm_file().exists());
+    fs::write(
+        w.paths.swiftpm_file(),
+        r#"{"version": 2, "repos": [], "packages": []}"#,
+    )
+    .unwrap();
+    assert!(Registry::load(&RealFs, &w.paths).is_err());
+}
+
+#[test]
+fn a_sweep_links_every_free_worktree_of_an_added_repository() {
+    let w = World::new();
+    let repo = repo(&w, "repo");
+    let wt = w.dir.path().join("wt");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
+    );
+    let held = w.dir.path().join("held");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "--detach", held.to_str().unwrap()],
+    );
+    fs::create_dir_all(pkg_build(&held)).unwrap();
+    fs::write(pkg_build(&held).join("build.db"), "x").unwrap();
+    Registry {
+        repos: vec![repo.clone()],
+        packages: Vec::new(),
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+
+    // Not enabled yet: nothing.
+    assert_eq!(sweep(&w.ctx(), &state(false)), Sweep::default());
+    assert!(!pkg_build(&wt).exists());
+
+    let done = sweep(&w.ctx(), &state(true));
+    assert_eq!(done.linked, vec![repo.clone(), wt.clone()]);
+    assert_eq!(done.left, vec![(held, HOLDS_A_BUILD.to_owned())]);
+    assert!(done.failed.is_empty(), "{done:?}");
+    assert_eq!(w.registry().packages, vec![repo.clone(), wt.clone()]);
+    // Again: nothing new.
+    let again = sweep(&w.ctx(), &state(true));
+    assert!(again.linked.is_empty());
+
+    // `swift package reset` removes the link; the next sweep puts it back.
+    fs::remove_file(pkg_build(&wt)).unwrap();
+    assert_eq!(sweep(&w.ctx(), &state(true)).linked, vec![wt.clone()]);
+
+    let s = survey(&w.ctx()).unwrap();
+    assert_eq!(s.linked, vec![repo.clone(), wt.clone()]);
+    assert_eq!(s.left.len(), 1);
+    // A folder missing where ~/dev-cache points.
+    fs::remove_dir(w.folder(&wt)).unwrap();
+    assert_eq!(survey(&w.ctx()).unwrap().dangling, vec![wt.clone()]);
+    // A repository git cannot read is reported, the rest goes on.
+    Registry {
+        repos: vec![repo, w.dir.path().join("nothing")],
+        packages: w.registry().packages,
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    let done = sweep(&w.ctx(), &state(true));
+    assert_eq!(done.failed.len(), 1);
+    assert!(w.folder(&wt).is_dir(), "the sweep makes a missing folder");
+}
+
+#[test]
+fn the_link_is_kept_out_of_git_status_and_the_line_goes_with_it() {
+    let w = World::new();
+    let repo = repo(&w, "repo");
+    let sub = repo.join("swift");
+    fs::create_dir_all(&sub).unwrap();
+    link_one(&w.ctx(), &repo).unwrap();
+    link_one(&w.ctx(), &sub).unwrap();
+    // `.build/` in .gitignore matches only a folder.
+    assert!(untracked(&repo).contains(".build"));
+    let file = exclude(&w.ctx(), &repo).unwrap().unwrap();
+    assert!(file.ends_with(".git/info/exclude"));
+    assert!(exclude(&w.ctx(), &sub).unwrap().is_some());
+    assert_eq!(exclude(&w.ctx(), &repo).unwrap(), None, "added once");
+    assert_eq!(untracked(&repo), "");
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(
+        text.contains(&format!("{EXCLUDE_MARK}\n/.build\n")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("{EXCLUDE_MARK}\n/swift/.build\n")),
+        "{text}"
+    );
+    // Outside a repository: nothing to do.
+    let lone = w.package("lone");
+    assert_eq!(exclude(&w.ctx(), &lone).unwrap(), None);
+
+    unexclude(&w.ctx(), &repo).unwrap();
+    unexclude(&w.ctx(), &sub).unwrap();
+    let after = fs::read_to_string(&file).unwrap();
+    assert!(!after.contains(EXCLUDE_MARK), "{after}");
+    // git's own comments stay.
+    assert!(after.contains("# git ls-files"), "{after}");
+}
+
+#[test]
+fn unlinking_all_removes_only_dev_caches_links_and_keeps_the_builds() {
+    let w = World::new();
+    let a = w.package("a");
+    let b = w.package("b");
+    link_one(&w.ctx(), &a).unwrap();
+    fs::write(pkg_build(&a).join("build.db"), "x").unwrap();
+    // b's link was replaced by a build folder since.
+    fs::create_dir_all(pkg_build(&b)).unwrap();
+    let gone = w.dir.path().join("gone");
+    Registry {
+        repos: vec![a.clone()],
+        packages: vec![a.clone(), b.clone(), gone],
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    assert_eq!(unlink_all(&w.ctx()).unwrap(), vec![a.clone()]);
+    assert!(!pkg_build(&a).exists());
+    assert!(pkg_build(&b).is_dir());
+    assert!(w.folder(&a).join("build.db").is_file(), "data stays");
+    assert!(!w.paths.swiftpm_file().exists());
+    // Again: nothing to do.
+    assert!(unlink_all(&w.ctx()).unwrap().is_empty());
+}
+
+#[test]
+fn the_agent_watches_the_worktree_records_of_each_added_repository() {
+    let w = World::new();
+    assert!(watched(&RealFs, &w.paths).is_empty());
+    Registry {
+        repos: vec![PathBuf::from("/r")],
+        packages: Vec::new(),
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    assert_eq!(
+        watched(&RealFs, &w.paths),
+        vec![PathBuf::from("/r/.git/worktrees")]
+    );
+}
+
+/// Dates every file and folder under `dir`, and `dir`, `age` ago.
+fn age(dir: &Path, age: Duration, now: SystemTime) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            self::age(&path, age, now);
+        } else {
+            File::open(&path)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(now - age))
+                .unwrap();
+        }
+    }
+    File::open(dir)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(now - age))
+        .unwrap();
+}
+
+#[test]
+fn prune_removes_folders_of_packages_gone_and_empties_idle_ones() {
+    let w = World::new();
+    let now = w.sys.now.get();
+    let day = Duration::from_hours(24);
+    let live_old = w.package("live-old");
+    let live_new = w.package("live-new");
+    let gone = w.dir.path().join("gone");
+    let replaced = w.package("replaced");
+    for p in [&live_old, &live_new, &replaced] {
+        link_one(&w.ctx(), p).unwrap();
+    }
+    for (p, days) in [(&live_old, 40), (&live_new, 1), (&replaced, 1)] {
+        fs::write(w.folder(p).join("build.db"), "0123456789").unwrap();
+        age(&w.folder(p), day * days, now);
+    }
+    // The package was moved to the Trash; its folder is young.
+    fs::create_dir_all(w.folder(&gone).join("out")).unwrap();
+    fs::write(w.folder(&gone).join("out/x.o"), "x").unwrap();
+    // A build folder took the link's place.
+    fs::remove_file(pkg_build(&replaced)).unwrap();
+    fs::create_dir(pkg_build(&replaced)).unwrap();
+    fs::write(pkg_build(&replaced).join("build.db"), "x").unwrap();
+    // Unrecorded and old: age alone decides.
+    let stray = w.paths.local_target().join(TOOL).join("0123456789abcdef");
+    fs::create_dir_all(&stray).unwrap();
+    fs::write(stray.join("f"), "x").unwrap();
+    age(&stray, day * 40, now);
+    // Other names are never touched.
+    let other = w.paths.local_target().join(TOOL).join("notes");
+    fs::create_dir_all(&other).unwrap();
+    age(&other, day * 400, now);
+    Registry {
+        repos: Vec::new(),
+        packages: vec![
+            live_old.clone(),
+            live_new.clone(),
+            gone.clone(),
+            replaced.clone(),
+        ],
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    let roots = [w.paths.local_target().join(TOOL)];
+
+    let mut dry = Prune::new(30, true);
+    prune_swiftpm(&w.ctx(), &roots, &mut dry);
+    assert_eq!(dry.removed.len(), 4, "{dry:?}");
+    assert_eq!(w.registry().packages.len(), 4, "a dry run forgets nothing");
+    assert!(w.folder(&gone).is_dir());
+
+    let mut p = Prune::new(30, false);
+    prune_swiftpm(&w.ctx(), &roots, &mut p);
+    assert!(p.complete(), "{p:?}");
+    let mut removed: Vec<(PathBuf, bool)> = p
+        .removed
+        .iter()
+        .map(|f| (f.path.clone(), f.package_gone))
+        .collect();
+    removed.sort();
+    let mut expected = vec![
+        (w.folder(&live_old), false),
+        (w.folder(&gone), true),
+        (w.folder(&replaced), true),
+        (stray.clone(), false),
+    ];
+    expected.sort();
+    assert_eq!(removed, expected);
+    assert_eq!(p.kept, 1);
+    // Still linked: there again, empty, and the link leads to it.
+    assert!(w.folder(&live_old).is_dir());
+    assert_eq!(fs::read_dir(w.folder(&live_old)).unwrap().count(), 0);
+    assert!(fs::metadata(pkg_build(&live_old)).is_ok());
+    assert!(!w.folder(&gone).exists());
+    assert!(!w.folder(&replaced).exists());
+    assert!(!stray.exists());
+    assert!(other.is_dir());
+    assert!(w.folder(&live_new).join("build.db").is_file());
+    assert_eq!(w.registry().packages, vec![live_old, live_new]);
+    assert!(pkg_build(&replaced).join("build.db").is_file());
+}
+
+#[test]
+fn prune_stops_while_a_swift_build_runs() {
+    let w = World::new();
+    let gone = w.dir.path().join("gone");
+    fs::create_dir_all(w.folder(&gone)).unwrap();
+    Registry {
+        repos: Vec::new(),
+        packages: vec![gone.clone()],
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    w.sys.procs.borrow_mut().push(crate::sys::Proc {
+        pid: 7,
+        name: "swift-build".into(),
+    });
+    let mut p = Prune::new(30, false);
+    prune_swiftpm(&w.ctx(), &[w.paths.local_target().join(TOOL)], &mut p);
+    assert!(
+        p.stopped
+            .as_deref()
+            .is_some_and(|s| s.contains("swift-build")),
+        "{p:?}"
+    );
+    assert!(w.folder(&gone).is_dir());
+}

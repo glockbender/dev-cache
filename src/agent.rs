@@ -2,7 +2,7 @@
 //! login and every minute (to finish a deferred switch).
 
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::app::Ctx;
@@ -111,9 +111,9 @@ pub fn xml(text: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// The property list for `exe`.
+/// The property list for `exe`, watching the volumes folder and `watch`.
 #[must_use]
-pub fn plist_text(exe: &Path, paths: &Paths) -> String {
+pub fn plist_text(exe: &Path, paths: &Paths, watch: &[PathBuf]) -> String {
     let exe = xml(&exe.display().to_string());
     let volumes = xml(&paths.volumes_dir().display().to_string());
     let log = xml(&paths
@@ -128,6 +128,12 @@ pub fn plist_text(exe: &Path, paths: &Paths) -> String {
             "    <key>EnvironmentVariables</key>\n    <dict>\n        <key>{VOLUMES_DIR_ENV}</key>\n        <string>{volumes}</string>\n    </dict>\n"
         )
     };
+    let mut extra = String::new();
+    for p in watch {
+        extra.push_str("        <string>");
+        extra.push_str(&xml(&p.display().to_string()));
+        extra.push_str("</string>\n");
+    }
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -143,7 +149,7 @@ pub fn plist_text(exe: &Path, paths: &Paths) -> String {
 {env}    <key>WatchPaths</key>
     <array>
         <string>{volumes}</string>
-    </array>
+{extra}    </array>
     <key>RunAtLoad</key>
     <true/>
     <key>StartInterval</key>
@@ -167,7 +173,7 @@ pub fn plist_text(exe: &Path, paths: &Paths) -> String {
 /// When writing or `launchctl` fails.
 pub fn install(ctx: &Ctx<'_>) -> Result<bool> {
     let plist = ctx.paths.agent_plist();
-    let text = plist_text(&ctx.exe, &ctx.paths);
+    let text = plist_text(&ctx.exe, &ctx.paths, &watched(ctx));
     let current = ctx.fs.read_to_string(&plist).ok();
     let rewritten = current.as_deref() != Some(text.as_str());
     if rewritten {
@@ -188,10 +194,17 @@ pub fn install(ctx: &Ctx<'_>) -> Result<bool> {
     Ok(rewritten || !loaded)
 }
 
+/// What the agent watches besides the volumes folder: see
+/// [`crate::swiftpm::watched`].
+fn watched(ctx: &Ctx<'_>) -> Vec<PathBuf> {
+    crate::swiftpm::watched(ctx.fs, &ctx.paths)
+}
+
 /// Whether the installed property list is the one `install` would write.
 #[must_use]
 pub fn plist_current(ctx: &Ctx<'_>) -> bool {
-    ctx.fs.read_to_string(&ctx.paths.agent_plist()).ok() == Some(plist_text(&ctx.exe, &ctx.paths))
+    ctx.fs.read_to_string(&ctx.paths.agent_plist()).ok()
+        == Some(plist_text(&ctx.exe, &ctx.paths, &watched(ctx)))
 }
 
 /// Unloads the agent and removes its property list.
@@ -339,13 +352,15 @@ mod tests {
     #[test]
     fn plist_names_the_binary_and_watches_volumes() {
         let paths = Paths::new("/Users/a".into(), "/Volumes".into(), "devcache".into());
-        let text = plist_text(Path::new("/opt/bin/dev-cache & co"), &paths);
+        let text = plist_text(Path::new("/opt/bin/dev-cache & co"), &paths, &[]);
         assert!(text.contains("<string>/opt/bin/dev-cache &amp; co</string>"));
         assert!(text.contains("<string>/Volumes</string>"));
         assert!(text.contains("<string>io.github.glockbender.dev-cache</string>"));
         assert!(!text.contains("EnvironmentVariables"));
         let moved = Paths::new("/Users/a".into(), "/tmp/v".into(), "devcache".into());
-        assert!(plist_text(Path::new("/b"), &moved).contains("<key>DEV_CACHE_VOLUMES_DIR</key>"));
+        assert!(
+            plist_text(Path::new("/b"), &moved, &[]).contains("<key>DEV_CACHE_VOLUMES_DIR</key>")
+        );
         assert_eq!(xml("<'\">"), "&lt;&apos;&quot;&gt;");
     }
 

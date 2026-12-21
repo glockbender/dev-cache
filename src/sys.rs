@@ -50,6 +50,10 @@ const JOB_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 /// fraction of a second; several run under the lock.
 pub const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The longest a `git` run may take: it only reads a repository's own
+/// records, which takes milliseconds.
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How long `ps` may take to list processes or tell one's age. It takes a
 /// fraction of a second, even at a high load; it runs under the lock and
 /// on the hang watcher's thread.
@@ -500,6 +504,20 @@ pub trait Sys {
     /// # Errors
     /// When `ps` fails.
     fn processes_named(&self, names: &[&str]) -> Result<Vec<Proc>>;
+
+    /// The standard output of `git -C <dir> <args>`, run within
+    /// [`GIT_TIMEOUT`]. Only commands that read a repository are run, so
+    /// the tests' doubles run the real one.
+    ///
+    /// # Errors
+    /// When git cannot run, fails or runs too long.
+    fn git(&self, dir: &Path, args: &[&str]) -> Result<String> {
+        let git = crate::programs::locate("git");
+        let mut all = vec!["-C", path_arg(dir)?];
+        all.extend_from_slice(args);
+        let out = run_within(&git, &all, GIT_TIMEOUT)?;
+        succeeded("git", &all, &out)
+    }
 
     /// Processes with a file open under any of `dirs`, or open for writing
     /// under any of `written`, from one `lsof` run.

@@ -281,6 +281,7 @@ fn describe_names_the_programs_it_found_by_their_files() {
     assert_eq!(ids(by("go")), ["go-build", "go-mod"]);
     assert_eq!(ids(by("cargo")), ["cargo-build"]);
     assert!(by("rustup").get("needed_for").is_none());
+    assert_eq!(ids(by("git")), ["swiftpm"]);
     // CARGO_HOME moves Cargo's folder.
     let moved = program(&w.dir.path().join("cargo-home/bin"), "rustup");
     w.set(

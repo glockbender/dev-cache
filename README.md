@@ -1,7 +1,7 @@
 # dev-cache
 
 Keeps heavy, rebuildable developer data (Go build cache, Go modules, Cargo
-build artifacts, tart VMs, model caches) on an external encrypted APFS volume,
+build artifacts, SwiftPM `.build` folders, tart VMs, model caches) on an external encrypted APFS volume,
 falls back to a local folder when that volume is absent, and survives the
 volume being pulled out mid-write. macOS only.
 
@@ -23,6 +23,8 @@ dev-cache doctor --fix            # check and repair the whole setup
 dev-cache switch --force          # move onto the attached volume now; stops Cargo builds and tart after asking
 dev-cache prune --dry-run         # Cargo build folders with no build for 30 days (drop --dry-run to remove)
 dev-cache prune --local           # once on the volume: delete what ~/.dev-cache-local holds (asks; --yes skips)
+dev-cache enable swiftpm          # then: link the .build of every worktree of a Swift package repository
+dev-cache swiftpm add <repo>      #   now, and as worktrees are made (the LaunchAgent links them)
 dev-cache uninstall               # restore every previous setting; the data stays
 ```
 
@@ -147,6 +149,21 @@ or app started before `enable tart` still uses it; that also discards
 Trash is emptied. Without the disk, the moved VMs are unavailable,
 and a VM pulled or cloned meanwhile lands in the local folder and is out of
 `tart list` once the volume is back.
+
+### SwiftPM build folders
+
+`swiftpm add <repo>` turns each worktree's `.build` into a link to
+`~/dev-cache/swiftpm/<hash of the worktree's path>`, and the LaunchAgent does
+the same for worktrees made later, by any program. Only a missing or empty
+`.build` is linked: one that holds a build stays where it is until
+`swift package reset` (run in that worktree) deletes it; `dev-cache doctor`
+names those. Install the new dev-cache before `enable swiftpm`: an older one
+cannot read the state file afterwards. The first build after linking, and
+after each move between the volume and the local folder, starts from scratch.
+`swift package reset` removes the link; the LaunchAgent puts it back. dev-cache
+adds `/.build` to the repository's `.git/info/exclude`, because `.build/` in a
+`.gitignore` does not match a link. `dev-cache prune` removes the folders of
+worktrees that are gone.
 
 uv is better left on the internal disk: its environments are APFS clones of its
 cache, so a cache on another volume makes every install a full copy (see

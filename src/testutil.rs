@@ -170,6 +170,8 @@ pub enum TableChange {
     End(u32),
     /// `ps` fails from then on, with this message.
     Fails(String),
+    /// `ps` works again.
+    Works,
 }
 
 /// The certificate a [`FakeSys`] program is signed with.
@@ -734,6 +736,7 @@ impl Sys for FakeSys {
                 TableChange::Start(p) => self.table.borrow_mut().push(p),
                 TableChange::End(pid) => self.end(pid),
                 TableChange::Fails(why) => *self.table_error.borrow_mut() = Some(why),
+                TableChange::Works => *self.table_error.borrow_mut() = None,
             }
         }
         if let Some(e) = self.table_error.borrow().clone() {

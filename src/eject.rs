@@ -140,12 +140,10 @@ impl Left {
     /// What people need to know, if anything.
     fn describe(&self) -> Option<String> {
         match self {
-            Self::Volume(Some(c)) if !c.ran.is_empty() => {
-                Some(c.line(&c.clock.as_ref().map_or_else(
-                    || "~/dev-cache moved back onto the volume".to_owned(),
-                    |clock| format!("~/dev-cache moved back onto the volume at {clock}"),
-                )))
-            }
+            Self::Volume(Some(c)) if c.tells() => Some(c.line(&c.clock.as_ref().map_or_else(
+                || "~/dev-cache moved back onto the volume".to_owned(),
+                |clock| format!("~/dev-cache moved back onto the volume at {clock}"),
+            ))),
             Self::Volume(_) | Self::Local => None,
             Self::Building(busy) => Some(format!(
                 "~/dev-cache stays on the local folder: Cargo builds started there during the \

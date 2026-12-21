@@ -494,6 +494,31 @@ fn unlinking_all_removes_only_dev_caches_links_and_keeps_the_builds() {
 }
 
 #[test]
+fn add_and_remove_run_by_a_test_build_keep_the_agents_program() {
+    let w = World::new();
+    w.ctx().save(&state(true)).unwrap();
+    let installed = Ctx {
+        exe: PathBuf::from("/opt/dev-cache"),
+        ..w.ctx()
+    };
+    crate::agent::install(&installed).unwrap();
+    let plist = || fs::read_to_string(w.paths.agent_plist()).unwrap();
+    let repo = repo(&w, "repo");
+    // `w.ctx()` runs `/x`, as `cargo run` would run a test build.
+    let (lines, _) = run(&w.ctx(), Command::Add, &repo).unwrap();
+    assert!(lines.iter().any(|l| l.contains("now watches")), "{lines:?}");
+    assert!(plist().contains("<string>/opt/dev-cache</string>"));
+    assert!(plist().contains("/.git/worktrees</string>"));
+    assert!(!plist().contains("<string>/x</string>"));
+    // Unloaded since: `remove` rewrites the list and loads nothing.
+    w.sys.loaded.set(false);
+    run(&w.ctx(), Command::Remove, &repo).unwrap();
+    assert!(!w.sys.loaded.get());
+    assert!(!plist().contains(".git/worktrees"));
+    assert!(plist().contains("<string>/opt/dev-cache</string>"));
+}
+
+#[test]
 fn the_agent_watches_the_worktree_records_of_each_added_repository() {
     let w = World::new();
     assert!(watched(&RealFs, &w.paths).is_empty());

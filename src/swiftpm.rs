@@ -912,12 +912,15 @@ pub fn run(ctx: &Ctx<'_>, command: Command, path: &Path) -> Result<(Vec<String>,
             let main = repository(ctx, &path).unwrap_or_else(|_| path.clone());
             registry.repos.retain(|r| *r != path && *r != main);
             registry.save(ctx.fs, &ctx.paths)?;
-            crate::agent::install(ctx)?;
-            let line = format!(
+            let mut lines: Vec<String> = crate::agent::rewatch(ctx, false)?
+                .note(ctx)
+                .into_iter()
+                .collect();
+            lines.push(format!(
                 "{}: new worktrees are no longer linked; links made stay (`swiftpm unlink` removes one)",
                 path.display()
-            );
-            (vec![line], Vec::new())
+            ));
+            (lines, Vec::new())
         }
         Command::Link => link(ctx, &mut registry, &path)?,
         Command::Unlink => unlink(ctx, &mut registry, &path)?,
@@ -980,8 +983,9 @@ fn add(ctx: &Ctx<'_>, state: &State, registry: &mut Registry, path: &Path) -> Re
     if let Some(file) = exclude(ctx, repo)? {
         lines.push(format!("added /.build to {}", file.display()));
     }
-    if crate::agent::install(ctx)? {
-        lines.push("the LaunchAgent now watches the repository's worktrees".to_owned());
+    // The agent is what links worktrees made later, so `add` loads it.
+    if let Some(note) = crate::agent::rewatch(ctx, true)?.note(ctx) {
+        lines.push(note);
     }
     let swept = sweep(ctx, state);
     lines.extend(swept.lines());

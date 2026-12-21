@@ -152,9 +152,11 @@ and a VM pulled or cloned meanwhile lands in the local folder and is out of
 
 ### SwiftPM build folders
 
-`swiftpm add <repo>` turns each worktree's `.build` into a link to
+`swiftpm add <repo>` (the top folder of the repository or of any of its
+worktrees) turns each worktree's `.build` into a link to
 `~/dev-cache/swiftpm/<hash of the worktree's path>`, and the LaunchAgent does
-the same for worktrees made later, by any program. Only a missing or empty
+the same for worktrees made later, by any program. `swiftpm link <package>`
+links one package, also one in a subfolder. Only a missing or empty
 `.build` is linked: one that holds a build stays where it is until
 `swift package reset` (run in that worktree) deletes it; `dev-cache doctor`
 names those. Install the new dev-cache before `enable swiftpm`: an older one
@@ -163,7 +165,9 @@ after each move between the volume and the local folder, starts from scratch.
 `swift package reset` removes the link; the LaunchAgent puts it back. dev-cache
 adds `/.build` to the repository's `.git/info/exclude`, because `.build/` in a
 `.gitignore` does not match a link. `dev-cache prune` removes the folders of
-worktrees that are gone.
+worktrees that are gone. An editor that runs sourcekit-lsp on a linked package
+keeps its index open there, so after a detach `~/dev-cache` returns to the
+volume only once that editor closes or restarts its language server.
 
 uv is better left on the internal disk: its environments are APFS clones of its
 cache, so a cache on another volume makes every install a full copy (see

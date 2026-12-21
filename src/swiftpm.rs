@@ -567,6 +567,10 @@ pub fn survey(ctx: &Ctx<'_>) -> Result<Survey> {
                 continue;
             }
         }
+        // As the sweep: a worktree that holds no package is none of ours.
+        if !registry.packages.contains(&package) && !has_manifest(ctx, &package) {
+            continue;
+        }
         match look(ctx, &package) {
             Ok(Found::Linked) => {
                 let folder = local.join(TOOL).join(folder_name(&package));

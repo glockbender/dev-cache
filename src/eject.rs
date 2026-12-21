@@ -443,7 +443,8 @@ pub fn eject_with(
         }
     }
 
-    switch::ensure_target(ctx, &local, state)?;
+    let stopped = noting(ctx, &forced.stopped);
+    switch::ensure_target(ctx, &local, state).map_err(stopped)?;
     // The move off the volume, for a move back to name the Go commands
     // that ran across both. Off the volume only: with the link missing or
     // elsewhere, no command used it there.
@@ -455,13 +456,12 @@ pub fn eject_with(
         } else {
             Vec::new()
         };
-        let ran = match switch::look(ctx, &crossing, &names)? {
-            switch::Looked::Held(busy) => {
-                return Ok(busy_refusal(ctx, mount, busy, forced));
-            }
+        // A build started since the wait refuses it, `--force` included.
+        let ran = match switch::look(ctx, &crossing, &names).map_err(stopped)? {
+            switch::Looked::Held(busy) => return Ok(busy_refusal(ctx, mount, busy, forced)),
             switch::Looked::Clear(ran) => ran,
         };
-        switch::flip(ctx, &local)?;
+        switch::flip(ctx, &local).map_err(stopped)?;
         on_volume.then(|| switch::Departure {
             at: switch::flip_time(ctx),
             ran,
@@ -500,6 +500,15 @@ pub fn eject_with(
             },
             Err(r) => e.with_note(r.message()),
         }),
+    }
+}
+
+/// Passes on an error, having recorded what got a signal before it: once
+/// one went out, an error still records the stop.
+fn noting<'a>(ctx: &'a Ctx<'_>, stopped: &'a [Target]) -> impl Fn(Error) -> Error + Copy + 'a {
+    move |e| {
+        note_stopped(ctx, stopped);
+        e
     }
 }
 
@@ -1338,6 +1347,66 @@ mod tests {
             "{e:?}"
         );
         assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
+    }
+
+    #[test]
+    fn a_stop_is_recorded_when_the_look_right_before_leaving_the_volume_fails() {
+        let w = World::with_tools(&["go-build", "cargo-build"]);
+        w.attach();
+        cargo_building(&w);
+        // The waits for builds work, before the stop and after it; the look
+        // right before the flip fails.
+        *w.sys.procs_error.borrow_mut() = Some((5, "ps failed".into()));
+        let asked = std::cell::Cell::new(0);
+        let confirm = yes_to_all(&asked);
+        let err = eject_with(
+            &w.ctx(),
+            &w.state,
+            &w.mount(),
+            "U",
+            Duration::from_secs(3),
+            Some(&confirm),
+        )
+        .unwrap_err();
+        assert!(err.message().contains("ps failed"), "{err}");
+        assert_eq!(
+            *w.sys.signals.borrow(),
+            vec![(7, crate::sys::Signal::Int), (8, crate::sys::Signal::Int)]
+        );
+        // Before the flip: the link and its flag stay on the volume, and
+        // the stop is recorded.
+        assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
+        assert!(switch::dirty_flag(&w.mount()).exists());
+        assert!(Events::load(&RealFs, &w.paths).stopped.is_some());
+    }
+
+    #[test]
+    fn a_failed_look_on_either_side_of_the_moves_fails_the_eject_where_it_stands() {
+        // The look right before leaving the volume: the link stays on it.
+        let w = World::with_tools(&["go-build", "cargo-build"]);
+        w.attach();
+        go_writing(&w);
+        *w.sys.procs_error.borrow_mut() = Some((1, "ps failed".into()));
+        let err = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap_err();
+        assert!(err.message().contains("ps failed"), "{err}");
+        assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
+        assert!(switch::dirty_flag(&w.mount()).exists());
+        assert!(w.sys.unmounted.borrow().is_empty());
+        // The look right before pointing back: the link stays local, with
+        // the flag set again for the volume still in use.
+        let w = World::with_tools(&["go-build", "cargo-build"]);
+        w.attach();
+        go_writing(&w);
+        *w.sys.procs_error.borrow_mut() = Some((3, "ps failed".into()));
+        let err = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap_err();
+        assert!(
+            err.message()
+                .contains("~/dev-cache could not be pointed back to the volume: ps failed"),
+            "{err}"
+        );
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert!(switch::dirty_flag(&w.mount()).exists());
+        assert!(Events::load(&RealFs, &w.paths).crossed.is_none());
     }
 
     #[test]

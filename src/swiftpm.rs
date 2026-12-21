@@ -92,6 +92,11 @@ pub struct Registry {
     pub repos: Vec<PathBuf>,
     /// Packages whose `.build` was linked, by path.
     pub packages: Vec<PathBuf>,
+    /// Recorded packages a prune found missing along with the folder they
+    /// were in, as on a disk that is not mounted, and since when (seconds
+    /// since 1970): once that is longer ago than prune's age limit, prune
+    /// takes them for deleted. Only recorded packages' entries are kept.
+    pub missing: Vec<(PathBuf, i64)>,
 }
 
 impl Registry {
@@ -126,9 +131,25 @@ impl Registry {
                 .map(|p| p.as_str().map(PathBuf::from))
                 .collect()
         };
+        // Optional: dev-cache wrote none before it, and an entry that
+        // cannot be read only starts its package's time again.
+        let missing = json
+            .get("missing")
+            .and_then(Json::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|e| {
+                        let path = e.get("path")?.as_str()?;
+                        Some((PathBuf::from(path), e.get("since")?.as_i64()?))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Some(Self {
             repos: list("repos")?,
             packages: list("packages")?,
+            missing,
         })
     }
 
@@ -142,11 +163,43 @@ impl Registry {
                     .collect(),
             )
         };
-        Json::obj([
+        let mut json = Json::obj([
             ("version", Json::Int(VERSION)),
             ("repos", list(&self.repos)),
             ("packages", list(&self.packages)),
-        ])
+        ]);
+        let missing: Vec<Json> = self
+            .missing
+            .iter()
+            .filter(|(p, _)| self.packages.contains(p))
+            .map(|(p, since)| {
+                Json::obj([
+                    ("path", Json::str(p.display().to_string())),
+                    ("since", Json::Int(*since)),
+                ])
+            })
+            .collect();
+        if !missing.is_empty()
+            && let Json::Obj(pairs) = &mut json
+        {
+            pairs.push(("missing".to_owned(), Json::Arr(missing)));
+        }
+        json
+    }
+
+    /// Since when `package` has been missing, as a prune found it.
+    #[must_use]
+    pub fn missing_since(&self, package: &Path) -> Option<i64> {
+        self.missing
+            .iter()
+            .find_map(|(p, since)| (p == package).then_some(*since))
+    }
+
+    /// Forgets that `package` was missing; returns whether it was.
+    pub fn found(&mut self, package: &Path) -> bool {
+        let before = self.missing.len();
+        self.missing.retain(|(p, _)| p != package);
+        self.missing.len() != before
     }
 
     /// Writes the record atomically; an empty one removes the file.
@@ -495,6 +548,7 @@ pub fn sweep(ctx: &Ctx<'_>, state: &State) -> Sweep {
         if !ctx.fs.symlink_metadata(&package).is_ok_and(|m| m.is_dir()) {
             continue;
         }
+        changed |= registry.found(&package);
         // A worktree of an older branch may hold no package; its `.build`
         // is none of SwiftPM's.
         if !registry.packages.contains(&package) && !has_manifest(ctx, &package) {

@@ -434,7 +434,19 @@ fn check(ctx: &Ctx<'_>, result: &Path, token: &str, waited: Duration) -> Result<
 
 /// Removes the job and then its files.
 fn stop(ctx: &Ctx<'_>) -> Result<()> {
-    ctx.sys.job_stop(&probe_label())?;
+    if let Err(e) = ctx.sys.job_stop(&probe_label()) {
+        // Written anew, the property list makes a job that has not ended
+        // wait another [`WAIT`] before the next try: a process macOS blocks
+        // with a question may outlive its kill, and each try may cost a
+        // LaunchAgent run 15 s under the lock.
+        let [plist, _] = ctx.paths.access_probe_files();
+        if let Ok(text) = ctx.fs.read_to_string(&plist)
+            && let Err(e) = write(ctx.fs, &ctx.paths, &plist, &text)
+        {
+            ctx.log(&format!("grant-access: {e}"));
+        }
+        return Err(e);
+    }
     remove_files(ctx)
 }
 

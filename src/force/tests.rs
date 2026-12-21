@@ -457,16 +457,34 @@ fn a_process_that_got_a_stopped_ones_pid_is_left_alone() {
 }
 
 #[test]
-fn a_pid_taken_after_the_snapshot_is_not_signalled() {
+fn a_pid_taken_or_freed_after_the_snapshot_is_not_signalled() {
+    // vim ends after the ladder's `ps`, and another process gets its pid,
+    // or none does.
+    for since in [Some(1), None] {
+        let w = World::new();
+        build(&w);
+        let t = w.targets(&[(400, false)]);
+        w.sys.started_since.borrow_mut().insert(400, since);
+        let stopped = stop(&w.ctx(), &t, "eject --force");
+        assert!(w.signals().is_empty(), "{since:?}");
+        assert!(!stopped.signalled && stopped.error.is_none(), "{since:?}");
+        let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
+        assert!(log.contains("vim (400) ended before SIGINT"), "{log}");
+        assert!(!log.contains("sent SIGINT"), "{log}");
+    }
+}
+
+#[test]
+fn a_ps_that_fails_right_before_a_signal_ends_the_stop() {
     let w = World::new();
     build(&w);
     let t = w.targets(&[(400, false)]);
-    // vim ends after the ladder's `ps`, and another process gets its pid.
-    w.sys.started_since.borrow_mut().insert(400, Some(1));
-    let _ = stop(&w.ctx(), &t, "eject --force");
+    w.sys.start_of_fails.set(true);
+    let stopped = stop(&w.ctx(), &t, "eject --force");
     assert!(w.signals().is_empty());
-    let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
-    assert!(log.contains("vim (400) ended before SIGINT"), "{log}");
+    assert!(!stopped.signalled);
+    let e = stopped.error.expect("the failed ps");
+    assert!(e.message().contains("ps -p did not end"), "{e:?}");
 }
 
 #[test]

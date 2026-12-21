@@ -747,19 +747,7 @@ fn force_open(
             // it now, whatever ended: a holder not on the list, or one that
             // outlived SIGKILL, keeps it.
             let (now, found) = list_holders(ctx, mount)?;
-            // Told by pid and start: one `ps` does not show, or a pid reused
-            // since the answer, is no process agreed to.
-            let left_running = |pid| {
-                found.holders.iter().any(|h| {
-                    h.proc.pid == pid && forced.confirmed.get(&(pid, h.started_at)) == Some(&false)
-                })
-            };
-            let still: Vec<Proc> = now
-                .list
-                .iter()
-                .filter(|h| h.hold > Hold::Cwd || !left_running(h.proc.pid))
-                .map(|h| h.proc.clone())
-                .collect();
+            let still = not_left_running(&now, &found, forced);
             if still.is_empty() {
                 return Ok(Cleared::Working(
                     now.list.into_iter().map(|h| h.proc).collect(),
@@ -772,6 +760,23 @@ fn force_open(
             Ok(held(still, found.holders, forced))
         }
     }
+}
+
+/// The holders in `now` that are not working folders the person agreed to
+/// leave running. Told by pid and start (from `found`, the survey of the
+/// same listing): one `ps` does not show, or a pid reused since the
+/// answer, is no process agreed to.
+fn not_left_running(now: &crate::sys::Holders, found: &Survey, forced: &Detail) -> Vec<Proc> {
+    let left_running = |pid| {
+        found.holders.iter().any(|h| {
+            h.proc.pid == pid && forced.confirmed.get(&(pid, h.started_at)) == Some(&false)
+        })
+    };
+    now.list
+        .iter()
+        .filter(|h| h.hold > Hold::Cwd || !left_running(h.proc.pid))
+        .map(|h| h.proc.clone())
+        .collect()
 }
 
 /// With the link off the volume: waits until `deadline` for open files,
@@ -853,13 +858,21 @@ fn unmount_when_closed(
             Ok(())
         }
     };
-    if ctx.sys.cancelled() {
-        return Err(match put_back() {
+    let cancelled_here = || {
+        ctx.sys.cancelled().then(|| match put_back() {
             Ok(()) => cancelled(),
             Err(e) => cancelled().with_note(e.message()),
-        });
+        })
+    };
+    if let Some(e) = cancelled_here() {
+        return Err(e);
     }
-    if let Some((late, holders)) = came_before_unmount(ctx, mount, &working)? {
+    let late = came_before_unmount(ctx, mount, &working, forced)?;
+    // The listing can take as long as `lsof` does: asked once more.
+    if let Some(e) = cancelled_here() {
+        return Err(e);
+    }
+    if let Some((late, holders)) = late {
         if let Err(e) = put_back() {
             ctx.log(e.message());
         }
@@ -951,17 +964,13 @@ fn came_before_unmount(
     ctx: &Ctx<'_>,
     mount: &Path,
     working: &[Proc],
+    forced: &Detail,
 ) -> Result<Option<(Vec<Proc>, Vec<Holding>)>> {
     if working.is_empty() {
         return Ok(None);
     }
     let (now, found) = list_holders(ctx, mount)?;
-    let late: Vec<Proc> = now
-        .list
-        .iter()
-        .filter(|h| h.hold > Hold::Cwd || !working.iter().any(|w| w.pid == h.proc.pid))
-        .map(|h| h.proc.clone())
-        .collect();
+    let late = not_left_running(&now, &found, forced);
     if late.is_empty() {
         return Ok(None);
     }
@@ -1945,6 +1954,7 @@ mod tests {
         w.attach();
         let external = w.link();
         let flag = switch::dirty_flag(&w.mount());
+        let text = std::fs::read_to_string(&flag).unwrap();
         w.sys.run_proc(4, 1, "/bin/zsh");
         w.sys.run_proc(6, 1, "/usr/bin/vim");
         w.sys
@@ -1965,10 +1975,42 @@ mod tests {
         assert!(w.sys.forced.borrow().is_empty());
         assert!(w.sys.unmounted.borrow().is_empty());
         assert_eq!(w.link(), external);
-        assert!(flag.exists(), "the flag goes back with the link");
+        assert_eq!(
+            std::fs::read_to_string(&flag).unwrap(),
+            text,
+            "the flag goes back with the link"
+        );
         assert!(!w.paths.cleared_flag().exists());
         let holders: Vec<u32> = e.detail().holders.iter().map(|h| h.proc.pid).collect();
         assert!(holders.contains(&6), "{holders:?}");
+    }
+
+    #[test]
+    fn a_cancel_while_holders_are_listed_before_a_forced_unmount_stops_it() {
+        let w = World::new();
+        w.attach();
+        let external = w.link();
+        w.sys.run_proc(4, 1, "/bin/zsh");
+        w.sys
+            .working
+            .borrow_mut()
+            .push((w.mount().join("dev-cache/go-mod"), proc(4, "zsh")));
+        w.sys.cancel_in_last_listing.set(1);
+        let asked = std::cell::Cell::new(0);
+        let yes = yes_to_all(&asked);
+        let e = eject_with(
+            &w.ctx(),
+            &w.state,
+            &w.mount(),
+            "U",
+            Duration::from_secs(3),
+            Some(&yes),
+        )
+        .unwrap_err();
+        assert!(e.message().contains("cancelled"), "{e:?}");
+        assert!(w.sys.forced.borrow().is_empty());
+        assert!(w.sys.unmounted.borrow().is_empty());
+        assert_eq!(w.link(), external);
     }
 
     #[test]

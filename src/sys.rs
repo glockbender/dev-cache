@@ -555,7 +555,16 @@ pub trait Sys {
     /// When process `pid` started, in whole seconds since 1970, as `ps`
     /// gives it (`lstart`), the same as [`ProcInfo::started_at`]; `None`
     /// when it is gone or `ps` cannot tell.
-    fn started_at(&self, pid: u32) -> Option<i64>;
+    fn started_at(&self, pid: u32) -> Option<i64> {
+        self.start_of(pid).ok().flatten()
+    }
+
+    /// [`Sys::started_at`], telling a process that is gone (`None`) from
+    /// a `ps` that failed.
+    ///
+    /// # Errors
+    /// When `ps` cannot run, does not end in time or prints no start.
+    fn start_of(&self, pid: u32) -> Result<Option<i64>>;
 
     /// This process's arguments after the program's name: `agent` for the
     /// LaunchAgent, `adapter run eject …` for Agent Watch.
@@ -1531,14 +1540,16 @@ impl Sys for RealSys {
         self.cancel.get().is_some_and(|mark| mark.seen())
     }
 
-    fn started_at(&self, pid: u32) -> Option<i64> {
-        let out = self.ps(&["-o", "lstart=", "-p", &pid.to_string()]).ok()?;
+    fn start_of(&self, pid: u32) -> Result<Option<i64>> {
+        let out = self.ps(&["-o", "lstart=", "-p", &pid.to_string()])?;
         // ps exits 1 and prints nothing when no such process runs.
         if !out.status.success() {
-            return None;
+            return Ok(None);
         }
         let text = String::from_utf8_lossy(&out.stdout);
         lstart_secs(&text.split_whitespace().collect::<Vec<_>>())
+            .map(Some)
+            .ok_or_else(|| Error::new(format!("ps gave no start for pid {pid}: {}", text.trim())))
     }
 
     fn notify(&self, title: &str, text: &str) -> Result<()> {

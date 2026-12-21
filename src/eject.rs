@@ -829,6 +829,7 @@ fn unmount_when_closed(
     // it as well; that costs at most a needless recovery. So does one whose
     // writers eject stopped (below): the recovery on the next attach
     // removes what they left half written.
+    let mut unflagged = false;
     if on_volume {
         let current = switch::recorded_attachment(ctx, mount)
             .is_some()
@@ -850,7 +851,10 @@ fn unmount_when_closed(
         } else if !forced.wrote() {
             match ctx.fs.read_to_string(&flag) {
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
-                text => unflag(ctx, mount, uuid, &text.unwrap_or_default())?,
+                text => {
+                    unflag(ctx, mount, uuid, &text.unwrap_or_default())?;
+                    unflagged = true;
+                }
             }
         }
     }
@@ -866,8 +870,16 @@ fn unmount_when_closed(
     }
     ctx.sys.test_pause("before-unmount");
     if ctx.sys.cancelled() {
-        // The volume stays attached, so put back any flag cleared for unmount.
-        return Err(match switch::put_back_cleared_flag(ctx, mount, uuid) {
+        // The volume stays attached: the flag this run cleared goes back
+        // with the link. One an earlier eject saved stays as
+        // `settle_cleared_flag` left it: put on the volume with the link
+        // off it, it would start a needless recovery.
+        let back = if unflagged {
+            switch::put_back_cleared_flag(ctx, mount, uuid)
+        } else {
+            Ok(())
+        };
+        return Err(match back {
             Ok(()) => cancelled(),
             Err(e) => cancelled().with_note(e.message()),
         });
@@ -1276,6 +1288,51 @@ mod tests {
         assert_eq!(w.link(), external);
         assert!(switch::dirty_flag(&w.mount()).exists());
         assert!(!w.paths.cleared_flag().exists());
+    }
+
+    #[test]
+    fn cancellation_before_the_flag_is_cleared_leaves_it_untouched() {
+        use std::os::unix::fs::MetadataExt as _;
+        let w = World::new();
+        w.attach();
+        let flag = switch::dirty_flag(&w.mount());
+        let inode = std::fs::metadata(&flag).unwrap().ino();
+        // Asked once the link is local, before the flag is looked at.
+        w.sys.cancel_from.set(Some(3));
+        let result = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO);
+        assert!(result.unwrap_err().message().contains("cancelled"));
+        assert!(w.sys.unmounted.borrow().is_empty());
+        assert_eq!(std::fs::metadata(&flag).unwrap().ino(), inode);
+        assert!(!w.paths.cleared_flag().exists());
+    }
+
+    #[test]
+    fn cancellation_just_before_unmount_keeps_an_earlier_saved_flag_saved() {
+        let w = World::new();
+        w.attach();
+        let flag = switch::dirty_flag(&w.mount());
+        // An earlier eject cut off before its unmount: the link is local,
+        // the flag saved, and the disk never left.
+        *w.sys.panic_at.borrow_mut() = Some("before-unmount");
+        let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO)
+        }));
+        assert!(cut.is_err());
+        *w.sys.panic_at.borrow_mut() = None;
+        let saved = std::fs::read_to_string(w.paths.cleared_flag()).unwrap();
+        w.sys.cancel_looks.set(0);
+        // The last look before the unmount.
+        w.sys.cancel_from.set(Some(4));
+        let result = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO);
+        assert!(result.unwrap_err().message().contains("cancelled"));
+        assert_eq!(w.sys.cancel_looks.get(), 4);
+        assert!(w.sys.unmounted.borrow().is_empty());
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert!(!flag.exists(), "no recovery is started");
+        assert_eq!(
+            std::fs::read_to_string(w.paths.cleared_flag()).unwrap(),
+            saved
+        );
     }
 
     #[test]

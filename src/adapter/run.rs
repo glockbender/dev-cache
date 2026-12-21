@@ -307,9 +307,13 @@ fn came_during_the_stop(
 /// `eject-force`'s first step: who holds the volume now, and a token to
 /// stop them. It changes nothing and waits for nobody.
 fn ask(ctx: &Ctx<'_>, state: &State) -> Ran {
-    let mount = match volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref()) {
+    let found = volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
+    // Asked while the probe ran: no survey, whatever it found.
+    if ctx.sys.cancelled() {
+        return cancelled("nothing was changed");
+    }
+    let mount = match found {
         Volume::Ready { mount, .. } => mount,
-        _ if ctx.sys.cancelled() => return cancelled("nothing was changed"),
         found => return not_ready(state, &found),
     };
     let survey = match eject::survey_now(ctx, state, &mount) {

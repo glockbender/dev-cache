@@ -981,6 +981,8 @@ fn a_cancel_while_the_asking_step_looks_asks_nothing() {
         let tokens = std::fs::read_dir(paths.state_dir().join("confirm"))
             .map_or(0, |d| d.filter_map(Result::ok).count());
         assert_eq!(tokens, usize::from(cancel_from.is_none()), "{outcome}");
+        // Cancelled once the probe ended: no survey.
+        assert_eq!(sys.lsof_runs.get(), usize::from(cancel_from.is_none()));
     }
 }
 

@@ -768,11 +768,10 @@ fi
 seen=$(recoveries)
 aw_run eject-force --confirm "${token:-none}" >"$work/forced.jsonl" 2>&1
 code=$?
-# ended <pid>: no such process, or one that ended and is not reaped yet,
-# which `kill -0` still finds.
-ended() { ! ps -o stat= -p "$1" 2>/dev/null | grep -qv '^Z'; }
-if ((code == 0)) && tail -1 "$work/forced.jsonl" | grep -q '"outcome":"done"' &&
-    ! [[ -e /Volumes/devcache ]] && ended "$holder" &&
+# The result by its type: bash reaps the holder while the run goes on and
+# writes that it was terminated to the run's output, after the result.
+if ((code == 0)) && grep '"type":"result"' "$work/forced.jsonl" | grep -q '"outcome":"done"' &&
+    ! [[ -e /Volumes/devcache ]] && ! kill -0 "$holder" 2>/dev/null &&
     link_is "$local_target" && [[ $(aw last_action.id) == eject-force ]]; then
     pass "adapter run eject-force with its token stops the writer and ejects"
 else

@@ -28,7 +28,9 @@ pub const FIRST_ACCESS_WAIT: Duration = Duration::from_secs(120);
 /// what to do meanwhile. Returns what came of it.
 pub fn first_access(ctx: &Ctx<'_>, mount: &Path, say: &dyn Fn(&str)) -> String {
     // The switch keeps every run off the volume then.
-    if let Some(why) = crate::access::closed(ctx) {
+    if let crate::access::Gate::Closed(why) | crate::access::Gate::Unknown(why) =
+        crate::access::gate(ctx)
+    {
         return format!(
             "the LaunchAgent does not reach {}: {why}; run `dev-cache adapter grant-access \
              --json --contract 1`",

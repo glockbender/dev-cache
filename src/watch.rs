@@ -204,12 +204,27 @@ pub fn guarded<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// Whether the watcher may probe the volume now. Without access for the
-/// certificate dev-cache is signed with, a LaunchAgent run touches nothing
-/// of it, and nor may this thread, which may look before the run's switch:
-/// macOS would ask in dev-cache's own name, maybe with nobody at the Mac.
-/// A command run from a terminal is asked about in the terminal's name.
+/// requirement dev-cache has now, or when that cannot be told, a
+/// LaunchAgent run touches nothing of it, and nor may this thread, which
+/// may look before the run's switch: macOS would ask in dev-cache's own
+/// name, maybe with nobody at the Mac. A command run from a terminal is
+/// asked about in the terminal's name.
 fn may_probe(ctx: &Ctx<'_>, agent: bool) -> bool {
-    !agent || crate::access::closed(ctx).is_none()
+    !agent || crate::access::gate(ctx) == crate::access::Gate::Open
+}
+
+/// A volume among `mounts`, or the one the link points into, that does not
+/// answer; `None`, without looking, while the watcher may not probe.
+fn look(ctx: &Ctx<'_>, mut mounts: Vec<PathBuf>, agent: bool) -> Option<Volume> {
+    if !may_probe(ctx, agent) {
+        return None;
+    }
+    if let Some(m) = link_mount(ctx)
+        && !mounts.contains(&m)
+    {
+        mounts.push(m);
+    }
+    volume::unanswered_among(ctx.fs, ctx.sys, &ctx.paths, &mounts)
 }
 
 /// Starts the watcher. It probes only while the process holds the lock.
@@ -219,7 +234,7 @@ pub fn start(paths: Paths, sys: RealSys, exe: PathBuf, json: bool, agent: bool) 
     thread::spawn(move || {
         loop {
             thread::sleep(EVERY);
-            let Some(mut mounts) = WATCH.watched() else {
+            let Some(mounts) = WATCH.watched() else {
                 continue;
             };
             let ctx = Ctx {
@@ -228,15 +243,7 @@ pub fn start(paths: Paths, sys: RealSys, exe: PathBuf, json: bool, agent: bool) 
                 sys: &sys,
                 exe: exe.clone(),
             };
-            if !may_probe(&ctx, agent) {
-                continue;
-            }
-            if let Some(m) = link_mount(&ctx)
-                && !mounts.contains(&m)
-            {
-                mounts.push(m);
-            }
-            let Some(hung) = volume::unanswered_among(ctx.fs, ctx.sys, &ctx.paths, &mounts) else {
+            let Some(hung) = look(&ctx, mounts, agent) else {
                 continue;
             };
             let Volume::Hung { mount, .. } = &hung else {
@@ -336,15 +343,26 @@ mod tests {
             sys: &sys,
             exe: PathBuf::from("/a/dev-cache"),
         };
-        assert!(may_probe(&ctx, true));
+        let mount = paths.volumes_dir().join("devcache");
+        std::fs::create_dir_all(&mount).unwrap();
+        sys.hung.borrow_mut().push(mount.clone());
+        assert!(matches!(
+            look(&ctx, vec![mount.clone()], true),
+            Some(Volume::Hung { .. })
+        ));
+        let probes = sys.probes.get();
         std::fs::create_dir_all(paths.state_dir()).unwrap();
-        std::fs::write(
-            paths.access_file(),
-            r#"{"version": 1, "state": "denied", "certificate_sha1": null, "changed_at": 1}"#,
-        )
-        .unwrap();
-        assert!(!may_probe(&ctx, true));
-        assert!(may_probe(&ctx, false));
+        for record in [
+            r#"{"version": 1, "state": "denied", "requirement": null, "changed_at": 1}"#,
+            // Nor when access cannot be told.
+            "not a record",
+        ] {
+            std::fs::write(paths.access_file(), record).unwrap();
+            assert_eq!(look(&ctx, vec![mount.clone()], true), None, "{record}");
+            assert_eq!(sys.probes.get(), probes, "{record}");
+        }
+        // macOS asks a command run from a terminal in the terminal's name.
+        assert!(look(&ctx, vec![mount], false).is_some());
     }
 
     #[test]

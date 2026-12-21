@@ -1268,7 +1268,7 @@ fn cargo_builds_into_the_volume_through_zshenv() {
 }
 
 #[test]
-fn without_access_for_its_certificate_the_agent_leaves_the_volume_alone() {
+fn without_access_for_its_signature_the_agent_leaves_the_volume_alone() {
     let mut w = World::new();
     let img = w.image("devcache");
     let mount = w.attach(img);
@@ -1288,14 +1288,18 @@ fn without_access_for_its_certificate_the_agent_leaves_the_volume_alone() {
         doc.get("access").unwrap().get("certificate_sha1"),
         Some(&Json::Null)
     );
+    // The record names the requirement macOS keeps its answer for: an
+    // ad-hoc build's hash.
+    assert!(s(&read("access.json"), &["requirement"]).starts_with("cdhash H\""));
     w.ok(&["agent"]);
     assert_eq!(w.link(), mount.join("dev-cache"));
 
-    // Granted to another certificate: nothing of the volume is touched,
-    // not even probed, and the link goes local.
+    // Granted to a program signed otherwise: nothing of the volume is
+    // touched, not even probed. A switch from a terminal refuses, leaving
+    // the link on the volume ...
     fs::write(
         dir.join("access.json"),
-        r#"{"version": 1, "state": "granted", "certificate_sha1": "0123456789ABCDEF0123456789ABCDEF01234567", "changed_at": 1}"#,
+        r#"{"version": 1, "state": "granted", "requirement": "identifier \"io.github.glockbender.dev-cache\" and certificate leaf = H\"0123456789abcdef0123456789abcdef01234567\"", "certificate_sha1": "0123456789ABCDEF0123456789ABCDEF01234567", "changed_at": 1}"#,
     )
     .unwrap();
     let probes = || {
@@ -1305,6 +1309,15 @@ fn without_access_for_its_certificate_the_agent_leaves_the_volume_alone() {
             .count()
     };
     let before = probes();
+    let (code, refused) = w.dc(&["switch"]);
+    assert_eq!(code, 1, "{}", refused.to_pretty());
+    assert!(
+        refused.to_line().contains("signed otherwise"),
+        "{}",
+        refused.to_pretty()
+    );
+    assert_eq!(w.link(), mount.join("dev-cache"));
+    // ... and the LaunchAgent's moves it to the local folder.
     let left = w.ok(&["agent"]);
     assert_eq!(probes(), before);
     assert_eq!(s(&left, &["switch", "volume", "state"]), "no-access");

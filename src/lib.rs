@@ -45,13 +45,15 @@ pub fn run_main() -> ExitCode {
             volume::answer_probe(std::path::Path::new(mount));
             return ExitCode::SUCCESS;
         }
-        [probe, volumes, name, result] if probe == access::PROBE_ARG => {
-            access::answer(
-                std::path::Path::new(volumes),
-                name,
-                std::path::Path::new(result),
-            );
-            return ExitCode::SUCCESS;
+        [probe, volumes, name, result, token] if probe == access::PROBE_ARG => {
+            let path = std::path::Path::new;
+            return match access::answer(path(volumes), name, path(result), token) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    output::emit_error(&e, false);
+                    ExitCode::FAILURE
+                }
+            };
         }
         [notify, title, text] if notify == sys::NOTIFY_ARG => {
             sys::show_notification(title, text);

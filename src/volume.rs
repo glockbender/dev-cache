@@ -159,10 +159,18 @@ pub fn parse_marker(text: &str) -> Option<&str> {
 }
 
 fn is_mount_point(fs: &dyn Fs, path: &Path, parent: &Path) -> bool {
-    match (fs.symlink_metadata(path), fs.metadata(parent)) {
-        (Ok(m), Ok(p)) => m.is_dir() && m.dev() != p.dev(),
-        _ => false,
-    }
+    mount_point(fs, path, parent).unwrap_or(false)
+}
+
+/// Whether `path` is a folder on another device than `parent`: a mount
+/// point. Looks at it (`lstat`).
+///
+/// # Errors
+/// When either cannot be looked at.
+pub fn mount_point(fs: &dyn Fs, path: &Path, parent: &Path) -> std::io::Result<bool> {
+    let m = fs.symlink_metadata(path)?;
+    let p = fs.metadata(parent)?;
+    Ok(m.is_dir() && m.dev() != p.dev())
 }
 
 fn is_writable(mount: &Path) -> bool {
@@ -250,7 +258,8 @@ pub fn answer_probe(mount: &Path) {
 
 /// The candidate mount points: `<name>` and `<name> N` under the volumes
 /// folder, which is on the internal disk.
-fn candidates(fs: &dyn Fs, paths: &Paths) -> Vec<PathBuf> {
+#[must_use]
+pub fn candidates(fs: &dyn Fs, paths: &Paths) -> Vec<PathBuf> {
     fs.read_dir(paths.volumes_dir())
         .unwrap_or_default()
         .into_iter()
@@ -259,17 +268,6 @@ fn candidates(fs: &dyn Fs, paths: &Paths) -> Vec<PathBuf> {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| paths.is_candidate_mount_name(n))
         })
-        .collect()
-}
-
-/// The mount points with the volume's name. Looks at each (`lstat`), so
-/// only the access probe calls it: macOS asks in the name of the process
-/// that touches a volume.
-#[must_use]
-pub fn mounted(fs: &dyn Fs, paths: &Paths) -> Vec<PathBuf> {
-    candidates(fs, paths)
-        .into_iter()
-        .filter(|m| is_mount_point(fs, m, paths.volumes_dir()))
         .collect()
 }
 

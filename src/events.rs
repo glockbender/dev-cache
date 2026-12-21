@@ -161,6 +161,10 @@ pub struct Events {
     /// The latest detach without eject. Like `stopped`, a field an older
     /// dev-cache drops when it saves the file.
     pub unclean: Option<Unclean>,
+    /// Since when, and why, no switch could tell whether dev-cache may
+    /// access removable volumes, `{since, text}`; cleared by the next switch
+    /// made. Like `stopped`, a field.
+    pub access_unknown: Option<Json>,
     /// The latest events, oldest first.
     pub events: Vec<Event>,
     /// What was found on disk.
@@ -190,6 +194,7 @@ impl Default for Events {
             stopped: None,
             seen_in_use: None,
             unclean: None,
+            access_unknown: None,
             events: Vec::new(),
             found: Found::Current,
         }
@@ -369,6 +374,10 @@ impl Events {
                 self.unclean.as_ref().map_or(Json::Null, Unclean::to_json),
             ),
             (
+                "access_unknown",
+                self.access_unknown.clone().unwrap_or(Json::Null),
+            ),
+            (
                 "events",
                 Json::Arr(self.events.iter().map(Event::to_json).collect()),
             ),
@@ -417,6 +426,10 @@ impl Events {
             stopped: json.get("stopped").filter(|s| **s != Json::Null).cloned(),
             seen_in_use: opt_int("seen_in_use"),
             unclean: json.get("unclean_detach").and_then(Unclean::from_json),
+            access_unknown: json
+                .get("access_unknown")
+                .filter(|s| **s != Json::Null)
+                .cloned(),
             events,
             found: Found::Current,
         })

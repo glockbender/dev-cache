@@ -500,13 +500,9 @@ fn each_way_grant_access_ends_pairs_its_exit_code_with_its_outcome_and_code() {
     State::new("devcache".to_owned())
         .save(&RealFs, &paths)
         .unwrap();
-    let [_, result_file, owner] = paths.access_probe_files();
     let answers = |found: &str| {
         let sys = FakeSys::new(&w.home(), Steps::none());
-        *sys.job_writes.borrow_mut() = Some((
-            result_file.clone(),
-            format!(r#"{{"outcome": "{found}", "text": "it said {found}"}}"#),
-        ));
+        *sys.job_answer.borrow_mut() = Some((found.to_owned(), format!("it said {found}")));
         sys
     };
     for (found, exit, outcome, code) in [
@@ -549,9 +545,14 @@ fn each_way_grant_access_ends_pairs_its_exit_code_with_its_outcome_and_code() {
         Some("Waiting for your answer in the macOS dialog")
     );
 
-    // Another one waits: busy.
-    std::fs::write(&owner, r#"{"pid": 10, "started_at": 1000010}"#).unwrap();
+    // The job an earlier one started still waits: busy.
+    *sys.job.borrow_mut() = Some(crate::sys::JobInfo {
+        running: true,
+        runs: 1,
+        last_exit: "(never exited)".to_owned(),
+    });
     let out = w.run_in(&GRANT, &RealFs, &sys, &|_| ());
     assert_eq!(out.exit_code, 75);
     assert_eq!(field(result(&out), "code"), Some("busy"));
+    assert!(field(result(&out), "text").unwrap().contains("earlier"));
 }

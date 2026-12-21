@@ -217,7 +217,8 @@ probe_left=$(compgen -G "$state_dir/access-probe*")
 if ((grant_code == 0)) && grep -q '"outcome":"done"' "$work/grant.jsonl" &&
     ! launchctl print "$probe_job" >/dev/null 2>&1 && [[ -z $probe_left ]] &&
     [[ $(aw access.state) == granted ]] &&
-    [[ $(plutil -extract state raw -o - "$state_dir/access.json" 2>/dev/null) == granted ]]; then
+    [[ $(plutil -extract state raw -o - "$state_dir/access.json" 2>/dev/null) == granted ]] &&
+    [[ $(plutil -extract requirement raw -o - "$state_dir/access.json" 2>/dev/null) == 'cdhash H"'* ]]; then
     pass "grant-access through a one-off launchd job"
 else
     fail "grant-access" "exit $grant_code: $(cat "$work/grant.jsonl"); left: $probe_left; job: $(launchctl print "$probe_job" 2>&1 | head -2); state file: $(aw access.state); record: $(cat "$state_dir/access.json" 2>&1)"

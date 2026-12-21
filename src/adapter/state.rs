@@ -368,7 +368,7 @@ fn document(ctx: &Ctx<'_>, state: &State, last: Option<&Json>, update: &Update) 
 /// `grant-access` recorded one. Without a record dev-cache works as before
 /// grants, and the contract reads no field as that.
 fn with_access(ctx: &Ctx<'_>, ev: &Events, mut doc: Json) -> Json {
-    if let (Json::Obj(pairs), Some(record)) = (&mut doc, Record::load(ctx.fs, &ctx.paths)) {
+    if let (Json::Obj(pairs), Some(record)) = (&mut doc, Record::shown(ctx.fs, &ctx.paths)) {
         let at = pairs
             .iter()
             .position(|(k, _)| k == "advice")
@@ -392,6 +392,13 @@ fn status_line(
     let reason = held_by.get("reason").and_then(Json::as_str);
     let Some(link) = link else {
         return ("problem", "Caches: ~/dev-cache is missing".to_owned());
+    };
+    // Whether a switch may reach the volume could not be told, and nothing
+    // changed: wherever the link points.
+    let failed = if ev.access_unknown.is_some() {
+        Some("cannot check disk access")
+    } else {
+        failed
     };
     if ctx.paths.mount_of(link).is_some() {
         if let Some(failed) = failed {

@@ -194,16 +194,22 @@ impl Paths {
         self.state_dir().join("access.json")
     }
 
-    /// The files of the access probe job: its property list, what the job
-    /// found, and which `grant-access` started it (removed last).
+    /// The files of the access probe job: its property list, and what the
+    /// job found.
     #[must_use]
-    pub fn access_probe_files(&self) -> [PathBuf; 3] {
+    pub fn access_probe_files(&self) -> [PathBuf; 2] {
         let dir = self.state_dir();
         [
             dir.join("access-probe.plist"),
             dir.join("access-probe-result.json"),
-            dir.join("access-probe-owner.json"),
         ]
+    }
+
+    /// The lock a `grant-access` holds while it runs. Never removed: a new
+    /// file would let a second holder in beside the first.
+    #[must_use]
+    pub fn access_probe_lock(&self) -> PathBuf {
+        self.state_dir().join("access-probe.lock")
     }
 
     /// The dirty flag eject cleared before an unmount it has not seen

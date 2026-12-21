@@ -192,6 +192,19 @@ impl Paths {
         self.home.join(".dev-cache.lock.holder")
     }
 
+    /// The mark `adapter cancel` leaves for the dev-cache process `pid`,
+    /// started at `started_at` (seconds since 1970, as `ps` gives it).
+    #[must_use]
+    pub fn cancel_mark(&self, pid: u32, started_at: i64) -> PathBuf {
+        self.cancel_dir().join(format!("{pid}-{started_at}"))
+    }
+
+    /// Where the marks of [`Paths::cancel_mark`] are.
+    #[must_use]
+    pub fn cancel_dir(&self) -> PathBuf {
+        self.state_dir().join("cancel")
+    }
+
     /// The folder holding the state file.
     #[must_use]
     pub fn state_dir(&self) -> PathBuf {

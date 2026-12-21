@@ -3,7 +3,7 @@
 use super::*;
 use crate::fs::RealFs;
 use crate::paths::Paths;
-use crate::sys::Holder;
+use crate::sys::{Holder, Sys as _};
 use crate::testutil::{FakeSys, Steps, TableChange, TempDir, test_paths};
 
 struct World {
@@ -349,6 +349,25 @@ fn the_ladder_waits_before_each_stronger_signal() {
     );
     assert!(w.sys.now.get().duration_since(before).unwrap() >= GRACE * 2);
     assert!(w.sys.table.borrow().iter().all(|p| p.pid != 300));
+}
+
+#[test]
+fn a_cancelled_stop_sends_no_stronger_signal_nor_waits_its_grace() {
+    let w = World::new();
+    build(&w);
+    w.ends_at(300, Some(Signal::Kill));
+    w.ends_at(301, Some(Signal::Kill));
+    let t = w.targets(&[(301, true)]);
+    // `adapter cancel` already asked: the first signal stands.
+    let mark = w.paths.cancel_mark(10, 1_000_010);
+    std::fs::create_dir_all(w.paths.cancel_dir()).unwrap();
+    std::fs::write(&mark, "").unwrap();
+    w.sys.cancel_on(mark);
+    let before = w.sys.now.get();
+    let stopped = stop(&w.ctx(), &t, "eject --force");
+    assert!(stopped.signalled);
+    assert_eq!(w.signals(), vec![(300, Signal::Int), (301, Signal::Int)]);
+    assert!(w.sys.now.get().duration_since(before).unwrap() < GRACE);
 }
 
 #[test]

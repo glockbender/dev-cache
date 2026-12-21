@@ -168,6 +168,10 @@ fn nothing_is_written_until_set_up_and_removing_it_twice_is_fine() {
         w.at_path(&["actions"]),
         Json::Arr(vec![
             Json::obj([("id", Json::str("eject")), ("enabled", Json::Bool(true))]),
+            Json::obj([
+                ("id", Json::str("eject-force")),
+                ("enabled", Json::Bool(true))
+            ]),
             Json::obj([("id", Json::str("doctor")), ("enabled", Json::Bool(true))]),
         ])
     );
@@ -927,6 +931,13 @@ fn eject_is_offered_as_the_last_switch_found_the_volume() {
             Some(&Json::Bool(reason.is_none())),
             "{eject:?}"
         );
+        // Forced or not, alike.
+        let force = &actions.as_array().unwrap()[1];
+        assert_eq!(force.get("id").and_then(Json::as_str), Some("eject-force"));
+        assert_eq!(
+            (force.get("enabled"), force.get("reason")),
+            (eject.get("enabled"), eject.get("reason"))
+        );
         reason
     };
     w.run(T0, w.ready());
@@ -937,7 +948,7 @@ fn eject_is_offered_as_the_last_switch_found_the_volume() {
     assert_eq!(eject(&w).as_deref(), Some("Disk access is needed"));
     // Nor is checking the setup, which `adapter run` refuses then too.
     assert_eq!(
-        w.at_path(&["actions"]).as_array().unwrap()[1],
+        w.at_path(&["actions"]).as_array().unwrap()[2],
         Json::obj([
             ("id", Json::str("doctor")),
             ("enabled", Json::Bool(false)),
@@ -958,7 +969,7 @@ fn eject_is_offered_as_the_last_switch_found_the_volume() {
     // Checking the setup is offered with access.
     let actions = w.at_path(&["actions"]);
     assert_eq!(
-        actions.as_array().unwrap()[1],
+        actions.as_array().unwrap()[2],
         Json::obj([("id", Json::str("doctor")), ("enabled", Json::Bool(true))])
     );
 }

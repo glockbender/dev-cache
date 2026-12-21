@@ -328,9 +328,12 @@ pub fn locked(
     adapter::write(ctx, &action(None));
     let result = eject_with(ctx, state, &mount, &uuid, timeout, force);
     let ended_at = events::secs(ctx.sys.now());
+    let cancelled = ctx.sys.cancelled();
     let (outcome, text) = match &result {
         Ok(e) if e.succeeded() => ("done", e.lines().join("; ")),
+        Ok(e) if cancelled => ("cancelled", e.lines().join("; ")),
         Ok(e) => ("refused", e.lines().join("; ")),
+        Err(e) if cancelled => ("cancelled", e.message().to_owned()),
         Err(e) => ("failed", e.message().to_owned()),
     };
     let mut update = action(Some((ended_at, outcome, text)));
@@ -388,7 +391,10 @@ pub fn eject_with(
         // Stopped, the builds no longer mix outputs; the link then moves.
         // What else holds the volume is stopped with them, in one list to
         // confirm: the wait for open files that follows is over by then.
-        if let (switch::Builds::Running(busy), Some(confirm)) = (&builds, force) {
+        // Cancelled, it stops nothing.
+        if let (switch::Builds::Running(busy), Some(confirm), false) =
+            (&builds, force, ctx.sys.cancelled())
+        {
             let found = survey(ctx, mount, busy)?;
             // Once a signal went out, an error still records what got it.
             let stop = stop_holders(ctx, confirm, &found, &mut forced, FORCE).and_then(|stop| {
@@ -433,6 +439,13 @@ pub fn eject_with(
         }
     }
 
+    if ctx.sys.cancelled() {
+        note_stopped(ctx, &forced.stopped);
+        return Err(Error::new(format!(
+            "not ejected: cancelled before ~/dev-cache moved; {} stays in use",
+            mount.display()
+        )));
+    }
     switch::ensure_target(ctx, &local, state)?;
     if from.as_deref() != Some(local.as_path()) {
         switch::flip(ctx, &local)?;
@@ -526,6 +539,24 @@ fn point_back(
     }
     switch::flip(ctx, &external).map_err(not_back)?;
     Ok(Left::Volume)
+}
+
+/// Who holds `mount` now, as `eject --force` would list them, without
+/// waiting for anyone: the builds eject waits for while the link is on the
+/// volume, then what `lsof` finds.
+///
+/// # Errors
+/// When the link, `lsof` or `ps` cannot be read.
+pub fn survey_now(ctx: &Ctx<'_>, state: &State, mount: &Path) -> Result<Survey> {
+    let external = Paths::external_target(mount);
+    let on_volume = switch::current_link(ctx)?.as_deref() == Some(external.as_path());
+    let names = switch::unmixable_writers(state);
+    let running = if on_volume && !names.is_empty() {
+        ctx.sys.processes_named(&names)?
+    } else {
+        Vec::new()
+    };
+    survey(ctx, mount, &running)
 }
 
 /// Who holds `mount`, `running` (builds eject waits for) first.
@@ -716,13 +747,15 @@ fn unmount_when_closed(
 ) -> Result<Eject> {
     let mut open = loop {
         let open = ctx.sys.open_files_under(&[mount], &[])?;
-        if open.is_empty() || ctx.sys.now() >= deadline {
+        // A cancelled command waits no longer, as at the deadline.
+        if open.is_empty() || ctx.sys.now() >= deadline || ctx.sys.cancelled() {
             break open;
         }
         ctx.sys.sleep(POLL);
     };
     let mut working = Vec::new();
-    if let (false, Some(confirm)) = (open.is_empty(), force) {
+    // Cancelled, it stops nothing.
+    if let (false, Some(confirm), false) = (open.is_empty(), force, ctx.sys.cancelled()) {
         match force_open(ctx, mount, confirm, forced)? {
             Cleared::Declined => {}
             Cleared::Held(e) => return Ok(e),
@@ -1095,6 +1128,57 @@ mod tests {
         assert!(w.sys.unmounted.borrow().is_empty());
         assert!(e.lines()[0].contains("cargo-nextest (7)"));
         assert_eq!(e.to_json().get("outcome").unwrap().as_str(), Some("busy"));
+    }
+
+    /// As `adapter cancel` leaves it for the fake process, 10.
+    fn cancel(w: &World) {
+        let mark = w.paths.cancel_mark(10, 1_000_010);
+        std::fs::create_dir_all(w.paths.cancel_dir()).unwrap();
+        std::fs::write(&mark, "").unwrap();
+        crate::sys::Sys::cancel_on(&w.sys, mark);
+    }
+
+    #[test]
+    fn a_cancelled_eject_waits_for_no_build_stops_none_and_moves_nothing() {
+        let w = World::with_tools(&["cargo-build"]);
+        w.attach();
+        let external = w.link();
+        w.sys.procs.borrow_mut().push(proc(7, "cargo"));
+        w.sys.run_proc(7, 1, "/Users/me/.cargo/bin/cargo");
+        cancel(&w);
+        let start = w.sys.now.get();
+        let asked = std::cell::Cell::new(0);
+        let e = forced_eject(&w, &yes_to_all(&asked));
+        assert!(matches!(e, Eject::Busy(..)), "{e:?}");
+        assert_eq!(w.sys.now.get(), start, "it did not wait");
+        assert_eq!(asked.get(), 0);
+        assert!(w.sys.signals.borrow().is_empty());
+        assert_eq!(w.link(), external);
+        // With no build, it stops before the link moves.
+        w.sys.procs.borrow_mut().clear();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(3));
+        assert!(e.unwrap_err().message().contains("cancelled"));
+        assert_eq!(w.link(), external);
+        assert!(w.sys.unmounted.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_cancelled_eject_waits_for_no_open_file_and_points_back() {
+        let w = World::new();
+        w.attach();
+        let external = w.link();
+        go_writing(&w);
+        let start = w.sys.now.get();
+        // Asked once the link is local, before the second look at the
+        // files: the wait for them ends then.
+        let asked = std::cell::Cell::new(0);
+        w.sys.cancel_from.set(Some(3));
+        let e = forced_eject(&w, &yes_to_all(&asked));
+        assert!(matches!(e, Eject::Refused(_, _, Left::Volume, _)), "{e:?}");
+        assert!(w.sys.now.get() < start + Duration::from_secs(3));
+        assert_eq!(asked.get(), 0);
+        assert!(w.sys.signals.borrow().is_empty());
+        assert_eq!(w.link(), external);
     }
 
     #[test]

@@ -268,7 +268,7 @@ fn describe_names_the_programs_it_found_by_their_files() {
     // What `run` does, with the ids Agent Watch accepts.
     let actions = d.get("actions").unwrap().as_array().unwrap();
     let ids: Vec<&str> = actions.iter().filter_map(|a| field(a, "id")).collect();
-    assert_eq!(ids, ["eject", "doctor"]);
+    assert_eq!(ids, ["eject", "eject-force", "doctor"]);
     for a in actions {
         let id = field(a, "id").unwrap();
         assert!(
@@ -283,7 +283,13 @@ fn describe_names_the_programs_it_found_by_their_files() {
     }
     assert_eq!(actions[0].get("deferrable"), Some(&Json::Bool(true)));
     assert_eq!(actions[0].get("menu"), Some(&Json::Bool(true)));
+    // Forcing asks first, and may stop processes.
+    assert_eq!(
+        actions[1].get("may_stop_processes"),
+        Some(&Json::Bool(true))
+    );
     assert_eq!(actions[1].get("deferrable"), None);
+    assert_eq!(actions[2].get("menu"), None);
     // The access step `grant-access` takes; no setup step until dev-cache
     // backs one. The hook is optional, and left out.
     let access = d.get("access").unwrap();
@@ -933,4 +939,268 @@ fn a_copy_the_service_does_not_run_changes_nothing_but_checks() {
     .unwrap();
     let out = w.run_in(&EJECT, &RealFs, &sys, &|_| ());
     assert_eq!(field(result(&out), "code"), Some("no_volume"));
+}
+
+fn cancel_args(pid: &str) -> [&str; 6] {
+    ["cancel", "--pid", pid, "--json", "--contract", "1"]
+}
+
+#[test]
+fn cancel_marks_only_a_dev_cache_of_this_user_and_forgets_ended_ones() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    sys.run_proc(20, 1, "/usr/local/bin/dev-cache");
+    sys.run_proc(21, 1, "/bin/sleep");
+    sys.run_proc(22, 1, "/opt/other/dev-cache");
+    sys.table.borrow_mut().last_mut().unwrap().uid = 0;
+    let quiet = |_: &Json| panic!("progress");
+    // Marks of processes that ended, and what is no mark, go.
+    std::fs::create_dir_all(paths.cancel_dir()).unwrap();
+    for name in ["30-5", "x", "20-1"] {
+        std::fs::write(paths.cancel_dir().join(name), "").unwrap();
+    }
+    let out = w.run_in(&cancel_args("20"), &RealFs, &sys, &quiet);
+    assert_eq!(
+        (out.exit_code, field(result(&out), "outcome")),
+        (0, Some("done"))
+    );
+    let mut marks: Vec<String> = std::fs::read_dir(paths.cancel_dir())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    marks.sort();
+    assert_eq!(marks, ["20-1000020"]);
+    // Gone, another program, another user's, this very one.
+    for pid in ["4242", "21", "22", "10"] {
+        let out = w.run_in(&cancel_args(pid), &RealFs, &sys, &quiet);
+        assert_eq!(out.exit_code, 1, "{pid}");
+        assert_eq!(field(result(&out), "code"), Some("not_running"), "{pid}");
+    }
+    for bad in [
+        &["cancel", "--json", "--contract", "1"][..],
+        &cancel_args("0"),
+        &cancel_args("x"),
+    ] {
+        assert_eq!(w.run_in(bad, &RealFs, &sys, &quiet).exit_code, 2, "{bad:?}");
+    }
+}
+
+#[test]
+fn a_run_cancelled_before_it_starts_changes_nothing() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    // As `cancel --pid 10` leaves it for this fake process.
+    let mark = paths.cancel_mark(10, 1_000_010);
+    std::fs::create_dir_all(paths.cancel_dir()).unwrap();
+    std::fs::write(&mark, "").unwrap();
+    for action in ["eject", "eject-force", "doctor"] {
+        std::fs::write(&mark, "").unwrap();
+        let out = w.run_in(
+            &["run", action, "--json", "--contract", "1"],
+            &RealFs,
+            &sys,
+            &|line| panic!("progress {line:?}"),
+        );
+        assert_eq!(out.exit_code, 130, "{action}");
+        let r = result(&out);
+        assert_eq!(field(r, "outcome"), Some("cancelled"));
+        assert_eq!(field(r, "text"), Some("Cancelled: nothing was changed"));
+        // Its mark is removed once it ended as asked.
+        assert!(!mark.exists(), "{action}");
+    }
+}
+
+#[test]
+fn a_run_waiting_for_the_lock_ends_when_cancelled() {
+    let (w, paths) = set_up();
+    held_by(&paths, &["agent"]);
+    let lock = flock(&paths);
+    let mark = paths.cancel_mark(10, 1_000_010);
+    let cancel = std::thread::spawn({
+        let mark = mark.clone();
+        move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
+            std::fs::write(&mark, "").unwrap();
+        }
+    });
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let told = std::cell::RefCell::new(Vec::new());
+    let out = w.run_in(&EJECT, &RealFs, &sys, &|line| {
+        told.borrow_mut().push(line.clone());
+    });
+    cancel.join().unwrap();
+    drop(lock);
+    assert_eq!(out.exit_code, 130, "{:?}", out.lines);
+    assert_eq!(field(result(&out), "outcome"), Some("cancelled"));
+    assert_eq!(told.borrow().len(), 1);
+    assert!(!mark.exists());
+}
+
+#[test]
+fn a_token_is_good_once_for_its_command_until_it_expires() {
+    use super::token::{LIFE, Shown, issue, take};
+    use crate::force::{Holding, Mode};
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let ctx = Ctx {
+        paths: paths.clone(),
+        fs: &RealFs,
+        sys: &sys,
+        exe: PathBuf::from("/a/dev-cache"),
+    };
+    let holder = Holding {
+        proc: crate::sys::Proc {
+            pid: 7,
+            name: "go".to_owned(),
+        },
+        started_at: 3,
+        mode: Mode::Cwd,
+        path: None,
+        stoppable: false,
+        folder: None,
+        started_by: None,
+        started: Vec::new(),
+    };
+    let shown = Shown {
+        pid: 7,
+        started_at: 3,
+        stoppable: false,
+    };
+    let (token, expires_at) = issue(&ctx, "eject-force", std::slice::from_ref(&holder)).unwrap();
+    assert_eq!(token.len(), 32);
+    assert_eq!(expires_at, crate::events::secs(sys.now()) + LIFE);
+    assert_eq!(take(&ctx, &token, "eject-force"), Some(vec![shown]));
+    // Once.
+    assert_eq!(take(&ctx, &token, "eject-force"), None);
+    // For its command only, and used up by trying another.
+    let (token, _) = issue(&ctx, "eject-force", &[]).unwrap();
+    assert_eq!(take(&ctx, &token, "prune"), None);
+    assert_eq!(take(&ctx, &token, "eject-force"), None);
+    // Until it expires; an expired one is removed when the next is made.
+    let life = std::time::Duration::from_secs(u64::try_from(LIFE).unwrap());
+    let (late, _) = issue(&ctx, "eject-force", &[]).unwrap();
+    sys.sleep(life);
+    assert_eq!(take(&ctx, &late, "eject-force"), None);
+    let (old, _) = issue(&ctx, "eject-force", &[]).unwrap();
+    sys.sleep(life);
+    let (fresh, _) = issue(&ctx, "eject-force", &[]).unwrap();
+    assert!(!paths.state_dir().join("confirm").join(&old).exists());
+    assert_eq!(take(&ctx, &fresh, "eject-force"), Some(Vec::new()));
+    // Nothing but a token names a file.
+    std::fs::write(paths.state_dir().join("x"), "{}").unwrap();
+    for bad in ["../x", "", &"g".repeat(32), &"a".repeat(33)] {
+        assert_eq!(take(&ctx, bad, "eject-force"), None, "{bad}");
+    }
+    assert!(paths.state_dir().join("x").exists(), "left alone");
+}
+
+#[test]
+fn a_confirmation_covers_whom_it_showed_in_their_role_and_what_they_started() {
+    use super::token::Shown;
+    use crate::force::{Holding, Mode};
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    // go (7) started compile (8), which started link (9); 30 runs apart.
+    sys.run_proc(7, 1, "/usr/local/go/bin/go");
+    sys.run_proc(8, 7, "/x/compile");
+    sys.run_proc(9, 8, "/x/link");
+    sys.run_proc(30, 1, "/bin/zsh");
+    let ctx = Ctx {
+        paths,
+        fs: &RealFs,
+        sys: &sys,
+        exe: PathBuf::from("/a/dev-cache"),
+    };
+    let holding = |pid: u32, stoppable: bool| Holding {
+        proc: crate::sys::Proc {
+            pid,
+            name: "p".to_owned(),
+        },
+        started_at: 1_000_000 + i64::from(pid),
+        mode: Mode::Write,
+        path: None,
+        stoppable,
+        folder: None,
+        started_by: None,
+        started: Vec::new(),
+    };
+    let shown = |pid: u32, stoppable: bool| Shown {
+        pid,
+        started_at: 1_000_000 + i64::from(pid),
+        stoppable,
+    };
+    let uncovered = |shown: &[Shown], holders: &[Holding]| -> Vec<u32> {
+        run::uncovered(&ctx, shown, holders)
+            .unwrap()
+            .iter()
+            .map(|h| h.proc.pid)
+            .collect()
+    };
+    let go = [shown(7, true)];
+    // Shown, and what it started since, at any depth.
+    assert!(uncovered(&go, &[holding(7, true), holding(8, true), holding(9, true)]).is_empty());
+    // Someone else is not.
+    assert_eq!(uncovered(&go, &[holding(30, true)]), [30]);
+    assert_eq!(uncovered(&go, &[holding(30, false)]), [30]);
+    // Shown to be left running, it is not stopped without asking again;
+    // the other way is fine.
+    let left = [shown(7, false)];
+    assert_eq!(
+        uncovered(&left, &[holding(7, true), holding(9, true)]),
+        [7, 9]
+    );
+    assert!(uncovered(&left, &[holding(7, false), holding(9, false)]).is_empty());
+    // Another process with the pid is not the one shown.
+    let mut later = holding(7, true);
+    later.started_at += 5;
+    assert_eq!(uncovered(&go, &[later]), [7]);
+    // The nearest one shown above it decides.
+    assert_eq!(
+        uncovered(&[shown(7, true), shown(8, false)], &[holding(9, true)]),
+        [9]
+    );
+}
+
+#[test]
+fn a_cancelled_grant_access_removes_its_job_and_records_nothing() {
+    let (w, paths) = set_up();
+    let mark = paths.cancel_mark(10, 1_000_010);
+    let cancel = || {
+        std::fs::create_dir_all(paths.cancel_dir()).unwrap();
+        std::fs::write(&mark, "").unwrap();
+    };
+    // While it waits for an answer: the job goes, as after the wait.
+    cancel();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let before = sys.now.get();
+    let out = w.run_in(&GRANT, &RealFs, &sys, &|_| ());
+    assert_eq!(out.exit_code, 130, "{:?}", out.lines);
+    assert_eq!(field(result(&out), "outcome"), Some("cancelled"));
+    assert!(
+        field(result(&out), "text")
+            .unwrap()
+            .contains("macOS dialog")
+    );
+    assert_eq!(sys.now.get(), before, "it did not wait");
+    assert_eq!(sys.jobs_stopped.borrow().len(), 1);
+    assert!(!paths.access_file().exists());
+    assert!(!mark.exists());
+    // While it waits for the lock to record an answer: none is recorded.
+    cancel();
+    let held = crate::lock::acquire(
+        &paths,
+        &crate::sys::RealSys::new(None),
+        std::time::Duration::ZERO,
+    )
+    .unwrap();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    *sys.job_answer.borrow_mut() = Some(("granted".to_owned(), "ok".to_owned()));
+    let before = sys.now.get();
+    let out = w.run_in(&GRANT, &RealFs, &sys, &|_| ());
+    drop(held);
+    assert_eq!(out.exit_code, 130, "{:?}", out.lines);
+    // Not after its 5 minutes: at once.
+    assert!(sys.now.get().duration_since(before).unwrap().as_secs() < 2);
+    assert!(!paths.access_file().exists());
 }

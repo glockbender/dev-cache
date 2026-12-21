@@ -274,6 +274,9 @@ pub enum Outcome {
     /// macOS answered, but another dev-cache run held the lock for
     /// [`WAIT`], and the answer is not recorded.
     Unrecorded,
+    /// `adapter cancel` asked while it waited: the job is removed, and
+    /// nothing recorded.
+    Cancelled,
 }
 
 /// Asks macOS for access through the probe job and records the answer.
@@ -308,6 +311,7 @@ pub fn grant(ctx: &Ctx<'_>, sandboxed: bool, waiting: &dyn Fn()) -> Result<Outco
         return Ok(Outcome::Busy);
     }
     let outcome = match ask(ctx, waiting)? {
+        None if ctx.sys.cancelled() => Outcome::Cancelled,
         None => Outcome::Unanswered,
         Some((found, text)) => match found.as_str() {
             "granted" | "denied" => {
@@ -317,7 +321,11 @@ pub fn grant(ctx: &Ctx<'_>, sandboxed: bool, waiting: &dyn Fn()) -> Result<Outco
                     (State::Denied, Outcome::Denied)
                 };
                 if !record(ctx, state, signed)? {
-                    return Ok(Outcome::Unrecorded);
+                    return Ok(if ctx.sys.cancelled() {
+                        Outcome::Cancelled
+                    } else {
+                        Outcome::Unrecorded
+                    });
                 }
                 outcome
             }
@@ -390,7 +398,9 @@ fn wait_for(
             return Ok(Some(found));
         }
         let waited = ctx.sys.now().duration_since(start).unwrap_or_default();
-        if waited >= WAIT {
+        // Cancelled, it waits no longer: the job is removed as after
+        // the wait.
+        if waited >= WAIT || ctx.sys.cancelled() {
             return Ok(None);
         }
         if looks.is_multiple_of(LOOKS_PER_CHECK) {
@@ -641,7 +651,7 @@ fn read_result(fs: &dyn Fs, file: &Path, token: &str) -> Option<(String, String)
 /// `false` when the lock stayed taken.
 fn record(ctx: &Ctx<'_>, state: State, signed: Designated) -> Result<bool> {
     let Ok(_lock) = lock::acquire_while(&ctx.paths, ctx.sys, &mut |waited, _| {
-        (waited >= WAIT).then_some(())
+        (waited >= WAIT || ctx.sys.cancelled()).then_some(())
     })?
     else {
         return Ok(false);

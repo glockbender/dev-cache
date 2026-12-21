@@ -4,6 +4,7 @@
 
 use std::process::ExitCode;
 
+pub mod access;
 pub mod adapter;
 pub mod agent;
 pub mod app;
@@ -44,13 +45,37 @@ pub fn run_main() -> ExitCode {
             volume::answer_probe(std::path::Path::new(mount));
             return ExitCode::SUCCESS;
         }
+        [probe, volumes, name, result, token] if probe == access::PROBE_ARG => {
+            let path = std::path::Path::new;
+            return match access::answer(path(volumes), name, path(result), token) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    output::emit_error(&e, false);
+                    ExitCode::FAILURE
+                }
+            };
+        }
         [notify, title, text] if notify == sys::NOTIFY_ARG => {
             sys::show_notification(title, text);
             return ExitCode::SUCCESS;
         }
         // Agent Watch's contract: its own output, exit codes and errors.
         [adapter, rest @ ..] if adapter == "adapter" => {
-            let out = adapter::run(rest, &paths::env_var, &fs::RealFs);
+            // A sandbox that is refused ends the command before it runs a
+            // thing.
+            let sandbox = paths::adapter_sandbox(paths::env_var)
+                .ok()
+                .flatten()
+                .or_else(|| std::env::var_os(sys::SANDBOX_ENV).map(std::path::PathBuf::from));
+            let env = adapter::Env {
+                get: &paths::env_var,
+                fs: &fs::RealFs,
+                sys: &sys::RealSys::new(sandbox),
+                exe: cli::own_exe(),
+            };
+            let out = adapter::run(rest, &env, &|line| {
+                output::emit_lines(std::slice::from_ref(line));
+            });
             output::emit_lines(&out.lines);
             return ExitCode::from(out.exit_code);
         }

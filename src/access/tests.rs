@@ -1,0 +1,600 @@
+use super::*;
+use crate::state::State as Setup;
+use crate::sys::JobInfo;
+use crate::testutil::{CERT, FakeSys, REQUIREMENT, Steps, TempDir, test_paths};
+use std::cell::Cell;
+use std::os::unix::fs::PermissionsExt as _;
+
+fn ctx<'a>(paths: &Paths, sys: &'a FakeSys) -> Ctx<'a> {
+    Ctx {
+        paths: paths.clone(),
+        fs: &RealFs,
+        sys,
+        exe: PathBuf::from("/a/dev-cache"),
+    }
+}
+
+fn set_up(ctx: &Ctx<'_>) {
+    ctx.save(&Setup::new("devcache".to_owned())).unwrap();
+}
+
+fn recorded(ctx: &Ctx<'_>, state: State, requirement: Option<&str>, changed_at: i64) {
+    Record {
+        state,
+        requirement: requirement.map(str::to_owned),
+        certificate: Some(CERT.to_owned()),
+        changed_at: Some(changed_at),
+    }
+    .save(ctx.fs, &ctx.paths)
+    .unwrap();
+}
+
+/// The job, once started, answers `outcome` and `text` as the probe would.
+fn job_answers(sys: &FakeSys, outcome: &str, text: &str) {
+    *sys.job_answer.borrow_mut() = Some((outcome.to_owned(), text.to_owned()));
+}
+
+fn signed(requirement: Option<&str>) -> Designated {
+    Designated {
+        requirement: requirement.map(str::to_owned),
+        certificate: None,
+    }
+}
+
+fn ended(runs: u32, last_exit: &str) -> JobInfo {
+    JobInfo {
+        running: false,
+        runs,
+        last_exit: last_exit.to_owned(),
+    }
+}
+
+fn no_probe_files(paths: &Paths) {
+    for file in paths.access_probe_files() {
+        assert!(!file.exists(), "{} is left", file.display());
+    }
+}
+
+fn loaded(paths: &Paths) -> Option<Record> {
+    Record::load(&RealFs, paths).unwrap()
+}
+
+fn closed(gate: Gate) -> String {
+    match gate {
+        Gate::Closed(why) => why,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn never() {
+    panic!("told that it waits");
+}
+
+#[test]
+fn without_a_record_every_switch_may_reach_the_volume() {
+    let dir = TempDir::new();
+    let paths = test_paths(&dir);
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    // No record, no `codesign`: an install from before grants.
+    *sys.designated.borrow_mut() = Err("codesign ran".to_owned());
+    assert_eq!(gate(&ctx(&paths, &sys)), Gate::Open);
+}
+
+#[test]
+fn a_grant_opens_the_gate_only_for_the_requirement_it_names() {
+    let dir = TempDir::new();
+    let paths = test_paths(&dir);
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    let ctx = ctx(&paths, &sys);
+    recorded(&ctx, State::Granted, Some(REQUIREMENT), 5);
+    assert_eq!(gate(&ctx), Gate::Open);
+    // The requirement counts, not the certificate: a Developer ID one names
+    // none, and each ad-hoc build is a program of its own.
+    let otherwise = [
+        "identifier \"x\" and certificate leaf[subject.OU] = ABCDE12345",
+        "cdhash H\"35cf\"",
+    ];
+    for other in otherwise {
+        recorded(&ctx, State::Granted, Some(other), 5);
+        assert!(closed(gate(&ctx)).contains("signed otherwise"), "{other}");
+    }
+    recorded(&ctx, State::Granted, None, 5);
+    assert!(closed(gate(&ctx)).contains("/a/dev-cache is signed otherwise"));
+    // Not signed then, nor now.
+    *sys.designated.borrow_mut() = Ok(signed(None));
+    assert_eq!(gate(&ctx), Gate::Open);
+    *sys.designated.borrow_mut() = Ok(signed(Some(otherwise[1])));
+    recorded(&ctx, State::Granted, Some(otherwise[1]), 5);
+    assert_eq!(gate(&ctx), Gate::Open);
+    // A `codesign` that fails or hangs tells nothing.
+    *sys.designated.borrow_mut() = Err("codesign did not end within 5s".to_owned());
+    match gate(&ctx) {
+        Gate::Unknown(why) => assert!(why.contains("did not end"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    // A denial or no grant closes it without asking `codesign`.
+    recorded(&ctx, State::Denied, Some(otherwise[1]), 5);
+    assert!(closed(gate(&ctx)).contains("denied"));
+    recorded(&ctx, State::Needed, None, 5);
+    assert!(closed(gate(&ctx)).contains("not been granted"));
+}
+
+#[test]
+fn a_record_that_cannot_be_read_tells_nothing() {
+    let dir = TempDir::new();
+    let paths = test_paths(&dir);
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    let ctx = ctx(&paths, &sys);
+    std::fs::create_dir_all(paths.state_dir()).unwrap();
+    for (text, says) in [
+        ("not json", "not a record"),
+        (
+            r#"{"version": 2, "state": "granted", "requirement": null}"#,
+            "not a record",
+        ),
+        (
+            r#"{"version": 1, "state": "maybe", "requirement": null}"#,
+            "not a record",
+        ),
+        // Written before the requirement was compared: `null` would be a
+        // program not signed at all.
+        (
+            r#"{"version": 1, "state": "granted", "certificate_sha1": null, "changed_at": 1}"#,
+            "names no designated requirement",
+        ),
+    ] {
+        std::fs::write(paths.access_file(), text).unwrap();
+        let why = Record::load(ctx.fs, &paths).unwrap_err();
+        assert!(why.contains(says), "{why}");
+        match gate(&ctx) {
+            Gate::Unknown(why) => assert!(why.contains("access.json"), "{why}"),
+            other => panic!("{text}: {other:?}"),
+        }
+        // Agent Watch is shown it as needed: a grant-access writes it anew.
+        let shown = Record::shown(ctx.fs, &paths).unwrap();
+        assert_eq!(shown.state, State::Needed, "{text}");
+        let json = shown.to_json(Some(9));
+        assert_eq!(json.get("changed_at"), Some(&Json::Null));
+        assert_eq!(json.get("not_answering_since"), Some(&Json::Int(9)));
+    }
+    // Nor does one that cannot be read at all.
+    std::fs::remove_file(paths.access_file()).unwrap();
+    std::fs::create_dir(paths.access_file()).unwrap();
+    match gate(&ctx) {
+        Gate::Unknown(why) => assert!(why.contains("access.json: Is a directory"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(Record::shown(ctx.fs, &paths).unwrap().state, State::Needed);
+}
+
+#[test]
+fn a_sandbox_records_access_at_once_without_a_job() {
+    let dir = TempDir::new();
+    let paths = test_paths(&dir);
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    let ctx = ctx(&paths, &sys);
+    set_up(&ctx);
+    assert_eq!(grant(&ctx, true, &never).unwrap(), Outcome::Granted);
+    assert!(sys.jobs.borrow().is_empty());
+    let record = loaded(&paths).unwrap();
+    assert_eq!(record.state, State::Granted);
+    assert_eq!(record.requirement.as_deref(), Some(REQUIREMENT));
+    assert_eq!(record.certificate.as_deref(), Some(CERT));
+    assert_eq!(record.changed_at, Some(events::secs(sys.now.get())));
+    // Agent Watch's state file carries it at once.
+    let doc = Json::parse(&std::fs::read_to_string(paths.adapter_state_file()).unwrap()).unwrap();
+    let access = doc.get("access").unwrap();
+    assert_eq!(access.get("state").and_then(Json::as_str), Some("granted"));
+    assert_eq!(
+        access.get("certificate_sha1").and_then(Json::as_str),
+        Some(CERT)
+    );
+}
+
+#[test]
+fn what_the_probe_job_finds_is_recorded_and_the_job_removed() {
+    for (found, outcome, state) in [
+        ("granted", Outcome::Granted, State::Granted),
+        ("denied", Outcome::Denied, State::Denied),
+    ] {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let ctx = ctx(&paths, &sys);
+        set_up(&ctx);
+        job_answers(&sys, found, "it answered");
+        assert_eq!(grant(&ctx, false, &never).unwrap(), outcome, "{found}");
+        // The job runs this program, as launchd runs the LaunchAgent.
+        let jobs = sys.jobs.borrow();
+        assert_eq!(jobs.len(), 1);
+        let [_, result] = paths.access_probe_files();
+        for arg in [
+            "/a/dev-cache".to_owned(),
+            PROBE_ARG.to_owned(),
+            paths.volumes_dir().display().to_string(),
+            "devcache".to_owned(),
+            result.display().to_string(),
+            format!("<string>{AGENT_LABEL}.access-probe</string>"),
+        ] {
+            assert!(jobs[0].contains(&arg), "{arg} in {}", jobs[0]);
+        }
+        assert_eq!(*sys.jobs_stopped.borrow(), [probe_label()]);
+        no_probe_files(&paths);
+        let record = loaded(&paths).unwrap();
+        assert_eq!(record.state, state, "{found}");
+        assert_eq!(record.requirement.as_deref(), Some(REQUIREMENT));
+        // The LaunchAgent goes to the volume, or off it, at once.
+        assert_eq!(sys.kickstarts.get(), 1, "{found}");
+    }
+}
+
+#[test]
+fn no_volume_or_a_failure_records_nothing() {
+    let dir = TempDir::new();
+    let paths = test_paths(&dir);
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    let ctx = ctx(&paths, &sys);
+    set_up(&ctx);
+    job_answers(&sys, "no_volume", "none");
+    assert_eq!(grant(&ctx, false, &never).unwrap(), Outcome::NoVolume);
+    job_answers(&sys, "failed", "cannot read /Volumes/devcache: I/O error");
+    let err = grant(&ctx, false, &never).unwrap_err();
+    assert!(err.message().contains("I/O error"), "{err:?}");
+    assert_eq!(sys.jobs_stopped.borrow().len(), 2);
+    no_probe_files(&paths);
+    assert_eq!(loaded(&paths), None);
+    assert_eq!(sys.kickstarts.get(), 0);
+}
+
+#[test]
+fn nobody_answering_is_given_up_after_five_minutes() {
+    let dir = TempDir::new();
+    let paths = test_paths(&dir);
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    let ctx = ctx(&paths, &sys);
+    set_up(&ctx);
+    let start = sys.now.get();
+    let told = Cell::new(0);
+    let waiting = || told.set(told.get() + 1);
+    // The job runs, as while macOS asks.
+    assert_eq!(grant(&ctx, false, &waiting).unwrap(), Outcome::Unanswered);
+    // Told once, after the moment a granted access takes.
+    assert_eq!(told.get(), 1);
+    let waited = sys.now.get().duration_since(start).unwrap();
+    assert!(
+        waited >= WAIT && waited < WAIT + Duration::from_secs(1),
+        "{waited:?}"
+    );
+    assert_eq!(*sys.jobs_stopped.borrow(), [probe_label()]);
+    no_probe_files(&paths);
+    assert_eq!(loaded(&paths), None);
+    // A LaunchAgent run finds the volume not answering, while the question
+    // waits, and leaves it.
+    assert_eq!(sys.kickstarts.get(), 1);
+}
+
+#[test]
+fn only_the_answer_of_this_run_counts() {
+    let dir = TempDir::new();
+    let file = dir.path().join("result.json");
+    std::fs::write(
+        &file,
+        r#"{"token": "1-2", "outcome": "granted", "text": "it answered"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        read_result(&RealFs, &file, "1-2"),
+        Some(("granted".to_owned(), "it answered".to_owned()))
+    );
+    // An earlier job's, still blocked by a question when this one started.
+    assert_eq!(read_result(&RealFs, &file, "3-4"), None);
+    std::fs::write(&file, r#"{"outcome": "granted", "text": ""}"#).unwrap();
+    assert_eq!(read_result(&RealFs, &file, "1-2"), None);
+}
+
+#[test]
+fn a_job_that_cannot_answer_fails_at_once() {
+    let starting = JobInfo {
+        running: false,
+        runs: 1,
+        last_exit: "(never exited)".to_owned(),
+    };
+    for (job, says, from, within) in [
+        // It ran and ended: it could not write, or did not get that far.
+        (
+            Some(ended(1, "1")),
+            "ended without an answer (exit code 1)",
+            Duration::ZERO,
+            QUIET,
+        ),
+        (
+            Some(ended(1, "signal Killed: 9")),
+            "ended without an answer (signal Killed: 9)",
+            Duration::ZERO,
+            QUIET,
+        ),
+        // launchd dropped it.
+        (None, "no longer has", Duration::ZERO, QUIET),
+        // launchd never started it, or did not get it running: no exit
+        // code yet, so not taken for one that ended.
+        (
+            Some(ended(0, "(never exited)")),
+            "did not start",
+            START,
+            START + QUIET,
+        ),
+        (Some(starting), "did not start", START, START + QUIET),
+    ] {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let ctx = ctx(&paths, &sys);
+        set_up(&ctx);
+        sys.job_dropped.set(job.is_none());
+        *sys.job_started.borrow_mut() = job;
+        let start = sys.now.get();
+        let err = grant(&ctx, false, &|| ()).unwrap_err();
+        assert!(err.message().contains(says), "{err:?}");
+        let waited = sys.now.get().duration_since(start).unwrap();
+        assert!(from <= waited && waited < within, "{says}: {waited:?}");
+        // The job it started, and only that, is removed.
+        assert_eq!(*sys.jobs_stopped.borrow(), [probe_label()]);
+        no_probe_files(&paths);
+        assert_eq!(loaded(&paths), None);
+    }
+}
+
+#[test]
+fn a_job_that_launchd_keeps_takes_nothing_from_the_answer() {
+    for answered in [true, false] {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let ctx = ctx(&paths, &sys);
+        set_up(&ctx);
+        *sys.job_stop_error.borrow_mut() = Some("launchd still has it".to_owned());
+        if answered {
+            job_answers(&sys, "granted", "");
+            assert_eq!(grant(&ctx, false, &never).unwrap(), Outcome::Granted);
+            assert_eq!(loaded(&paths).unwrap().state, State::Granted);
+        } else {
+            assert_eq!(grant(&ctx, false, &|| ()).unwrap(), Outcome::Unanswered);
+        }
+        assert_eq!(sys.kickstarts.get(), 1, "{answered}");
+        let log = std::fs::read_to_string(paths.log_file()).unwrap();
+        assert!(log.contains("grant-access: launchd still has it"), "{log}");
+        // Its files stay for the next run, which removes them with it.
+        let [plist, _] = paths.access_probe_files();
+        assert!(plist.exists(), "{answered}");
+    }
+}
+
+#[test]
+fn a_job_that_cannot_start_leaves_nothing_behind_but_a_job_launchd_has() {
+    let dir = TempDir::new();
+    let paths = test_paths(&dir);
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    let ctx = ctx(&paths, &sys);
+    set_up(&ctx);
+    *sys.job_error.borrow_mut() = Some("bootstrap failed".to_owned());
+    let err = grant(&ctx, false, &never).unwrap_err();
+    assert!(err.message().contains("bootstrap failed"), "{err:?}");
+    // Not started: no job of its own to remove.
+    assert!(sys.jobs_stopped.borrow().is_empty());
+    no_probe_files(&paths);
+
+    // Given up on, but loaded all the same: the property list stays, and
+    // the next LaunchAgent run removes both once its process ended.
+    *sys.job_error.borrow_mut() = Some("launchctl did not end within 10s".to_owned());
+    *sys.job_started.borrow_mut() = Some(ended(1, "0"));
+    grant(&ctx, false, &never).unwrap_err();
+    assert!(sys.jobs_stopped.borrow().is_empty());
+    let [plist, _] = paths.access_probe_files();
+    assert!(plist.exists());
+    clean(&ctx).unwrap();
+    assert_eq!(*sys.jobs_stopped.borrow(), [probe_label()]);
+    no_probe_files(&paths);
+}
+
+#[test]
+fn a_second_grant_access_leaves_the_first_ones_job_alone() {
+    let dir = TempDir::new();
+    let paths = test_paths(&dir);
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    let ctx = ctx(&paths, &sys);
+    set_up(&ctx);
+    // The first one holds the claim, and its job and files are there.
+    let first = claim(&ctx).unwrap().unwrap();
+    *sys.job.borrow_mut() = Some(JobInfo {
+        running: true,
+        runs: 1,
+        last_exit: "(never exited)".to_owned(),
+    });
+    let [plist, result] = paths.access_probe_files();
+    std::fs::write(&plist, "plist").unwrap();
+    std::fs::write(&result, "{}").unwrap();
+    // It waits a moment, as a LaunchAgent run that removes a job left
+    // behind holds the claim that long, then gives up.
+    let start = sys.now.get();
+    assert_eq!(grant(&ctx, false, &never).unwrap(), Outcome::Busy);
+    let waited = sys.now.get().duration_since(start).unwrap();
+    assert!(
+        CLAIM_WAIT <= waited && waited < CLAIM_WAIT + Duration::from_secs(1),
+        "{waited:?}"
+    );
+    // Nor does a LaunchAgent run touch them.
+    clean(&ctx).unwrap();
+    assert!(sys.jobs.borrow().is_empty());
+    assert!(sys.jobs_stopped.borrow().is_empty());
+    assert!(plist.exists() && result.exists());
+    drop(first);
+    assert!(claim(&ctx).unwrap().is_some());
+}
+
+#[test]
+fn a_job_left_behind_is_removed_once_its_process_ended() {
+    let dir = TempDir::new();
+    let paths = test_paths(&dir);
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    let ctx = ctx(&paths, &sys);
+    set_up(&ctx);
+    let [plist, result] = paths.access_probe_files();
+    std::fs::write(&plist, "plist").unwrap();
+    // Its process still waits for an answer, or launchd is starting it:
+    // launchd would wait for it, so it is left, and a grant-access cannot
+    // start its own.
+    for running in [true, false] {
+        *sys.job.borrow_mut() = Some(JobInfo {
+            running,
+            runs: 1,
+            last_exit: "(never exited)".to_owned(),
+        });
+        clean(&ctx).unwrap();
+        assert_eq!(grant(&ctx, false, &never).unwrap(), Outcome::Busy);
+        assert!(sys.jobs.borrow().is_empty());
+        assert!(sys.jobs_stopped.borrow().is_empty());
+        assert!(plist.exists());
+    }
+    // Answered or not, once it ended it goes, with its files.
+    *sys.job.borrow_mut() = Some(ended(1, "0"));
+    std::fs::write(&result, "{}").unwrap();
+    clean(&ctx).unwrap();
+    assert_eq!(*sys.jobs_stopped.borrow(), [probe_label()]);
+    no_probe_files(&paths);
+    // Files without a job go without `launchctl bootout`.
+    std::fs::write(&plist, "plist").unwrap();
+    clean(&ctx).unwrap();
+    assert_eq!(sys.jobs_stopped.borrow().len(), 1);
+    no_probe_files(&paths);
+    // Without the property list there is no job: nothing runs, and no
+    // lock file is made.
+    std::fs::remove_file(paths.access_probe_lock()).unwrap();
+    *sys.job.borrow_mut() = Some(ended(1, "0"));
+    let looks = sys.access_looks.get();
+    clean(&ctx).unwrap();
+    assert_eq!(sys.access_looks.get(), looks);
+    assert!(!paths.access_probe_lock().exists());
+}
+
+#[test]
+fn a_grant_keeps_since_when_access_is_what_it_is() {
+    let dir = TempDir::new();
+    let paths = test_paths(&dir);
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    let ctx = ctx(&paths, &sys);
+    set_up(&ctx);
+    // Granted before, to a program signed otherwise: still granted, now
+    // for this one, since then.
+    recorded(&ctx, State::Granted, Some("cdhash H\"35cf\""), 5);
+    job_answers(&sys, "granted", "");
+    assert_eq!(grant(&ctx, false, &never).unwrap(), Outcome::Granted);
+    let record = loaded(&paths).unwrap();
+    assert_eq!(record.requirement.as_deref(), Some(REQUIREMENT));
+    assert_eq!(record.changed_at, Some(5));
+    job_answers(&sys, "denied", "");
+    assert_eq!(grant(&ctx, false, &never).unwrap(), Outcome::Denied);
+    let record = loaded(&paths).unwrap();
+    assert_eq!(record.changed_at, Some(events::secs(sys.now.get())));
+}
+
+#[test]
+fn the_probe_tells_a_denial_from_other_errors() {
+    let mount = Path::new("/Volumes/devcache");
+    assert_eq!(verdict(mount, Ok(())).0, "granted");
+    // What macOS gives a program it denied, on the volume or its mount point.
+    let (outcome, text) = verdict(mount, Err(std::io::Error::from_raw_os_error(EPERM)));
+    assert_eq!(outcome, "denied", "{text}");
+    // A folder's own permissions give EACCES.
+    let (outcome, text) = verdict(mount, Err(std::io::Error::from_raw_os_error(13)));
+    assert_eq!(outcome, "failed", "{text}");
+
+    // Denied already at the mount point: not taken for a volume that is
+    // not there.
+    let dir = TempDir::new();
+    let paths = Paths::new(
+        PathBuf::from("/"),
+        dir.path().to_path_buf(),
+        "devcache".to_owned(),
+    );
+    let mount = dir.path().join("devcache");
+    std::fs::create_dir(&mount).unwrap();
+    let (outcome, text) = found(&Refused(mount), &paths);
+    assert_eq!(outcome, "denied", "{text}");
+}
+
+/// The real file system, where macOS refuses to look at `0`.
+struct Refused(PathBuf);
+
+impl Fs for Refused {
+    fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+        RealFs.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+        RealFs.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.remove_dir_all(path)
+    }
+    fn symlink_metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
+        if path == self.0 {
+            return Err(std::io::Error::from_raw_os_error(EPERM));
+        }
+        RealFs.symlink_metadata(path)
+    }
+}
+
+#[test]
+fn the_probe_looks_only_at_mount_points_with_the_name() {
+    let dir = TempDir::new();
+    let volumes = dir.path();
+    let paths = Paths::new(
+        PathBuf::from("/"),
+        volumes.to_path_buf(),
+        "devcache".to_owned(),
+    );
+    assert_eq!(found(&RealFs, &paths).0, "no_volume");
+    // A folder with the name is no mount point: no volume.
+    std::fs::create_dir(volumes.join("devcache")).unwrap();
+    assert_eq!(found(&RealFs, &paths).0, "no_volume");
+    // One that cannot be looked at is not taken for none.
+    std::fs::set_permissions(volumes, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let (outcome, text) = found(&RealFs, &paths);
+    std::fs::set_permissions(volumes, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(outcome, "failed", "{text}");
+}
+
+#[test]
+fn the_probe_writes_what_it_found() {
+    let dir = TempDir::new();
+    let result = dir.path().join("result.json");
+    answer(dir.path(), "devcache", &result, "1-2").unwrap();
+    assert_eq!(
+        read_result(&RealFs, &result, "1-2")
+            .map(|(o, _)| o)
+            .as_deref(),
+        Some("no_volume")
+    );
+    // macOS's Preboot volume is one, and anyone may list it.
+    answer(Path::new("/System/Volumes"), "Preboot", &result, "3-4").unwrap();
+    assert_eq!(
+        read_result(&RealFs, &result, "3-4")
+            .map(|(o, _)| o)
+            .as_deref(),
+        Some("granted")
+    );
+    // One it cannot write fails the job.
+    let err = answer(
+        dir.path(),
+        "devcache",
+        &dir.path().join("no/result.json"),
+        "5",
+    )
+    .unwrap_err();
+    assert!(err.message().contains("result.json"), "{err:?}");
+}

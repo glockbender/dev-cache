@@ -10,10 +10,11 @@
 //! dev-cache is not set up, and `uninstall` removes the file.
 //!
 //! Building it reads no file on the volume or behind the link: the link
-//! itself, the internal state and event files and `launchctl`.
+//! itself, the internal state, event and access files and `launchctl`.
 
 use std::path::{Path, PathBuf};
 
+use crate::access::Record;
 use crate::app::Ctx;
 use crate::events::{self, Events};
 use crate::force::{Holding, Mode};
@@ -322,41 +323,60 @@ fn document(ctx: &Ctx<'_>, state: &State, last: Option<&Json>, update: &Update) 
         .tools
         .values()
         .any(|t| matches!(t.status, Status::Applying | Status::Restoring));
-    Json::obj([
-        ("contract", Json::Int(super::CONTRACT)),
-        (
-            "tool",
-            Json::obj([
-                ("id", Json::str("dev-cache")),
-                ("version", Json::str(env!("CARGO_PKG_VERSION"))),
-            ]),
-        ),
-        ("program", Json::str(ctx.exe.display().to_string())),
-        ("written_at", Json::Int(now)),
-        ("setup", Json::str(if partial { "partial" } else { "done" })),
-        (
-            "service",
-            Json::obj([
-                ("state", Json::str(service)),
-                ("last_error", last_error),
-                ("last_run", last_run),
-            ]),
-        ),
-        ("status", Json::Obj(status)),
-        ("advice", advice),
-        ("repair_reason", Json::Null),
-        // None until `adapter run` exists.
-        ("actions", Json::Arr(Vec::new())),
-        ("last_action", last_action),
-        ("held_by", held_by.clone()),
-        (
-            "unclean_detach",
-            ev.unclean
-                .as_ref()
-                .map_or(Json::Null, events::Unclean::to_json),
-        ),
-        ("facts", facts(state, target.as_deref(), &held_by)),
-    ])
+    with_access(
+        ctx,
+        &ev,
+        Json::obj([
+            ("contract", Json::Int(super::CONTRACT)),
+            (
+                "tool",
+                Json::obj([
+                    ("id", Json::str("dev-cache")),
+                    ("version", Json::str(env!("CARGO_PKG_VERSION"))),
+                ]),
+            ),
+            ("program", Json::str(ctx.exe.display().to_string())),
+            ("written_at", Json::Int(now)),
+            ("setup", Json::str(if partial { "partial" } else { "done" })),
+            (
+                "service",
+                Json::obj([
+                    ("state", Json::str(service)),
+                    ("last_error", last_error),
+                    ("last_run", last_run),
+                ]),
+            ),
+            ("status", Json::Obj(status)),
+            ("advice", advice),
+            ("repair_reason", Json::Null),
+            // None until `adapter run` exists.
+            ("actions", Json::Arr(Vec::new())),
+            ("last_action", last_action),
+            ("held_by", held_by.clone()),
+            (
+                "unclean_detach",
+                ev.unclean
+                    .as_ref()
+                    .map_or(Json::Null, events::Unclean::to_json),
+            ),
+            ("facts", facts(state, target.as_deref(), &held_by)),
+        ]),
+    )
+}
+
+/// `doc` with `access` before `advice`, as the contract orders them, once
+/// `grant-access` recorded one. Without a record dev-cache works as before
+/// grants, and the contract reads no field as that.
+fn with_access(ctx: &Ctx<'_>, ev: &Events, mut doc: Json) -> Json {
+    if let (Json::Obj(pairs), Some(record)) = (&mut doc, Record::shown(ctx.fs, &ctx.paths)) {
+        let at = pairs
+            .iter()
+            .position(|(k, _)| k == "advice")
+            .unwrap_or(pairs.len());
+        let since = ev.hang.as_ref().map(|h| h.since);
+        pairs.insert(at, ("access".to_owned(), record.to_json(since)));
+    }
+    doc
 }
 
 /// The contract's `status` level and line.
@@ -372,6 +392,13 @@ fn status_line(
     let reason = held_by.get("reason").and_then(Json::as_str);
     let Some(link) = link else {
         return ("problem", "Caches: ~/dev-cache is missing".to_owned());
+    };
+    // Whether a switch may reach the volume could not be told, and nothing
+    // changed: wherever the link points.
+    let failed = if ev.access_unknown.is_some() {
+        Some("cannot check disk access")
+    } else {
+        failed
     };
     if ctx.paths.mount_of(link).is_some() {
         if let Some(failed) = failed {
@@ -391,6 +418,8 @@ fn status_line(
     } else if let Some(failed) = failed {
         // Not "not attached": the disk may be, and the switch to it failed.
         ("problem", failed)
+    } else if ev.situation.as_deref() == Some("no-access") {
+        ("attention", "disk access needed")
     } else if reason == Some("recovery") {
         ("attention", "waiting for recovery")
     } else if reason == Some("switch") {

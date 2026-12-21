@@ -58,6 +58,14 @@ pub enum Volume {
         /// The probe left waiting.
         probe: Probe,
     },
+    /// Listed, and left untouched: dev-cache has no access to removable
+    /// volumes for the certificate it is signed with now (see
+    /// [`crate::access`]).
+    NoAccess {
+        /// The first mount listed with the volume's name; not looked at,
+        /// so it may be a leftover folder.
+        mount: PathBuf,
+    },
 }
 
 impl Volume {
@@ -72,6 +80,7 @@ impl Volume {
             Self::Foreign { .. } => "foreign",
             Self::ReadOnly { .. } => "read-only",
             Self::Hung { .. } => "hung",
+            Self::NoAccess { .. } => "no-access",
         }
     }
 
@@ -100,6 +109,12 @@ impl Volume {
                  prompt (it may be behind other windows)",
                 mount.display()
             ),
+            Self::NoAccess { mount } => format!(
+                "{} is left untouched: dev-cache has no access to removable volumes for the \
+                 certificate it is signed with; run `dev-cache adapter grant-access --json \
+                 --contract 1` while you are at the Mac",
+                mount.display()
+            ),
         }
     }
 
@@ -112,7 +127,8 @@ impl Volume {
             | Self::Unmarked { mount }
             | Self::Foreign { mount, .. }
             | Self::ReadOnly { mount }
-            | Self::Hung { mount, .. } => (Some(mount), None),
+            | Self::Hung { mount, .. }
+            | Self::NoAccess { mount } => (Some(mount), None),
             Self::Absent => (None, None),
         };
         Json::obj([
@@ -143,10 +159,18 @@ pub fn parse_marker(text: &str) -> Option<&str> {
 }
 
 fn is_mount_point(fs: &dyn Fs, path: &Path, parent: &Path) -> bool {
-    match (fs.symlink_metadata(path), fs.metadata(parent)) {
-        (Ok(m), Ok(p)) => m.is_dir() && m.dev() != p.dev(),
-        _ => false,
-    }
+    mount_point(fs, path, parent).unwrap_or(false)
+}
+
+/// Whether `path` is a folder on another device than `parent`: a mount
+/// point. Looks at it (`lstat`).
+///
+/// # Errors
+/// When either cannot be looked at.
+pub fn mount_point(fs: &dyn Fs, path: &Path, parent: &Path) -> std::io::Result<bool> {
+    let m = fs.symlink_metadata(path)?;
+    let p = fs.metadata(parent)?;
+    Ok(m.is_dir() && m.dev() != p.dev())
 }
 
 fn is_writable(mount: &Path) -> bool {
@@ -234,7 +258,8 @@ pub fn answer_probe(mount: &Path) {
 
 /// The candidate mount points: `<name>` and `<name> N` under the volumes
 /// folder, which is on the internal disk.
-fn candidates(fs: &dyn Fs, paths: &Paths) -> Vec<PathBuf> {
+#[must_use]
+pub fn candidates(fs: &dyn Fs, paths: &Paths) -> Vec<PathBuf> {
     fs.read_dir(paths.volumes_dir())
         .unwrap_or_default()
         .into_iter()
@@ -244,6 +269,19 @@ fn candidates(fs: &dyn Fs, paths: &Paths) -> Vec<PathBuf> {
                 .is_some_and(|n| paths.is_candidate_mount_name(n))
         })
         .collect()
+}
+
+/// The volume as a switch without access finds it, touching nothing of it.
+///
+/// Only the volumes folder, on the internal disk, is listed:
+/// [`Volume::Absent`] when nothing there has the volume's name, so that a
+/// detach is still noticed; else [`Volume::NoAccess`].
+#[must_use]
+pub fn untouched(fs: &dyn Fs, paths: &Paths) -> Volume {
+    candidates(fs, paths)
+        .into_iter()
+        .next()
+        .map_or(Volume::Absent, |mount| Volume::NoAccess { mount })
 }
 
 /// The probe that finds `mount` not answering: the one an earlier run left

@@ -857,3 +857,46 @@ fn writing_the_file_never_reads_the_volume_or_behind_the_link() {
     assert_eq!(w.line(), ("ok".into(), "Caches: devcache".into()));
     assert_eq!(w.at_path(&["held_by", "reason"]).as_str(), Some("in_use"));
 }
+
+#[test]
+fn access_is_written_once_granted_with_since_when_the_volume_does_not_answer() {
+    let w = World::new();
+    w.at(T0);
+    w.write(&Update::default());
+    // An install from before grants: no field, as the contract reads it.
+    assert!(w.file().get("access").is_none());
+    std::fs::write(
+        w.paths.access_file(),
+        r#"{"version": 1, "state": "granted", "requirement": "x", "certificate_sha1": "ABC", "changed_at": 7}"#,
+    )
+    .unwrap();
+    w.write(&Update::default());
+    let Json::Obj(pairs) = w.file() else {
+        panic!("not an object")
+    };
+    let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+    let at = keys.iter().position(|k| *k == "access").unwrap();
+    assert_eq!(keys[at + 1], "advice");
+    assert_eq!(
+        w.at_path(&["access"]),
+        Json::obj([
+            ("state", Json::str("granted")),
+            ("certificate_sha1", Json::str("ABC")),
+            ("changed_at", Json::Int(7)),
+            ("not_answering_since", Json::Null),
+        ])
+    );
+    let mut ev = Events::load(&RealFs, &w.paths);
+    ev.hang = Some(Hang {
+        since: T0 - MIN,
+        mount: w.mount(),
+        probe: w.sys.hung_probe(),
+        left_volume: true,
+    });
+    ev.save(&RealFs, &w.paths).unwrap();
+    w.write(&Update::default());
+    assert_eq!(
+        w.at_path(&["access", "not_answering_since"]),
+        Json::Int(T0 - MIN)
+    );
+}

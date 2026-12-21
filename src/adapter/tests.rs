@@ -1,6 +1,6 @@
 use super::*;
 use crate::fs::RealFs;
-use crate::testutil::TempDir;
+use crate::testutil::{FakeSys, Steps, TempDir};
 use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
@@ -102,8 +102,31 @@ impl World {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.run_with(args, &self.guard())
+    }
+
+    /// [`World::run`] with the file system `fs`.
+    fn run_with(&self, args: &[&str], fs: &dyn Fs) -> Output {
+        let sys = FakeSys::new(&self.home(), Steps::none());
+        self.run_in(args, fs, &sys, &|line| panic!("progress {line:?}"))
+    }
+
+    /// [`World::run`] with `fs` and `sys`, passing progress to `progress`.
+    fn run_in(
+        &self,
+        args: &[&str],
+        fs: &dyn Fs,
+        sys: &dyn Sys,
+        progress: &dyn Fn(&Json),
+    ) -> Output {
         let args: Vec<String> = args.iter().map(|&a| a.to_owned()).collect();
-        run(&args, &|k| self.env.get(k).cloned(), &self.guard())
+        let env = Env {
+            get: &|k| self.env.get(k).cloned(),
+            fs,
+            sys,
+            exe: PathBuf::from("/a/dev-cache"),
+        };
+        run(&args, &env, progress)
     }
 }
 
@@ -228,9 +251,11 @@ fn describe_names_the_programs_it_found_by_their_files() {
         d.get("actions").unwrap().as_array().map(<[Json]>::len),
         Some(0)
     );
-    // `null` until dev-cache backs them: no step to take. The hook is
-    // optional, and left out.
-    assert_eq!(d.get("access"), Some(&Json::Null));
+    // The access step `grant-access` takes; no setup step until dev-cache
+    // backs one. The hook is optional, and left out.
+    let access = d.get("access").unwrap();
+    assert_eq!(field(access, "kind"), Some("removable_volumes"));
+    assert_eq!(field(access, "title"), Some("Access to removable volumes"));
     assert_eq!(d.get("setup"), Some(&Json::Null));
     assert!(d.get("agent_hook").is_none());
     let reqs = d.get("requirements").unwrap().as_array().unwrap();
@@ -327,11 +352,7 @@ fn a_sandbox_moves_the_volumes_folder_too() {
         volumes: sandbox.join("Volumes"),
         link: w.home().join("dev-cache"),
     };
-    let args: Vec<String> = ["describe", "--json", "--contract", "1"]
-        .iter()
-        .map(|&a| a.to_owned())
-        .collect();
-    let out = run(&args, &|k| w.env.get(k).cloned(), &guard);
+    let out = w.run_with(&["describe", "--json", "--contract", "1"], &guard);
     let reqs = out.lines[0]
         .get("requirements")
         .unwrap()
@@ -409,4 +430,129 @@ fn every_line_is_one_line_of_json() {
             assert_eq!(Json::parse(&text).unwrap(), line);
         }
     }
+}
+
+const GRANT: [&str; 4] = ["grant-access", "--json", "--contract", "1"];
+
+#[test]
+fn grant_access_needs_dev_cache_set_up_and_reads_no_answers() {
+    let w = World::new();
+    let out = w.run(&GRANT);
+    assert_eq!(out.exit_code, 1);
+    assert_eq!(field(result(&out), "code"), Some("not_set_up"));
+    // Its answers file is only for before setup.
+    let out = w.run(&[
+        "grant-access",
+        "--answers",
+        "/nonexistent/a.json",
+        "--json",
+        "--contract",
+        "1",
+    ]);
+    assert_eq!(field(result(&out), "code"), Some("not_set_up"));
+    for args in [
+        &["grant-access", "--json", "--contract", "1", "--answers"][..],
+        &[
+            "describe",
+            "--answers",
+            "a.json",
+            "--json",
+            "--contract",
+            "1",
+        ],
+    ] {
+        let out = w.run(args);
+        assert_eq!(out.exit_code, 2, "{args:?}");
+        assert_eq!(field(result(&out), "code"), Some("arguments"));
+    }
+}
+
+#[test]
+fn grant_access_in_a_test_copy_is_done_at_once() {
+    // Agent Watch's test copy, and dev-cache's own tests.
+    for var in [paths::ADAPTER_SANDBOX_ENV, "DEV_CACHE_SANDBOX"] {
+        let mut w = World::new();
+        State::new("devcache".to_owned())
+            .save(
+                &RealFs,
+                &Paths::from_env(|k| w.env.get(k).cloned()).unwrap(),
+            )
+            .unwrap();
+        w.set(var, &w.dir.path().join("sandbox").display().to_string());
+        let sys = FakeSys::new(&w.home(), Steps::none());
+        let out = w.run_in(&GRANT, &RealFs, &sys, &|line| panic!("progress {line:?}"));
+        assert_eq!(out.exit_code, 0, "{var}");
+        assert_eq!(field(result(&out), "outcome"), Some("done"), "{var}");
+        assert!(sys.jobs.borrow().is_empty(), "{var}");
+        let text = std::fs::read_to_string(
+            w.home()
+                .join("Library/Application Support/dev-cache/access.json"),
+        )
+        .unwrap();
+        assert!(text.contains("granted"), "{var}: {text}");
+    }
+}
+
+#[test]
+fn each_way_grant_access_ends_pairs_its_exit_code_with_its_outcome_and_code() {
+    let w = World::new();
+    let paths = Paths::from_env(|k| w.env.get(k).cloned()).unwrap();
+    State::new("devcache".to_owned())
+        .save(&RealFs, &paths)
+        .unwrap();
+    let answers = |found: &str| {
+        let sys = FakeSys::new(&w.home(), Steps::none());
+        *sys.job_answer.borrow_mut() = Some((found.to_owned(), format!("it said {found}")));
+        sys
+    };
+    for (found, exit, outcome, code) in [
+        ("granted", 0, "done", None),
+        ("denied", 1, "refused", Some("denied")),
+        ("no_volume", 1, "refused", Some("no_volume")),
+        ("failed", 1, "failed", None),
+    ] {
+        let out = w.run_in(&GRANT, &RealFs, &answers(found), &|line| {
+            panic!("progress {line:?}")
+        });
+        assert_eq!(out.exit_code, exit, "{found}");
+        assert_eq!(field(result(&out), "outcome"), Some(outcome), "{found}");
+        assert_eq!(field(result(&out), "code"), code, "{found}");
+    }
+    // Where to allow it after a denial.
+    let out = w.run_in(&GRANT, &RealFs, &answers("denied"), &|_| ());
+    assert!(
+        field(result(&out), "text")
+            .unwrap()
+            .contains("Privacy & Security")
+    );
+    let out = w.run_in(&GRANT, &RealFs, &answers("failed"), &|_| ());
+    assert_eq!(field(result(&out), "text"), Some("it said failed"));
+
+    // Nobody answers: told once that it waits, then given up.
+    let told = std::cell::RefCell::new(Vec::new());
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let out = w.run_in(&GRANT, &RealFs, &sys, &|line| {
+        told.borrow_mut().push(line.clone());
+    });
+    assert_eq!(out.exit_code, 1);
+    assert_eq!(field(result(&out), "outcome"), Some("failed"));
+    assert_eq!(field(result(&out), "code"), Some("unanswered"));
+    let told = told.borrow();
+    assert_eq!(told.len(), 1);
+    assert_eq!(field(&told[0], "type"), Some("progress"));
+    assert_eq!(
+        field(&told[0], "text"),
+        Some("Waiting for your answer in the macOS dialog")
+    );
+
+    // The job an earlier one started still waits: busy.
+    *sys.job.borrow_mut() = Some(crate::sys::JobInfo {
+        running: true,
+        runs: 1,
+        last_exit: "(never exited)".to_owned(),
+    });
+    let out = w.run_in(&GRANT, &RealFs, &sys, &|_| ());
+    assert_eq!(out.exit_code, 75);
+    assert_eq!(field(result(&out), "code"), Some("busy"));
+    assert!(field(result(&out), "text").unwrap().contains("earlier"));
 }

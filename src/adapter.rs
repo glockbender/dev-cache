@@ -5,18 +5,25 @@
 //! standard output, the last one the `result`, and exit codes paired with
 //! its `outcome` and `code`.
 //!
-//! So far `describe`, and `status`, which is dev-cache's own: Agent Watch
-//! reads the state file ([`state`]) itself, and `status` only prints it.
-//! Neither takes the lock, runs a program or touches the volume.
+//! So far `describe`, `grant-access`, and `status`, which is dev-cache's
+//! own: Agent Watch reads the state file ([`state`]) itself, and `status`
+//! only prints it. `describe` and `status` take no lock, run no program and
+//! never touch the volume; `grant-access` leaves that to its probe job (see
+//! [`crate::access`]).
 
 pub mod state;
 
+use std::path::PathBuf;
+
+use crate::access::{self, Outcome};
+use crate::app::Ctx;
 use crate::error::Error;
 use crate::fs::Fs;
 use crate::json::Json;
 use crate::paths::{self, AGENT_LABEL, Paths};
 use crate::programs;
 use crate::state::State;
+use crate::sys::{SANDBOX_ENV, Sys};
 use crate::tools::{Mechanism, TOOLS};
 
 /// The contract versions this dev-cache speaks.
@@ -41,8 +48,12 @@ enum End {
     Contract,
     /// `refused` with another `code`, exit 1.
     Refused(&'static str),
+    /// `refused` with `code` `busy`, exit 75.
+    Busy,
     /// `failed`, exit 1.
     Failed,
+    /// `failed` with a `code`, exit 1.
+    FailedWith(&'static str),
 }
 
 impl End {
@@ -52,7 +63,9 @@ impl End {
             Self::Arguments => ("refused", Some("arguments")),
             Self::Contract => ("refused", Some("contract")),
             Self::Refused(code) => ("refused", Some(code)),
+            Self::Busy => ("refused", Some("busy")),
             Self::Failed => ("failed", None),
+            Self::FailedWith(code) => ("failed", Some(code)),
         };
         let mut pairs = vec![
             ("type".to_owned(), Json::str("result")),
@@ -70,7 +83,8 @@ impl End {
             Self::Done => 0,
             Self::Arguments => 2,
             Self::Contract => 64,
-            Self::Refused(_) | Self::Failed => 1,
+            Self::Busy => 75,
+            Self::Refused(_) | Self::Failed | Self::FailedWith(_) => 1,
         }
     }
 }
@@ -79,22 +93,29 @@ impl End {
 type Ran = (End, String, Vec<Json>);
 
 /// The commands of the contract that this dev-cache does not have yet.
-const NOT_YET: [&str; 7] = [
-    "grant-access",
-    "setup",
-    "repair",
-    "uninstall",
-    "start",
-    "stop",
-    "run",
-];
+const NOT_YET: [&str; 6] = ["setup", "repair", "uninstall", "start", "stop", "run"];
 
-/// Runs `adapter <args>` with the environment `get`.
-pub fn run(args: &[String], get: &dyn Fn(&str) -> Option<String>, fs: &dyn Fs) -> Output {
+/// What a command runs with.
+pub struct Env<'a> {
+    /// The environment's variables.
+    pub get: &'a dyn Fn(&str) -> Option<String>,
+    /// The file system.
+    pub fs: &'a dyn Fs,
+    /// The operating system, sandboxed as the environment asks.
+    pub sys: &'a dyn Sys,
+    /// This program.
+    pub exe: PathBuf,
+}
+
+/// Runs `adapter <args>` in `env`. Lines that tell how a long command goes
+/// are passed to `progress` at once; the others come in the output.
+pub fn run(args: &[String], env: &Env<'_>, progress: &dyn Fn(&Json)) -> Output {
+    let (get, fs) = (env.get, env.fs);
     let (end, text, mut lines) = match parse(args) {
         Err((end, text)) => (end, text, Vec::new()),
         Ok(Command::Describe) => describe(get, fs),
         Ok(Command::Status) => status(get, fs),
+        Ok(Command::GrantAccess) => grant_access(env, progress),
     };
     lines.push(end.result(&text));
     Output {
@@ -107,6 +128,7 @@ pub fn run(args: &[String], get: &dyn Fn(&str) -> Option<String>, fs: &dyn Fs) -
 enum Command {
     Describe,
     Status,
+    GrantAccess,
 }
 
 /// `<command> --json --contract N`, in any order after the command.
@@ -124,6 +146,12 @@ fn parse(args: &[String]) -> Result<Command, (End, String)> {
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--json" => json = true,
+            // Read before setup only, which this dev-cache does not have:
+            // set up, its volume is the one in its settings.
+            "--answers" if name == "grant-access" => {
+                rest.next()
+                    .ok_or_else(|| usage("--answers needs a file".to_owned()))?;
+            }
             "--contract" => {
                 let n = rest
                     .next()
@@ -150,6 +178,7 @@ fn parse(args: &[String]) -> Result<Command, (End, String)> {
     let command = match name.as_str() {
         "describe" => Command::Describe,
         "status" => Command::Status,
+        "grant-access" => Command::GrantAccess,
         n if NOT_YET.contains(&n) => {
             return Err(usage(format!("this dev-cache has no `adapter {n}` yet")));
         }
@@ -199,11 +228,15 @@ fn describe(get: &dyn Fn(&str) -> Option<String>, fs: &dyn Fs) -> Ran {
             ]),
         ),
         ("requirements", requirements(get, fs, &paths)),
-        // None yet: an action listed here would be offered, and `adapter
-        // run` does not exist.
-        // Neither step exists yet: no access step to take, no setup to
-        // offer.
-        ("access", Json::Null),
+        (
+            "access",
+            Json::obj([
+                ("kind", Json::str("removable_volumes")),
+                ("title", Json::str("Access to removable volumes")),
+            ]),
+        ),
+        // No setup step yet, and no actions: an action listed here would
+        // be offered, and `adapter run` does not exist.
         ("setup", Json::Null),
         ("actions", Json::Arr(Vec::new())),
         ("rollback_floor", Json::Null),
@@ -293,6 +326,78 @@ fn status(get: &dyn Fn(&str) -> Option<String>, fs: &dyn Fs) -> Ran {
             Vec::new(),
         ),
     }
+}
+
+/// Asks macOS for access to removable volumes through a probe job (see
+/// [`access::grant`]). Only once dev-cache is set up: its volume is then
+/// the one in its settings.
+fn grant_access(env: &Env<'_>, progress: &dyn Fn(&Json)) -> Ran {
+    let paths = match env_paths(env.get) {
+        Ok(p) => p,
+        Err((end, text)) => return (end, text, Vec::new()),
+    };
+    let state = match State::load(env.fs, &paths) {
+        Ok(Some(state)) => state,
+        Ok(None) => {
+            return (
+                End::Refused("not_set_up"),
+                "dev-cache is not set up: run `dev-cache init` first".to_owned(),
+                Vec::new(),
+            );
+        }
+        Err(e) => return (End::Failed, e.message().to_owned(), Vec::new()),
+    };
+    let ctx = Ctx {
+        paths: paths.with_volume_name(&state.volume_name),
+        fs: env.fs,
+        sys: env.sys,
+        exe: env.exe.clone(),
+    };
+    // Either sandbox: its volumes are folders, and macOS never asks.
+    let sandboxed =
+        (env.get)(paths::ADAPTER_SANDBOX_ENV).is_some() || (env.get)(SANDBOX_ENV).is_some();
+    let waiting = || {
+        progress(&Json::obj([
+            ("type", Json::str("progress")),
+            (
+                "text",
+                Json::str("Waiting for your answer in the macOS dialog"),
+            ),
+        ]));
+    };
+    let (end, text) = match access::grant(&ctx, sandboxed, &waiting) {
+        Ok(Outcome::Granted) => (
+            End::Done,
+            "dev-cache may access removable volumes".to_owned(),
+        ),
+        Ok(Outcome::Denied) => (
+            End::Refused("denied"),
+            "macOS denied dev-cache access to removable volumes. To allow it: System Settings > \
+             Privacy & Security > Files & Folders > dev-cache > Removable Volumes."
+                .to_owned(),
+        ),
+        Ok(Outcome::NoVolume) => (
+            End::Refused("no_volume"),
+            format!(
+                "The {} disk is not attached: attach it, then allow access.",
+                state.volume_name
+            ),
+        ),
+        Ok(Outcome::Unanswered) => (
+            End::FailedWith("unanswered"),
+            "Nobody answered the macOS dialog within 5 minutes. If it is still on screen, \
+             answer it, then allow access again."
+                .to_owned(),
+        ),
+        Ok(Outcome::Busy) => (
+            End::Busy,
+            "Another grant-access, or the macOS dialog an earlier one raised, is waiting for an \
+             answer."
+                .to_owned(),
+        ),
+        Err(e) => (End::Failed, e.message().to_owned()),
+    };
+    (end, text, Vec::new())
 }
 
 /// [`status`] without a state file.

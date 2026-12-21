@@ -27,6 +27,16 @@ pub const FIRST_ACCESS_WAIT: Duration = Duration::from_secs(120);
 /// Mac: `init` itself runs under the terminal's permission. `say` tells
 /// what to do meanwhile. Returns what came of it.
 pub fn first_access(ctx: &Ctx<'_>, mount: &Path, say: &dyn Fn(&str)) -> String {
+    // The switch keeps every run off the volume then.
+    if let crate::access::Gate::Closed(why) | crate::access::Gate::Unknown(why) =
+        crate::access::gate(ctx)
+    {
+        return format!(
+            "the LaunchAgent does not reach {}: {why}; run `dev-cache adapter grant-access \
+             --json --contract 1`",
+            mount.display()
+        );
+    }
     let asked = Events::load(ctx.fs, &ctx.paths).access_asked;
     // `init` could not record the question (an event file from a newer
     // dev-cache): no answer could be told either.
@@ -91,7 +101,9 @@ pub fn first_access(ctx: &Ctx<'_>, mount: &Path, say: &dyn Fn(&str)) -> String {
     }
 }
 
-fn xml(text: &str) -> String {
+/// `text` escaped for a property list.
+#[must_use]
+pub fn xml(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -251,6 +263,23 @@ mod tests {
             ..Events::default()
         };
         ev.save(ctx.fs, &ctx.paths).unwrap();
+    }
+
+    #[test]
+    fn without_access_the_first_access_is_not_waited_for() {
+        let dir = TempDir::new();
+        let (paths, sys) = setup(&dir);
+        let ctx = ctx(&paths, &sys);
+        ask(&ctx);
+        sys.kickstart.set(true);
+        std::fs::write(
+            paths.access_file(),
+            r#"{"version": 1, "state": "denied", "requirement": null, "certificate_sha1": null, "changed_at": 1}"#,
+        )
+        .unwrap();
+        let r = first_access(&ctx, Path::new("/V/devcache"), &|t| panic!("said {t}"));
+        assert!(r.contains("denied") && r.contains("grant-access"), "{r}");
+        assert_eq!(sys.kickstarts.get(), 0);
     }
 
     #[test]

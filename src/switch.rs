@@ -1058,8 +1058,9 @@ pub(crate) enum Looked {
 /// those named `holders`, which hold it. Reading the table for the first
 /// takes time, up to `ps`'s timeout, and a holder that starts meanwhile,
 /// after the wait for holders ended, would see its folder change halfway:
-/// so they are looked for after it, as the waits look for them, and
-/// nothing but writing the link comes between that and the flip. With
+/// so they are looked for after it, as the waits look for them. Between
+/// that and the flip come only making the target folder, writing the dirty
+/// flag, which reads the disk's attachment first, and writing the link. With
 /// nothing to name it reads nothing. A table that cannot be read is logged
 /// and fails nothing: it only names.
 ///
@@ -1415,13 +1416,13 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool) {
     }
 }
 
-/// [`note`] for a volume that is ready; returns the situation.
-fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) -> &'static str {
+/// Records the detach without eject that `s` found the disk had gone
+/// through, unless a deferral told it already, and the recovery it ran.
+fn recovered(s: &Switch, ev: &mut Events, now: i64, name: &str) {
     let was_deferred = ev
         .situation
         .as_deref()
         .is_some_and(|s| s.starts_with("deferred"));
-    let lsof_was_failing = ev.situation.as_deref() == Some("deferred-lsof");
     if s.reattached && !was_deferred {
         ev.record(
             now,
@@ -1442,6 +1443,16 @@ fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) 
             ),
         );
     }
+}
+
+/// [`note`] for a volume that is ready; returns the situation.
+fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) -> &'static str {
+    let was_deferred = ev
+        .situation
+        .as_deref()
+        .is_some_and(|s| s.starts_with("deferred"));
+    let lsof_was_failing = ev.situation.as_deref() == Some("deferred-lsof");
+    recovered(s, ev, now, name);
     match &s.outcome {
         Outcome::Deferred(busy) => {
             // A deferral that a failed lsof starts or stops holding is
@@ -1641,7 +1652,7 @@ fn apply_with(
         }
         // A build that started during the recovery, which can take minutes,
         // resolved the link to the local folder.
-        if waits && !idle(&mut result, None)? {
+        if waits && !idle(&mut result, None).map_err(|e| kept(ctx, &result, e))? {
             return Ok(result);
         }
     }
@@ -1654,7 +1665,7 @@ fn apply_with(
     } else {
         Vec::new()
     };
-    let before = match look(ctx, &names, holders)? {
+    let before = match look(ctx, &names, holders).map_err(|e| kept(ctx, &result, e))? {
         Looked::Held(busy) => {
             ctx.log(&format!(
                 "switch deferred: {} started just before the move",
@@ -1666,14 +1677,37 @@ fn apply_with(
         }
         Looked::Clear(ran) => ran,
     };
-    ensure_target(ctx, &desired, state)?;
-    mark_dirty(ctx, &mount, &uuid)?;
-    flip(ctx, &desired)?;
+    ensure_target(ctx, &desired, state)
+        .and_then(|()| mark_dirty(ctx, &mount, &uuid))
+        .and_then(|()| flip(ctx, &desired))
+        .map_err(|e| kept(ctx, &result, e))?;
     result.outcome = Outcome::Flipped;
     if !names.is_empty() {
         result.crossed = Some(crossed(ctx, &names, departure, before));
     }
     Ok(result)
+}
+
+/// Passes on `e`, an error after a recovery ran in this switch, having
+/// recorded what the switch found and did up to then: a failed switch
+/// records no event, and the next run finds the volume clean, so nothing
+/// else would tell of the recovery.
+fn kept(ctx: &Ctx<'_>, s: &Switch, e: Error) -> Error {
+    if s.recovery.is_some() {
+        watch::guarded(|| {
+            let mut ev = Events::load(ctx.fs, &ctx.paths);
+            if ev.from_newer_version() {
+                return;
+            }
+            let name = ctx.paths.volume_name().to_owned();
+            recovered(s, &mut ev, events::secs(ctx.sys.now()), &name);
+            ev.notify(ctx);
+            if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
+                ctx.log(&format!("could not record the recovery: {e}"));
+            }
+        });
+    }
+    e
 }
 
 /// The commands named `names` that ran across the flip just made: those
@@ -2452,6 +2486,76 @@ mod tests {
     }
 
     #[test]
+    fn a_build_the_look_finds_after_a_recovery_defers_the_flip_with_the_volume_clean() {
+        let w = World::new().with_cargo();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        w.attach_at("B-1", t0 + MIN);
+        // Unseen by the waits and the look before the move off the volume,
+        // and by the waits before and after the recovery: it started during
+        // the last one.
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 7,
+            name: "cargo".into(),
+        });
+        w.sys.procs_start_after.set(4);
+        let s = w.noted(t0 + 2 * MIN, w.ready());
+        assert!(s.recovery.is_some());
+        assert!(
+            matches!(&s.outcome, Outcome::Deferred(b) if b[0].pid == 7),
+            "{s:?}"
+        );
+        assert!(!s.recovery_waits);
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert!(
+            !dirty_flag(&w.mount()).exists(),
+            "recovered, and left clean"
+        );
+        assert_eq!(
+            w.kinds()[1..],
+            [Kind::Detached, Kind::Recovered, Kind::Deferred]
+        );
+        w.sys.procs.borrow_mut().clear();
+        let s = w.noted(t0 + 3 * MIN, w.ready());
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert!(s.recovery.is_none(), "nothing to recover again");
+    }
+
+    #[test]
+    fn a_failed_look_after_a_recovery_still_records_the_recovery() {
+        let w = World::new().with_cargo();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        w.attach_at("B-1", t0 + MIN);
+        // The move off the volume and the waits before and after the
+        // recovery work; the look right before the move back fails.
+        *w.sys.procs_error.borrow_mut() = Some((4, "ps failed".into()));
+        w.sys.now.set(t0 + 2 * MIN);
+        let e = w.switch(w.ready(), Duration::ZERO).unwrap_err();
+        assert!(e.message().contains("ps failed"), "{e}");
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert!(!dirty_flag(&w.mount()).exists(), "recovered");
+        assert_eq!(w.kinds()[1..], [Kind::Detached, Kind::Recovered]);
+    }
+
+    #[test]
+    fn with_cargo_set_up_a_failed_look_for_go_commands_lets_the_flip_go_ahead() {
+        let w = World::new().with_cargo();
+        let t0 = w.sys.now.get();
+        w.noted(t0, Volume::Absent);
+        *w.sys.table_error.borrow_mut() = Some("ps did not end within 10s".into());
+        let s = w.noted(t0 + MIN, w.ready());
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert_eq!(w.link(), Some(w.external()));
+        assert_eq!(
+            s.crossed.unwrap().unknown.as_deref(),
+            Some("ps did not end within 10s")
+        );
+    }
+
+    #[test]
     fn a_recovery_held_by_cargo_builds_is_told_once() {
         let w = World::new().with_cargo();
         let t0 = w.sys.now.get();
@@ -2665,9 +2769,20 @@ mod tests {
             name: "go".into(),
         });
         w.sys.table.borrow_mut().push(go_info(8, 1_000));
+        let reads = w.sys.table_reads.get();
         let s = w.switch_at(seen + MIN, w.ready()).unwrap();
         assert!(s.reattached);
         assert_eq!(s.outcome, Outcome::Flipped);
+        // Looked at before the move off the volume, before the move back
+        // and after it.
+        assert_eq!(
+            w.sys.table_links.borrow()[reads..],
+            [
+                Some(w.external()),
+                Some(w.paths.local_target()),
+                Some(w.external())
+            ]
+        );
         assert_eq!(w.link(), Some(w.external()));
         assert_eq!(s.recovery.unwrap().recent, 1);
         assert!(!cut.exists());

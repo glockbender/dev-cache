@@ -216,6 +216,39 @@ fn a_vm_that_go_test_boots_is_named_with_the_go_command_that_started_it() {
     );
 }
 
+#[test]
+fn a_refusal_over_a_vm_go_started_runs_no_lsof_for_agent_watch() {
+    // Without a recovery owed, a forced switch runs no lsof: Agent Watch's
+    // record takes the holders it surveyed, go included.
+    let w = World::with_tools(&["go-build", "tart"]);
+    // Agent Watch's file is written only for a set-up dev-cache.
+    w.state.save(&RealFs, &w.paths).unwrap();
+    w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+    w.sys.run_proc(4, 3, "/opt/homebrew/bin/tart");
+    let asked = Cell::new(0);
+    let s = w.force(&answering(false, &asked)).unwrap();
+    assert!(
+        matches!(&s.outcome, Outcome::Deferred(p) if p.len() == 2),
+        "{s:?}"
+    );
+    assert_eq!(w.sys.lsof_runs.get(), 0);
+    let text = std::fs::read_to_string(w.paths.adapter_state_file()).unwrap();
+    let doc = Json::parse(&text).unwrap();
+    let list = doc.get("held_by").unwrap().get("list").unwrap();
+    let named: Vec<(&str, bool)> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| {
+            (
+                h.get("name").unwrap().as_str().unwrap(),
+                h.get("stoppable").unwrap().as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(named, [("go", false), ("tart", false)]);
+}
+
 /// Seconds since 1970 now: before a flip that comes after.
 fn now() -> i64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();

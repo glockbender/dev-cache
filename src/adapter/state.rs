@@ -156,13 +156,36 @@ pub fn held_after(ctx: &Ctx<'_>, state: &State, s: &Switch) -> Held {
         if let (true, Volume::Ready { mount, .. }) = (s.recovery_waits, &s.volume) {
             looked.push(Paths::external_target(mount));
         }
+        // A refused forced switch already surveyed its holders: no lsof
+        // for those, which it may not run without a recovery owed.
+        let surveyed: &[Holding] = s.forced.as_ref().map_or(&[], |f| &f.holders);
+        let rest: Vec<Proc> = busy
+            .iter()
+            .filter(|p| !surveyed.iter().any(|h| h.proc.pid == p.pid))
+            .cloned()
+            .collect();
+        let found = holdings(ctx, &awaited, &rest, &looked);
+        let list = busy
+            .iter()
+            .filter_map(|p| {
+                surveyed
+                    .iter()
+                    .chain(&found)
+                    .find(|h| h.proc.pid == p.pid)
+                    .map(|h| Holding {
+                        stoppable: false,
+                        ..h.clone()
+                    })
+            })
+            .take(MAX_HOLDERS)
+            .collect();
         return Held::By {
             reason: if s.recovery_waits {
                 "recovery"
             } else {
                 "switch"
             },
-            list: holdings(ctx, &awaited, busy, &looked),
+            list,
             lsof_failed: s.lsof_failed.clone(),
         };
     }
@@ -221,6 +244,9 @@ fn in_use(ctx: &Ctx<'_>, names: &[&str]) -> Held {
 /// longer running, or whose hold is not found, is left out. Nothing is
 /// stopped for these: none is `stoppable`.
 fn holdings(ctx: &Ctx<'_>, names: &[&str], procs: &[Proc], looked: &[PathBuf]) -> Vec<Holding> {
+    if procs.is_empty() {
+        return Vec::new();
+    }
     let tool = |p: &Proc| names.contains(&p.name.as_str());
     let table = ctx.sys.process_table().unwrap_or_else(|e| {
         ctx.log(&format!("held by: {e}"));

@@ -203,6 +203,16 @@ impl Record {
     }
 }
 
+/// Whether the record says access was granted.
+///
+/// macOS then asks the LaunchAgent nothing more, so a volume that does not
+/// answer one of its runs waits for the disk, the system, or another
+/// program's question.
+#[must_use]
+pub fn granted(fs: &dyn Fs, paths: &Paths) -> bool {
+    matches!(Record::load(fs, paths), Ok(Some(r)) if r.state == State::Granted)
+}
+
 /// Whether a switch may reach the volume now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Gate {

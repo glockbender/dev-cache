@@ -75,7 +75,7 @@ impl World {
         self.at(at);
         let ctx = self.ctx(&MtimeOnly);
         let s = switch::apply(&ctx, &self.state, volume, Duration::ZERO).unwrap();
-        switch::note(&ctx, &s);
+        switch::note(&ctx, &s, switch::By::Agent);
         let held_by = Some(held_after(&ctx, &self.state, &s));
         let run = Some(Run::Ended {
             started_at: at,

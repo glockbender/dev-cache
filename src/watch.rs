@@ -32,10 +32,16 @@ use crate::volume::{self, Volume};
 /// How often the watcher probes.
 pub const EVERY: Duration = Duration::from_secs(5);
 
-/// What a command taken over reports.
-pub const STOPPED: &str = "the volume stopped answering while this command ran: macOS is likely \
-                           waiting for an answer to a disk access prompt. ~/dev-cache now points \
-                           to the local folder; run the command again once the prompt is answered";
+/// What a command taken over reports. macOS asks about it in its
+/// terminal's name, so dev-cache's own grant tells nothing of a prompt.
+#[must_use]
+pub fn stopped() -> String {
+    format!(
+        "the volume stopped answering while this command ran: {}. ~/dev-cache now points to the \
+         local folder; run the command again once it answers",
+        volume::not_answering(false)
+    )
+}
 
 #[derive(Debug)]
 struct Shared {
@@ -252,7 +258,7 @@ fn look(ctx: &Ctx<'_>, mut mounts: Vec<PathBuf>) -> Option<Volume> {
 
 /// Starts the watcher. It probes only while the process holds the lock.
 /// `agent`: a LaunchAgent run, which ends quietly; another command reports
-/// [`STOPPED`] and fails.
+/// [`stopped`] and fails.
 pub fn start(paths: Paths, sys: RealSys, exe: PathBuf, json: bool, agent: bool) {
     thread::spawn(move || {
         loop {
@@ -278,10 +284,15 @@ pub fn start(paths: Paths, sys: RealSys, exe: PathBuf, json: bool, agent: bool) 
             let end = End {
                 code: i32::from(!agent),
             };
-            hand_over(&ctx, hung);
+            let by = if agent {
+                switch::By::Agent
+            } else {
+                switch::By::Terminal
+            };
+            hand_over(&ctx, hung, by);
             WATCH.unlock_early();
             if !agent {
-                output::emit_error(&Error::new(STOPPED), json);
+                output::emit_error(&Error::new(stopped()), json);
             }
             drop(end);
         }
@@ -309,8 +320,9 @@ fn link_mount(ctx: &Ctx<'_>) -> Option<PathBuf> {
 }
 
 /// What the watcher does once it has taken the process over: the switch a
-/// new run would make for the volume that does not answer.
-pub fn hand_over(ctx: &Ctx<'_>, hung: Volume) {
+/// new run would make for the volume that does not answer. `by`: whom macOS
+/// asks about this process.
+pub fn hand_over(ctx: &Ctx<'_>, hung: Volume, by: switch::By) {
     ctx.log("the volume stopped answering while a command held the lock; leaving it");
     let state = match State::load(ctx.fs, &ctx.paths) {
         Ok(Some(state)) => state,
@@ -323,7 +335,7 @@ pub fn hand_over(ctx: &Ctx<'_>, hung: Volume) {
     let (held, switch_error) = match switch::apply(ctx, &state, hung, Duration::ZERO) {
         Ok(s) => {
             ctx.log(&format!("left the volume: {}", s.lines().join("; ")));
-            switch::note(ctx, &s);
+            switch::note(ctx, &s, by);
             (adapter::held_after(ctx, &state, &s), None)
         }
         Err(e) => {
@@ -537,7 +549,7 @@ mod tests {
             probe: sys.hung_probe(),
         };
         // Not set up: nothing to do.
-        hand_over(&ctx, hung.clone());
+        hand_over(&ctx, hung.clone(), switch::By::Agent);
         assert!(!paths.link().exists());
         State::new("devcache".into()).save(&RealFs, &paths).unwrap();
         std::fs::create_dir_all(Paths::external_target(&mount)).unwrap();
@@ -551,7 +563,7 @@ mod tests {
                 "last_action": {"id": "eject", "started_at": 1}}"#,
         )
         .unwrap();
-        hand_over(&ctx, hung);
+        hand_over(&ctx, hung, switch::By::Agent);
         assert_eq!(
             std::fs::read_link(paths.link()).unwrap(),
             paths.local_target()
@@ -593,7 +605,7 @@ mod tests {
             mount: mount.clone(),
             probe: sys.hung_probe(),
         };
-        hand_over(&ctx, hung);
+        hand_over(&ctx, hung, switch::By::Agent);
         assert_eq!(link_mount(&ctx), Some(mount), "still there");
         let text = std::fs::read_to_string(paths.adapter_state_file()).unwrap();
         let doc = crate::json::Json::parse(&text).unwrap();

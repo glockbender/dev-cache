@@ -42,7 +42,7 @@ pub enum Kind {
     Detached,
     /// `dev-cache eject` unmounted the volume.
     Ejected,
-    /// The volume did not answer: macOS is likely waiting for an answer to
+    /// The volume did not answer: macOS may be waiting for an answer to
     /// a disk access prompt.
     Hung,
 }

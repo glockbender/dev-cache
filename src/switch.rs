@@ -1204,16 +1204,16 @@ pub fn run_for_agent(ctx: &Ctx<'_>, state: &State) -> Result<Switch> {
 
 fn run_as(ctx: &Ctx<'_>, state: &State, wait: Duration, by: By) -> Result<Switch> {
     let switched = reach(ctx, state, by).and_then(|volume| apply(ctx, state, volume, wait));
-    record(ctx, state, &switched);
+    record(ctx, state, &switched, by);
     switched
 }
 
 /// Records a switch in the event file and, whoever switched (the
 /// LaunchAgent, `switch`, `init` or `doctor --fix`), in Agent Watch's state
 /// file.
-fn record(ctx: &Ctx<'_>, state: &State, switched: &Result<Switch>) {
+fn record(ctx: &Ctx<'_>, state: &State, switched: &Result<Switch>, by: By) {
     if let Ok(s) = switched {
-        note(ctx, s);
+        note(ctx, s, by);
     }
     // What holds the volume now, in Agent Watch's state file, whoever
     // switched: the LaunchAgent, `switch`, `init` or `doctor --fix`.
@@ -1320,18 +1320,18 @@ fn holders(ctx: &Ctx<'_>, procs: &[Proc]) -> String {
 /// A repeat of the last situation (a switch still deferred
 /// a minute later, a volume still not answering) is not an event. Failures
 /// are logged: the switch itself is done.
-pub fn note(ctx: &Ctx<'_>, s: &Switch) {
+pub fn note(ctx: &Ctx<'_>, s: &Switch, by: By) {
     // Asked before the guarded section, which holds the watcher's lock.
     let left = match &s.volume {
         Volume::Hung { mount, .. } => watch::WATCH.has_left(mount),
         _ => false,
     };
-    watch::guarded(|| note_now(ctx, s, left));
+    watch::guarded(|| note_now(ctx, s, left, by));
 }
 
 /// [`note`]; `left`: this process moved the link off the volume that does
 /// not answer.
-fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool) {
+fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool, by: By) {
     let mut ev = Events::load(ctx.fs, &ctx.paths);
     if ev.from_newer_version() {
         ctx.log("the event file is from a newer dev-cache: this switch is not recorded");
@@ -1351,13 +1351,16 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool) {
                     left_volume: left
                         || s.from.as_deref() == Some(Paths::external_target(mount).as_path()),
                 });
+                // A grant is the LaunchAgent's: a terminal is asked in its
+                // own name.
+                let granted = by == By::Agent && access::granted(ctx.fs, &ctx.paths);
+                let why = volume::not_answering(granted);
                 ev.record(
                     now,
                     Kind::Hung,
                     format!(
-                        "{name} does not answer: macOS is likely waiting for an answer to a disk \
-                         access prompt, which may be behind other windows. Until it is \
-                         answered, ~/dev-cache points to the local folder."
+                        "{name} does not answer: {why}. Until it answers, ~/dev-cache points to \
+                         the local folder; builds running then may fail: rerun them."
                     ),
                 );
             }
@@ -1949,12 +1952,17 @@ mod tests {
     }
 
     impl World {
-        /// A switch at `at` that records and shows its events.
+        /// A LaunchAgent switch at `at` that records and shows its events.
         fn noted(&self, at: SystemTime, volume: Volume) -> Switch {
+            self.noted_by(at, volume, By::Agent)
+        }
+
+        /// [`Self::noted`], by `by`.
+        fn noted_by(&self, at: SystemTime, volume: Volume, by: By) -> Switch {
             self.sys.now.set(at);
             let ctx = self.ctx(&MtimeOnly);
             let s = apply(&ctx, &self.state, volume, Duration::ZERO).unwrap();
-            note(&ctx, &s);
+            note(&ctx, &s, by);
             s
         }
 
@@ -1998,7 +2006,8 @@ mod tests {
         w.attach_at("B-1", t0);
         w.noted(t0, w.ready());
         let written = w.cache_file("written-d", t0 + MIN);
-        // macOS waits for an answer to a prompt: the link goes local.
+        // Without a grant, macOS may wait for an answer to dev-cache's own
+        // prompt, or the system may not answer: the link goes local.
         let s = w.noted(t0 + 2 * MIN, w.hung());
         assert_eq!(s.outcome, Outcome::Flipped);
         assert_eq!(w.link(), Some(w.paths.local_target()));
@@ -2006,11 +2015,14 @@ mod tests {
         assert!(hang.left_volume);
         assert_eq!(hang.since, events::secs(t0 + 2 * MIN));
         assert_eq!(w.kinds(), [Kind::Attached, Kind::Hung]);
-        assert!(
-            w.shown()[1].contains("disk access prompt"),
-            "{:?}",
-            w.shown()
-        );
+        let told = &w.shown()[1];
+        for part in [
+            "disk access prompt, which may be behind other windows",
+            "a system service is busy or restarting",
+            "builds running then may fail",
+        ] {
+            assert!(told.contains(part), "{part}: {told}");
+        }
         // Still waiting a minute later: nothing new to tell.
         w.noted(t0 + 3 * MIN, w.hung());
         assert_eq!(w.kinds(), [Kind::Attached, Kind::Hung]);
@@ -2024,6 +2036,38 @@ mod tests {
         assert!(w.events().hang.is_none());
         assert!(w.shown()[2].contains("answers again"), "{:?}", w.shown());
         assert!(w.log().contains("nothing to recover"), "{}", w.log());
+    }
+
+    #[test]
+    fn a_volume_that_stops_answering_with_access_granted_names_the_system_first() {
+        // macOS asks the LaunchAgent nothing once it granted access (seen
+        // 2026-12-22: a restarted fseventsd held up the whole system).
+        let w = World::new();
+        w.attach_at("B-1", w.sys.now.get());
+        access(&w, access::State::Granted, Some("req"));
+        w.noted(w.sys.now.get() + MIN, w.hung());
+        let told = &w.shown()[0];
+        assert!(
+            told.starts_with("devcache does not answer: the disk or macOS is not answering")
+                && told.contains("or a disk access prompt for another program is waiting")
+                && !told.contains("behind other windows"),
+            "{told}"
+        );
+        assert!(told.contains("builds running then may fail"), "{told}");
+    }
+
+    #[test]
+    fn a_grant_tells_nothing_of_a_prompt_for_a_command_from_a_terminal() {
+        // macOS asks about it in its terminal's name.
+        let w = World::new();
+        w.attach_at("B-1", w.sys.now.get());
+        access(&w, access::State::Granted, Some("req"));
+        w.noted_by(w.sys.now.get() + MIN, w.hung(), By::Terminal);
+        let told = &w.shown()[0];
+        assert!(
+            told.contains("behind other windows") && !told.contains("itself was granted"),
+            "{told}"
+        );
     }
 
     impl World {
@@ -2283,7 +2327,7 @@ mod tests {
             // Eject points the link to the local folder first.
             flip(&ctx, &w.paths.local_target()).unwrap();
             let s = apply(&ctx, &w.state, hung.clone(), Duration::ZERO).unwrap();
-            note(&ctx, &s);
+            note(&ctx, &s, By::Agent);
             watch::WATCH.release();
             let left = w.events().hang.unwrap().left_volume;
             Events::remove(&RealFs, &w.paths).unwrap();
@@ -4104,10 +4148,18 @@ mod tests {
         let no_access = Volume::NoAccess { mount: w.mount() };
         // Still waiting: the question is still on screen.
         w.sys.probe_still_waiting.set(true);
-        note(&ctx, &w.switch(no_access.clone(), Duration::ZERO).unwrap());
+        note(
+            &ctx,
+            &w.switch(no_access.clone(), Duration::ZERO).unwrap(),
+            By::Agent,
+        );
         assert!(w.events().hang.is_some());
         w.sys.probe_still_waiting.set(false);
-        note(&ctx, &w.switch(no_access, Duration::ZERO).unwrap());
+        note(
+            &ctx,
+            &w.switch(no_access, Duration::ZERO).unwrap(),
+            By::Agent,
+        );
         assert_eq!(w.events().hang, None);
         assert_eq!(w.events().situation.as_deref(), Some("no-access"));
     }

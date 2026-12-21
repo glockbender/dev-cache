@@ -671,6 +671,7 @@ fn a_sweep_leaves_a_worktree_without_a_manifest_alone() {
     .unwrap();
     assert_eq!(sweep(&w.ctx(), &state(true)).linked, vec![repo]);
     assert!(!pkg_build(&old).exists());
+    assert!(survey(&w.ctx()).unwrap().free.is_empty(), "nor counts it");
 }
 
 #[test]

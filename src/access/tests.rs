@@ -533,6 +533,34 @@ fn a_job_left_behind_that_never_ends_goes_once_nothing_waits_for_it() {
 }
 
 #[test]
+fn a_job_left_behind_that_cannot_be_stopped_is_tried_again_after_the_wait() {
+    let dir = TempDir::new();
+    let paths = test_paths(&dir);
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    // The property list is written anew on the real clock.
+    sys.now.set(std::time::SystemTime::now());
+    let ctx = ctx(&paths, &sys);
+    set_up(&ctx);
+    let [plist, _] = paths.access_probe_files();
+    written(&plist, sys.now.get() - WAIT);
+    *sys.job.borrow_mut() = Some(JobInfo {
+        running: true,
+        runs: 1,
+        last_exit: "(never exited)".to_owned(),
+    });
+    *sys.job_stop_error.borrow_mut() = Some("launchctl bootout did not end within 15s".to_owned());
+    clean(&ctx).unwrap_err();
+    assert_eq!(sys.jobs_stopped.borrow().len(), 1);
+    assert!(plist.exists());
+    // Not at every LaunchAgent run: each try may cost 15 s under the lock.
+    clean(&ctx).unwrap();
+    assert_eq!(sys.jobs_stopped.borrow().len(), 1);
+    sys.now.set(std::time::SystemTime::now() + WAIT);
+    clean(&ctx).unwrap_err();
+    assert_eq!(sys.jobs_stopped.borrow().len(), 2);
+}
+
+#[test]
 fn a_grant_keeps_since_when_access_is_what_it_is() {
     let dir = TempDir::new();
     let paths = test_paths(&dir);

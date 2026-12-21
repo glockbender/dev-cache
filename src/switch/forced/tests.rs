@@ -296,8 +296,10 @@ fn with_no_look_before_the_flip_no_build_is_called_late() {
 #[test]
 fn a_look_after_the_flip_that_fails_is_reported_as_unknown() {
     let w = World::new();
+    // The third read: after the look that clears the way and the one before
+    // the flip.
     w.sys.table_changes.borrow_mut().push((
-        w.sys.table_reads.get() + 2,
+        w.sys.table_reads.get() + 3,
         TableChange::Fails("ps: timed out".into()),
     ));
     let s = w.force(&never).unwrap();
@@ -474,7 +476,10 @@ fn with_a_recovery_owed_a_writer_ps_does_not_show_yet_is_looked_for_again() {
     assert!(matches!(&s.outcome, Outcome::Deferred(p) if p[0].pid == 3));
     assert_eq!(code(&s), Some("held".to_owned()));
     assert!(s.recovery.is_none(), "nothing recovered under it");
-    assert_eq!(w.sys.lsof_runs.get() - before, ROUNDS + 1);
+    // One lsof for each of the forced switch's rounds; Agent Watch's record
+    // then asks lsof where go holds its file, under the local folder and
+    // the volume's, rather than calling it running.
+    assert_eq!(w.sys.lsof_runs.get() - before, ROUNDS + 3);
     // Once ps shows it, it is asked about.
     w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
     let asked = Cell::new(0);

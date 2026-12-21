@@ -88,26 +88,32 @@ pub struct Switch {
 /// They are those of the set-up tools the switch does not wait for (see
 /// [`crate::tools::Tool::switch_waits`]). One the flip caught may have
 /// failed once, with an error of its own (`package fmt is not in std`, a
-/// file not found under `~/dev-cache`); run again, it passes.
+/// file not found under `~/dev-cache`); run again, it passes. When the link
+/// left the volume earlier in the same run (for the recovery of a disk
+/// attached again unnoticed, or for an eject that then did not unmount),
+/// those that ran across that move are named too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Crossed {
     /// When the link moved, in whole seconds since 1970, rounded up as
     /// `flipped_at` gives it.
     pub at: i64,
-    /// What ran then.
-    pub ran: Ran,
+    /// When the link left the volume earlier in the same run, as `at`.
+    pub left_at: Option<i64>,
+    /// What ran then, oldest first.
+    pub ran: Vec<ProcInfo>,
     /// `at` on this Mac's clock, `HH:MM:SS`, for people. Not in the JSON:
     /// whoever reads the record back asks the clock again.
     pub clock: Option<String>,
 }
 
-/// What a look for the commands around a flip found.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Ran {
-    /// These, from `ps` right before the flip or right after it.
-    Listed(Vec<ProcInfo>),
-    /// Neither look worked, for this reason.
-    Unknown(String),
+/// The move off the volume earlier in a run that then moves the link back:
+/// when, and the Go commands the look right before it found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Departure {
+    /// As [`Crossed::at`].
+    pub at: i64,
+    /// As [`Crossed::ran`].
+    pub ran: Vec<ProcInfo>,
 }
 
 /// How many commands an event's text names: it is shown as a
@@ -115,29 +121,27 @@ pub enum Ran {
 const NAMED: usize = 5;
 
 impl Crossed {
-    /// The JSON form, as the switch, the event file and `status` give it:
-    /// `{at, processes}`, the processes `null` when no look worked.
+    /// The JSON form, as the switch, eject, the event file and `status`
+    /// give it: `{at, left_at, processes}`.
     #[must_use]
     pub fn to_json(&self) -> Json {
         Json::obj([
             ("at", Json::Int(self.at)),
+            ("left_at", self.left_at.map_or(Json::Null, Json::Int)),
             (
                 "processes",
-                match &self.ran {
-                    Ran::Listed(procs) => Json::Arr(
-                        procs
-                            .iter()
-                            .map(|p| {
-                                Json::obj([
-                                    ("pid", Json::Int(i64::from(p.pid))),
-                                    ("name", Json::str(p.name())),
-                                    ("started_at", Json::Int(p.started_at)),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                    Ran::Unknown(_) => Json::Null,
-                },
+                Json::Arr(
+                    self.ran
+                        .iter()
+                        .map(|p| {
+                            Json::obj([
+                                ("pid", Json::Int(i64::from(p.pid))),
+                                ("name", Json::str(p.name())),
+                                ("started_at", Json::Int(p.started_at)),
+                            ])
+                        })
+                        .collect(),
+                ),
             ),
         ])
     }
@@ -146,25 +150,24 @@ impl Crossed {
     #[must_use]
     pub fn from_json(json: &Json) -> Option<Self> {
         let at = json.get("at")?.as_i64()?;
-        let ran = match json.get("processes")? {
-            Json::Null => Ran::Unknown("ps failed".to_owned()),
-            list => Ran::Listed(
-                list.as_array()?
-                    .iter()
-                    .map(|p| {
-                        Some(ProcInfo {
-                            pid: u32::try_from(p.get("pid")?.as_i64()?).ok()?,
-                            ppid: 0,
-                            uid: 0,
-                            started_at: p.get("started_at")?.as_i64()?,
-                            path: p.get("name")?.as_str()?.to_owned(),
-                        })
-                    })
-                    .collect::<Option<Vec<_>>>()?,
-            ),
-        };
+        let left_at = json.get("left_at").and_then(Json::as_i64);
+        let ran = json
+            .get("processes")?
+            .as_array()?
+            .iter()
+            .map(|p| {
+                Some(ProcInfo {
+                    pid: u32::try_from(p.get("pid")?.as_i64()?).ok()?,
+                    ppid: 0,
+                    uid: 0,
+                    started_at: p.get("started_at")?.as_i64()?,
+                    path: p.get("name")?.as_str()?.to_owned(),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
         Some(Self {
             at,
+            left_at,
             ran,
             clock: None,
         })
@@ -184,36 +187,44 @@ impl Crossed {
         list.join(", ")
     }
 
-    /// What ran across the move, for a line that follows the time of the
-    /// move; `None` when the look found nothing.
+    /// The line for people that follows `lead`, the move and its time:
+    /// when the link left the volume first, and what ran.
     #[must_use]
-    pub fn ran_text(&self) -> Option<String> {
-        match &self.ran {
-            Ran::Listed(procs) if procs.is_empty() => None,
-            Ran::Listed(procs) => Some(format!(
-                "while these Go commands ran: {}; one that failed then can simply be rerun",
-                Self::named(procs, usize::MAX)
-            )),
-            Ran::Unknown(e) => Some(format!(
-                "dev-cache could not list the Go commands running then ({e}); one that failed \
-                 then can simply be rerun"
-            )),
+    pub fn line(&self, lead: &str) -> String {
+        let after = self.left_at.map_or_else(String::new, |left| {
+            let secs = (self.at - left).max(0);
+            let span = if secs < 120 {
+                format!("{secs} s")
+            } else {
+                format!("{} min", secs / 60)
+            };
+            format!(", {span} after leaving the volume")
+        });
+        if self.ran.is_empty() {
+            format!("{lead}{after}; no Go command ran then")
+        } else {
+            format!(
+                "{lead}{after}{} while these Go commands ran: {}; one that failed then can \
+                 simply be rerun",
+                if after.is_empty() { "" } else { "," },
+                Self::named(&self.ran, usize::MAX)
+            )
         }
     }
 
-    /// The sentence the `attached` event adds; `None` when the look found
-    /// nothing.
+    /// The sentence the `attached` event adds; `None` when nothing ran.
     fn event_text(&self) -> Option<String> {
-        match &self.ran {
-            Ran::Listed(procs) if procs.is_empty() => None,
-            Ran::Listed(procs) => Some(format!(
-                "Go commands that ran across the move may fail once; rerun them: {}.",
-                Self::named(procs, NAMED)
-            )),
-            Ran::Unknown(_) => {
-                Some("A Go command running across the move may fail once; rerun it.".to_owned())
-            }
-        }
+        (!self.ran.is_empty()).then(|| {
+            format!(
+                "Go commands that ran across the {} may fail once; rerun them: {}.",
+                if self.left_at.is_some() {
+                    "moves"
+                } else {
+                    "move"
+                },
+                Self::named(&self.ran, NAMED)
+            )
+        })
     }
 }
 
@@ -302,12 +313,15 @@ impl Switch {
             }
         });
         if let Some(c) = &self.crossed
-            && let Some(ran) = c.ran_text()
+            && !c.ran.is_empty()
         {
-            lines.push(c.clock.as_ref().map_or_else(
-                || format!("moved {ran}"),
-                |clock| format!("moved at {clock} {ran}"),
-            ));
+            lines.push(
+                c.line(
+                    &c.clock
+                        .as_ref()
+                        .map_or_else(|| "moved".to_owned(), |clock| format!("moved at {clock}")),
+                ),
+            );
         }
         lines.push(format!("volume: {}", self.volume.describe()));
         lines
@@ -941,38 +955,105 @@ pub fn wait_for_builds(
 /// folder change halfway can link outputs from both. Go builds may go on:
 /// Go's caches are content-addressed, and with the link local a Go command
 /// reaches the volume only through a file it already holds open, which the
-/// wait that follows looks for before the recovery. Returns whether the
-/// link moved; when it did not, the outcome is set.
+/// wait that follows looks for before the recovery. Returns the move, for
+/// the move back to name the Go commands that ran across it; when the link
+/// did not move, `None`, with the outcome set.
 fn leave_volume(
     ctx: &Ctx<'_>,
     state: &State,
     result: &mut Switch,
     local: &Path,
     wait: Duration,
-) -> Result<bool> {
+) -> Result<Option<Departure>> {
     let names = unmixable_writers(state);
+    let held = |result: &mut Switch, busy: Vec<Proc>| {
+        ctx.log(&format!(
+            "the recovery of a disk attached again waits for {}",
+            describe_procs(&busy)
+        ));
+        result.outcome = Outcome::Deferred(busy);
+        result.recovery_waits = true;
+    };
     if !names.is_empty() {
         match wait_for_builds(ctx, &names, &result.to, ctx.sys.now() + wait)? {
             Builds::Done => {}
             Builds::Running(busy) => {
-                ctx.log(&format!(
-                    "the recovery of a disk attached again waits for {}",
-                    describe_procs(&busy)
-                ));
-                result.outcome = Outcome::Deferred(busy);
-                result.recovery_waits = true;
-                return Ok(false);
+                held(result, busy);
+                return Ok(None);
             }
             Builds::VolumeGone => {
                 flip(ctx, local)?;
                 result.to = local.to_path_buf();
                 result.outcome = Outcome::Flipped;
-                return Ok(false);
+                return Ok(None);
             }
         }
     }
+    let ran = match look(ctx, &crossing_writers(state), &names)? {
+        Looked::Held(busy) => {
+            held(result, busy);
+            return Ok(None);
+        }
+        Looked::Clear(ran) => ran,
+    };
     flip(ctx, local)?;
-    Ok(true)
+    Ok(Some(Departure {
+        at: flip_time(ctx),
+        ran,
+    }))
+}
+
+/// What the look right before a flip found.
+pub(crate) enum Looked {
+    /// Nothing that holds the flip; these commands run on across it.
+    Clear(Vec<ProcInfo>),
+    /// These hold the flip: they started after the wait for them ended.
+    Held(Vec<Proc>),
+}
+
+/// Looks at the processes right before a flip of the link, for those named
+/// `crossing`, which run on across it (Go's: the move names them), and
+/// those named `holders`, which hold it. Reading the table for the first
+/// takes time, up to `ps`'s timeout, and a holder that starts meanwhile,
+/// after the wait for holders ended, would see its folder change halfway:
+/// so they are looked for after it, as the waits look for them, and
+/// nothing but writing the link comes between that and the flip. With
+/// nothing to name it reads nothing.
+///
+/// # Errors
+/// When `ps` fails: the flip waits for a look that works, as it waits for
+/// a wait that works.
+pub(crate) fn look(ctx: &Ctx<'_>, crossing: &[&str], holders: &[&str]) -> Result<Looked> {
+    if crossing.is_empty() {
+        return Ok(Looked::Clear(Vec::new()));
+    }
+    let table = ctx.sys.process_table()?;
+    if !holders.is_empty() {
+        let mut held = ctx.sys.processes_named(holders)?;
+        if !held.is_empty() {
+            held.sort();
+            return Ok(Looked::Held(held));
+        }
+    }
+    Ok(Looked::Clear(
+        table
+            .into_iter()
+            .filter(|p| crossing.contains(&p.name()))
+            .collect(),
+    ))
+}
+
+/// When the link last moved, as `flipped_at` gives it, or now when its
+/// time cannot be read.
+pub(crate) fn flip_time(ctx: &Ctx<'_>) -> i64 {
+    flipped_at(ctx).unwrap_or_else(|_| {
+        seconds_up(
+            ctx.sys
+                .now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or(Duration::ZERO),
+        )
+    })
 }
 
 /// What keeps a flip to the volume waiting: processes, or an `lsof` that
@@ -1406,10 +1487,17 @@ pub fn apply(ctx: &Ctx<'_>, state: &State, volume: Volume, wait: Duration) -> Re
     // From the first wait on: a disk attached again unnoticed may first
     // wait for builds before the link leaves the volume.
     let mut deadline = None;
-    apply_with(ctx, state, volume, wait, &mut |result, recovering| {
-        let deadline = *deadline.get_or_insert_with(|| ctx.sys.now() + wait);
-        wait_until_idle(ctx, state, result, recovering, deadline)
-    })
+    apply_with(
+        ctx,
+        state,
+        volume,
+        wait,
+        &awaited_writers(state),
+        &mut |result, recovering| {
+            let deadline = *deadline.get_or_insert_with(|| ctx.sys.now() + wait);
+            wait_until_idle(ctx, state, result, recovering, deadline)
+        },
+    )
 }
 
 /// What clears the way for a flip onto the volume: given the switch so far
@@ -1419,12 +1507,14 @@ type Idle<'a> = dyn FnMut(&mut Switch, Option<&Path>) -> Result<bool> + 'a;
 
 /// [`apply`], with `idle` clearing the way for a flip onto the volume;
 /// `wait` bounds the wait for Cargo builds before the link leaves a disk
-/// attached again unnoticed.
+/// attached again unnoticed. Processes named `holders` that the look right
+/// before the flip finds, started after `idle` cleared the way, defer it.
 fn apply_with(
     ctx: &Ctx<'_>,
     state: &State,
     volume: Volume,
     wait: Duration,
+    holders: &[&str],
     idle: &mut Idle<'_>,
 ) -> Result<Switch> {
     let local = ctx.paths.local_target();
@@ -1453,13 +1543,15 @@ fn apply_with(
     };
     let (mount, uuid) = (mount.clone(), uuid.clone());
     settle_cleared_flag(ctx, &mount, &uuid)?;
+    let mut departure = None;
     if from.as_deref() == Some(desired.as_path()) {
         ensure_target(ctx, &desired, state)?;
         if !mark_seen(ctx, &mount, &uuid)? {
             return Ok(result);
         }
         result.reattached = true;
-        if !leave_volume(ctx, state, &mut result, &local, wait)? {
+        departure = leave_volume(ctx, state, &mut result, &local, wait)?;
+        if departure.is_none() {
             return Ok(result);
         }
         from = Some(local.clone());
@@ -1506,80 +1598,98 @@ fn apply_with(
             return Ok(result);
         }
     }
-    ensure_target(ctx, &desired, state)?;
-    mark_dirty(ctx, &mount, &uuid)?;
     // Go commands run on across the flip: a look on each side of it names
     // them. Off the local folder only: with the link missing or elsewhere,
-    // no command used it.
+    // no command used it. The look comes before the flag: a flip it defers
+    // leaves the volume as clean as it found it.
     let names = if waits {
         crossing_writers(state)
     } else {
         Vec::new()
     };
-    let before = (!names.is_empty()).then(|| ctx.sys.process_table());
+    let before = match look(ctx, &names, holders)? {
+        Looked::Held(busy) => {
+            ctx.log(&format!(
+                "switch deferred: {} started just before the move",
+                describe_procs(&busy)
+            ));
+            result.to = local;
+            result.outcome = Outcome::Deferred(busy);
+            return Ok(result);
+        }
+        Looked::Clear(ran) => ran,
+    };
+    ensure_target(ctx, &desired, state)?;
+    mark_dirty(ctx, &mount, &uuid)?;
     flip(ctx, &desired)?;
     result.outcome = Outcome::Flipped;
-    if let Some(before) = before {
-        result.crossed = Some(crossed(ctx, &names, before));
+    if !names.is_empty() {
+        result.crossed = Some(crossed(ctx, &names, departure, before));
     }
     Ok(result)
 }
 
-/// The commands named `names` that ran across the flip just made: in the
-/// process table read right `before` it, or started no later than it in one
-/// read right after. A command the flip made fail may be gone by then; one
-/// started in the flip's second counts, as in `flipped_at`. A look that
-/// fails is logged; with both failing, what ran is not known.
-fn crossed(ctx: &Ctx<'_>, names: &[&str], before: Result<Vec<ProcInfo>>) -> Crossed {
-    let at = flipped_at(ctx).unwrap_or_else(|_| {
-        seconds_up(
-            ctx.sys
-                .now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or(Duration::ZERO),
-        )
-    });
-    let after = ctx.sys.process_table();
-    let mut failed = None;
+/// The commands named `names` that ran across the flip just made: those
+/// the look right `before` it found, or one read right after it found
+/// started no later than it, and those the look before the `departure`
+/// found, the move off the volume earlier in the same run. A command the
+/// flip made fail may be gone by then; one started in the flip's second
+/// counts, as in `flipped_at`. A read after the flip that fails is logged:
+/// the look before it stands.
+pub(crate) fn crossed(
+    ctx: &Ctx<'_>,
+    names: &[&str],
+    departure: Option<Departure>,
+    before: Vec<ProcInfo>,
+) -> Crossed {
+    let at = flip_time(ctx);
+    let after = match ctx.sys.process_table() {
+        Ok(table) => table,
+        Err(e) => {
+            ctx.log(&format!(
+                "could not list the Go commands running after the move: {e}"
+            ));
+            Vec::new()
+        }
+    };
+    let left_at = departure.as_ref().map(|d| d.at);
     let mut ran: Vec<ProcInfo> = Vec::new();
-    for (look, table) in [("before", before), ("after", after)] {
-        match table {
-            Ok(table) => {
-                for p in table {
-                    let new = !ran
-                        .iter()
-                        .any(|r| r.pid == p.pid && r.started_at == p.started_at);
-                    if names.contains(&p.name()) && p.started_at <= at && new {
-                        ran.push(p);
-                    }
-                }
-            }
-            Err(e) => {
-                ctx.log(&format!(
-                    "could not list the Go commands running {look} the move: {e}"
-                ));
-                failed = Some(e.message().to_owned());
-            }
+    let earlier = departure.map(|d| d.ran).unwrap_or_default();
+    for p in earlier.into_iter().chain(before).chain(after) {
+        let new = !ran
+            .iter()
+            .any(|r| r.pid == p.pid && r.started_at == p.started_at);
+        if names.contains(&p.name()) && p.started_at <= at && new {
+            ran.push(p);
         }
     }
     ran.sort_by_key(|p| (p.started_at, p.pid));
-    let ran = match failed {
-        Some(e) if ran.is_empty() => Ran::Unknown(e),
-        _ => Ran::Listed(ran),
-    };
-    if let Ran::Listed(procs) = &ran
-        && !procs.is_empty()
-    {
+    if !ran.is_empty() {
         ctx.log(&format!(
             "moved while these Go commands ran: {}",
-            Crossed::named(procs, usize::MAX)
+            Crossed::named(&ran, usize::MAX)
         ));
     }
     Crossed {
         clock: ctx.sys.local_clock(at),
         at,
+        left_at,
         ran,
     }
+}
+
+/// Keeps `crossed` in the event file, for `status`, from a move that
+/// records no event of its own (eject's move back).
+pub(crate) fn note_crossed(ctx: &Ctx<'_>, crossed: &Crossed) {
+    watch::guarded(|| {
+        let mut ev = Events::load(ctx.fs, &ctx.paths);
+        ev.crossed = Some(crossed.to_json());
+        if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
+            ctx.log(&format!(
+                "could not record the Go commands across the move: {e}"
+            ));
+        }
+    });
 }
 
 /// Waits until `deadline` for [`busy`] to find nothing. Returns whether it
@@ -2506,7 +2616,78 @@ mod tests {
         assert_eq!(w.link(), Some(w.external()));
         assert_eq!(s.recovery.unwrap().recent, 1);
         assert!(!cut.exists());
-        assert_eq!(s.crossed.unwrap().ran, Ran::Listed(vec![go_info(8, 1_000)]));
+        let crossed = s.crossed.unwrap();
+        assert_eq!(crossed.ran, vec![go_info(8, 1_000)]);
+        assert!(crossed.left_at.is_some_and(|l| l <= crossed.at));
+    }
+
+    #[test]
+    fn a_go_command_that_ran_only_across_the_move_off_an_unnoticed_reattach_is_named() {
+        // It failed when the link left the volume, and ended before the
+        // move back: the record of the move back names it all the same.
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.switch_at(t0, w.ready()).unwrap();
+        let seen = t0 + DAY;
+        w.switch_at(seen, w.ready()).unwrap();
+        w.attach_at("B-1", seen + 40 * SEC);
+        w.sys.table.borrow_mut().push(go_info(8, 1_000));
+        let reads = w.sys.table_reads.get();
+        w.sys
+            .table_changes
+            .borrow_mut()
+            .push((reads + 2, TableChange::End(8)));
+        let s = w.switch_at(seen + MIN, w.ready()).unwrap();
+        assert_eq!(s.outcome, Outcome::Flipped);
+        let crossed = s.crossed.clone().unwrap();
+        assert_eq!(crossed.ran, vec![go_info(8, 1_000)]);
+        assert!(crossed.left_at.is_some());
+        // The first look came before the move off the volume, the second
+        // before the move back, the third after it.
+        let links = w.sys.table_links.borrow()[reads..].to_vec();
+        assert_eq!(
+            links,
+            vec![
+                Some(w.external()),
+                Some(w.paths.local_target()),
+                Some(w.external())
+            ]
+        );
+        assert!(
+            s.lines().iter().any(
+                |l| l.contains("after leaving the volume, while these Go commands ran: go (8)")
+            ),
+            "{:?}",
+            s.lines()
+        );
+    }
+
+    #[test]
+    fn a_cargo_build_the_look_before_leaving_an_unnoticed_reattach_finds_holds_it() {
+        let w = World::new().with_cargo();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.switch_at(t0, w.ready()).unwrap();
+        let seen = t0 + DAY;
+        w.switch_at(seen, w.ready()).unwrap();
+        w.attach_at("B-1", seen + 40 * SEC);
+        // Started after the wait for builds read `ps`.
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 6,
+            name: "cargo".into(),
+        });
+        w.sys.procs_start_after.set(1);
+        let s = w.switch_at(seen + MIN, w.ready()).unwrap();
+        assert_eq!(
+            s.outcome,
+            Outcome::Deferred(vec![Proc {
+                pid: 6,
+                name: "cargo".into()
+            }])
+        );
+        assert!(s.recovery_waits);
+        assert_eq!(w.link(), Some(w.external()));
     }
 
     #[test]
@@ -3160,7 +3341,7 @@ mod tests {
             .extend([proc(7, "go"), proc(8, "cargo")]);
         let local = w.paths.local_target();
         // A program `go run` started again runs mapped from the build cache
-        // (the case that held the switch for a quarter of an hour); Go's own
+        // (the case that held the switch for 24 minutes); Go's own
         // files there, and a module a compiler reads, hold nothing either.
         w.sys
             .mapped
@@ -3234,30 +3415,39 @@ mod tests {
             .table
             .borrow_mut()
             .extend([go_info(8, 2_000), go_info(7, 1_000), cargo]);
-        w.sys
-            .table_changes
-            .borrow_mut()
-            .extend([(2, TableChange::End(7)), (2, TableChange::Start(later))]);
+        // One that started before the flip, but that `ps` listed only
+        // after it.
+        w.sys.table_changes.borrow_mut().extend([
+            (2, TableChange::End(7)),
+            (2, TableChange::Start(later)),
+            (2, TableChange::Start(go_info(5, 1_500))),
+        ]);
         let s = w.noted(t0 + MIN, w.ready());
         assert_eq!(s.outcome, Outcome::Flipped);
+        // A look on each side of the flip.
+        assert_eq!(
+            *w.sys.table_links.borrow(),
+            vec![Some(w.paths.local_target()), Some(w.external())]
+        );
         let crossed = s.crossed.clone().unwrap();
         assert_eq!(
             crossed.ran,
-            Ran::Listed(vec![go_info(7, 1_000), go_info(8, 2_000)])
+            vec![go_info(7, 1_000), go_info(5, 1_500), go_info(8, 2_000)]
         );
         assert_eq!(crossed.at, flipped_at(&w.ctx(&RealFs)).unwrap());
+        assert_eq!(crossed.left_at, None);
         let clock = crossed.clock.clone().unwrap();
         assert!(
             s.lines().contains(&format!(
-                "moved at {clock} while these Go commands ran: go (7), go (8); one that failed \
-                 then can simply be rerun"
+                "moved at {clock} while these Go commands ran: go (7), go (5), go (8); one that \
+                 failed then can simply be rerun"
             )),
             "{:?}",
             s.lines()
         );
         let json = s.to_json();
         let procs = json.get("crossed").unwrap().get("processes").unwrap();
-        assert_eq!(procs.as_array().unwrap().len(), 2);
+        assert_eq!(procs.as_array().unwrap().len(), 3);
         assert_eq!(
             procs.as_array().unwrap()[0]
                 .get("started_at")
@@ -3267,7 +3457,8 @@ mod tests {
         );
         assert!(
             w.shown().last().unwrap().ends_with(
-                "Go commands that ran across the move may fail once; rerun them: go (7), go (8)."
+                "Go commands that ran across the move may fail once; rerun them: go (7), go (5), \
+                 go (8)."
             ),
             "{:?}",
             w.shown()
@@ -3278,7 +3469,7 @@ mod tests {
         assert_eq!(back.to_json(), crossed.to_json());
         assert!(
             w.log()
-                .contains("moved while these Go commands ran: go (7), go (8)")
+                .contains("moved while these Go commands ran: go (7), go (5), go (8)")
         );
     }
 
@@ -3292,7 +3483,7 @@ mod tests {
             .borrow_mut()
             .extend((1..=12).map(|pid| go_info(pid, i64::from(pid))));
         let s = w.noted(t0 + MIN, w.ready());
-        assert!(matches!(&s.crossed.unwrap().ran, Ran::Listed(p) if p.len() == 12));
+        assert_eq!(s.crossed.unwrap().ran.len(), 12);
         assert!(
             w.shown()
                 .last()
@@ -3304,45 +3495,20 @@ mod tests {
     }
 
     #[test]
-    fn with_ps_failing_on_both_sides_of_the_flip_what_ran_is_not_known() {
+    fn a_look_before_the_flip_that_fails_holds_it_and_one_after_it_does_not() {
         let w = World::new();
         let t0 = w.sys.now.get();
         w.noted(t0, Volume::Absent);
         *w.sys.table_error.borrow_mut() = Some("ps did not end within 10s".into());
-        let s = w.noted(t0 + MIN, w.ready());
-        assert_eq!(
-            s.outcome,
-            Outcome::Flipped,
-            "the switch is done all the same"
-        );
-        let crossed = s.crossed.clone().unwrap();
-        assert_eq!(
-            crossed.ran,
-            Ran::Unknown("ps did not end within 10s".into())
-        );
-        assert_eq!(
-            s.to_json().get("crossed").unwrap().get("processes"),
-            Some(&Json::Null)
-        );
+        w.sys.now.set(t0 + MIN);
+        let e = w.switch(w.ready(), Duration::ZERO).unwrap_err();
+        assert!(e.message().contains("ps did not end within 10s"), "{e}");
+        assert_eq!(w.link(), Some(w.paths.local_target()));
         assert!(
-            s.lines().iter().any(|l| l.contains(
-                "could not list the Go commands running then (ps did not end within 10s)"
-            )),
-            "{:?}",
-            s.lines()
+            !dirty_flag(&w.mount()).exists(),
+            "the volume is left as it was found"
         );
-        assert!(
-            w.shown()
-                .last()
-                .unwrap()
-                .ends_with("may fail once; rerun it.")
-        );
-        assert!(
-            w.log()
-                .contains("could not list the Go commands running before the move")
-        );
-        // One look that works is enough.
-        w.noted(t0 + 2 * MIN, Volume::Absent);
+        // A look that fails after the flip leaves the one before it.
         *w.sys.table_error.borrow_mut() = None;
         w.sys.table.borrow_mut().push(go_info(7, 1_000));
         w.sys.table_changes.borrow_mut().push((
@@ -3350,7 +3516,46 @@ mod tests {
             TableChange::Fails("ps failed".into()),
         ));
         let s = w.noted(t0 + 3 * MIN, w.ready());
-        assert_eq!(s.crossed.unwrap().ran, Ran::Listed(vec![go_info(7, 1_000)]));
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert_eq!(s.crossed.unwrap().ran, vec![go_info(7, 1_000)]);
+        assert!(
+            w.log()
+                .contains("could not list the Go commands running after the move: ps failed")
+        );
+    }
+
+    #[test]
+    fn a_cargo_build_the_look_before_the_flip_finds_defers_it_and_leaves_the_volume_clean() {
+        // It started after the wait for builds read `ps`: the flip would
+        // change its folder halfway.
+        let w = World::new().with_cargo();
+        let t0 = w.sys.now.get();
+        w.noted(t0, Volume::Absent);
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 6,
+            name: "cargo".into(),
+        });
+        w.sys.procs_start_after.set(1);
+        let s = w.noted(t0 + MIN, w.ready());
+        assert_eq!(
+            s.outcome,
+            Outcome::Deferred(vec![Proc {
+                pid: 6,
+                name: "cargo".into()
+            }])
+        );
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert!(!dirty_flag(&w.mount()).exists());
+        assert!(
+            w.log()
+                .contains("switch deferred: cargo (6) started just before the move")
+        );
+        // Once it ends, the next run moves the link without a recovery.
+        w.sys.procs.borrow_mut().clear();
+        let s = w.noted(t0 + 2 * MIN, w.ready());
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert!(s.recovery.is_none());
+        assert_eq!(w.link(), Some(w.external()));
     }
 
     #[test]

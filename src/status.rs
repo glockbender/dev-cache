@@ -161,10 +161,7 @@ impl Status {
             .clock
             .as_ref()
             .map_or_else(|| ago.clone(), |clock| format!("at {clock} ({ago})"));
-        c.ran_text().map_or_else(
-            || format!("moved onto the volume {when}; no Go command ran then"),
-            |ran| format!("moved onto the volume {when} {ran}"),
-        )
+        c.line(&format!("moved onto the volume {when}"))
     }
 }
 
@@ -515,11 +512,12 @@ mod tests {
             started_at,
             path: "/usr/local/go/bin/go".into(),
         };
-        let record = |ran: switch::Ran, at: i64| {
+        let record = |ran: Vec<crate::sys::ProcInfo>, at: i64, left_at: Option<i64>| {
             Events {
                 crossed: Some(
                     switch::Crossed {
                         at,
+                        left_at,
                         ran,
                         clock: None,
                     }
@@ -535,7 +533,7 @@ mod tests {
                 .set(UNIX_EPOCH + Duration::from_secs(u64::try_from(at + secs).unwrap()));
         };
         let clock = crate::sys::Sys::local_clock(&sys, at).unwrap();
-        record(switch::Ran::Listed(vec![go(7, 1), go(8, 2)]), at);
+        record(vec![go(7, 1), go(8, 2)], at, None);
         later(95);
         let s = run(&ctx).unwrap();
         let line = format!(
@@ -552,22 +550,27 @@ mod tests {
         );
         // Nothing ran: the time still tells a session that a failure then
         // had another cause.
-        record(switch::Ran::Listed(Vec::new()), at);
+        record(Vec::new(), at, None);
         later(600);
         let line = format!("moved onto the volume at {clock} (10 min ago); no Go command ran then");
         assert!(run(&ctx).unwrap().lines().contains(&line));
-        record(switch::Ran::Unknown("ps failed".into()), at);
-        assert!(
-            run(&ctx)
-                .unwrap()
-                .lines()
-                .iter()
-                .any(|l| l.contains("could not list the Go commands running then"))
+        // Left for a recovery first: those that ran across that move count.
+        record(vec![go(7, 1)], at, Some(at - 130));
+        let line = format!(
+            "moved onto the volume at {clock} (10 min ago), 2 min after leaving the volume, \
+             while these Go commands ran: go (7); one that failed then can simply be rerun"
         );
+        assert!(run(&ctx).unwrap().lines().contains(&line));
+        record(Vec::new(), at, Some(at - 30));
+        let line = format!(
+            "moved onto the volume at {clock} (10 min ago), 30 s after leaving the volume; no \
+             Go command ran then"
+        );
+        assert!(run(&ctx).unwrap().lines().contains(&line));
         // A record of another flip, or a link elsewhere, says nothing.
-        record(switch::Ran::Listed(vec![go(7, 1)]), at - 5);
+        record(vec![go(7, 1)], at - 5, None);
         assert_eq!(run(&ctx).unwrap().moved, None);
-        record(switch::Ran::Listed(vec![go(7, 1)]), at);
+        record(vec![go(7, 1)], at, None);
         std::fs::remove_file(paths.link()).unwrap();
         std::fs::create_dir_all(paths.local_target()).unwrap();
         std::os::unix::fs::symlink(paths.local_target(), paths.link()).unwrap();

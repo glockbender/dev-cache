@@ -175,11 +175,13 @@ pub fn force(ctx: &Ctx<'_>, state: &State, volume: Volume, confirm: Confirm<'_>)
     // Whether it looked for holders before the flip and found none: with
     // the link missing or elsewhere, nothing is looked for.
     let mut looked = false;
+    // A build that starts just before the flip is told by `late`, after it.
     let mut switched = apply_with(
         ctx,
         state,
         volume,
         Duration::ZERO,
+        &[],
         &mut |result, recovering| {
             clear(
                 ctx,

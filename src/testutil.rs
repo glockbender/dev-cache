@@ -241,6 +241,10 @@ pub struct FakeSys {
     pub table_changes: RefCell<Vec<(usize, TableChange)>>,
     /// How many times `process_table` was read.
     pub table_reads: Cell<usize>,
+    /// Where `~/dev-cache` pointed at each read of `process_table`.
+    pub table_links: RefCell<Vec<Option<PathBuf>>>,
+    /// `~/dev-cache`.
+    link: PathBuf,
     /// Whether `process_table` fails once a signal was sent.
     pub ps_fails_after_a_signal: Cell<bool>,
     /// Working folders with nothing else open in them: (folder, process).
@@ -369,6 +373,8 @@ impl FakeSys {
             table_error: RefCell::default(),
             table_changes: RefCell::default(),
             table_reads: Cell::new(0),
+            table_links: RefCell::default(),
+            link: home.join("dev-cache"),
             ps_fails_after_a_signal: Cell::new(false),
             working: RefCell::default(),
             mapped: RefCell::default(),
@@ -713,6 +719,9 @@ impl Sys for FakeSys {
     fn process_table(&self) -> Result<Vec<ProcInfo>> {
         let read = self.table_reads.get() + 1;
         self.table_reads.set(read);
+        self.table_links
+            .borrow_mut()
+            .push(std::fs::read_link(&self.link).ok());
         let due: Vec<TableChange> = self
             .table_changes
             .borrow()

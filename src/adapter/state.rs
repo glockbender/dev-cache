@@ -149,6 +149,9 @@ pub fn remove(ctx: &Ctx<'_>) {
 pub fn held_after(ctx: &Ctx<'_>, state: &State, s: &Switch) -> Held {
     let names = switch::writers(state);
     if let Outcome::Deferred(busy) = &s.outcome {
+        // Go's commands hold the switch only through a file they write on
+        // the volume before its recovery: told by that file, not as running.
+        let awaited = switch::awaited_writers(state);
         let mut looked = vec![ctx.paths.local_target()];
         if let (true, Volume::Ready { mount, .. }) = (s.recovery_waits, &s.volume) {
             looked.push(Paths::external_target(mount));
@@ -159,7 +162,7 @@ pub fn held_after(ctx: &Ctx<'_>, state: &State, s: &Switch) -> Held {
             } else {
                 "switch"
             },
-            list: holdings(ctx, &names, busy, &looked),
+            list: holdings(ctx, &awaited, busy, &looked),
             lsof_failed: s.lsof_failed.clone(),
         };
     }

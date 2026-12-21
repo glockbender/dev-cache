@@ -515,6 +515,35 @@ fn a_recovery_held_by_a_writer_says_so_and_since_when() {
 }
 
 #[test]
+fn a_go_command_holding_a_recovery_is_named_by_the_file_it_writes() {
+    // Go holds no switch by running: only through a file it writes on the
+    // volume before its recovery, the file Agent Watch shows.
+    let w = World::new();
+    w.run(T0, w.ready());
+    w.run(T0 + MIN, Volume::Absent);
+    w.go(8);
+    let file = Paths::external_target(&w.mount()).join("go-build/x");
+    w.sys.open.borrow_mut().push((
+        file.clone(),
+        Proc {
+            pid: 8,
+            name: "go".into(),
+        },
+    ));
+    let s = w.run(T0 + 2 * MIN, w.ready());
+    assert!(s.recovery_waits);
+    let list = w.at_path(&["held_by", "list"]);
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0].get("name").unwrap().as_str(), Some("go"));
+    assert_eq!(list[0].get("mode").unwrap().as_str(), Some("write"));
+    assert_eq!(
+        list[0].get("path").unwrap().as_str(),
+        Some(file.to_str().unwrap())
+    );
+}
+
+#[test]
 fn a_holder_that_is_no_set_up_tool_is_named_by_the_file_it_holds() {
     let w = World::new();
     w.run(T0, Volume::Absent);

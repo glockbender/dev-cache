@@ -94,8 +94,10 @@ impl Detail {
 /// Where an eject that did not finish left the link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Left {
-    /// Back on the volume, which stays in use (dirty flag set).
-    Volume,
+    /// Back on the volume, which stays in use (dirty flag set), with the
+    /// Go commands that ran across the moves off it and back when Go is set
+    /// up and the link moved.
+    Volume(Option<Box<switch::Crossed>>),
     /// On the local folder, where it was before the eject.
     Local,
     /// On the local folder, because Cargo builds started there during the
@@ -116,8 +118,15 @@ pub enum Left {
 impl Left {
     const fn as_str(&self) -> &'static str {
         match self {
-            Self::Volume => "volume",
+            Self::Volume(_) => "volume",
             _ => "local",
+        }
+    }
+
+    const fn crossed(&self) -> Option<&switch::Crossed> {
+        match self {
+            Self::Volume(Some(c)) => Some(c),
+            _ => None,
         }
     }
 
@@ -131,7 +140,13 @@ impl Left {
     /// What people need to know, if anything.
     fn describe(&self) -> Option<String> {
         match self {
-            Self::Volume | Self::Local => None,
+            Self::Volume(Some(c)) if !c.ran.is_empty() => {
+                Some(c.line(&c.clock.as_ref().map_or_else(
+                    || "~/dev-cache moved back onto the volume".to_owned(),
+                    |clock| format!("~/dev-cache moved back onto the volume at {clock}"),
+                )))
+            }
+            Self::Volume(_) | Self::Local => None,
             Self::Building(busy) => Some(format!(
                 "~/dev-cache stays on the local folder: Cargo builds started there during the \
                  eject ({}), and pointing it back would change their build folder halfway; the \
@@ -170,6 +185,10 @@ impl Eject {
     /// The JSON form.
     #[must_use]
     pub fn to_json(&self) -> Json {
+        let crossed = match self {
+            Self::Refused(_, _, left, _) | Self::Held(_, _, left, _) => left.crossed(),
+            _ => None,
+        };
         let (outcome, mount, open, busy, link, building, kept): (
             _,
             _,
@@ -212,6 +231,10 @@ impl Eject {
             ("stopped", targets_json(&forced.stopped)),
             ("not_stopped", procs_json(kept)),
             ("forced_unmount", Json::Bool(!forced.working.is_empty())),
+            (
+                "crossed",
+                crossed.map_or(Json::Null, switch::Crossed::to_json),
+            ),
         ])
     }
 
@@ -393,7 +416,12 @@ pub fn eject_with(
                 }
                 Ok(Stop::Protected(kept)) => {
                     forced.holders = found.holders;
-                    return Ok(Eject::Held(mount.to_path_buf(), kept, Left::Volume, forced));
+                    return Ok(Eject::Held(
+                        mount.to_path_buf(),
+                        kept,
+                        Left::Volume(None),
+                        forced,
+                    ));
                 }
                 Ok(Stop::Declined | Stop::Done) => {}
             }
@@ -402,12 +430,7 @@ pub fn eject_with(
             switch::Builds::Done => {}
             // The link stays on the volume, and so does its flag: as after
             // a build stopped with Ctrl-C, a later clean eject clears it.
-            switch::Builds::Running(busy) => {
-                ctx.log(&format!("eject refused: busy {}", describe_procs(&busy)));
-                note_stopped(ctx, &forced.stopped);
-                forced.holders = holders_at_refusal(ctx, mount, &busy);
-                return Ok(Eject::Busy(mount.to_path_buf(), busy, forced));
-            }
+            switch::Builds::Running(busy) => return Ok(busy_refusal(ctx, mount, busy, forced)),
             // As `switch` does when the volume is gone, without waiting for
             // the LaunchAgent, which this lock holds up.
             switch::Builds::VolumeGone => {
@@ -423,9 +446,29 @@ pub fn eject_with(
     }
 
     switch::ensure_target(ctx, &local, state)?;
-    if from.as_deref() != Some(local.as_path()) {
+    // The move off the volume, for a move back to name the Go commands
+    // that ran across both. Off the volume only: with the link missing or
+    // elsewhere, no command used it there.
+    let departure = if from.as_deref() == Some(local.as_path()) {
+        None
+    } else {
+        let crossing = if on_volume {
+            switch::crossing_writers(state)
+        } else {
+            Vec::new()
+        };
+        let ran = match switch::look(ctx, &crossing, &names)? {
+            switch::Looked::Held(busy) => {
+                return Ok(busy_refusal(ctx, mount, busy, forced));
+            }
+            switch::Looked::Clear(ran) => ran,
+        };
         switch::flip(ctx, &local)?;
-    }
+        on_volume.then(|| switch::Departure {
+            at: switch::flip_time(ctx),
+            ran,
+        })
+    };
     let result = unmount_when_closed(ctx, mount, uuid, on_volume, deadline, force, &mut forced);
     if !result.as_ref().is_ok_and(Eject::succeeded) {
         note_stopped(ctx, &forced.stopped);
@@ -437,7 +480,7 @@ pub fn eject_with(
             switch::mark_dirty(ctx, mount, uuid)?;
             Ok(Left::Recovering(forced.writers()))
         } else {
-            point_back(ctx, state, mount, uuid, on_volume, timeout)
+            point_back(ctx, state, mount, uuid, departure.clone(), timeout)
         }
     };
     match result {
@@ -462,9 +505,20 @@ pub fn eject_with(
     }
 }
 
+/// Refuses the eject for Cargo builds that still run, with the link on
+/// the volume.
+fn busy_refusal(ctx: &Ctx<'_>, mount: &Path, busy: Vec<Proc>, mut forced: Detail) -> Eject {
+    ctx.log(&format!("eject refused: busy {}", describe_procs(&busy)));
+    note_stopped(ctx, &forced.stopped);
+    forced.holders = holders_at_refusal(ctx, mount, &busy);
+    Eject::Busy(mount.to_path_buf(), busy, forced)
+}
+
 /// After an eject that did not finish, points the link back at the volume
-/// it was on, unless that would move it under Cargo builds that started in
-/// the local folder meanwhile: those get up to `timeout` to end.
+/// it was on, its `departure`, unless that would move it under Cargo
+/// builds that started in the local folder meanwhile: those get up to
+/// `timeout` to end. The Go commands that ran across the moves are named,
+/// and kept for `status`, as a switch onto the volume names them.
 ///
 /// # Errors
 /// When the flag or the link cannot be written, or `ps` fails.
@@ -473,12 +527,12 @@ fn point_back(
     state: &State,
     mount: &Path,
     uuid: &str,
-    on_volume: bool,
+    departure: Option<switch::Departure>,
     timeout: Duration,
 ) -> Result<Left> {
-    if !on_volume {
+    let Some(departure) = departure else {
         return Ok(Left::Local);
-    }
+    };
     let external = Paths::external_target(mount);
     let gone = |e: &std::io::Error| e.kind() == ErrorKind::NotFound;
     if matches!(ctx.fs.symlink_metadata(&external), Err(e) if gone(&e)) {
@@ -494,27 +548,37 @@ fn point_back(
     // recovered.
     switch::mark_dirty(ctx, mount, uuid).map_err(not_back)?;
     let names = switch::unmixable_writers(state);
+    let building = |busy: Vec<Proc>| {
+        // Do not move the link under the builds. The flag stays: eject got
+        // here because the volume was in use (files open, an unmount
+        // refused, `lsof` failing), so whatever holds files on it may still
+        // write, and a disk pulled now must be recovered on reattach.
+        ctx.log(&format!(
+            "eject left the link local: building {}",
+            describe_procs(&busy)
+        ));
+        Left::Building(busy)
+    };
     if !names.is_empty() {
         let deadline = ctx.sys.now() + timeout;
         match switch::wait_for_builds(ctx, &names, &external, deadline).map_err(not_back)? {
             switch::Builds::Done => {}
             switch::Builds::VolumeGone => return Ok(Left::Gone),
-            switch::Builds::Running(busy) => {
-                // Do not move the link under the builds. The flag stays:
-                // eject got here because the volume was in use (files open,
-                // an unmount refused, `lsof` failing), so whatever holds
-                // files on it may still write, and a disk pulled now must be
-                // recovered on reattach.
-                ctx.log(&format!(
-                    "eject left the link local: building {}",
-                    describe_procs(&busy)
-                ));
-                return Ok(Left::Building(busy));
-            }
+            switch::Builds::Running(busy) => return Ok(building(busy)),
         }
     }
+    let crossing = switch::crossing_writers(state);
+    let before = match switch::look(ctx, &crossing, &names).map_err(not_back)? {
+        switch::Looked::Held(busy) => return Ok(building(busy)),
+        switch::Looked::Clear(ran) => ran,
+    };
     switch::flip(ctx, &external).map_err(not_back)?;
-    Ok(Left::Volume)
+    if crossing.is_empty() {
+        return Ok(Left::Volume(None));
+    }
+    let crossed = switch::crossed(ctx, &crossing, Some(departure), before);
+    switch::note_crossed(ctx, &crossed);
+    Ok(Left::Volume(Some(Box::new(crossed))))
 }
 
 /// Who holds `mount`, `running` (builds eject waits for) first.
@@ -1205,6 +1269,80 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_that_points_back_names_the_go_commands_that_ran_across_both_moves() {
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        let file = w.mount().join("dev-cache/go-build/x");
+        w.sys.open.borrow_mut().push((file, proc(3, "go")));
+        w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+        // This one failed when the link left the volume, and ended: only
+        // the look before that move saw it.
+        w.sys.run_proc(4, 1, "/usr/local/go/bin/go");
+        let reads = w.sys.table_reads.get();
+        w.sys
+            .table_changes
+            .borrow_mut()
+            .push((reads + 2, crate::testutil::TableChange::End(4)));
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        let Eject::Refused(_, _, Left::Volume(Some(c)), _) = &e else {
+            panic!("{e:?}")
+        };
+        assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
+        let named: Vec<u32> = c.ran.iter().map(|p| p.pid).collect();
+        assert_eq!(named, vec![3, 4]);
+        assert!(c.left_at.is_some_and(|l| l <= c.at));
+        assert_eq!(c.at, switch::flipped_at(&w.ctx()).unwrap());
+        let clock = c.clock.clone().unwrap();
+        assert!(
+            e.lines()
+                .iter()
+                .any(|l| l.starts_with(&format!(
+                    "~/dev-cache moved back onto the volume at {clock}, "
+                )) && l.contains("while these Go commands ran: go (3), go (4)")),
+            "{:?}",
+            e.lines()
+        );
+        let json = e.to_json();
+        assert_eq!(json.get("crossed"), Some(&c.to_json()));
+        // Kept for `status`, as a switch keeps its record.
+        let ev = Events::load(&RealFs, &w.paths);
+        assert_eq!(ev.crossed, Some(c.to_json()));
+    }
+
+    #[test]
+    fn a_cargo_build_the_look_before_pointing_back_finds_keeps_the_link_local() {
+        let w = World::with_tools(&["go-build", "cargo-build"]);
+        w.attach();
+        let file = w.mount().join("dev-cache/go-build/x");
+        w.sys.open.borrow_mut().push((file, proc(3, "go")));
+        w.sys.procs.borrow_mut().push(proc(7, "cargo"));
+        // Unseen by the waits for builds before both moves and by the look
+        // before the first: it started after the wait before pointing back.
+        w.sys.procs_start_after.set(3);
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(
+            matches!(&e, Eject::Refused(_, _, Left::Building(b), _) if b == &vec![proc(7, "cargo")]),
+            "{e:?}"
+        );
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+    }
+
+    #[test]
+    fn a_cargo_build_the_look_before_leaving_the_volume_finds_refuses_the_eject() {
+        let w = World::with_tools(&["go-build", "cargo-build"]);
+        w.attach();
+        w.sys.procs.borrow_mut().push(proc(7, "cargo"));
+        // Started after the wait for builds read `ps`.
+        w.sys.procs_start_after.set(1);
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(
+            matches!(&e, Eject::Busy(_, b, _) if b == &vec![proc(7, "cargo")]),
+            "{e:?}"
+        );
+        assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
+    }
+
+    #[test]
     fn refuses_with_open_files_and_points_back() {
         let w = World::new();
         w.attach();
@@ -1212,7 +1350,7 @@ mod tests {
         w.sys.open.borrow_mut().push((file.clone(), proc(3, "go")));
         w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
         let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(3)).unwrap();
-        let Eject::Refused(_, open, Left::Volume, detail) = &e else {
+        let Eject::Refused(_, open, Left::Volume(_), detail) = &e else {
             panic!("{e:?}")
         };
         assert_eq!(open, &vec![proc(3, "go")]);
@@ -1613,7 +1751,7 @@ mod tests {
         };
         let e = forced_eject(&w, &yes);
         assert!(
-            matches!(&e, Eject::Held(_, kept, Left::Volume, _) if kept == &vec![proc(5, "zsh")]),
+            matches!(&e, Eject::Held(_, kept, Left::Volume(_), _) if kept == &vec![proc(5, "zsh")]),
             "{e:?}"
         );
         assert!(w.sys.forced.borrow().is_empty());
@@ -1836,7 +1974,7 @@ mod tests {
         let asked = std::cell::Cell::new(0);
         let e = forced_eject(&w, &yes_to_all(&asked));
         assert!(
-            matches!(&e, Eject::Held(_, kept, Left::Volume, _) if kept == &vec![proc(6, "ghost")]),
+            matches!(&e, Eject::Held(_, kept, Left::Volume(_), _) if kept == &vec![proc(6, "ghost")]),
             "{e:?}"
         );
         assert!(w.sys.forced.borrow().is_empty());
@@ -1868,7 +2006,10 @@ mod tests {
         go_writing(&w);
         let no = |_: &[Holding]| Ok(false);
         let e = forced_eject(&w, &no);
-        assert!(matches!(e, Eject::Refused(_, _, Left::Volume, _)), "{e:?}");
+        assert!(
+            matches!(e, Eject::Refused(_, _, Left::Volume(_), _)),
+            "{e:?}"
+        );
         assert!(w.sys.signals.borrow().is_empty());
         assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
     }
@@ -1881,7 +2022,7 @@ mod tests {
         w.sys.table.borrow_mut().last_mut().unwrap().uid = 0;
         let asked = std::cell::Cell::new(0);
         let e = forced_eject(&w, &yes_to_all(&asked));
-        let Eject::Held(_, kept, Left::Volume, detail) = &e else {
+        let Eject::Held(_, kept, Left::Volume(_), detail) = &e else {
             panic!("{e:?}")
         };
         assert_eq!(kept, &vec![proc(3, "go")]);
@@ -2038,7 +2179,7 @@ mod tests {
         w.sys.table.borrow_mut().last_mut().unwrap().uid = 502;
         let asked = std::cell::Cell::new(0);
         let e = forced_eject(&w, &yes_to_all(&asked));
-        assert!(matches!(e, Eject::Held(_, _, Left::Volume, _)), "{e:?}");
+        assert!(matches!(e, Eject::Held(_, _, Left::Volume(_), _)), "{e:?}");
         assert!(w.sys.signals.borrow().is_empty());
         assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
     }

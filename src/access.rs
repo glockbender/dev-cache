@@ -318,10 +318,14 @@ pub fn grant(ctx: &Ctx<'_>, sandboxed: bool, waiting: &dyn Fn()) -> Result<Outco
             _ => return Err(Error::new(text)),
         },
     };
-    if matches!(
-        outcome,
-        Outcome::Unrecorded | Outcome::OtherCopy(_) | Outcome::Cancelled
-    ) {
+    // A cancel starts a run, as no answer does, unless another copy now
+    // runs the service: its runs are not this copy's to start.
+    let start = match &outcome {
+        Outcome::Unrecorded | Outcome::OtherCopy(_) => false,
+        Outcome::Cancelled => agent::other_copy(ctx).is_none(),
+        _ => true,
+    };
+    if !start {
         return Ok(outcome);
     }
     if let Err(e) = ctx.sys.agent_kickstart() {

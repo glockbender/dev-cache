@@ -201,41 +201,27 @@ pub fn run(ctx: &Ctx<'_>, dry_run: bool, ask: Ask<'_>) -> Result<Local> {
     } else {
         Some(lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?)
     };
-    let volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
-    prune(ctx, &state, &volume, dry_run, ask)
+    let probe = || volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
+    prune(ctx, &state, &probe, dry_run, ask)
 }
 
-/// [`run`] for the probed `volume`, with the lock held unless `dry_run`.
+/// [`run`] with the lock held unless `dry_run`; `probe` looks for the
+/// volume.
 ///
 /// # Errors
 /// As [`run`].
 pub fn prune(
     ctx: &Ctx<'_>,
     state: &State,
-    volume: &Volume,
+    probe: &dyn Fn() -> Volume,
     dry_run: bool,
     ask: Ask<'_>,
 ) -> Result<Local> {
     let folder = ctx.paths.local_target();
-    let not = |why: String| Err(Error::new(format!("not pruned: {why}")));
-    let Volume::Ready { mount, .. } = volume else {
-        return not(format!(
-            "{}; the local folder is pruned only while ~/dev-cache points to the volume",
-            volume.describe()
-        ));
-    };
-    let on = Paths::external_target(mount);
-    let link = switch::current_link(ctx)?;
-    if link.as_deref() != Some(on.as_path()) {
-        return not(format!(
-            "~/dev-cache points to {}, not to {}; `dev-cache switch --force` moves it",
-            link.map_or_else(|| "nothing".to_owned(), |l| l.display().to_string()),
-            on.display()
-        ));
-    }
+    let on = on_volume(ctx, &probe())?;
     match ctx.fs.symlink_metadata(&folder) {
         Ok(m) if m.is_dir() => {}
-        Ok(_) => return not(format!("{} is not a folder", folder.display())),
+        Ok(_) => return Err(not(&format!("{} is not a folder", folder.display()))),
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(Error::io("inspect", &folder, &e)),
     }
@@ -259,6 +245,11 @@ pub fn prune(
         local.declined = true;
         return Ok(local);
     }
+    // The disk may have gone while the person read the list: with the link
+    // leading nowhere, the local folder is the fallback.
+    if on_volume(ctx, &probe())? != on {
+        return Err(not("the volume changed meanwhile"));
+    }
     // What started while the person read the list counts too.
     check(ctx, state, &mut local)?;
     if local.refused() {
@@ -273,6 +264,33 @@ pub fn prune(
         local.folder.display()
     ));
     Ok(local)
+}
+
+fn not(why: &str) -> Error {
+    Error::new(format!("not pruned: {why}"))
+}
+
+/// The volume's `dev-cache` folder, which the link must point to.
+///
+/// # Errors
+/// When the volume is not ready, or the link points elsewhere.
+fn on_volume(ctx: &Ctx<'_>, volume: &Volume) -> Result<PathBuf> {
+    let Volume::Ready { mount, .. } = volume else {
+        return Err(not(&format!(
+            "{}; the local folder is pruned only while ~/dev-cache points to the volume",
+            volume.describe()
+        )));
+    };
+    let on = Paths::external_target(mount);
+    let link = switch::current_link(ctx)?;
+    if link.as_deref() != Some(on.as_path()) {
+        return Err(not(&format!(
+            "~/dev-cache points to {}, not to {}; `dev-cache switch --force` moves it",
+            link.map_or_else(|| "nothing".to_owned(), |l| l.display().to_string()),
+            on.display()
+        )));
+    }
+    Ok(on)
 }
 
 /// Measures each known tool's folder, and names what is left alone: a

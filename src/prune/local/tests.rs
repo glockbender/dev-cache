@@ -77,7 +77,7 @@ impl World {
         }
     }
     fn prune(&self, dry_run: bool, ask: Ask<'_>) -> Result<Local> {
-        prune(&self.ctx(), &self.state, &self.ready(), dry_run, ask)
+        prune(&self.ctx(), &self.state, &|| self.ready(), dry_run, ask)
     }
     /// The last flip's time, in whole seconds rounded up.
     fn flipped(&self) -> i64 {
@@ -260,7 +260,7 @@ fn what_starts_while_the_person_reads_the_list_is_looked_for_again() {
 #[test]
 fn it_runs_only_while_the_link_points_to_the_volume() {
     let w = World::new();
-    let e = prune(&w.ctx(), &w.state, &Volume::Absent, false, &never).unwrap_err();
+    let e = prune(&w.ctx(), &w.state, &|| Volume::Absent, false, &never).unwrap_err();
     assert!(e.message().starts_with("not pruned: "), "{e}");
     switch::flip(&w.ctx(), &w.paths.local_target()).unwrap();
     let e = w.prune(true, &never).unwrap_err();
@@ -279,4 +279,23 @@ fn a_local_folder_that_is_a_link_is_not_followed() {
     symlink(w.dir.path().join("moved"), &local).unwrap();
     let e = w.prune(false, &never).unwrap_err();
     assert!(e.message().contains("is not a folder"), "{e}");
+}
+
+#[test]
+fn a_volume_gone_while_the_person_reads_the_list_deletes_nothing() {
+    let w = World::new();
+    let looks = Cell::new(0);
+    let probe = || {
+        looks.set(looks.get() + 1);
+        if looks.get() == 1 {
+            w.ready()
+        } else {
+            Volume::Absent
+        }
+    };
+    let asked = Cell::new(0);
+    let e = prune(&w.ctx(), &w.state, &probe, false, &answering(true, &asked)).unwrap_err();
+    assert_eq!((asked.get(), looks.get()), (1, 2));
+    assert!(e.message().starts_with("not pruned"), "{e}");
+    assert!(w.untouched());
 }

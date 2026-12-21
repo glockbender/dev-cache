@@ -37,6 +37,10 @@ pub struct Forced {
     pub holders: Vec<Holding>,
     /// What it stopped.
     pub stopped: Vec<Target>,
+    /// Refused as `switch` refuses the recovery of a disk attached again
+    /// unnoticed, for the Cargo builds that hold it: nothing was asked or
+    /// stopped.
+    pub waits: bool,
 }
 
 impl Forced {
@@ -63,7 +67,12 @@ impl Forced {
             let stopped: Vec<String> = self.stopped.iter().map(Target::line).collect();
             lines.push(format!("{NAME} stopped {}", stopped.join(", ")));
         }
-        if !self.holders.is_empty() {
+        if self.waits {
+            lines.push(format!(
+                "{NAME} stops no build for the recovery of a disk attached again unnoticed; \
+                 the LaunchAgent runs it once they end"
+            ));
+        } else if !self.holders.is_empty() {
             let held: Vec<String> = self.holders.iter().map(Holding::line).collect();
             lines.push(format!(
                 "not switched: {} still hold the move; {NAME} does not stop dev-cache itself or \
@@ -85,8 +94,15 @@ impl Forced {
 pub fn run(ctx: &Ctx<'_>, confirm: Confirm<'_>) -> Result<Switch> {
     let state = ctx.require_state()?;
     let _lock = lock::acquire(&ctx.paths, ctx.sys, LOCK_TIMEOUT)?;
-    let volume = reach(ctx, &state, By::Terminal)?;
-    force(ctx, &state, volume, confirm)
+    match reach(ctx, &state, By::Terminal) {
+        Ok(volume) => force(ctx, &state, volume, confirm),
+        // Recorded as a switch that waits records it.
+        Err(e) => {
+            let refused = Err(e);
+            record(ctx, &state, &refused);
+            refused
+        }
+    }
 }
 
 /// [`run`] for the probed `volume`, with the lock held.
@@ -97,10 +113,12 @@ pub fn force(ctx: &Ctx<'_>, state: &State, volume: Volume, confirm: Confirm<'_>)
     // Nothing to switch to changes nothing, and leaves the last switch
     // standing: a volume that does not answer is not touched either.
     if !matches!(volume, Volume::Ready { .. }) {
-        return Err(Error::new(format!(
+        let refused = Err(Error::new(format!(
             "not switched: {}; ~/dev-cache is left as it is",
             volume.describe()
         )));
+        record(ctx, state, &refused);
+        return refused;
     }
     let mut detail = Detail::default();
     let mut switched = apply_with(
@@ -112,9 +130,18 @@ pub fn force(ctx: &Ctx<'_>, state: &State, volume: Volume, confirm: Confirm<'_>)
     );
     match &mut switched {
         Ok(s) => {
+            // Deferred before any look of its own: by the recovery of a disk
+            // attached again unnoticed, which `switch` leaves to wait.
+            let waits =
+                matches!(&s.outcome, Outcome::Deferred(_)) && s.to != ctx.paths.local_target();
+            let holders = match &s.outcome {
+                Outcome::Deferred(procs) if waits => running(ctx, procs),
+                _ => detail.holders,
+            };
             s.forced = Some(Forced {
-                holders: detail.holders,
+                holders,
                 stopped: detail.stopped,
+                waits,
             });
         }
         // Once a signal went out, an error still records what got it.
@@ -196,6 +223,17 @@ fn clear(
                 detail.holders = found.holders;
                 return Ok(false);
             }
+        }
+    }
+}
+
+/// `procs` as holders of the contract's form, unasked.
+fn running(ctx: &Ctx<'_>, procs: &[Proc]) -> Vec<Holding> {
+    match ctx.sys.process_table() {
+        Ok(table) => force::survey(ctx, &table, &Holders::default(), procs).holders,
+        Err(e) => {
+            ctx.log(&format!("{NAME}: could not list the holders: {e}"));
+            Vec::new()
         }
     }
 }

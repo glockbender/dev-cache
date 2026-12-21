@@ -712,6 +712,8 @@ fn each_way_grant_access_ends_pairs_its_exit_code_with_its_outcome_and_code() {
 }
 
 const EJECT: [&str; 5] = ["run", "eject", "--json", "--contract", "1"];
+/// `eject-force` without a token: it only asks.
+const ASK: [&str; 5] = ["run", "eject-force", "--json", "--contract", "1"];
 const PREVIOUS_STATE: &str = concat!(
     r#"{"last_action":{"id":"eject","started_at":1,"ended_at":2,"#,
     r#""outcome":"done","text":"Ejected devcache"}}"#,
@@ -814,29 +816,33 @@ fn run_doctor_tells_each_check_as_a_log_line() {
 
 #[test]
 fn run_eject_waits_for_the_lock_telling_whom_it_waits_for() {
-    let (w, paths) = set_up();
-    held_by(&paths, &["agent"]);
-    let lock = flock(&paths);
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        drop(lock);
-    });
-    let sys = FakeSys::new(&w.home(), Steps::none());
-    let told = std::cell::RefCell::new(Vec::new());
-    let out = w.run_in(&EJECT, &RealFs, &sys, &|line| {
-        told.borrow_mut().push(line.clone());
-    });
-    release.join().unwrap();
-    // Told once, though it looked again every second.
-    let told = told.borrow();
-    assert_eq!(told.len(), 1, "{told:?}");
-    assert_eq!(field(&told[0], "type"), Some("progress"));
-    assert_eq!(
-        field(&told[0], "text"),
-        Some("Waiting for another dev-cache run: the service")
-    );
-    // Then it ran: no disk.
-    assert_eq!(field(result(&out), "code"), Some("no_volume"));
+    // Asking too: the service writes the volume's flags under the lock,
+    // and caught at that it would be a holder never stopped.
+    for args in [EJECT, ASK] {
+        let (w, paths) = set_up();
+        held_by(&paths, &["agent"]);
+        let lock = flock(&paths);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(lock);
+        });
+        let sys = FakeSys::new(&w.home(), Steps::none());
+        let told = std::cell::RefCell::new(Vec::new());
+        let out = w.run_in(&args, &RealFs, &sys, &|line| {
+            told.borrow_mut().push(line.clone());
+        });
+        release.join().unwrap();
+        // Told once, though it looked again every second.
+        let told = told.borrow();
+        assert_eq!(told.len(), 1, "{args:?}: {told:?}");
+        assert_eq!(field(&told[0], "type"), Some("progress"));
+        assert_eq!(
+            field(&told[0], "text"),
+            Some("Waiting for another dev-cache run: the service")
+        );
+        // Then it ran: no disk.
+        assert_eq!(field(result(&out), "code"), Some("no_volume"), "{args:?}");
+    }
 }
 
 #[test]
@@ -845,13 +851,16 @@ fn run_eject_does_not_wait_for_another_eject() {
     held_by(&paths, &["adapter", "run", "eject-force", "--json"]);
     let _lock = flock(&paths);
     let sys = FakeSys::new(&w.home(), Steps::none());
-    let out = w.run_in(&EJECT, &RealFs, &sys, &|line| panic!("progress {line:?}"));
-    assert_eq!(out.exit_code, 75);
-    assert_eq!(field(result(&out), "code"), Some("busy"));
-    assert_eq!(
-        field(result(&out), "text"),
-        Some("Another eject is running: another Agent Watch action, pid 10")
-    );
+    for args in [EJECT, ASK] {
+        let out = w.run_in(&args, &RealFs, &sys, &|line| panic!("progress {line:?}"));
+        assert_eq!(out.exit_code, 75, "{args:?}");
+        assert_eq!(field(result(&out), "code"), Some("busy"), "{args:?}");
+        assert_eq!(
+            field(result(&out), "text"),
+            Some("Another eject is running: another Agent Watch action, pid 10")
+        );
+    }
+    assert!(!paths.state_dir().join("confirm").exists());
 }
 
 #[test]

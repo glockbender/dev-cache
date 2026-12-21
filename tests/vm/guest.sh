@@ -732,7 +732,8 @@ holder=$!
 sleep 1
 aw_run eject >"$work/run-eject.jsonl" 2>&1
 code=$?
-if ((code == 1)) && head -1 "$work/run-eject.jsonl" | grep -q '"type":"holders"' &&
+# Waiting for the lock (the LaunchAgent's run) comes first, if at all.
+if ((code == 1)) && grep -v '"type":"progress"' "$work/run-eject.jsonl" | head -1 | grep -q '"type":"holders"' &&
     tail -1 "$work/run-eject.jsonl" | grep -q '"code":"held"' &&
     grep -q "\"pid\":$holder," "$work/run-eject.jsonl" && link_is "$external"; then
     pass "adapter run eject names its holders and ends held"

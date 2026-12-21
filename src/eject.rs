@@ -617,6 +617,11 @@ fn list_holders(ctx: &Ctx<'_>, mount: &Path) -> Result<(crate::sys::Holders, Sur
 /// The holders a refusal names besides the processes it refuses for: only
 /// a detail, so a failure to list them is logged and leaves none.
 fn holders_at_refusal(ctx: &Ctx<'_>, mount: &Path, running: &[Proc]) -> Vec<Holding> {
+    // Cancelled, the reply names nobody: no `lsof` and `ps` to wait for,
+    // each allowed seconds, after the cancel.
+    if ctx.sys.cancelled() {
+        return Vec::new();
+    }
     survey(ctx, mount, running).map_or_else(
         |e| {
             ctx.log(&format!(
@@ -1207,6 +1212,7 @@ mod tests {
         let e = forced_eject(&w, &yes_to_all(&asked));
         assert!(matches!(e, Eject::Busy(..)), "{e:?}");
         assert_eq!(w.sys.now.get(), start, "it did not wait");
+        assert_eq!(w.sys.lsof_runs.get(), 0, "nobody is listed");
         assert_eq!(asked.get(), 0);
         assert!(w.sys.signals.borrow().is_empty());
         assert_eq!(w.link(), external);
@@ -1231,6 +1237,8 @@ mod tests {
         w.sys.cancel_from.set(Some(3));
         let e = forced_eject(&w, &yes_to_all(&asked));
         assert!(matches!(e, Eject::Refused(_, _, Left::Volume, _)), "{e:?}");
+        // The two looks at the open files, and no list of holders.
+        assert_eq!(w.sys.lsof_runs.get(), 2);
         assert!(w.sys.now.get() < start + Duration::from_secs(3));
         assert_eq!(asked.get(), 0);
         assert!(w.sys.signals.borrow().is_empty());

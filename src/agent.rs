@@ -194,6 +194,136 @@ pub fn install(ctx: &Ctx<'_>) -> Result<bool> {
     Ok(rewritten || !loaded)
 }
 
+/// What [`rewatch`] found and did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rewatch {
+    /// The property list watches what it should; nothing changed.
+    Unchanged,
+    /// Rewritten; `loaded` says whether the agent runs with it now.
+    Rewritten {
+        /// The agent was loaded, or loading was asked for.
+        loaded: bool,
+    },
+    /// Not rewritten, but loaded, as asked.
+    Loaded,
+    /// No property list: `init` or `doctor --fix` installs one.
+    Missing,
+    /// A property list whose program or watch list cannot be read: left
+    /// alone, as it is not dev-cache's to guess at.
+    Foreign,
+}
+
+impl Rewatch {
+    /// What people are told, if anything.
+    #[must_use]
+    pub fn note(self, ctx: &Ctx<'_>) -> Option<String> {
+        let plist = ctx.paths.agent_plist();
+        match self {
+            Self::Unchanged => None,
+            Self::Rewritten { loaded: true } => {
+                Some("the LaunchAgent now watches the added repositories' worktrees".to_owned())
+            }
+            Self::Rewritten { loaded: false } => Some(format!(
+                "{} now watches the added repositories' worktrees; the LaunchAgent is not \
+                 loaded (`dev-cache doctor --fix` loads it)",
+                plist.display()
+            )),
+            Self::Loaded => Some("the LaunchAgent is loaded again".to_owned()),
+            Self::Missing => Some(
+                "the LaunchAgent is not installed, so no worktree is linked on its own; \
+                 `dev-cache doctor --fix` installs it"
+                    .to_owned(),
+            ),
+            Self::Foreign => Some(format!(
+                "{} is not as dev-cache writes it and was left alone; `dev-cache doctor --fix` \
+                 rewrites it",
+                plist.display()
+            )),
+        }
+    }
+}
+
+/// Brings the installed property list's `WatchPaths` up to date, as `swiftpm
+/// add` and `remove` and `enable` and `disable swiftpm` change them.
+///
+/// Unlike [`install`], which `init` and `doctor --fix` run to point the
+/// agent at the running program, it keeps the program the installed list
+/// runs, so that a test build running `swiftpm add` does not take the agent
+/// over, and writes nothing while the list watches what it should. It
+/// reloads the agent only when it is loaded, and loads it only when `load`
+/// asks for that.
+///
+/// # Errors
+/// When the list cannot be read or written, or `launchctl` fails.
+pub fn rewatch(ctx: &Ctx<'_>, load: bool) -> Result<Rewatch> {
+    let plist = ctx.paths.agent_plist();
+    let current = match ctx.fs.read_to_string(&plist) {
+        Ok(t) => t,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Rewatch::Missing),
+        Err(e) => return Err(Error::io("read", &plist, &e)),
+    };
+    let program = plist_strings(&current, "ProgramArguments").and_then(|a| a.into_iter().next());
+    let (Some(program), Some(watching)) = (program, plist_strings(&current, "WatchPaths")) else {
+        return Ok(Rewatch::Foreign);
+    };
+    let watch = watched(ctx);
+    let wanted: Vec<String> = std::iter::once(ctx.paths.volumes_dir())
+        .chain(watch.iter().map(PathBuf::as_path))
+        .map(|p| p.display().to_string())
+        .collect();
+    let loaded = ctx.sys.agent_loaded()?;
+    if watching == wanted {
+        if load && !loaded {
+            ctx.sys.agent_load(&plist)?;
+            ctx.log("loaded the LaunchAgent");
+            return Ok(Rewatch::Loaded);
+        }
+        return Ok(Rewatch::Unchanged);
+    }
+    let text = plist_text(Path::new(&program), &ctx.paths, &watch);
+    ctx.fs
+        .write_atomic(&plist, text.as_bytes())
+        .map_err(|e| Error::io("write", &plist, &e))?;
+    ctx.log(&format!("wrote {} (its watch list)", plist.display()));
+    if loaded {
+        ctx.sys.agent_unload()?;
+    }
+    if loaded || load {
+        ctx.sys.agent_load(&plist)?;
+        ctx.log("loaded the LaunchAgent");
+    }
+    Ok(Rewatch::Rewritten {
+        loaded: loaded || load,
+    })
+}
+
+/// The text of each `<string>` in the `<array>` that follows `<key>key</key>`
+/// in a property list [`plist_text`] wrote; `None` when there is none.
+fn plist_strings(text: &str, key: &str) -> Option<Vec<String>> {
+    let (_, after) = text.split_once(&format!("<key>{key}</key>"))?;
+    let (array, _) = after
+        .trim_start()
+        .strip_prefix("<array>")?
+        .split_once("</array>")?;
+    let mut out = Vec::new();
+    let mut rest = array;
+    while let Some((_, tail)) = rest.split_once("<string>") {
+        let (value, tail) = tail.split_once("</string>")?;
+        out.push(unxml(value));
+        rest = tail;
+    }
+    Some(out)
+}
+
+/// Undoes [`xml`]; `&amp;` last, so that `&amp;lt;` reads as `&lt;`.
+fn unxml(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
 /// What the agent watches besides the volumes folder: see
 /// [`crate::swiftpm::watched`].
 fn watched(ctx: &Ctx<'_>) -> Vec<PathBuf> {
@@ -400,6 +530,77 @@ mod tests {
         remove(&moved).unwrap();
         assert!(!sys.loaded.get());
         assert!(!paths.agent_plist().exists());
+    }
+
+    #[test]
+    fn rewatch_keeps_the_installed_program_and_whether_the_agent_runs() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let steps = Steps::none();
+        let sys = FakeSys::new(paths.home(), steps.clone());
+        let with = |exe: &str| Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from(exe),
+        };
+        let installed = with("/opt/bin/dev-cache & co");
+        let test_build = with("/src/target/debug/dev-cache");
+        let plist = || std::fs::read_to_string(paths.agent_plist()).unwrap();
+        let repos = |repos: &[&str]| {
+            crate::swiftpm::Registry {
+                repos: repos.iter().map(PathBuf::from).collect(),
+                packages: Vec::new(),
+            }
+            .save(&RealFs, &paths)
+            .unwrap();
+        };
+        // Nothing installed: nothing written or loaded.
+        assert_eq!(rewatch(&test_build, true).unwrap(), Rewatch::Missing);
+        assert!(!paths.agent_plist().exists() && !sys.loaded.get());
+        install(&installed).unwrap();
+        // Watching what it should: untouched, though another program asks.
+        let before = steps.count();
+        assert_eq!(rewatch(&test_build, false).unwrap(), Rewatch::Unchanged);
+        assert_eq!(steps.count(), before, "launchctl not run");
+        // A repository added: rewritten for the installed program, reloaded.
+        repos(&["/r"]);
+        assert_eq!(
+            rewatch(&test_build, false).unwrap(),
+            Rewatch::Rewritten { loaded: true }
+        );
+        assert_eq!(steps.count(), before + 2, "unloaded and loaded");
+        assert!(plist().contains("<string>/opt/bin/dev-cache &amp; co</string>"));
+        assert!(plist().contains("<string>/r/.git/worktrees</string>"));
+        assert!(!plist().contains("target/debug"));
+        assert!(plist_current(&installed));
+        // Not loaded: rewritten and left unloaded.
+        sys.loaded.set(false);
+        repos(&[]);
+        assert_eq!(
+            rewatch(&test_build, false).unwrap(),
+            Rewatch::Rewritten { loaded: false }
+        );
+        assert!(!sys.loaded.get());
+        assert!(plist_current(&installed));
+        // Loading asked for: loaded, though nothing changed.
+        assert_eq!(rewatch(&test_build, true).unwrap(), Rewatch::Loaded);
+        assert!(sys.loaded.get());
+        // A list it cannot read is left alone.
+        std::fs::write(paths.agent_plist(), "<plist/>").unwrap();
+        assert_eq!(rewatch(&test_build, true).unwrap(), Rewatch::Foreign);
+        assert_eq!(plist(), "<plist/>");
+        assert_eq!(Rewatch::Unchanged.note(&installed), None);
+        for r in [
+            Rewatch::Rewritten { loaded: true },
+            Rewatch::Rewritten { loaded: false },
+            Rewatch::Loaded,
+            Rewatch::Missing,
+            Rewatch::Foreign,
+        ] {
+            assert!(r.note(&installed).is_some(), "{r:?}");
+        }
+        assert_eq!(unxml("&amp;lt;&lt;&apos;&quot;&gt;"), "&lt;<'\">");
     }
 
     #[test]

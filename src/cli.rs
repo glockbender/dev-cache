@@ -610,15 +610,14 @@ fn toggle_cmd(ctx: &Ctx<'_>, list: &[&'static Tool], on: bool) -> Result<Report>
         };
         changes.push((tool.id, change));
     }
+    let mut lines = ops::change_lines(&changes);
     // The LaunchAgent watches added repositories; disabling forgets them.
-    if list.iter().any(|t| t.id == crate::swiftpm::TOOL) && ctx.sys.agent_loaded().unwrap_or(false)
+    if list.iter().any(|t| t.id == crate::swiftpm::TOOL)
+        && let Some(note) = agent::rewatch(ctx, false)?.note(ctx)
     {
-        agent::install(ctx)?;
+        lines.push(note);
     }
-    Ok(Report::ok(
-        ops::change_lines(&changes),
-        ops::changes_json(&changes),
-    ))
+    Ok(Report::ok(lines, ops::changes_json(&changes)))
 }
 
 fn uninstall_cmd(ctx: &Ctx<'_>, confirmed: bool, prompt: &dyn Prompt) -> Result<Report> {

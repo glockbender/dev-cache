@@ -219,7 +219,8 @@ fn a_vm_that_go_test_boots_is_named_with_the_go_command_that_started_it() {
 #[test]
 fn a_refusal_over_a_vm_go_started_runs_no_lsof_for_agent_watch() {
     // Without a recovery owed, a forced switch runs no lsof: Agent Watch's
-    // record takes the holders it surveyed, go included.
+    // record takes the holders it surveyed. The LaunchAgent waits for the
+    // VM, not for the go command that started it.
     let w = World::with_tools(&["go-build", "tart"]);
     // Agent Watch's file is written only for a set-up dev-cache.
     w.state.save(&RealFs, &w.paths).unwrap();
@@ -235,18 +236,20 @@ fn a_refusal_over_a_vm_go_started_runs_no_lsof_for_agent_watch() {
     let text = std::fs::read_to_string(w.paths.adapter_state_file()).unwrap();
     let doc = Json::parse(&text).unwrap();
     let list = doc.get("held_by").unwrap().get("list").unwrap();
-    let named: Vec<(&str, bool)> = list
+    let named: Vec<(&str, &str, bool, bool)> = list
         .as_array()
         .unwrap()
         .iter()
         .map(|h| {
             (
                 h.get("name").unwrap().as_str().unwrap(),
+                h.get("mode").unwrap().as_str().unwrap(),
+                h.get("path") == Some(&Json::Null),
                 h.get("stoppable").unwrap().as_bool().unwrap(),
             )
         })
         .collect();
-    assert_eq!(named, [("go", false), ("tart", false)]);
+    assert_eq!(named, [("tart", "running", true, false)]);
 }
 
 /// Seconds since 1970 now: before a flip that comes after.

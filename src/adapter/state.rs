@@ -157,7 +157,10 @@ pub fn held_after(ctx: &Ctx<'_>, state: &State, s: &Switch) -> Held {
             looked.push(Paths::external_target(mount));
         }
         // A refused forced switch already surveyed its holders: no lsof
-        // for those, which it may not run without a recovery owed.
+        // for those, which it may not run without a recovery owed. Of them,
+        // only what the LaunchAgent waits for holds: a build it waits for,
+        // or a process with a file there. A `go` listed for the VM it
+        // started holds nothing of its own.
         let surveyed: &[Holding] = s.forced.as_ref().map_or(&[], |f| &f.holders);
         let rest: Vec<Proc> = busy
             .iter()
@@ -165,11 +168,13 @@ pub fn held_after(ctx: &Ctx<'_>, state: &State, s: &Switch) -> Held {
             .cloned()
             .collect();
         let found = holdings(ctx, &awaited, &rest, &looked);
+        let holds = |h: &&Holding| awaited.contains(&h.proc.name.as_str()) || h.path.is_some();
         let list = busy
             .iter()
             .filter_map(|p| {
                 surveyed
                     .iter()
+                    .filter(holds)
                     .chain(&found)
                     .find(|h| h.proc.pid == p.pid)
                     .map(|h| Holding {

@@ -1381,6 +1381,56 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_is_recorded_when_the_local_folder_cannot_be_made() {
+        let w = World::with_tools(&["go-build", "cargo-build"]);
+        w.attach();
+        cargo_building(&w);
+        // A file where the local folder goes.
+        let local = w.paths.local_target();
+        if local.exists() {
+            std::fs::remove_dir_all(&local).unwrap();
+        }
+        std::fs::write(&local, "").unwrap();
+        let asked = std::cell::Cell::new(0);
+        let confirm = yes_to_all(&asked);
+        let err = eject_with(
+            &w.ctx(),
+            &w.state,
+            &w.mount(),
+            "U",
+            Duration::from_secs(3),
+            Some(&confirm),
+        );
+        assert!(err.is_err(), "{err:?}");
+        assert!(!w.sys.signals.borrow().is_empty());
+        assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
+        assert!(Events::load(&RealFs, &w.paths).stopped.is_some());
+    }
+
+    #[test]
+    fn a_failing_lsof_names_the_go_commands_in_its_error() {
+        // Eject ends in that error: the move back is told in it and kept
+        // for `status`; its JSON holds only the error.
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+        *w.sys.open_error.borrow_mut() = Some("lsof: cannot run".into());
+        let err = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap_err();
+        assert!(err.message().contains("lsof: cannot run"), "{err}");
+        assert!(
+            err.message()
+                .contains("~/dev-cache moved back onto the volume at ")
+                && err
+                    .message()
+                    .contains("while these Go commands ran: go (3)"),
+            "{err}"
+        );
+        assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
+        let crossed = Events::load(&RealFs, &w.paths).crossed.unwrap();
+        assert_eq!(switch::Crossed::from_json(&crossed).unwrap().ran[0].pid, 3);
+    }
+
+    #[test]
     fn a_failed_look_on_either_side_of_the_moves_fails_the_eject_where_it_stands() {
         // The look right before leaving the volume: the link stays on it.
         let w = World::with_tools(&["go-build", "cargo-build"]);

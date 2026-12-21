@@ -293,10 +293,13 @@ mapped=$(lsof -n -P -w -c sleeper -a -d txt -F n 2>/dev/null | grep -c "^n$local
 seen=$(recoveries)
 attach "$work/main"
 name="the switch does not wait for a Go build and names it"
+crossed_go() { [[ $(event_field crossed.processes.0.name) == go ]]; }
 if t=$(wait_for 120 link_is "$external") && kill -0 "$sleeper" 2>/dev/null; then
+    # The agent writes its events just after the link moves.
+    wait_for 30 crossed_go >/dev/null
     status=$(dc status 2>&1)
     if (($(recoveries) > seen)) && ((mapped > 0)) &&
-        [[ $(event_field crossed.processes.0.name) == go && $(last_event text) == *"rerun them: go ("* ]] &&
+        crossed_go && [[ $(last_event text) == *"rerun them: go ("* ]] &&
         [[ $status == *"moved onto the volume at "*"while these Go commands ran: go ("* ]]; then
         pass "$name (${t}s)"
     else

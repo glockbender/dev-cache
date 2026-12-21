@@ -47,6 +47,9 @@ Commands:
   doctor [--fix]     check (and repair) the whole setup
   prune [--older-than DAYS] [--dry-run]
                      remove Cargo build folders with no build for DAYS (30)
+  prune --local [--dry-run] [--yes]
+                     with ~/dev-cache on the volume, delete for good what the
+                     local folder holds (after a confirmation, or with --yes)
   uninstall [--yes]  restore every tool, remove the LaunchAgent and link; keep data
   tools              list supported tools
   agent              what the LaunchAgent runs: re-apply app variables, then switch
@@ -97,6 +100,13 @@ pub enum Command {
         older_than_days: u64,
         /// `--dry-run`.
         dry_run: bool,
+    },
+    /// `prune --local`.
+    PruneLocal {
+        /// `--dry-run`.
+        dry_run: bool,
+        /// `--yes`.
+        yes: bool,
     },
     /// `uninstall`.
     Uninstall(bool),
@@ -264,6 +274,13 @@ fn command(a: &Args<'_>) -> Result<Command> {
                 Command::Switch(a.secs("wait", Duration::ZERO)?)
             }
         }
+        "prune" if a.flag("local") => {
+            a.only(&["local", "dry-run", "yes"], false)?;
+            Command::PruneLocal {
+                dry_run: a.flag("dry-run"),
+                yes: a.flag("yes"),
+            }
+        }
         "prune" => {
             a.only(&["older-than", "dry-run"], false)?;
             let days = a.value("older-than").map_or(Ok(30), |v| {
@@ -339,6 +356,17 @@ pub fn parse(args: &[String]) -> Result<Cli> {
     }
     if json && command == Command::SwitchForce(false) {
         return Err(Error::usage("`switch --force --json` needs --yes"));
+    }
+    if json
+        && command
+            == (Command::PruneLocal {
+                dry_run: false,
+                yes: false,
+            })
+    {
+        return Err(Error::usage(
+            "`prune --local --json` needs --yes or --dry-run",
+        ));
     }
     Ok(Cli { json, command })
 }
@@ -677,6 +705,53 @@ fn switch_force_cmd(ctx: &Ctx<'_>, confirmed: bool, prompt: &dyn Prompt) -> Resu
     })
 }
 
+/// `prune --local`: the deletion is confirmed through `prompt` unless
+/// `confirmed` (`--yes`).
+fn prune_local_cmd(
+    ctx: &Ctx<'_>,
+    dry_run: bool,
+    confirmed: bool,
+    prompt: &dyn Prompt,
+) -> Result<Report> {
+    if !dry_run && !confirmed && !prompt.interactive() {
+        return Err(Error::usage(
+            "not a terminal: pass --yes or --dry-run to prune --local",
+        ));
+    }
+    let ask = |sizes: &[prune::local::Size]| -> Result<bool> {
+        if confirmed {
+            return Ok(true);
+        }
+        confirm_prune_local(prompt, &ctx.paths.local_target(), sizes)
+    };
+    let l = prune::local::run(ctx, dry_run, &ask)?;
+    Ok(Report {
+        lines: l.lines(),
+        json: l.to_json(),
+        exit_code: u8::from(!l.complete()),
+    })
+}
+
+/// Lists what each tool's local folder takes, and asks whether to delete
+/// it for good.
+fn confirm_prune_local(
+    prompt: &dyn Prompt,
+    folder: &std::path::Path,
+    sizes: &[prune::local::Size],
+) -> Result<bool> {
+    prompt.say(&format!(
+        "prune --local deletes for good what these folders in {} hold; the folders stay:",
+        folder.display()
+    ));
+    for s in sizes {
+        prompt.say(&format!("  {}: {}", s.tool, prune::size(s.bytes)));
+    }
+    Ok(yes(&ask(
+        prompt,
+        "Delete it? The Trash is not used. [y/N] ",
+    )?))
+}
+
 /// Lists what holds the move of the link to the volume, each with what it
 /// started, and asks whether to stop it.
 fn confirm_switch(prompt: &dyn Prompt, holders: &[Holding]) -> Result<bool> {
@@ -808,6 +883,7 @@ pub fn execute(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<
                 exit_code: u8::from(!p.complete()),
             })
         }
+        Command::PruneLocal { dry_run, yes } => prune_local_cmd(ctx, *dry_run, *yes, prompt),
         Command::Uninstall(confirmed) => uninstall_cmd(ctx, *confirmed, prompt),
         Command::Agent => agent_cmd(ctx),
     }

@@ -373,6 +373,64 @@ fn switch_takes_force_and_yes() {
 }
 
 #[test]
+fn prune_takes_local_with_yes_or_dry_run() {
+    let local = |dry_run, yes| Command::PruneLocal { dry_run, yes };
+    assert_eq!(parsed("prune --local"), local(false, false));
+    assert_eq!(parsed("prune --local --yes"), local(false, true));
+    assert_eq!(parsed("prune --local --dry-run"), local(true, false));
+    for ok in [
+        "--json prune --local --yes",
+        "--json prune --local --dry-run",
+    ] {
+        assert!(parse(&args(ok)).is_ok(), "{ok}");
+    }
+    for bad in [
+        "prune --yes",
+        "prune --local --older-than 3",
+        "--json prune --local",
+    ] {
+        let err = parse(&args(bad)).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{bad}");
+    }
+}
+
+#[test]
+fn prune_local_needs_a_terminal_yes_or_a_dry_run() {
+    let w = World::new();
+    let err = w
+        .run("prune --local", &Script::new(false, &[]))
+        .unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    for (text, interactive) in [
+        ("prune --local --yes", false),
+        ("prune --local --dry-run", false),
+        ("prune --local", true),
+    ] {
+        let err = w.run(text, &Script::new(interactive, &[])).unwrap_err();
+        assert!(err.message().contains("not set up"), "{text}: {err}");
+    }
+}
+
+#[test]
+fn prune_local_lists_the_sizes_and_asks() {
+    let sizes = [prune::local::Size {
+        tool: "go-build",
+        bytes: 3 << 30,
+        freed: None,
+    }];
+    let folder = PathBuf::from("/Users/me/.dev-cache-local");
+    for (answer, go) in [("y", true), ("", false)] {
+        let script = Script::new(true, &[answer]);
+        assert_eq!(confirm_prune_local(&script, &folder, &sizes).unwrap(), go);
+        let said = script.said.borrow();
+        assert!(said[0].contains("/Users/me/.dev-cache-local"), "{said:?}");
+        assert_eq!(said[1], "  go-build: 3.0 GB");
+        assert!(script.asked.borrow()[0].contains("Trash is not used"));
+    }
+    assert!(confirm_prune_local(&Script::new(true, &[]), &folder, &sizes).is_err());
+}
+
+#[test]
 fn switch_force_needs_a_terminal_or_yes() {
     let w = World::new();
     let err = w

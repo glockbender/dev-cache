@@ -100,6 +100,19 @@ impl End {
 /// A command and the lines before its result.
 type Ran = (End, String, Vec<Json>);
 
+/// `refused` `other_copy` when the LaunchAgent runs another copy of
+/// dev-cache: what this one changes, the service would not use.
+fn other_copy(ctx: &Ctx<'_>) -> Option<Ran> {
+    let theirs = crate::agent::other_copy(ctx)?;
+    let text = format!(
+        "The service runs another copy of dev-cache, {}; this one, {}, changes nothing until \
+         `dev-cache init` run with it moves the service to it",
+        theirs.display(),
+        ctx.exe.display()
+    );
+    Some((End::Refused("other_copy"), text, Vec::new()))
+}
+
 /// The most of a result's text that is printed: a line is at most 64 KB.
 const MAX_TEXT: usize = 4096;
 
@@ -412,6 +425,11 @@ fn grant_access(env: &Env<'_>, answers: Option<&Path>, progress: &dyn Fn(&Json))
         sys: env.sys,
         exe: env.exe.clone(),
     };
+    // The record is this copy's signature's, and the service's would not
+    // match it.
+    if let Some(ran) = other_copy(&ctx) {
+        return ran;
+    }
     // Either sandbox: its volumes are folders, and macOS never asks.
     let sandboxed =
         (env.get)(paths::ADAPTER_SANDBOX_ENV).is_some() || (env.get)(SANDBOX_ENV).is_some();

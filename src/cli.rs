@@ -613,7 +613,7 @@ fn toggle_cmd(ctx: &Ctx<'_>, list: &[&'static Tool], on: bool) -> Result<Report>
     let mut lines = ops::change_lines(&changes);
     // The LaunchAgent watches added repositories; disabling forgets them.
     if list.iter().any(|t| t.id == crate::swiftpm::TOOL)
-        && let Some(note) = agent::rewatch(ctx, false)?.note(ctx)
+        && let Some(note) = agent::rewatch_note(ctx, false)
     {
         lines.push(note);
     }

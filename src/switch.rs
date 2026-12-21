@@ -211,11 +211,9 @@ pub fn current_link(ctx: &Ctx<'_>) -> Result<Option<PathBuf>> {
     }
 }
 
-/// When the link last flipped, in whole seconds since 1970, rounded up, to
-/// compare with process starts from `ps`, which are whole seconds: a
-/// process started in the flip's second counts as started before it.
-/// Every flip creates the link anew, so its own time is the flip's, a few
-/// microseconds early.
+/// When the link last flipped, in whole seconds since 1970, rounded up (see
+/// [`seconds_up`]). Every flip creates the link anew, so its own time is
+/// the flip's, a few microseconds early.
 ///
 /// # Errors
 /// When the link cannot be inspected.
@@ -227,11 +225,16 @@ pub(crate) fn flipped_at(ctx: &Ctx<'_>) -> Result<i64> {
         .and_then(|m| m.modified())
         .map_err(|e| Error::io("inspect", &link, &e))?
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| {
-            i64::try_from(d.as_secs())
-                .unwrap_or(i64::MAX)
-                .saturating_add(i64::from(d.subsec_nanos() > 0))
-        }))
+        .map_or(0, seconds_up))
+}
+
+/// `d` in whole seconds, rounded up, to compare with process starts from
+/// `ps`, which are whole seconds: a process started in the flip's second
+/// counts as started before it.
+fn seconds_up(d: Duration) -> i64 {
+    i64::try_from(d.as_secs())
+        .unwrap_or(i64::MAX)
+        .saturating_add(i64::from(d.subsec_nanos() > 0))
 }
 
 /// The target the link should point at for `volume`.
@@ -1176,14 +1179,8 @@ fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) 
                         stopped.join(", ")
                     )
                 };
-                if !f.late.is_empty() {
-                    let _ = write!(
-                        text,
-                        " {} started just before the move and {} not stopped; {}.",
-                        describe_procs(&f.late),
-                        if f.late.len() == 1 { "was" } else { "were" },
-                        forced::LATE
-                    );
+                if let Some(late) = f.late_text() {
+                    let _ = write!(text, " Note: {late}.");
                 }
                 text
             });
@@ -1360,6 +1357,7 @@ fn wait_until_idle(
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use crate::fs::{Fs, RealFs};
     use crate::state::{Previous, Status, ToolRecord};
@@ -1522,6 +1520,14 @@ mod tests {
                 .map(|(_, text)| text.clone())
                 .collect()
         }
+    }
+
+    #[test]
+    fn a_flip_within_a_second_counts_as_its_end() {
+        assert_eq!(seconds_up(Duration::from_secs(5)), 5);
+        assert_eq!(seconds_up(Duration::new(5, 1)), 6);
+        assert_eq!(seconds_up(Duration::new(5, 999_999_999)), 6);
+        assert_eq!(seconds_up(Duration::new(u64::MAX, 1)), i64::MAX);
     }
 
     #[test]

@@ -281,6 +281,19 @@ fn every_process_signalled_by_name_is_on_the_list_confirmed() {
     assert_eq!(items[1].get("mode").unwrap().as_str(), Some("mapped"));
     assert_eq!(items[1].get("path").unwrap().as_str(), Some("/v/400"));
     assert_eq!(items[3].get("path"), Some(&Json::Null));
+    // The JSON names the driver a compiler is stopped through, and whom a
+    // driver listed for others started.
+    let by = items[0].get("started_by").unwrap();
+    assert_eq!(by.get("pid"), Some(&Json::Int(300)));
+    assert_eq!(by.get("name").unwrap().as_str(), Some("go"));
+    assert_eq!(
+        items[0].get("started").unwrap().as_array().unwrap().len(),
+        0
+    );
+    assert_eq!(items[3].get("started_by"), Some(&Json::Null));
+    let started = items[3].get("started").unwrap().as_array().unwrap();
+    assert_eq!(started[0].get("pid"), Some(&Json::Int(301)));
+    assert_eq!(started[0].get("name").unwrap().as_str(), Some("compile"));
     // A driver working in the volume is stopped for its compiler, and
     // listed so.
     let s = w.survey(&[(301, Hold::Write), (300, Hold::Cwd)], &[]);

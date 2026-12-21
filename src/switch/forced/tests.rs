@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::*;
 use crate::events::{Events, Kind};
@@ -197,37 +198,46 @@ fn a_vm_that_go_test_boots_is_named_with_the_go_command_that_started_it() {
     );
 }
 
+/// Seconds since 1970 now: before a flip that comes after.
+fn now() -> i64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    i64::try_from(since.as_secs()).unwrap()
+}
+
+/// A Cargo process, started at `started_at`, that the `read`th look at
+/// the process table from now finds.
+fn cargo_at(w: &World, read: usize, pid: u32, started_at: i64) {
+    w.sys.table_changes.borrow_mut().push((
+        w.sys.table_reads.get() + read,
+        TableChange::Start(ProcInfo {
+            pid,
+            ppid: 1,
+            uid: 501,
+            started_at,
+            path: "/Users/me/.cargo/bin/cargo".into(),
+        }),
+    ));
+}
+
 #[test]
 fn a_build_started_between_the_last_look_and_the_flip_is_reported_not_stopped() {
-    use std::time::UNIX_EPOCH;
     let w = World::new();
-    let now = i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-    )
-    .unwrap();
-    // The look after the flip finds one that started as it flipped, and
-    // one that started seconds after it.
-    let next = w.sys.table_reads.get() + 2;
-    for (pid, started_at) in [(7, now), (9, now + 5)] {
-        w.sys.table_changes.borrow_mut().push((
-            next,
-            TableChange::Start(ProcInfo {
-                pid,
-                ppid: 1,
-                uid: 501,
-                started_at,
-                path: "/Users/me/.cargo/bin/cargo".into(),
-            }),
-        ));
-    }
+    // The look after the flip, the second, finds one started before the
+    // flip, and one a day after it.
+    let before = now();
+    cargo_at(&w, 2, 7, before);
+    cargo_at(&w, 2, 9, before + 86_400);
     let s = w.force(&never).unwrap();
     assert_eq!(s.outcome, Outcome::Flipped);
     assert!(w.sys.signals.borrow().is_empty(), "not stopped");
     let f = s.forced.as_ref().unwrap();
-    assert_eq!(f.late.iter().map(|p| p.pid).collect::<Vec<_>>(), [7]);
+    assert_eq!(
+        f.late,
+        Late::Found(vec![Proc {
+            pid: 7,
+            name: "cargo".into()
+        }])
+    );
     assert_eq!(code(&s), None);
     let json = s.to_json();
     assert_eq!(json.get("late").unwrap().as_array().unwrap().len(), 1);
@@ -243,9 +253,49 @@ fn a_build_started_between_the_last_look_and_the_flip_is_reported_not_stopped() 
     assert!(
         attached
             .text
-            .contains("cargo (7) started just before the move"),
+            .contains(" Note: cargo (7) started just before the move"),
         "{}",
         attached.text
+    );
+}
+
+#[test]
+fn with_no_look_before_the_flip_no_build_is_called_late() {
+    let w = World::new();
+    // Nothing is looked for when the link is missing.
+    std::fs::remove_file(w.paths.link()).unwrap();
+    w.cargo_building();
+    let s = w.force(&never).unwrap();
+    assert_eq!(s.outcome, Outcome::Flipped);
+    assert_eq!(s.forced.as_ref().unwrap().late, Late::Nothing);
+    assert!(
+        !s.lines().iter().any(|l| l.contains("just before")),
+        "{:?}",
+        s.lines()
+    );
+}
+
+#[test]
+fn a_look_after_the_flip_that_fails_is_reported_as_unknown() {
+    let w = World::new();
+    w.sys.table_changes.borrow_mut().push((
+        w.sys.table_reads.get() + 2,
+        TableChange::Fails("ps: timed out".into()),
+    ));
+    let s = w.force(&never).unwrap();
+    assert_eq!(s.outcome, Outcome::Flipped);
+    let f = s.forced.as_ref().unwrap();
+    assert!(
+        matches!(&f.late, Late::Unknown(why) if why.contains("timed out")),
+        "{f:?}"
+    );
+    assert_eq!(s.to_json().get("late"), Some(&Json::Null));
+    assert!(
+        s.lines()
+            .iter()
+            .any(|l| l.contains("could not look for a build started just before the move")),
+        "{:?}",
+        s.lines()
     );
 }
 

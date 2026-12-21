@@ -168,6 +168,8 @@ pub enum TableChange {
     Start(ProcInfo),
     /// A process ends on its own.
     End(u32),
+    /// `ps` fails from then on, with this message.
+    Fails(String),
 }
 
 /// The certificate a [`FakeSys`] program is signed with.
@@ -716,6 +718,7 @@ impl Sys for FakeSys {
             match change {
                 TableChange::Start(p) => self.table.borrow_mut().push(p),
                 TableChange::End(pid) => self.end(pid),
+                TableChange::Fails(why) => *self.table_error.borrow_mut() = Some(why),
             }
         }
         if let Some(e) = self.table_error.borrow().clone() {

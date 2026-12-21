@@ -8,7 +8,7 @@
 //! that resolved the link before its last flip still runs.
 
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use super::size;
@@ -300,7 +300,7 @@ fn survey(ctx: &Ctx<'_>, local: &mut Local) -> Result<()> {
     local.sizes.clear();
     local.skipped.clear();
     let entries = match list(ctx, &local.folder) {
-        Ok(e) => e,
+        Ok((_, e)) => e,
         Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
         Err(e) if e.kind() == ErrorKind::NotADirectory => {
             return Err(not(&format!("{} is not a folder", local.folder.display())));
@@ -381,67 +381,171 @@ fn check(ctx: &Ctx<'_>, state: &State, local: &mut Local) -> Result<()> {
     Ok(())
 }
 
+/// A folder's device and inode, from metadata taken without following a
+/// link.
+type Id = (u64, u64);
+
+/// How a tool folder's contents split into units that std removes whole:
+/// what lies `depth` levels below the tool folder, or, with `at`, a folder
+/// before that whose name holds an `@`. One unit is the most the hang
+/// watcher waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Units {
+    depth: usize,
+    at: bool,
+}
+
+/// The units of the tool `tool`'s folder: one cached thing each, never a
+/// whole cache or workspace.
+fn units(tool: &str) -> Units {
+    match tool {
+        // <2 hex>/<entry>: one cached output.
+        "go-build" => Units {
+            depth: 2,
+            at: false,
+        },
+        // <2 hex>/<14 hex>/<profile>/<deps, build, incremental...>/<entry>:
+        // one crate's output or state.
+        "cargo-build" => Units {
+            depth: 5,
+            at: false,
+        },
+        // Module paths vary in depth: a `<module>@<version>` folder, or the
+        // `@v` folder of `cache/download/<module>`, holds one module.
+        "go-mod" => Units { depth: 8, at: true },
+        // tart's vms/<name>/<file>, Hugging Face's models--<id>/blobs/<file>,
+        // uv's <bucket>/<index>/<package>.
+        _ => Units {
+            depth: 3,
+            at: false,
+        },
+    }
+}
+
 /// Deletes what each measured tool folder holds, links as links.
 fn delete(ctx: &Ctx<'_>, local: &mut Local) {
+    let top = match id_of(ctx, &local.folder) {
+        Ok(id) => vec![(local.folder.clone(), id)],
+        Err(e) => {
+            local.failed.push((local.folder.clone(), e.to_string()));
+            return;
+        }
+    };
     for s in &mut local.sizes {
         let dir = local.folder.join(s.tool);
-        match list(ctx, &dir) {
-            Ok(entries) => {
-                for entry in entries {
-                    if let Err(e) = remove(ctx, &entry) {
-                        local.failed.push((entry, e.to_string()));
-                    }
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => local.failed.push((dir.clone(), e.to_string())),
-        }
+        empty(ctx, &top, &dir, units(s.tool), &mut local.failed);
         s.freed = Some(s.bytes.saturating_sub(allocated(ctx, &dir)));
     }
 }
 
-/// The entries of the folder `dir`, checked right before it is read to be
-/// a folder rather than a link to one: `NotADirectory` otherwise.
-fn list(ctx: &Ctx<'_>, dir: &Path) -> io::Result<Vec<PathBuf>> {
-    if !ctx.fs.symlink_metadata(dir)?.is_dir() {
+/// Empties the folder `dir`, the folders above it under the local folder
+/// being `above`. Its units (see [`Units`]) are each removed whole by std,
+/// whose `remove_dir_all` works through file descriptors and removes a
+/// link as a link; the folders above them are listed, emptied and removed
+/// in turn, each step checked by [`step`].
+fn empty(
+    ctx: &Ctx<'_>,
+    above: &[(PathBuf, Id)],
+    dir: &Path,
+    units: Units,
+    failed: &mut Vec<(PathBuf, String)>,
+) {
+    let (id, entries) = match list(ctx, dir) {
+        Ok(listed) => listed,
+        Err(e) if e.kind() == ErrorKind::NotFound => return,
+        Err(e) => {
+            failed.push((dir.to_path_buf(), e.to_string()));
+            return;
+        }
+    };
+    let mut chain = above.to_vec();
+    chain.push((dir.to_path_buf(), id));
+    // Its entries cannot be removed while it is read-only.
+    if let Err(e) = step(ctx, above, || ctx.fs.make_writable(dir)) {
+        failed.push((dir.to_path_buf(), e.to_string()));
+        return;
+    }
+    for entry in entries {
+        let folder = ctx.fs.symlink_metadata(&entry).is_ok_and(|m| m.is_dir());
+        let whole = units.depth <= 1
+            || (units.at
+                && entry
+                    .file_name()
+                    .is_some_and(|n| n.as_encoded_bytes().contains(&b'@')));
+        let result = if folder && !whole {
+            let before = failed.len();
+            let below = Units {
+                depth: units.depth - 1,
+                ..units
+            };
+            empty(ctx, &chain, &entry, below, failed);
+            if failed.len() > before {
+                continue;
+            }
+            step(ctx, &chain, || ctx.fs.remove_dir(&entry))
+        } else {
+            step(ctx, &chain, || match ctx.fs.symlink_metadata(&entry) {
+                Ok(m) if m.is_dir() => ctx.fs.remove_dir_all(&entry),
+                Ok(_) => ctx.fs.remove_file(&entry),
+                Err(e) => Err(e),
+            })
+        };
+        if let Err(e) = result {
+            failed.push((entry, e.to_string()));
+        }
+    }
+}
+
+/// Runs `f`, which removes or changes one thing, while the hang watcher
+/// cannot take the process over, once the folders of `chain` are checked
+/// to be those listed, not links swapped in; something gone meanwhile is
+/// no error. A takeover thus waits for one unit at most: once it took
+/// over, the link points to the local folder again, and nothing more is
+/// deleted.
+fn step(
+    ctx: &Ctx<'_>,
+    chain: &[(PathBuf, Id)],
+    f: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    watch::guarded(|| {
+        for (dir, id) in chain {
+            if id_of(ctx, dir)? != *id {
+                return Err(changed(dir));
+            }
+        }
+        match f() {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    })
+}
+
+/// The entries of the folder `dir`, with its identity, taken right
+/// before it is read: `NotADirectory` for a link or a file. A folder
+/// swapped for a link after that is listed through the link, but each
+/// removal checks the identity again (see [`step`]).
+fn list(ctx: &Ctx<'_>, dir: &Path) -> io::Result<(Id, Vec<PathBuf>)> {
+    let id = id_of(ctx, dir)?;
+    Ok((id, ctx.fs.read_dir(dir)?))
+}
+
+/// The identity of the folder `dir`: `NotADirectory` for a link or a file.
+fn id_of(ctx: &Ctx<'_>, dir: &Path) -> io::Result<Id> {
+    let meta = ctx.fs.symlink_metadata(dir)?;
+    if !meta.is_dir() {
         return Err(io::Error::new(
             ErrorKind::NotADirectory,
             "a link or a file, not followed",
         ));
     }
-    ctx.fs.read_dir(dir)
+    Ok((meta.dev(), meta.ino()))
 }
 
-/// Removes `path` for good, links as links. Each file, link and emptied
-/// folder goes in a step of its own while the hang watcher cannot take the
-/// process over, so a takeover waits for one removal at most: once it took
-/// over, the link points to the local folder again, and nothing more is
-/// deleted.
-fn remove(ctx: &Ctx<'_>, path: &Path) -> io::Result<()> {
-    let gone = |result: io::Result<()>| match result {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        other => other,
-    };
-    let meta = match ctx.fs.symlink_metadata(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        other => other?,
-    };
-    if !meta.is_dir() {
-        return gone(watch::guarded(|| ctx.fs.remove_file(path)));
-    }
-    // Go marks extracted modules read-only.
-    let mode = meta.permissions().mode();
-    if mode & 0o700 != 0o700 {
-        gone(watch::guarded(|| ctx.fs.set_mode(path, mode | 0o700)))?;
-    }
-    let entries = match list(ctx, path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        other => other?,
-    };
-    for entry in entries {
-        remove(ctx, &entry)?;
-    }
-    gone(watch::guarded(|| ctx.fs.remove_dir(path)))
+fn changed(dir: &Path) -> io::Error {
+    io::Error::other(format!(
+        "{} changed while it was emptied; left alone",
+        dir.display()
+    ))
 }
 
 #[cfg(test)]

@@ -909,37 +909,38 @@ fn install_other_copy(paths: &Paths) {
 }
 
 #[test]
-fn grant_access_refuses_a_copy_that_took_over_during_the_prompt() {
-    let (w, paths) = set_up();
-    let sys = FakeSys::new(&w.home(), Steps::none());
-    let out = w.run_in(&GRANT, &RealFs, &sys, &|_| {
-        assert!(
-            paths
-                .cancel_mark(10, 1_000_010)
-                .with_extension("running")
-                .exists()
-        );
-        install_other_copy(&paths);
-        let jobs = sys.jobs.borrow();
-        let (args, _) = jobs.last().unwrap().split_once("</array>").unwrap();
-        let (_, last) = args.rsplit_once("<string>").unwrap();
-        let (token, _) = last.split_once("</string>").unwrap();
-        let [_, answer] = paths.access_probe_files();
-        std::fs::write(
-            answer,
-            format!(r#"{{"token":"{token}","outcome":"granted","text":"ok"}}"#),
-        )
-        .unwrap();
-    });
-    assert_eq!(field(result(&out), "code"), Some("other_copy"));
-    assert!(!paths.access_file().exists());
-    assert!(
-        !paths
-            .cancel_mark(10, 1_000_010)
-            .with_extension("running")
-            .exists()
-    );
-    assert_eq!(sys.jobs_stopped.borrow().len(), 1);
+fn grant_access_checks_cancellation_before_a_copy_that_took_over_during_the_prompt() {
+    for (cancelled, exit, outcome, code) in [
+        (false, 1, "refused", Some("other_copy")),
+        (true, 130, "cancelled", None),
+    ] {
+        let (w, paths) = set_up();
+        let sys = FakeSys::new(&w.home(), Steps::none());
+        let mark = paths.cancel_mark(10, 1_000_010);
+        let out = w.run_in(&GRANT, &RealFs, &sys, &|_| {
+            assert!(mark.with_extension("running").exists());
+            install_other_copy(&paths);
+            if cancelled {
+                std::fs::write(&mark, "").unwrap();
+            }
+            let jobs = sys.jobs.borrow();
+            let (args, _) = jobs.last().unwrap().split_once("</array>").unwrap();
+            let (_, last) = args.rsplit_once("<string>").unwrap();
+            let (token, _) = last.split_once("</string>").unwrap();
+            let [_, answer] = paths.access_probe_files();
+            std::fs::write(
+                answer,
+                format!(r#"{{"token":"{token}","outcome":"granted","text":"ok"}}"#),
+            )
+            .unwrap();
+        });
+        assert_eq!(field(result(&out), "outcome"), Some(outcome));
+        assert_eq!(field(result(&out), "code"), code);
+        assert_eq!(out.exit_code, exit);
+        assert!(!paths.access_file().exists());
+        assert!(!mark.with_extension("running").exists());
+        assert_eq!(sys.jobs_stopped.borrow().len(), 1);
+    }
 }
 
 #[test]
@@ -1042,6 +1043,35 @@ fn a_copy_the_service_does_not_run_changes_nothing_but_checks() {
 
 fn cancel_args(pid: &str) -> [&str; 6] {
     ["cancel", "--pid", pid, "--json", "--contract", "1"]
+}
+
+#[test]
+fn cancel_finds_a_finished_eject_while_its_result_is_being_emitted() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, _) = mounted_volume(&paths, &sys);
+    let env = Env {
+        get: &|k| w.env.get(k).cloned(),
+        fs: &fs,
+        sys: &sys,
+        exe: PathBuf::from("/a/dev-cache"),
+    };
+    let canceller = FakeSys::new(&w.home(), Steps::none());
+    canceller.own_pid.set(20);
+    canceller.run_proc(20, 1, "/a/dev-cache");
+    let mark = paths.cancel_mark(10, 1_000_010);
+    let ask_to_cancel = || w.run_in(&cancel_args("10"), &RealFs, &canceller, &|_| ());
+    let args = EJECT.map(str::to_owned);
+    let out = run_with_output(&args, &env, &|_| (), |lines| {
+        assert_eq!(field(lines.last().unwrap(), "outcome"), Some("done"));
+        let out = ask_to_cancel();
+        assert_eq!(field(result(&out), "outcome"), Some("done"), "{out:?}");
+        assert!(mark.exists());
+    });
+    assert_eq!(out.exit_code, 0);
+    assert!(!mark.exists());
+    let out = ask_to_cancel();
+    assert_eq!(field(result(&out), "code"), Some("not_running"));
 }
 
 #[test]
@@ -1267,32 +1297,140 @@ fn mounted_volume(paths: &Paths, sys: &FakeSys) -> (crate::testutil::Mounted, Pa
 }
 
 #[test]
-fn a_fresh_confirmation_keeps_the_previous_last_action() {
+fn a_fresh_confirmation_without_a_stop_checks_where_the_link_ends() {
+    for link_missing in [false, true] {
+        let (w, paths) = set_up();
+        let sys = FakeSys::new(&w.home(), Steps::none());
+        let (fs, external) = mounted_volume(&paths, &sys);
+        if link_missing {
+            std::fs::remove_file(paths.link()).unwrap();
+        }
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &fs,
+            sys: &sys,
+            exe: PathBuf::from("/a/dev-cache"),
+        };
+        std::fs::write(paths.adapter_state_file(), PREVIOUS_STATE).unwrap();
+        let (token, _) = token::issue(&ctx, "eject-force", &[]).unwrap();
+        sys.run_proc(30, 1, "/usr/local/go/bin/go");
+        sys.open.borrow_mut().push((
+            external.join("go-build/x"),
+            crate::sys::Proc {
+                pid: 30,
+                name: "go".to_owned(),
+            },
+        ));
+        let out = w.run_in(
+            &[
+                "run",
+                "eject-force",
+                "--confirm",
+                &token,
+                "--json",
+                "--contract",
+                "1",
+            ],
+            &fs,
+            &sys,
+            &|_| (),
+        );
+        assert_eq!(field(result(&out), "outcome"), Some("needs_confirmation"));
+        let doc =
+            Json::parse(&std::fs::read_to_string(paths.adapter_state_file()).unwrap()).unwrap();
+        let action = doc.get("last_action").unwrap();
+        let expected_link = if link_missing {
+            assert_eq!(field(action, "outcome"), Some("refused"));
+            paths.local_target()
+        } else {
+            let previous = Json::parse(PREVIOUS_STATE).unwrap();
+            assert_eq!(Some(action), previous.get("last_action"));
+            external
+        };
+        assert_eq!(std::fs::read_link(paths.link()).unwrap(), expected_link);
+        assert!(sys.signals.borrow().is_empty());
+    }
+}
+
+struct HolderAfterFlip<'a> {
+    mounted: &'a crate::testutil::Mounted,
+    sys: &'a FakeSys,
+}
+
+impl Fs for HolderAfterFlip<'_> {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.mounted.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        self.mounted.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        self.mounted.replace_symlink(target, link)?;
+        self.sys.run_proc(30, 1, "/usr/local/go/bin/go");
+        self.sys.open.borrow_mut().push((
+            self.mounted.0.join("dev-cache/go-build/x"),
+            crate::sys::Proc {
+                pid: 30,
+                name: "go".into(),
+            },
+        ));
+        Ok(())
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.mounted.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.mounted.remove_dir_all(path)
+    }
+    fn symlink_metadata(&self, path: &Path) -> io::Result<std::fs::Metadata> {
+        self.mounted.symlink_metadata(path)
+    }
+}
+
+#[test]
+fn a_fresh_confirmation_after_stopping_a_build_records_the_refusal() {
+    use crate::state::{Previous, Status, ToolRecord};
+    use crate::sys::{Proc, Signal};
     let (w, paths) = set_up();
     let sys = FakeSys::new(&w.home(), Steps::none());
-    let (fs, external) = mounted_volume(&paths, &sys);
-    let ctx = Ctx {
-        paths: paths.clone(),
-        fs: &fs,
+    let (mounted, _) = mounted_volume(&paths, &sys);
+    let fs = HolderAfterFlip {
+        mounted: &mounted,
         sys: &sys,
-        exe: PathBuf::from("/a/dev-cache"),
     };
-    std::fs::write(paths.adapter_state_file(), PREVIOUS_STATE).unwrap();
-    let (token, _) = token::issue(&ctx, "eject-force", &[]).unwrap();
-    sys.run_proc(30, 1, "/usr/local/go/bin/go");
-    sys.open.borrow_mut().push((
-        external.join("go-build/x"),
-        crate::sys::Proc {
-            pid: 30,
-            name: "go".to_owned(),
+    let mut state = State::load(&fs, &paths).unwrap().unwrap();
+    state.tools.insert(
+        "cargo-build".into(),
+        ToolRecord {
+            status: Status::Enabled,
+            var: "CARGO_TARGET_DIR".into(),
+            previous: Previous::EnvVar {
+                launchctl: None,
+                zshenv_line: String::new(),
+            },
+            enabled_at: None,
         },
-    ));
+    );
+    state.save(&fs, &paths).unwrap();
+    std::fs::write(paths.adapter_state_file(), PREVIOUS_STATE).unwrap();
+    sys.run_proc(7, 1, "/Users/me/.cargo/bin/cargo");
+    sys.procs.borrow_mut().push(Proc {
+        pid: 7,
+        name: "cargo".into(),
+    });
+    let first = w.run_in(
+        &["run", "eject-force", "--json", "--contract", "1"],
+        &fs,
+        &sys,
+        &|_| (),
+    );
+    let token = field(result(&first), "token").unwrap();
     let out = w.run_in(
         &[
             "run",
             "eject-force",
             "--confirm",
-            &token,
+            token,
             "--json",
             "--contract",
             "1",
@@ -1302,11 +1440,18 @@ fn a_fresh_confirmation_keeps_the_previous_last_action() {
         &|_| (),
     );
     assert_eq!(field(result(&out), "outcome"), Some("needs_confirmation"));
+    assert_eq!(*sys.signals.borrow(), [(7, Signal::Int)]);
+    assert_eq!(
+        std::fs::read_link(paths.link()).unwrap(),
+        paths.local_target()
+    );
+    assert!(sys.unmounted.borrow().is_empty());
     let doc = Json::parse(&std::fs::read_to_string(paths.adapter_state_file()).unwrap()).unwrap();
-    let previous = Json::parse(PREVIOUS_STATE).unwrap();
-    assert_eq!(doc.get("last_action"), previous.get("last_action"));
-    assert_eq!(std::fs::read_link(paths.link()).unwrap(), external);
-    assert!(sys.signals.borrow().is_empty());
+    let action = doc.get("last_action").unwrap();
+    assert_eq!(field(action, "outcome"), Some("refused"));
+    assert_eq!(field(action, "id"), Some("eject-force"));
+    assert!(action.get("ended_at").is_some());
+    assert!(field(action, "text").unwrap().starts_with("not ejected: "));
 }
 
 #[test]

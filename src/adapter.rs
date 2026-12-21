@@ -184,21 +184,47 @@ pub struct Env<'a> {
 /// Runs `adapter <args>` in `env`. Lines that tell how a long command goes
 /// are passed to `progress` at once; the others come in the output.
 pub fn run(args: &[String], env: &Env<'_>, progress: &dyn Fn(&Json)) -> Output {
+    run_with_output(args, env, progress, |_| ())
+}
+
+pub(crate) fn run_with_output(
+    args: &[String],
+    env: &Env<'_>,
+    progress: &dyn Fn(&Json),
+    emit: impl FnOnce(&[Json]),
+) -> Output {
     let (get, fs) = (env.get, env.fs);
-    let (end, text, mut lines) = match parse(args) {
-        Err((end, text)) => (end, text, Vec::new()),
-        Ok(Command::Describe) => describe(get, fs),
-        Ok(Command::Status) => status(get, fs),
-        Ok(Command::GrantAccess { answers }) => grant_access(env, answers.as_deref(), progress),
-        Ok(Command::Run { action, confirm }) => {
-            run::run(env, &action, confirm.as_deref(), progress)
-        }
-        Ok(Command::Cancel { pid }) => cancel::cancel(env, pid),
+    // Agent Watch can send SIGTERM when cancel finds no registration.
+    let ((end, text, mut lines), _watch) = match parse(args) {
+        Err((end, text)) => ((end, text, Vec::new()), None),
+        Ok(Command::Describe) => (describe(get, fs), None),
+        Ok(Command::Status) => (status(get, fs), None),
+        Ok(Command::GrantAccess { answers }) => cancellable(env, |paths| {
+            grant_access(env, paths, answers.as_deref(), progress)
+        }),
+        Ok(Command::Run { action, confirm }) => cancellable(env, |paths| {
+            run::run(env, paths, &action, confirm.as_deref(), progress)
+        }),
+        Ok(Command::Cancel { pid }) => (cancel::cancel(env, pid), None),
     };
     lines.push(end.result(&text));
+    emit(&lines);
     Output {
         lines,
         exit_code: end.exit_code(),
+    }
+}
+
+fn cancellable<'a>(
+    env: &Env<'a>,
+    run: impl FnOnce(Paths) -> Ran,
+) -> (Ran, Option<cancel::Watching<'a>>) {
+    match env_paths(env.get) {
+        Ok(paths) => {
+            let watch = cancel::watch(env, &paths);
+            (run(paths), watch)
+        }
+        Err((end, text)) => ((end, text, Vec::new()), None),
     }
 }
 
@@ -455,12 +481,12 @@ fn status(get: &dyn Fn(&str) -> Option<String>, fs: &dyn Fs) -> Ran {
 /// in dev-cache's settings. The access step comes before setup, which
 /// reads and writes the volume; the answers are then the ones setup takes,
 /// and with no volume among them, the name `init` uses by default.
-fn grant_access(env: &Env<'_>, answers: Option<&Path>, progress: &dyn Fn(&Json)) -> Ran {
-    let paths = match env_paths(env.get) {
-        Ok(p) => p,
-        Err((end, text)) => return (end, text, Vec::new()),
-    };
-    let _watch = cancel::watch(env, &paths);
+fn grant_access(
+    env: &Env<'_>,
+    paths: Paths,
+    answers: Option<&Path>,
+    progress: &dyn Fn(&Json),
+) -> Ran {
     let answered = match answers.map(|file| answered_volume(env.fs, file)) {
         Some(Err((end, text))) => return (end, text, Vec::new()),
         Some(Ok(name)) => name,

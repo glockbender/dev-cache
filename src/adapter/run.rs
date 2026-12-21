@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use super::token::{self, Claimed, Shown};
-use super::{End, Env, Ran, cancel, env_paths, other_copy};
+use super::{End, Env, Ran, other_copy};
 use crate::access::{self, Gate};
 use crate::app::Ctx;
 use crate::doctor::{self, Level};
@@ -28,6 +28,7 @@ use crate::error::Result;
 use crate::force::{Holding, holdings_json};
 use crate::json::Json;
 use crate::lock::{self, Lock};
+use crate::paths::Paths;
 use crate::state::State;
 use crate::volume::{self, Volume};
 
@@ -78,15 +79,11 @@ pub(super) fn described() -> Json {
 /// Runs `action`, one of [`ACTIONS`], with the token of `--confirm`.
 pub(super) fn run(
     env: &Env<'_>,
+    paths: Paths,
     action: &str,
     confirm: Option<&str>,
     progress: &dyn Fn(&Json),
 ) -> Ran {
-    let paths = match env_paths(env.get) {
-        Ok(p) => p,
-        Err((end, text)) => return (end, text, Vec::new()),
-    };
-    let _watch = cancel::watch(env, &paths);
     let state = match load_state(env.fs, &paths) {
         Ok(state) => state,
         Err(ran) => return ran,
@@ -100,10 +97,7 @@ pub(super) fn run(
     checked(&ctx, &state, action, confirm, progress)
 }
 
-fn load_state(
-    fs: &dyn crate::fs::Fs,
-    paths: &crate::paths::Paths,
-) -> std::result::Result<State, Ran> {
+fn load_state(fs: &dyn crate::fs::Fs, paths: &Paths) -> std::result::Result<State, Ran> {
     match State::load(fs, paths) {
         Ok(Some(state)) => Ok(state),
         Ok(None) => Err((

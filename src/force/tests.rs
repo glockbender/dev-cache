@@ -359,6 +359,8 @@ fn a_build_that_ends_at_sigint_gets_nothing_more() {
     let w = World::new();
     build(&w);
     let t = w.targets(&[(301, true)]);
+    // The compiler ends at its own SIGINT, not with cargo's.
+    w.ends_at(301, Some(Signal::Int));
     let before = w.sys.now.get();
     let stopped = stop(&w.ctx(), &t, "eject --force");
     assert!(stopped.signalled && stopped.error.is_none());
@@ -452,6 +454,19 @@ fn a_process_that_got_a_stopped_ones_pid_is_left_alone() {
     w.sys.table.borrow_mut().last_mut().unwrap().started_at = 1;
     let _ = stop(&w.ctx(), &t, "eject --force");
     assert!(w.signals().is_empty());
+}
+
+#[test]
+fn a_pid_taken_after_the_snapshot_is_not_signalled() {
+    let w = World::new();
+    build(&w);
+    let t = w.targets(&[(400, false)]);
+    // vim ends after the ladder's `ps`, and another process gets its pid.
+    w.sys.started_since.borrow_mut().insert(400, Some(1));
+    let _ = stop(&w.ctx(), &t, "eject --force");
+    assert!(w.signals().is_empty());
+    let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
+    assert!(log.contains("vim (400) ended before SIGINT"), "{log}");
 }
 
 #[test]

@@ -79,13 +79,16 @@ pub(super) fn issue(ctx: &Ctx<'_>, command: &str, holders: &[Holding]) -> Result
 /// is gone afterwards, whether it was good or not.
 pub(super) fn take(ctx: &Ctx<'_>, token: &str, command: &str) -> Option<Vec<Shown>> {
     // Only what `issue` makes names a file: nothing else is read.
-    if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !published(token) {
         return None;
     }
     let file = ctx.paths.state_dir().join("confirm").join(token);
-    let text = ctx.fs.read_to_string(&file).ok()?;
-    let _ = ctx.fs.remove_file(&file);
-    let doc = Json::parse(&text).ok()?;
+    let claimed = file.with_extension(format!("claimed-{}", std::process::id()));
+    // Only the invocation that wins the rename may use the token.
+    ctx.fs.rename(&file, &claimed).ok()?;
+    let text = ctx.fs.read_to_string(&claimed);
+    let _ = ctx.fs.remove_file(&claimed);
+    let doc = Json::parse(&text.ok()?).ok()?;
     let good = doc.get("command").and_then(Json::as_str) == Some(command)
         && doc
             .get("expires_at")
@@ -101,12 +104,23 @@ pub(super) fn take(ctx: &Ctx<'_>, token: &str, command: &str) -> Option<Vec<Show
         .collect()
 }
 
-/// Removes the tokens that expired, and files that are no tokens.
+fn published(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Removes expired published tokens without interfering with issue or take.
 fn forget_expired(ctx: &Ctx<'_>, now: i64) {
     let Ok(files) = ctx.fs.read_dir(&ctx.paths.state_dir().join("confirm")) else {
         return;
     };
     for file in files {
+        if !file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(published)
+        {
+            continue;
+        }
         let expired = ctx
             .fs
             .read_to_string(&file)

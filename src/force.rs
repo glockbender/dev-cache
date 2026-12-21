@@ -496,16 +496,16 @@ pub fn stop(ctx: &Ctx<'_>, targets: &[Target], by: &str) -> Stopped {
 
 fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool, by: &str) -> Result<()> {
     for signal in [Signal::Int, Signal::Term, Signal::Kill] {
-        // Cancelled, it signals no further: what it sent stands.
-        if *signalled && ctx.sys.cancelled() {
-            ctx.log(&format!("{by} was cancelled; it signals no further"));
-            break;
-        }
         let table = ctx.sys.process_table()?;
         let guard = Guard::new(ctx, &table_by_pid(&table));
         tracked.grow(&table, &guard);
         let sent = tracked.alive(&table);
         if sent.is_empty() {
+            break;
+        }
+        // The confirmation and process survey can both take time.
+        if ctx.sys.cancelled() {
+            ctx.log(&format!("{by} was cancelled; it signals no further"));
             break;
         }
         *signalled = true;

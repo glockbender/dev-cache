@@ -7,6 +7,7 @@
 //! the lock is taken and `ps` shows its process, started when it says.
 
 use std::fs::{File, OpenOptions, TryLockError};
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use crate::error::{Error, Result};
@@ -27,11 +28,15 @@ const RETRY: Duration = Duration::from_millis(100);
 #[derive(Debug)]
 pub struct Lock {
     _file: File,
+    record: Option<HolderRecord>,
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
         crate::watch::WATCH.release();
+        if let Some(record) = &self.record {
+            record.remove();
+        }
     }
 }
 
@@ -122,8 +127,7 @@ impl Holder {
 }
 
 /// Who holds the lock now, if its record says so and its process, started
-/// when the record says, still runs. Called only while the lock is taken:
-/// once it is free, the record names whoever held it last.
+/// when the record says, still runs. Called only while the lock is taken.
 #[must_use]
 pub fn holder(paths: &Paths, sys: &dyn Sys) -> Option<Holder> {
     let text = std::fs::read_to_string(paths.lock_holder_file()).ok()?;
@@ -193,9 +197,12 @@ pub fn acquire_while<T>(
     loop {
         match file.try_lock() {
             Ok(()) => {
-                crate::watch::WATCH.hold(file.try_clone().ok());
-                record(paths, &own, sys.now());
-                return Ok(Ok(Lock { _file: file }));
+                let record = record(paths, &own, sys.now());
+                crate::watch::WATCH.hold(file.try_clone().ok().map(|f| (f, record.clone())));
+                return Ok(Ok(Lock {
+                    _file: file,
+                    record,
+                }));
             }
             Err(TryLockError::WouldBlock) => {
                 let waited = sys.now().duration_since(start).unwrap_or_default();
@@ -209,20 +216,39 @@ pub fn acquire_while<T>(
     }
 }
 
-/// Writes who took the lock, atomically. A record that cannot be written
-/// leaves the last one, which `ps` then shows is not this process: one
-/// waiting tells of an unknown holder.
-fn record(paths: &Paths, own: &Holder, now: SystemTime) {
+/// The published record this lock acquisition may remove before unlocking.
+#[derive(Debug, Clone)]
+pub(crate) struct HolderRecord {
+    path: PathBuf,
+    text: String,
+}
+
+impl HolderRecord {
+    pub(crate) fn remove(&self) {
+        if std::fs::read_to_string(&self.path).is_ok_and(|text| text == self.text) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Writes who took the lock, atomically.
+fn record(paths: &Paths, own: &Holder, now: SystemTime) -> Option<HolderRecord> {
     let file = paths.lock_holder_file();
     let temp = file.with_extension(format!("holder.{}", own.pid));
-    let json = Holder {
+    let text = Holder {
         since: events::secs(now),
         ..own.clone()
     }
-    .to_json();
-    if std::fs::write(&temp, json.to_line()).is_ok() && std::fs::rename(&temp, &file).is_err() {
+    .to_json()
+    .to_line();
+    if std::fs::write(&temp, &text)
+        .and_then(|()| std::fs::rename(&temp, &file))
+        .is_err()
+    {
         let _ = std::fs::remove_file(&temp);
+        return None;
     }
+    Some(HolderRecord { path: file, text })
 }
 
 #[cfg(test)]
@@ -235,18 +261,43 @@ mod tests {
     fn second_holder_times_out_and_release_frees_it() {
         let dir = TempDir::new();
         let paths = test_paths(&dir);
-        let sys = RealSys::new(None);
+        let sys = FakeSys::new(paths.home(), Steps::none());
         let first = acquire(&paths, &sys, Duration::ZERO).unwrap();
         let err = acquire(&paths, &sys, Duration::from_millis(150)).unwrap_err();
-        // This test process, named by its record: `ps` shows it started
-        // when the record says.
-        assert!(
-            err.message()
-                .contains(&format!("pid {}", std::process::id())),
-            "{err}"
-        );
+        // The record is still valid when the lock is held.
+        assert!(err.message().contains("pid 10"), "{err}");
         drop(first);
+        assert!(!paths.lock_holder_file().exists());
         acquire(&paths, &sys, Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn early_unlock_removes_its_record_and_cannot_remove_the_next_one() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let file = File::create(paths.lock_file()).unwrap();
+        file.lock().unwrap();
+        let record = HolderRecord {
+            path: paths.lock_holder_file(),
+            text: "own record".to_owned(),
+        };
+        std::fs::write(&record.path, &record.text).unwrap();
+        let watcher = crate::watch::Watch::new();
+        watcher.hold(Some((file.try_clone().unwrap(), Some(record))));
+        assert!(watcher.take_over(paths.home()));
+        watcher.unlock_early();
+        assert!(!paths.lock_holder_file().exists());
+
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let next = acquire(&paths, &sys, Duration::ZERO).unwrap();
+        watcher.unlock_early();
+        assert!(holder(&paths, &sys).is_some());
+        std::fs::write(paths.lock_holder_file(), "someone else's record").unwrap();
+        drop(next);
+        assert_eq!(
+            std::fs::read_to_string(paths.lock_holder_file()).unwrap(),
+            "someone else's record"
+        );
     }
 
     #[test]

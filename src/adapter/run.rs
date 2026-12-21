@@ -225,9 +225,6 @@ fn eject(ctx: &Ctx<'_>, state: &State, shown: Option<&[Shown]>, progress: &dyn F
         Ok(lock) => lock,
         Err(ran) => return ran,
     };
-    if ctx.sys.cancelled() {
-        return cancelled("nothing was changed");
-    }
     // The holders no token covers, when a stop came to them.
     let again: RefCell<Option<Vec<Holding>>> = RefCell::new(None);
     let check = |holders: &[Holding]| -> Result<bool> {
@@ -239,20 +236,21 @@ fn eject(ctx: &Ctx<'_>, state: &State, shown: Option<&[Shown]>, progress: &dyn F
         Ok(!uncovered)
     };
     let force: Option<eject::Confirm<'_>> = shown.map(|_| &check as eject::Confirm<'_>);
-    let result = eject::locked(ctx, state, &lock, EJECT_WAIT, force);
-    drop(lock);
-    let cancel = ctx.sys.cancelled();
-    match result {
-        Ok(Ok(e)) if e.succeeded() => (End::Done, e.lines().join("; "), Vec::new()),
-        Ok(Ok(e)) if cancel => cancelled(&e.lines().join("; ")),
-        Ok(Ok(e)) => again.take().map_or_else(
-            || held(&e.lines().join("; "), &e.detail().holders),
-            |holders| needs_confirmation(ctx, state, &holders),
-        ),
-        Ok(Err(found)) => not_ready(state, &found),
-        Err(e) if cancel => cancelled(e.message()),
-        Err(e) => (End::Failed, e.message().to_owned(), Vec::new()),
-    }
+    eject::locked(ctx, state, &lock, EJECT_WAIT, force, |result, cancel| {
+        let ran = match result {
+            Ok(e) if e.succeeded() => (End::Done, e.lines().join("; "), Vec::new()),
+            Ok(e) if cancel => cancelled(&e.lines().join("; ")),
+            Ok(e) => again.take().map_or_else(
+                || held(&e.lines().join("; "), &e.detail().holders),
+                |holders| needs_confirmation(ctx, state, &holders),
+            ),
+            Err(e) if cancel => cancelled(e.message()),
+            Err(e) => (End::Failed, e.message().to_owned(), Vec::new()),
+        };
+        let confirm_again = matches!(ran.0, End::Confirm { .. });
+        (ran, confirm_again)
+    })
+    .unwrap_or_else(|found| not_ready(state, &found))
 }
 
 /// `eject-force`'s first step: who holds the volume now, and a token to

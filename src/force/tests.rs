@@ -3,7 +3,7 @@
 use super::*;
 use crate::fs::RealFs;
 use crate::paths::Paths;
-use crate::sys::{Holder, Sys as _};
+use crate::sys::Holder;
 use crate::testutil::{FakeSys, Steps, TableChange, TempDir, test_paths};
 
 struct World {
@@ -358,11 +358,8 @@ fn a_cancelled_stop_sends_no_stronger_signal_nor_waits_its_grace() {
     w.ends_at(300, Some(Signal::Kill));
     w.ends_at(301, Some(Signal::Kill));
     let t = w.targets(&[(301, true)]);
-    // `adapter cancel` already asked: the first signal stands.
-    let mark = w.paths.cancel_mark(10, 1_000_010);
-    std::fs::create_dir_all(w.paths.cancel_dir()).unwrap();
-    std::fs::write(&mark, "").unwrap();
-    w.sys.cancel_on(mark);
+    // Cancel during the first grace period, after SIGINT went out.
+    w.sys.cancel_from.set(Some(2));
     let before = w.sys.now.get();
     let stopped = stop(&w.ctx(), &t, "eject --force");
     assert!(stopped.signalled);

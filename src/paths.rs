@@ -186,7 +186,7 @@ impl Paths {
         self.home.join(".dev-cache.lock")
     }
 
-    /// Beside the lock: who took it last (see [`crate::lock::Holder`]).
+    /// Beside the lock: who holds it (see [`crate::lock::Holder`]).
     #[must_use]
     pub fn lock_holder_file(&self) -> PathBuf {
         self.home.join(".dev-cache.lock.holder")

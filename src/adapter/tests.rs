@@ -705,6 +705,10 @@ fn each_way_grant_access_ends_pairs_its_exit_code_with_its_outcome_and_code() {
 }
 
 const EJECT: [&str; 5] = ["run", "eject", "--json", "--contract", "1"];
+const PREVIOUS_STATE: &str = concat!(
+    r#"{"last_action":{"id":"eject","started_at":1,"ended_at":2,"#,
+    r#""outcome":"done","text":"Ejected devcache"}}"#,
+);
 
 /// A world set up for the volume `devcache`, and its paths.
 fn set_up() -> (World, Paths) {
@@ -1013,28 +1017,131 @@ fn a_run_cancelled_before_it_starts_changes_nothing() {
 #[test]
 fn a_run_waiting_for_the_lock_ends_when_cancelled() {
     let (w, paths) = set_up();
+    let file = paths.adapter_state_file();
+    std::fs::write(&file, PREVIOUS_STATE).unwrap();
     held_by(&paths, &["agent"]);
-    let lock = flock(&paths);
+    let _lock = flock(&paths);
     let mark = paths.cancel_mark(10, 1_000_010);
-    let cancel = std::thread::spawn({
-        let mark = mark.clone();
-        move || {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
-            std::fs::write(&mark, "").unwrap();
-        }
-    });
     let sys = FakeSys::new(&w.home(), Steps::none());
     let told = std::cell::RefCell::new(Vec::new());
     let out = w.run_in(&EJECT, &RealFs, &sys, &|line| {
         told.borrow_mut().push(line.clone());
+        std::fs::create_dir_all(paths.cancel_dir()).unwrap();
+        std::fs::write(&mark, "").unwrap();
     });
-    cancel.join().unwrap();
-    drop(lock);
     assert_eq!(out.exit_code, 130, "{:?}", out.lines);
     assert_eq!(field(result(&out), "outcome"), Some("cancelled"));
     assert_eq!(told.borrow().len(), 1);
     assert!(!mark.exists());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), PREVIOUS_STATE);
+}
+
+#[test]
+fn an_eject_cancelled_after_taking_the_lock_records_cancelled() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    // Let the preflight check pass and cancel at the first check with the lock.
+    sys.cancel_from.set(Some(2));
+    let out = w.run_in(&EJECT, &RealFs, &sys, &|_| ());
+    assert_eq!(out.exit_code, 130);
+    assert_eq!(field(result(&out), "outcome"), Some("cancelled"));
+    let doc = Json::parse(&std::fs::read_to_string(paths.adapter_state_file()).unwrap()).unwrap();
+    let action = doc.get("last_action").unwrap();
+    assert_eq!(field(action, "id"), Some("eject"));
+    assert_eq!(field(action, "outcome"), Some("cancelled"));
+    assert!(action.get("ended_at").is_some());
+}
+
+#[test]
+fn a_fresh_confirmation_keeps_the_previous_last_action() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let mount = paths.volumes_dir().join("devcache");
+    let external = Paths::external_target(&mount);
+    std::fs::create_dir_all(&external).unwrap();
+    std::fs::write(
+        mount.join(paths::MARKER_NAME),
+        crate::volume::marker_text("U"),
+    )
+    .unwrap();
+    sys.uuids.borrow_mut().insert(mount.clone(), "U".to_owned());
+    RealFs.replace_symlink(&external, &paths.link()).unwrap();
+    let fs = crate::testutil::Mounted(mount);
+    let ctx = Ctx {
+        paths: paths.clone(),
+        fs: &fs,
+        sys: &sys,
+        exe: PathBuf::from("/a/dev-cache"),
+    };
+    std::fs::write(paths.adapter_state_file(), PREVIOUS_STATE).unwrap();
+    let (token, _) = token::issue(&ctx, "eject-force", &[]).unwrap();
+    sys.run_proc(30, 1, "/usr/local/go/bin/go");
+    sys.open.borrow_mut().push((
+        external.join("go-build/x"),
+        crate::sys::Proc {
+            pid: 30,
+            name: "go".to_owned(),
+        },
+    ));
+    let out = w.run_in(
+        &[
+            "run",
+            "eject-force",
+            "--confirm",
+            &token,
+            "--json",
+            "--contract",
+            "1",
+        ],
+        &fs,
+        &sys,
+        &|_| (),
+    );
+    assert_eq!(field(result(&out), "outcome"), Some("needs_confirmation"));
+    let doc = Json::parse(&std::fs::read_to_string(paths.adapter_state_file()).unwrap()).unwrap();
+    let previous = Json::parse(PREVIOUS_STATE).unwrap();
+    assert_eq!(doc.get("last_action"), previous.get("last_action"));
+    assert_eq!(std::fs::read_link(paths.link()).unwrap(), external);
+    assert!(sys.signals.borrow().is_empty());
+}
+
+#[test]
+fn a_claimed_token_cannot_be_used_again_even_if_cleanup_fails() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let mut ctx = Ctx {
+        paths,
+        fs: &RealFs,
+        sys: &sys,
+        exe: PathBuf::from("/a/dev-cache"),
+    };
+    let (token, _) = token::issue(&ctx, "eject-force", &[]).unwrap();
+    let fs = crate::testutil::FailFs(Steps::failing_at(0));
+    ctx.fs = &fs;
+    assert_eq!(token::take(&ctx, &token, "eject-force"), Some(Vec::new()));
+    assert_eq!(token::take(&ctx, &token, "eject-force"), None);
+}
+
+#[test]
+fn the_token_sweep_leaves_staging_and_claimed_files_alone() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let ctx = Ctx {
+        paths,
+        fs: &RealFs,
+        sys: &sys,
+        exe: PathBuf::from("/a/dev-cache"),
+    };
+    let (token, _) = token::issue(&ctx, "eject-force", &[]).unwrap();
+    let dir = ctx.paths.state_dir().join("confirm");
+    let staging = dir.join(format!(".{token}.tmp-20-0"));
+    let claimed = dir.join(format!("{token}.claimed-20"));
+    for path in [&staging, &claimed] {
+        std::fs::write(path, "").unwrap();
+    }
+    token::issue(&ctx, "eject-force", &[]).unwrap();
+    assert!(staging.exists());
+    assert!(claimed.exists());
 }
 
 #[test]
@@ -1163,8 +1270,10 @@ fn a_confirmation_covers_whom_it_showed_in_their_role_and_what_they_started() {
 }
 
 #[test]
-fn a_cancelled_grant_access_removes_its_job_and_records_nothing() {
+fn a_cancelled_grant_access_removes_its_job_and_leaves_the_state_file_unchanged() {
     let (w, paths) = set_up();
+    let file = paths.adapter_state_file();
+    std::fs::write(&file, PREVIOUS_STATE).unwrap();
     let mark = paths.cancel_mark(10, 1_000_010);
     let cancel = || {
         std::fs::create_dir_all(paths.cancel_dir()).unwrap();
@@ -1186,21 +1295,47 @@ fn a_cancelled_grant_access_removes_its_job_and_records_nothing() {
     assert_eq!(sys.jobs_stopped.borrow().len(), 1);
     assert!(!paths.access_file().exists());
     assert!(!mark.exists());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), PREVIOUS_STATE);
     // While it waits for the lock to record an answer: none is recorded.
     cancel();
-    let held = crate::lock::acquire(
-        &paths,
-        &crate::sys::RealSys::new(None),
-        std::time::Duration::ZERO,
-    )
-    .unwrap();
+    let _lock = flock(&paths);
     let sys = FakeSys::new(&w.home(), Steps::none());
     *sys.job_answer.borrow_mut() = Some(("granted".to_owned(), "ok".to_owned()));
     let before = sys.now.get();
     let out = w.run_in(&GRANT, &RealFs, &sys, &|_| ());
-    drop(held);
     assert_eq!(out.exit_code, 130, "{:?}", out.lines);
+    assert_eq!(field(result(&out), "outcome"), Some("cancelled"));
     // Not after its 5 minutes: at once.
     assert!(sys.now.get().duration_since(before).unwrap().as_secs() < 2);
+    assert!(!paths.access_file().exists());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), PREVIOUS_STATE);
+}
+
+#[test]
+fn a_cancelled_grant_access_before_setup_leaves_the_state_file_absent() {
+    let w = World::new();
+    let paths = Paths::from_env(|k| w.env.get(k).cloned()).unwrap();
+    let file = w.dir.path().join("answers.json");
+    std::fs::write(&file, "{}").unwrap();
+    std::fs::create_dir_all(paths.cancel_dir()).unwrap();
+    std::fs::write(paths.cancel_mark(10, 1_000_010), "").unwrap();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let out = w.run_in(
+        &[
+            "grant-access",
+            "--answers",
+            file.to_str().unwrap(),
+            "--json",
+            "--contract",
+            "1",
+        ],
+        &RealFs,
+        &sys,
+        &|_| (),
+    );
+    assert_eq!(out.exit_code, 130);
+    assert_eq!(field(result(&out), "outcome"), Some("cancelled"));
+    assert!(!paths.adapter_state_file().exists());
+    assert!(!paths.state_file().exists());
     assert!(!paths.access_file().exists());
 }

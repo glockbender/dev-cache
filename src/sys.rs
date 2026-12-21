@@ -50,6 +50,11 @@ const JOB_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 /// fraction of a second; several run under the lock.
 pub const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long `ps` may take to list processes or tell one's age. It takes a
+/// fraction of a second, even at a high load; it runs under the lock and
+/// on the hang watcher's thread.
+pub const PS_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How long `launchctl bootout` of the LaunchAgent may take: past launchd's
 /// 20 s before it kills a process that does not end.
 const AGENT_STOP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -598,8 +603,11 @@ pub struct RealSys {
     codesign: Option<PathBuf>,
     /// Another `launchctl`, for tests.
     launchctl: Option<PathBuf>,
+    /// Another `ps`, for tests.
+    ps: Option<PathBuf>,
     /// Another time limit for them than [`LSOF_TIMEOUT`],
-    /// [`CODESIGN_TIMEOUT`] and [`LAUNCHCTL_TIMEOUT`], for tests.
+    /// [`CODESIGN_TIMEOUT`], [`LAUNCHCTL_TIMEOUT`] and [`PS_TIMEOUT`], for
+    /// tests.
     timeout: Option<Duration>,
 }
 
@@ -612,6 +620,7 @@ impl RealSys {
             lsof: None,
             codesign: None,
             launchctl: None,
+            ps: None,
             timeout: None,
         }
     }
@@ -634,6 +643,35 @@ impl RealSys {
             .as_deref()
             .unwrap_or_else(|| Path::new("/usr/bin/codesign"));
         run_within(program, args, self.timeout.unwrap_or(CODESIGN_TIMEOUT))
+    }
+
+    /// `ps` with `args`, within [`PS_TIMEOUT`]. The C locale keeps a start
+    /// time to the five words parsed, and UTC makes it a time without a
+    /// zone.
+    fn ps(&self, args: &[&str]) -> Result<Output> {
+        let program = self.ps.as_deref().unwrap_or_else(|| Path::new("/bin/ps"));
+        run_within_env(
+            program,
+            args,
+            &[("LC_ALL", "C"), ("TZ", "UTC")],
+            self.timeout.unwrap_or(PS_TIMEOUT),
+        )
+    }
+
+    /// How long process `pid` has run; `None` when it is gone.
+    ///
+    /// # Errors
+    /// When `ps` cannot be run, does not end or prints what cannot be read.
+    pub fn process_elapsed(&self, pid: u32) -> Result<Option<Duration>> {
+        let out = self.ps(&["-o", "etime=", "-p", &pid.to_string()])?;
+        // ps exits 1 and prints nothing when no such process runs.
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        parse_etime(&text)
+            .map(Some)
+            .ok_or_else(|| Error::new(format!("cannot read how long pid {pid} has run: {text}")))
     }
 
     fn launchctl_path(&self) -> &Path {
@@ -684,6 +722,16 @@ fn drain<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::Joi
 /// Runs `program` and fails it once it runs past `timeout`: killed, and
 /// not waited for, since one that macOS blocks may never end.
 fn run_within(program: &Path, args: &[&str], timeout: Duration) -> Result<Output> {
+    run_within_env(program, args, &[], timeout)
+}
+
+/// [`run_within`], with `env` added to the environment.
+fn run_within_env(
+    program: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<Output> {
     let name = program.file_name().map_or_else(
         || program.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
@@ -691,6 +739,7 @@ fn run_within(program: &Path, args: &[&str], timeout: Duration) -> Result<Output
     let cannot = |e: std::io::Error| Error::new(format!("cannot run {name}: {e}"));
     let mut child = Command::new(program)
         .args(args)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -786,22 +835,6 @@ pub fn parse_etime(text: &str) -> Option<Duration> {
         secs = secs * 60 + part.parse::<u64>().ok()?;
     }
     Some(Duration::from_secs(days * 86_400 + secs))
-}
-
-/// How long process `pid` has run; `None` when it is gone.
-///
-/// # Errors
-/// When `ps` cannot be run or prints what cannot be read.
-pub fn process_elapsed(pid: u32) -> Result<Option<Duration>> {
-    let out = run("/bin/ps", &["-o", "etime=", "-p", &pid.to_string()])?;
-    // ps exits 1 and prints nothing when no such process runs.
-    if !out.status.success() {
-        return Ok(None);
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_etime(&text)
-        .map(Some)
-        .ok_or_else(|| Error::new(format!("cannot read how long pid {pid} has run: {text}")))
 }
 
 /// What `codesign -dvv` reports about a program it could read; it writes
@@ -1342,7 +1375,9 @@ impl Sys for RealSys {
         else {
             return Ok(None);
         };
-        Ok(process_elapsed(pid)?.map(|elapsed| AgentRun { pid, elapsed }))
+        Ok(self
+            .process_elapsed(pid)?
+            .map(|elapsed| AgentRun { pid, elapsed }))
     }
 
     fn agent_kickstart(&self) -> Result<bool> {
@@ -1396,10 +1431,7 @@ impl Sys for RealSys {
     }
 
     fn probe_waiting(&self, probe: Probe) -> bool {
-        let Ok(out) = run(
-            "/bin/ps",
-            &["-o", "etime=,command=", "-p", &probe.pid.to_string()],
-        ) else {
+        let Ok(out) = self.ps(&["-o", "etime=,command=", "-p", &probe.pid.to_string()]) else {
             return false;
         };
         let text = String::from_utf8_lossy(&out.stdout);
@@ -1415,7 +1447,7 @@ impl Sys for RealSys {
     }
 
     fn process_age(&self, pid: u32) -> Option<Duration> {
-        process_elapsed(pid).ok().flatten()
+        self.process_elapsed(pid).ok().flatten()
     }
 
     fn notify(&self, title: &str, text: &str) -> Result<()> {
@@ -1567,7 +1599,8 @@ impl Sys for RealSys {
                 Err(e) => return Err(Error::io("read", &file, &e)),
             }
         } else {
-            run_ok("/bin/ps", &["-axo", "pid=,comm="])?
+            let args = ["-axo", "pid=,comm="];
+            succeeded("ps", &args, &self.ps(&args)?)?
         };
         Ok(parse_ps(&listing, names))
     }
@@ -1628,14 +1661,7 @@ impl Sys for RealSys {
     }
 
     fn process_table(&self) -> Result<Vec<ProcInfo>> {
-        // The C locale keeps the start time to the five words parsed, and
-        // UTC makes it a time without a zone.
-        let out = Command::new("/bin/ps")
-            .args(["-axo", "pid=,ppid=,uid=,lstart=,comm="])
-            .env("LC_ALL", "C")
-            .env("TZ", "UTC")
-            .output()
-            .map_err(|e| Error::new(format!("cannot run /bin/ps: {e}")))?;
+        let out = self.ps(&["-axo", "pid=,ppid=,uid=,lstart=,comm="])?;
         if !out.status.success() {
             return Err(Error::new(format!(
                 "ps failed: {}",
@@ -1732,11 +1758,12 @@ mod tests {
 
     #[test]
     fn reads_how_long_a_real_process_has_run() {
-        assert!(process_elapsed(std::process::id()).unwrap().is_some());
+        let sys = RealSys::new(None);
+        assert!(sys.process_elapsed(std::process::id()).unwrap().is_some());
         let mut child = Command::new("/usr/bin/true").spawn().unwrap();
         let gone = child.id();
         child.wait().unwrap();
-        assert_eq!(process_elapsed(gone).unwrap(), None);
+        assert_eq!(sys.process_elapsed(gone).unwrap(), None);
         // The sandbox never asks launchd about the real agent.
         let dir = TempDir::new();
         let sandboxed = RealSys::new(Some(dir.path().to_path_buf()));
@@ -2115,6 +2142,7 @@ mod tests {
             lsof: Some(lsof),
             codesign: None,
             launchctl: None,
+            ps: None,
             timeout: None,
         };
         let err = sys.open_files_under(&[&held], &[]).unwrap_err();
@@ -2135,6 +2163,7 @@ mod tests {
             lsof: Some(lsof),
             codesign: None,
             launchctl: None,
+            ps: None,
             timeout: Some(Duration::from_millis(300)),
         };
         let start = Instant::now();
@@ -2158,6 +2187,7 @@ mod tests {
             lsof: None,
             codesign: Some(codesign.clone()),
             launchctl: None,
+            ps: None,
             timeout: Some(Duration::from_millis(300)),
         };
         let start = Instant::now();
@@ -2190,6 +2220,7 @@ mod tests {
             lsof: None,
             codesign: None,
             launchctl: Some(launchctl),
+            ps: None,
             timeout: Some(Duration::from_millis(300)),
         };
         let start = Instant::now();
@@ -2200,6 +2231,35 @@ mod tests {
         );
         assert!(sys.launchctl_getenv("X").is_err());
         assert!(sys.agent_loaded().is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_ps_that_does_not_end_is_given_up() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new();
+        let ps = dir.path().join("ps");
+        fs::write(&ps, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&ps, fs::Permissions::from_mode(0o755)).unwrap();
+        let sys = RealSys {
+            sandbox: None,
+            lsof: None,
+            codesign: None,
+            launchctl: None,
+            ps: Some(ps),
+            timeout: Some(Duration::from_millis(300)),
+        };
+        let start = Instant::now();
+        let err = sys.process_table().unwrap_err();
+        assert!(
+            err.message().contains("ps did not end within 300ms"),
+            "{err}"
+        );
+        assert!(sys.processes_named(&["go"]).is_err());
+        assert!(sys.process_elapsed(1).is_err());
+        assert_eq!(sys.process_age(1), None);
+        let probe = Probe { pid: 1, started: 0 };
+        assert!(!sys.probe_waiting(probe));
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 

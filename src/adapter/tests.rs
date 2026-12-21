@@ -546,6 +546,14 @@ fn each_way_grant_access_ends_pairs_its_exit_code_with_its_outcome_and_code() {
     );
 
     // The job an earlier one started still waits: busy.
+    let [plist, _] = paths.access_probe_files();
+    std::fs::write(&plist, "plist").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&plist)
+        .unwrap()
+        .set_modified(sys.now.get())
+        .unwrap();
     *sys.job.borrow_mut() = Some(crate::sys::JobInfo {
         running: true,
         runs: 1,

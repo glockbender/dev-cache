@@ -294,6 +294,8 @@ pub struct FakeSys {
     pub cancel_at_signal: Cell<bool>,
     /// `lsof_runs` when [`FakeSys::cancel_at_signal`] cancelled.
     pub lsof_at_cancel: Cell<Option<usize>>,
+    /// Open files that appear right before an eject's unmount.
+    pub open_before_unmount: RefCell<Vec<(PathBuf, Proc)>>,
     /// What `started_at` answers for a pid instead of the table: a process
     /// that ended and whose pid another took after the last snapshot.
     pub started_since: RefCell<BTreeMap<u32, Option<i64>>>,
@@ -467,6 +469,7 @@ impl FakeSys {
             cancel_at_signal: Cell::new(false),
             lsof_at_cancel: Cell::new(None),
             started_since: RefCell::default(),
+            open_before_unmount: RefCell::default(),
         }
     }
 
@@ -719,6 +722,11 @@ impl Sys for FakeSys {
             .map_or(Ok(()), |e| Err(Error::new(e)))
     }
     fn test_pause(&self, point: &str) {
+        if point == "before-unmount" {
+            self.open
+                .borrow_mut()
+                .append(&mut self.open_before_unmount.borrow_mut());
+        }
         assert_ne!(
             *self.panic_at.borrow(),
             Some(point),

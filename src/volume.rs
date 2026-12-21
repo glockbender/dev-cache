@@ -398,7 +398,7 @@ mod tests {
         // Not even its marker is read: a plain folder would be NotMounted.
         assert_eq!(probe(&RealFs, &sys, &paths, None), hung);
         assert_eq!(sys.probes.get(), 1, "only the candidate is probed");
-        assert!(hung.describe().contains("disk access prompt"));
+        assert!(hung.describe().contains("behind other windows"));
 
         // A probe an earlier run left waiting is not joined by another.
         let ev = Events {

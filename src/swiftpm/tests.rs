@@ -494,6 +494,45 @@ fn unlinking_all_removes_only_dev_caches_links_and_keeps_the_builds() {
 }
 
 #[test]
+fn the_agent_logs_a_failure_once_until_it_changes() {
+    let w = World::new();
+    fs::create_dir_all(w.paths.state_dir()).unwrap();
+    let failing = |why: &str| Sweep {
+        failed: vec![(PathBuf::from("/r"), why.to_owned())],
+        ..Sweep::default()
+    };
+    let lines = |s: &Sweep| log_lines(&w.ctx(), s);
+    assert_eq!(lines(&failing("gone")), ["swiftpm: failed for /r: gone"]);
+    assert!(lines(&failing("gone")).is_empty(), "the same failure again");
+    // What was linked is always logged; what was left alone never is.
+    let more = Sweep {
+        linked: vec![PathBuf::from("/p")],
+        left: vec![(PathBuf::from("/q"), HOLDS_A_BUILD.to_owned())],
+        ..failing("gone")
+    };
+    assert_eq!(lines(&more), ["swiftpm: linked /p/.build"]);
+    assert_eq!(lines(&failing("moved")), ["swiftpm: failed for /r: moved"]);
+    assert_eq!(
+        lines(&Sweep::default()),
+        ["swiftpm: nothing fails any more"]
+    );
+    assert!(!w.paths.swiftpm_failed_file().exists());
+    assert!(lines(&Sweep::default()).is_empty());
+    // A record that cannot be written: the failure is logged, and why it
+    // will be again.
+    let fail_fs = FailFs(Steps::failing_at(0));
+    let said = log_lines(&w.ctx_with(&fail_fs), &failing("gone"));
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[1].contains("logged again next run"), "{said:?}");
+    // A record that cannot be read is no record.
+    fs::write(w.paths.swiftpm_failed_file(), "not json").unwrap();
+    assert_eq!(lines(&failing("gone")).len(), 1);
+    // `disable` forgets it with the rest.
+    unlink_all(&w.ctx()).unwrap();
+    assert!(!w.paths.swiftpm_failed_file().exists());
+}
+
+#[test]
 fn add_and_remove_run_by_a_test_build_keep_the_agents_program() {
     let w = World::new();
     w.ctx().save(&state(true)).unwrap();

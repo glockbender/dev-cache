@@ -851,7 +851,8 @@ fn an_eject_refused_for_holders_gives_them_in_a_line_and_in_its_result() {
         proc: go.clone(),
         started_at: 3,
         mode: Mode::Write,
-        path: Some(mount.join("dev-cache/go-build/x")),
+        // Long enough that the list must be cut to fit a line.
+        path: Some(mount.join("dev-cache/go-build").join("é".repeat(300))),
         stoppable: true,
         folder: None,
         started_by: None,
@@ -863,8 +864,9 @@ fn an_eject_refused_for_holders_gives_them_in_a_line_and_in_its_result() {
     let End::Held(holders) = &end else {
         panic!("{end:?}")
     };
-    // At most 100: a line is at most 64 KB.
-    assert_eq!(holders.as_array().unwrap().len(), 100);
+    // Cut to fit a line, at most 64 KB with the text.
+    let kept = holders.as_array().unwrap().len();
+    assert!((50..150).contains(&kept), "{kept}");
     assert_eq!(
         lines,
         [Json::obj([
@@ -877,7 +879,18 @@ fn an_eject_refused_for_holders_gives_them_in_a_line_and_in_its_result() {
     assert_eq!(field(&line, "code"), Some("held"));
     assert_eq!(line.get("holders"), Some(holders));
     assert!(line.to_line().len() < 64 * 1024);
+    assert!(lines[0].to_line().len() < 64 * 1024);
     assert_eq!(end.exit_code(), 1);
     let (end, _, lines) = run::ended(&Eject::Ejected(mount, Detail::default()));
     assert_eq!((end, lines), (End::Done, Vec::new()));
+}
+
+#[test]
+fn a_long_text_is_cut_at_a_character() {
+    assert_eq!(clip("short", 10), "short");
+    let cut = clip(&"é".repeat(10), 8);
+    assert_eq!(cut, "éé…");
+    assert!(cut.len() <= 8);
+    let line = End::Failed.result(&"x".repeat(100_000)).to_line();
+    assert!(line.len() < 5000, "{}", line.len());
 }

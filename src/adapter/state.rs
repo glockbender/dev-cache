@@ -366,15 +366,23 @@ fn document(ctx: &Ctx<'_>, state: &State, last: Option<&Json>, update: &Update) 
 }
 
 /// Whether each action of `adapter run` can run now, and why not, as the
-/// last switch found the volume: nothing of it is read here.
+/// last switch found the volume: nothing of it is read here. Each is
+/// refused without access, as `adapter run` refuses it.
 fn actions(ctx: &Ctx<'_>, link: Option<&Path>, ev: &Events) -> Json {
     let situation = ev.situation.as_deref();
-    let eject_off = if ev.hang.is_some() {
+    let access_off = if ev.access_unknown.is_some() {
+        Some("Cannot check disk access")
+    } else if situation == Some("no-access") {
+        Some("Disk access is needed")
+    } else {
+        None
+    };
+    let eject_off = if access_off.is_some() {
+        access_off
+    } else if ev.hang.is_some() {
         Some("The disk does not answer")
     } else if situation == Some("denied") {
         Some("macOS denies disk access")
-    } else if situation == Some("no-access") {
-        Some("Disk access is needed")
     } else if link.is_some_and(|l| ctx.paths.mount_of(l).is_some()) {
         None
     } else if situation == Some("absent") {
@@ -392,7 +400,7 @@ fn actions(ctx: &Ctx<'_>, link: Option<&Path>, ev: &Events) -> Json {
         }
         Json::Obj(pairs)
     };
-    Json::Arr(vec![entry("eject", eject_off), entry("doctor", None)])
+    Json::Arr(vec![entry("eject", eject_off), entry("doctor", access_off)])
 }
 
 /// `doc` with `access` before `advice`, as the contract orders them, once

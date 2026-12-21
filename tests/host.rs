@@ -1384,14 +1384,14 @@ fn flip_link(link: &Path, target: &Path) {
 }
 
 /// Waits for `child` for at most 10 minutes, or kills it and fails: a hang.
-fn finish_within(mut child: Child, what: &str) -> (bool, String) {
+fn finish_within(mut child: Child, what: &str) -> (std::process::ExitStatus, String) {
     const LIMIT: Duration = Duration::from_secs(600);
     let start = Instant::now();
     loop {
         if child.try_wait().unwrap().is_some() {
             let out = child.wait_with_output().unwrap();
             return (
-                out.status.success(),
+                out.status,
                 String::from_utf8_lossy(&out.stderr).into_owned(),
             );
         }
@@ -1405,11 +1405,12 @@ fn finish_within(mut child: Child, what: &str) -> (bool, String) {
 }
 
 /// Flips `link` between `sides` as `flips` says, during the build that the
-/// `go` command `pid` runs, until `ended`; `count` counts the flips made
-/// while it ran.
+/// `go` command `pid` runs with the build cache `cache` on the first side,
+/// until `ended`; `count` counts the flips made while it ran.
 fn flip_during(
     flips: Flips,
     pid: u32,
+    cache: PathBuf,
     link: &Path,
     sides: [PathBuf; 2],
     ended: &Arc<AtomicBool>,
@@ -1424,7 +1425,9 @@ fn flip_during(
                     sleep(every);
                     true
                 }
-                Flips::OnceCompiling => count.load(Ordering::SeqCst) == 0 && compiling(pid),
+                Flips::OnceCompiling => {
+                    count.load(Ordering::SeqCst) == 0 && compiling(pid) && cached(&cache) > 0
+                }
             };
             // Counted only while the build runs: one that ended meanwhile
             // saw no flip.
@@ -1434,6 +1437,19 @@ fn flip_during(
                 count.store(n, Ordering::SeqCst);
             }
         }
+    })
+}
+
+/// Entries in the Go build cache `dir`: files in its folders named by two
+/// hex digits, which Go makes when it opens the cache, empty; `trim.txt`
+/// and `README` are left out.
+fn cached(dir: &Path) -> usize {
+    fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|e| e.file_name().len() == 2 && e.path().is_dir())
+            .map(|e| fs::read_dir(e.path()).map_or(0, Iterator::count))
+            .sum()
     })
 }
 
@@ -1447,7 +1463,8 @@ fn compiling(pid: u32) -> bool {
 }
 
 /// How a link flips during a build: every so often, or once, as soon as it
-/// compiles (whatever the load, never while it loads packages).
+/// compiles with an entry cached on the first side (whatever the load,
+/// never while it loads packages).
 #[derive(Clone, Copy)]
 enum Flips {
     Every(Duration),
@@ -1455,8 +1472,9 @@ enum Flips {
 }
 
 /// What `switch --force` relies on: a Go command caught across flips of
-/// the link its caches resolve through fails at most once, never hangs, and
-/// the next run passes. The link flips between a folder on the test's disk
+/// the link its caches resolve through may fail once, cleanly, never hangs,
+/// and the next run passes. One `go build` with empty caches; `go test` and
+/// commands running side by side are not tried. The link flips between a folder on the test's disk
 /// and one on an APFS image (a rename between them fails, as between the
 /// local folder and the volume), while `go build` downloads a module from a
 /// file proxy and compiles `net/http` and what it imports into a fresh
@@ -1465,7 +1483,7 @@ enum Flips {
 /// then fails if it has yet to compile the module it downloaded to the
 /// other side).
 #[test]
-fn a_go_build_across_flips_of_its_cache_link_fails_at_most_once_and_never_hangs() {
+fn a_go_build_across_flips_of_its_cache_link_may_fail_once_and_never_hangs() {
     let mut w = World::new();
     let i = w.image("flipvol");
     let on_image = w.attach(i).join("dev-cache");
@@ -1483,11 +1501,15 @@ fn a_go_build_across_flips_of_its_cache_link_fails_at_most_once_and_never_hangs(
          func main() { fmt.Println(dep.Answer(), http.StatusOK) }\n",
     )
     .unwrap();
-    let entries = |dir: &Path| fs::read_dir(dir).map_or(0, Iterator::count);
     // A build with fresh caches named `round`, starting on the disk side.
+    // Each side's build cache is laid out as Go leaves one it opened: Go
+    // makes its folders only when it opens a cache, and ignores a failed
+    // write, so one flipped to an empty side caches nothing there.
     let build = |round: &str| {
         for side in [&on_disk, &on_image] {
-            fs::create_dir_all(side.join(round).join("go-build")).unwrap();
+            for i in 0..=255 {
+                fs::create_dir_all(side.join(round).join(format!("go-build/{i:02x}"))).unwrap();
+            }
             fs::create_dir_all(side.join(round).join("go-mod")).unwrap();
         }
         w.command("go")
@@ -1517,6 +1539,7 @@ fn a_go_build_across_flips_of_its_cache_link_fails_at_most_once_and_never_hangs(
         let flipper = flip_during(
             flips,
             child.id(),
+            on_disk.join(round).join("go-build"),
             &link,
             [on_disk.clone(), on_image.clone()],
             &ended,
@@ -1529,23 +1552,38 @@ fn a_go_build_across_flips_of_its_cache_link_fails_at_most_once_and_never_hangs(
         let seen = count.load(Ordering::SeqCst);
         eprintln!(
             "{round}: go build across {seen} flips in {took:?}: {}",
-            if first { "passed" } else { "failed" }
+            if first.success() { "passed" } else { "failed" }
         );
-        if !first {
+        if !first.success() {
             eprintln!("{}", stderr.lines().take(5).collect::<Vec<_>>().join("\n"));
         }
         assert!(seen >= 1, "{round}: no flip landed mid-build");
+        // It passed, or failed as a command fails: exit code 1, saying why.
+        assert!(
+            first.success() || (first.code() == Some(1) && !stderr.trim().is_empty()),
+            "{round}: not a clean failure: {first:?}: {stderr}"
+        );
         if matches!(flips, Flips::OnceCompiling) {
-            // It used the cache on both sides of the flip.
-            for side in [&on_disk, &on_image] {
-                let cache = side.join(round).join("go-build");
-                assert!(entries(&cache) > 0, "nothing cached in {}", cache.display());
+            let cache = |side: &Path| cached(&side.join(round).join("go-build"));
+            assert!(
+                cache(&on_disk) > 0,
+                "{round}: nothing cached before the flip"
+            );
+            // Passed: it went on caching on the other side.
+            if first.success() {
+                assert!(
+                    cache(&on_image) > 0,
+                    "{round}: nothing cached after the flip"
+                );
             }
         }
         // As after `switch --force`: the link stays on the volume.
         flip_link(&link, &on_image);
         let (again, stderr) = finish_within(build(round), "the build after the flips");
-        assert!(again, "{round}: the build after the flips failed: {stderr}");
+        assert!(
+            again.success(),
+            "{round}: the build after the flips failed: {stderr}"
+        );
         let out = run(&mut Command::new(w.root.join("hello")));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42 200");
     }

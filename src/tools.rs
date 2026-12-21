@@ -64,10 +64,10 @@ pub struct Tool {
     /// safe; Cargo's build folder is not.
     pub unsafe_to_mix: bool,
     /// Whether its processes may run on across a flip of the link: Go's
-    /// caches are content-addressed, and a command the flip catches fails
-    /// once at most, then passes on retry (a host test shows it). A forced
-    /// switch neither waits for nor stops them, only the other tools'
-    /// processes.
+    /// caches are content-addressed, and a command the flip catches may
+    /// fail once, then passes on retry (a host test shows it for one `go
+    /// build`). A forced switch neither waits for nor stops them, only the
+    /// other tools' processes.
     pub crosses_flip: bool,
     /// Cleanup after an unclean disconnect.
     pub recovery: Recovery,

@@ -343,7 +343,12 @@ fn ask(ctx: &Ctx<'_>, waiting: &dyn Fn()) -> Result<Option<(String, String)>> {
         &plist_text(ctx, &result, &token),
     )?;
     if let Err(e) = ctx.sys.job_start(&plist) {
-        remove(ctx.fs, &plist)?;
+        // A `launchctl` given up on may have loaded it all the same: the
+        // property list stays with a job, so that a LaunchAgent run looks
+        // and removes both once its process ended.
+        if matches!(ctx.sys.job_info(&probe_label()), Ok(None)) {
+            remove(ctx.fs, &plist)?;
+        }
         return Err(e);
     }
     ctx.log(&format!("grant-access: started {}", probe_label()));

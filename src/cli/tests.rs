@@ -508,4 +508,6 @@ fn an_agent_run_removes_a_probe_job_left_behind_once_it_ended() {
     w.run("agent", &quiet).unwrap();
     let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
     assert!(log.contains("agent: launchd still has it"), "{log}");
+    // Its property list stays with it, for the next run.
+    assert!(plist.exists());
 }

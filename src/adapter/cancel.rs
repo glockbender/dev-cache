@@ -6,8 +6,9 @@
 use std::path::{Path, PathBuf};
 
 use super::{End, Env, Ran, env_paths};
-use crate::fs::Fs;
+use crate::fs::{Fs, staging_writer};
 use crate::paths::Paths;
+use crate::sys::ProcInfo;
 
 /// Leaves the mark for a live command registered to receive it.
 pub(super) fn cancel(env: &Env<'_>, pid: u32) -> Ran {
@@ -27,13 +28,7 @@ pub(super) fn cancel(env: &Env<'_>, pid: u32) -> Ran {
         .exe
         .file_name()
         .map_or_else(|| "dev-cache".into(), |n| n.to_string_lossy());
-    for file in candidates {
-        if named(&file)
-            .is_some_and(|(pid, at)| !table.iter().any(|p| p.pid == pid && p.started_at == at))
-        {
-            let _ = env.fs.remove_file(&file);
-        }
-    }
+    sweep(env.fs, &candidates, &table);
     let mark = table
         .iter()
         .find(|p| p.pid == pid && pid != me && Some(p.uid) == user && p.name() == program)
@@ -64,6 +59,21 @@ pub(super) fn cancel(env: &Env<'_>, pid: u32) -> Ran {
     )
 }
 
+/// Removes what ended commands left among `files`, listed before `table`
+/// was taken: marks and registrations of a command not in it, and staging
+/// files whose writer is not. A pid reused since only keeps a file longer.
+fn sweep(fs: &dyn Fs, files: &[PathBuf], table: &[ProcInfo]) {
+    for file in files {
+        let gone = match named(file) {
+            Some((pid, at)) => !table.iter().any(|p| p.pid == pid && p.started_at == at),
+            None => staging_writer(file).is_some_and(|pid| !table.iter().any(|p| p.pid == pid)),
+        };
+        if gone {
+            let _ = fs.remove_file(file);
+        }
+    }
+}
+
 fn registration(mark: &Path) -> PathBuf {
     mark.with_extension("running")
 }
@@ -85,6 +95,14 @@ pub(super) fn watch<'a>(env: &Env<'a>, paths: &Paths) -> Option<Watching<'a>> {
     let running = registration(&mark);
     env.sys.cancel_on(mark.clone());
     env.fs.create_dir_all(&paths.cancel_dir()).ok()?;
+    // A command ended by SIGTERM or taken over leaves its registration:
+    // the next one clears it, with a `ps` only when something is there.
+    let left = env.fs.read_dir(&paths.cancel_dir()).unwrap_or_default();
+    if !left.is_empty()
+        && let Ok(table) = env.sys.process_table()
+    {
+        sweep(env.fs, &left, &table);
+    }
     env.fs.write_atomic(&running, b"").ok()?;
     Some(Watching {
         fs: env.fs,

@@ -288,7 +288,7 @@ rm -f "$work/stop-sleeper"
 (cd "$work/sleeper" && go run . 0 >/dev/null 2>&1)
 (cd "$work/sleeper" && exec go run . 150) >/dev/null 2>&1 &
 sleeper=$!
-sleep 3
+wait_for 30 pgrep -x sleeper >/dev/null
 mapped=$(lsof -n -P -w -c sleeper -a -d txt -F n 2>/dev/null | grep -c "^n$local_target/go-build/")
 seen=$(recoveries)
 attach "$work/main"

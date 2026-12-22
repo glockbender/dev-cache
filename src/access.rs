@@ -39,6 +39,7 @@ use crate::lock;
 use crate::paths::{AGENT_LABEL, Paths};
 use crate::sys::Designated;
 use crate::volume;
+use crate::zshenv;
 
 /// The hidden subcommand the probe job runs as.
 pub const PROBE_ARG: &str = "__access-probe";
@@ -290,7 +291,7 @@ pub fn missing(ctx: &Ctx<'_>) -> Option<Missing> {
         // Any other copy would be refused `other_copy`, and its repair would
         // put itself in the place of the one granted.
         let name = if other {
-            program.display().to_string()
+            zshenv::word(&program.display().to_string())
         } else {
             "dev-cache".to_owned()
         };

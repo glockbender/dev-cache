@@ -908,14 +908,54 @@ fn a_look_at_the_signature_that_fails_advises_no_grant() {
     );
 }
 
+/// What is said with the LaunchAgent running the copy in the folder `name`:
+/// both commands name it by `word`, given its path.
+fn advises_the_copy_in(name: &str, word: impl Fn(&str) -> String) {
+    let dir = TempDir::new();
+    let paths = test_paths(&dir);
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    let theirs = paths.home().join(name).join("dev-cache");
+    let word = word(&theirs.display().to_string());
+    std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+    std::fs::write(&theirs, "").unwrap();
+    let installed = Ctx {
+        exe: theirs,
+        ..ctx(&paths, &sys)
+    };
+    crate::ops::init(&installed, &crate::ops::InitOptions::default()).unwrap();
+    let asked = ctx(&paths, &sys);
+    recorded(&asked, State::Needed, None, 5);
+    let text = missing(&asked).unwrap().text;
+    let command = format!("run `{word} adapter grant-access --json --contract 1`");
+    assert!(text.ends_with(&command), "{text}");
+    // Stopped, the repair is that copy's too.
+    agent::stop(&installed).unwrap();
+    let text = missing(&asked).unwrap().text;
+    let repair = format!("Repair (`{word} doctor --fix`)");
+    assert!(text.contains(&command) && text.contains(&repair), "{text}");
+}
+
 #[test]
 fn the_command_advised_is_the_copy_s_the_launchagent_runs() {
+    advises_the_copy_in("theirs", str::to_owned);
+}
+
+#[test]
+fn a_space_in_the_copy_s_path_is_quoted_in_the_command_advised() {
+    advises_the_copy_in("Library/Application Support/x", |p| format!("'{p}'"));
+}
+
+#[test]
+fn an_apostrophe_in_the_copy_s_path_is_quoted_in_the_command_advised() {
+    advises_the_copy_in("it's", |p| format!("'{}'", p.replace("it's", r"it'\''s")));
+}
+
+#[test]
+fn a_launchagent_whose_program_is_gone_is_advised_no_command() {
     let dir = TempDir::new();
     let paths = test_paths(&dir);
     let sys = FakeSys::new(paths.home(), Steps::none());
     let theirs = paths.home().join("theirs/dev-cache");
-    std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
-    std::fs::write(&theirs, "").unwrap();
     let installed = Ctx {
         exe: theirs.clone(),
         ..ctx(&paths, &sys)
@@ -923,23 +963,6 @@ fn the_command_advised_is_the_copy_s_the_launchagent_runs() {
     crate::ops::init(&installed, &crate::ops::InitOptions::default()).unwrap();
     let asked = ctx(&paths, &sys);
     recorded(&asked, State::Needed, None, 5);
-    let text = missing(&asked).unwrap().text;
-    let command = format!(
-        "run `{} adapter grant-access --json --contract 1`",
-        theirs.display()
-    );
-    assert!(text.ends_with(&command), "{text}");
-    // Stopped, the repair is that copy's too.
-    std::fs::rename(paths.agent_plist(), paths.home().join("list")).unwrap();
-    let stop = format!("{{\"program\":\"{}\"}}", theirs.display());
-    std::fs::write(paths.service_stopped(), stop).unwrap();
-    let text = missing(&asked).unwrap().text;
-    let repair = format!("Repair (`{} doctor --fix`)", theirs.display());
-    assert!(text.contains(&command) && text.contains(&repair), "{text}");
-    std::fs::remove_file(paths.service_stopped()).unwrap();
-    std::fs::rename(paths.home().join("list"), paths.agent_plist()).unwrap();
-    // Gone, it runs no command.
-    std::fs::remove_file(&theirs).unwrap();
     let gone = format!(
         "The program the LaunchAgent runs, {}, is gone: install dev-cache there again",
         theirs.display()

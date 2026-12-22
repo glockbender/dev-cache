@@ -134,8 +134,11 @@ impl Doctor {
 }
 
 /// How long a LaunchAgent run lasts before doctor says it may be stuck and
-/// stops reading the volume. A run takes seconds; a recovery's disk check
-/// can take minutes, and the warning says so.
+/// stops reading the volume.
+///
+/// A run takes seconds; a recovery's disk check
+/// can take minutes, and so can a silent disk on a Mac that is slow as a
+/// whole (see [`crate::patience`]); the warning says so.
 pub const STUCK_AFTER: Duration = Duration::from_secs(60);
 
 /// Runs the checks, repairing first when `fix` is set.
@@ -298,7 +301,8 @@ fn checks(ctx: &Ctx<'_>, agent_run: &Result<Option<sys::AgentRun>>) -> Vec<Check
 fn stuck_text(run: sys::AgentRun, granted: bool) -> String {
     format!(
         "the run with pid {} has lasted {} min: {}; or a recovery is checking the disk, which \
-         can take minutes. While it lasts, other programs' access to the volume may hang too, \
+         can take minutes; or the whole Mac is slow and the disk silent, and the run gives it \
+         about 2 minutes before ~/dev-cache leaves it. While it lasts, other programs' access to the volume may hang too, \
          doctor reads nothing on the volume and `--fix` repairs nothing",
         run.pid,
         run.elapsed.as_secs() / 60,
@@ -367,7 +371,7 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
                     "{}. Answer a disk access prompt if one is on screen. ~/dev-cache still \
                      points to it: the LaunchAgent's next run, or `dev-cache switch`, \
                      moves it to the local folder once it is clear that the disk, not the whole \
-                     Mac, is slow",
+                     Mac, is slow, or after about 2 minutes on a Mac that stays slow",
                     volume.describe()
                 ),
             )

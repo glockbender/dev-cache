@@ -162,7 +162,7 @@ impl World {
             images: Vec::new(),
         };
         // Short, so that each hang does not cost its full 19 s.
-        fs::write(world.sandbox.join("patience"), "1 8").unwrap();
+        fs::write(world.sandbox.join("patience"), "1 2").unwrap();
         // Containment check before anything can write a Go setting.
         let goenv = world.go(&["env", "GOENV"]);
         assert!(
@@ -555,7 +555,7 @@ fn while_the_whole_mac_is_slow_the_link_stays_on_the_volume() {
 
     // Every probe hangs, the internal disk's too. More than one answer in a
     // row: once it is over, either probe may be the first to end.
-    fs::write(w.sandbox.join("patience"), "3 60").unwrap();
+    fs::write(w.sandbox.join("patience"), "3 15").unwrap();
     let slow = w.sandbox.join("mac-is-slow");
     fs::write(&slow, "").unwrap();
     let over = slow.clone();
@@ -571,7 +571,7 @@ fn while_the_whole_mac_is_slow_the_link_stays_on_the_volume() {
     assert_eq!(events(&w).get("hang"), Some(&Json::Null));
 
     // Lasting past the limit, it is left all the same.
-    fs::write(w.sandbox.join("patience"), "1 8").unwrap();
+    fs::write(w.sandbox.join("patience"), "1 2").unwrap();
     fs::write(&slow, "").unwrap();
     let run = w.ok(&["agent"]);
     assert_eq!(s(&run, &["switch", "volume", "state"]), "hung");

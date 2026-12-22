@@ -336,11 +336,16 @@ fn wait_while(switches: &[&str]) {
 /// The candidate mount points: `<name>` and `<name> N` under the volumes
 /// folder, which is on the internal disk.
 ///
-/// When it cannot be listed, the one the link points into: a failed listing
-/// is no detach.
+/// When it cannot be listed, the one the link points into, or left because
+/// it did not answer: a failed listing is no detach.
 #[must_use]
 pub fn candidates(fs: &dyn Fs, paths: &Paths) -> Vec<PathBuf> {
-    list(fs, paths).unwrap_or_else(|_| linked(fs, paths).into_iter().collect())
+    list(fs, paths).unwrap_or_else(|_| {
+        linked(fs, paths)
+            .or_else(|| Events::load(fs, paths).hang.map(|h| h.mount))
+            .into_iter()
+            .collect()
+    })
 }
 
 /// Whether `mount` is still in the volumes folder, as far as that can be

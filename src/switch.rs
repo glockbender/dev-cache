@@ -4145,6 +4145,26 @@ mod tests {
     }
 
     #[test]
+    fn a_volumes_folder_that_cannot_be_listed_is_no_detach() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (w, _) = silent();
+        let folder = w.paths.volumes_dir().to_path_buf();
+        // What is in it can still be reached.
+        let mode = |m| fs::set_permissions(&folder, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o300);
+        // With the link on the volume, then with it local after the hang.
+        let runs = [agent(&w), agent(&w)];
+        mode(0o755);
+        for s in runs {
+            let s = s.unwrap();
+            assert!(matches!(s.volume, Volume::Hung { .. }), "{:?}", s.volume);
+        }
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert_eq!(w.kinds(), [Kind::Hung]);
+        assert!(w.events().hang.unwrap().left_volume);
+    }
+
+    #[test]
     fn a_look_cancelled_leaves_the_link_and_records_nothing() {
         let (w, mount) = silent();
         *w.sys.waits.on_wait.borrow_mut() =

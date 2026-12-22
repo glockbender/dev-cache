@@ -313,10 +313,54 @@ fn every_process_signalled_by_name_is_on_the_list_confirmed() {
 }
 
 #[test]
+fn what_works_in_the_volume_under_a_process_stopped_is_listed_as_stopped() {
+    let w = World::new();
+    w.sys.run_proc(200, 1, "/bin/zsh");
+    w.sys.run_proc(300, 200, "/usr/local/go/bin/go");
+    w.sys.run_proc(301, 300, "/usr/local/go/pkg/tool/compile");
+    // Under go, a test binary, and under it a shell it started; a pager
+    // the terminal started beside go.
+    w.sys.run_proc(310, 300, "/tmp/go-build1/b001/x.test");
+    w.sys.run_proc(311, 310, "/bin/sh");
+    w.sys.run_proc(500, 200, "/usr/bin/less");
+    let s = w.survey(
+        &[(301, Hold::Write), (311, Hold::Cwd), (500, Hold::Cwd)],
+        &[],
+    );
+    let listed: Vec<(u32, bool, Option<u32>)> = s
+        .holders
+        .iter()
+        .map(|h| {
+            (
+                h.proc.pid,
+                h.stoppable,
+                h.started_by.as_ref().map(|p| p.pid),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            (301, true, Some(300)),
+            // The stop reaches it through go: it is not left running.
+            (311, true, Some(300)),
+            (500, false, None),
+            (300, true, None),
+        ]
+    );
+    // And the stop does signal it, as listed.
+    let stopped = stop(&w.ctx(), s.targets(), "eject --force");
+    assert!(stopped.followed.iter().any(|p| p.pid == 311));
+    assert!(!stopped.followed.iter().any(|p| p.pid == 500));
+}
+
+#[test]
 fn a_build_that_ends_at_sigint_gets_nothing_more() {
     let w = World::new();
     build(&w);
     let t = w.targets(&[(301, true)]);
+    // The compiler ends at its own SIGINT, not with cargo's.
+    w.ends_at(301, Some(Signal::Int));
     let before = w.sys.now.get();
     let stopped = stop(&w.ctx(), &t, "eject --force");
     assert!(stopped.signalled && stopped.error.is_none());
@@ -410,6 +454,50 @@ fn a_process_that_got_a_stopped_ones_pid_is_left_alone() {
     w.sys.table.borrow_mut().last_mut().unwrap().started_at = 1;
     let _ = stop(&w.ctx(), &t, "eject --force");
     assert!(w.signals().is_empty());
+}
+
+#[test]
+fn a_pid_taken_or_freed_after_the_snapshot_is_not_signalled() {
+    // vim ends after the ladder's `ps`, and another process gets its pid,
+    // or none does.
+    for since in [Some(1), None] {
+        let w = World::new();
+        build(&w);
+        let t = w.targets(&[(400, false)]);
+        w.sys.started_since.borrow_mut().insert(400, since);
+        let stopped = stop(&w.ctx(), &t, "eject --force");
+        assert!(w.signals().is_empty(), "{since:?}");
+        assert!(!stopped.signalled && stopped.error.is_none(), "{since:?}");
+        let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
+        assert!(log.contains("vim (400) ended before SIGINT"), "{log}");
+        assert!(!log.contains("sent SIGINT"), "{log}");
+    }
+}
+
+#[test]
+fn a_ps_that_fails_inside_a_batch_logs_what_was_sent() {
+    let w = World::new();
+    build(&w);
+    let t = w.targets(&[(301, true)]);
+    w.sys.start_of_fails.borrow_mut().push(301);
+    let stopped = stop(&w.ctx(), &t, "eject --force");
+    assert_eq!(w.signals(), vec![(300, Signal::Int)]);
+    assert!(stopped.signalled && stopped.error.is_some());
+    let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
+    assert!(log.contains("sent SIGINT to cargo (300)"), "{log}");
+}
+
+#[test]
+fn a_ps_that_fails_right_before_a_signal_ends_the_stop() {
+    let w = World::new();
+    build(&w);
+    let t = w.targets(&[(400, false)]);
+    w.sys.start_of_fails.borrow_mut().push(400);
+    let stopped = stop(&w.ctx(), &t, "eject --force");
+    assert!(w.signals().is_empty());
+    assert!(!stopped.signalled);
+    let e = stopped.error.expect("the failed ps");
+    assert!(e.message().contains("ps -p did not end"), "{e:?}");
 }
 
 #[test]

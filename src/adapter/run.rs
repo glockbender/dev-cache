@@ -439,15 +439,38 @@ fn needs_confirmation(ctx: &Ctx<'_>, state: &State, holders: &[Holding]) -> Ran 
 }
 
 /// `needs_confirmation` for `holders`, with a token for `command` covering
-/// those it shows; `ask` words the question for how many of them would be
-/// stopped and how many left running.
-fn confirmation(
+/// them; `ask` words the question for how many of them would be stopped
+/// and how many left running. Holders too many to list in a line are
+/// refused `held` instead, a log line saying how many are left out.
+pub(super) fn confirmation(
     ctx: &Ctx<'_>,
     command: &str,
     holders: &[Holding],
     ask: impl FnOnce(usize, usize) -> String,
 ) -> Ran {
     let shown = fitting(holders);
+    // A list cut to fit a line could never be confirmed: those left out
+    // stay uncovered, and each new question would cut it the same way.
+    if shown.len() < holders.len() {
+        let text = format!(
+            "{} hold it, more than one question can list; close some and try again",
+            count(holders.len())
+        );
+        let (end, text, mut lines) = held(&text, holders);
+        lines.push(Json::obj([
+            ("type", Json::str("log")),
+            (
+                "text",
+                Json::str(format!(
+                    "{} of the {} holders are not listed: the list is longer than a line allows",
+                    holders.len() - shown.len(),
+                    holders.len()
+                )),
+            ),
+            ("level", Json::str("warning")),
+        ]));
+        return (end, text, lines);
+    }
     let (token, expires_at) = match token::issue(ctx, command, shown) {
         Ok(t) => t,
         Err(e) => return (End::Failed, e.message().to_owned(), Vec::new()),

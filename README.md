@@ -94,7 +94,8 @@ lines and ends with a result; DESIGN.md describes them. Besides `describe`,
   `~/dev-cache` stops following the disk. It stays stopped through `setup`,
   `repair` and new logins, until `start`, or until you run `dev-cache init`
   or `dev-cache doctor --fix`; `doctor` shows a warning. Run `dev-cache eject` before you unplug a disk
-  that the link still points to. From the next login until `start`, apps
+  that the link still points to; `setup` and `repair` say so too when they
+  move it there while the service is stopped. From the next login until `start`, apps
   opened from the Dock or Finder lose the variables of `cargo-build`, `tart`,
   `huggingface` and `uv` (a shell keeps them), and `stop` names those set up.
 - `start` loads the LaunchAgent again, or starts a run when it is loaded.

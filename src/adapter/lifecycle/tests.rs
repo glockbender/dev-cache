@@ -547,7 +547,10 @@ fn a_stopped_service_stays_stopped_across_doctor_repair_and_setup_until_start() 
     let paths = w.paths();
     let fs = w.mount(&sys, true);
     w.access("granted");
-    assert_eq!(ended(&w.setup(&["go-build"], &fs, &sys)), DONE);
+    let out = w.setup(&["go-build"], &fs, &sys);
+    assert_eq!(ended(&out), DONE);
+    // A running service follows the disk: nothing to say.
+    assert!(!text(&out).contains("eject"), "{}", text(&out));
     let guard = NoVolume {
         volumes: paths.volumes_dir().to_path_buf(),
         link: paths.link(),
@@ -568,13 +571,16 @@ fn a_stopped_service_stays_stopped_across_doctor_repair_and_setup_until_start() 
     // `run doctor` passes, warning.
     let out = w.run(&["run", "doctor"], &fs, &sys);
     assert_eq!(ended(&out), DONE, "{:?}", out.lines);
-    // Repair and setup keep it stopped.
+    // Repair and setup keep it stopped, and the link where they put it:
+    // they say so as `stop` did, the link on the disk.
     let out = w.run(&["repair"], &fs, &sys);
     assert_eq!(ended(&out), DONE, "{:?}", out.lines);
     assert!(crate::agent::stopped(&ctx(&paths, &sys)) && !sys.loaded.get());
+    assert!(text(&out).contains("dev-cache eject"), "{}", text(&out));
     let out = w.setup(&["go-build", "uv"], &fs, &sys);
     assert_eq!(ended(&out), DONE, "{:?}", out.lines);
     assert!(text(&out).contains("stays stopped"), "{}", text(&out));
+    assert!(text(&out).contains("dev-cache eject"), "{}", text(&out));
     assert!(crate::agent::stopped(&ctx(&paths, &sys)) && !sys.loaded.get());
     // A stop says which variables apps lose at the next login.
     let out = w.run(&["stop"], &fs, &sys);

@@ -802,8 +802,15 @@ fn finished_text(ctx: &Ctx<'_>, answers: &Answers, gate: &Gate, found: &Volume) 
     let name = ctx.paths.volume_name();
     let mut text = match found {
         _ if *gate != Gate::Open => {
+            // `grant-access` starts no stopped service.
+            let then = if agent::stopped(ctx) {
+                "; Repair or Start then moves it"
+            } else {
+                ""
+            };
             format!(
-                "Set up: {caches} on the {name} disk, kept on this Mac until access to the disk is allowed"
+                "Set up: {caches} on the {name} disk, kept on this Mac until access to the disk is \
+                 allowed{then}"
             )
         }
         Volume::Ready { .. } if link_on_disk(ctx) => format!("Set up: {caches} on the {name} disk"),
@@ -819,6 +826,11 @@ fn finished_text(ctx: &Ctx<'_>, answers: &Answers, gate: &Gate, found: &Volume) 
                  waits; {then} once it can"
             )
         }
+        // Not attached yet, and nothing moves the link when it is.
+        Volume::Absent | Volume::NotMounted { .. } if agent::stopped(ctx) => format!(
+            "Set up: {caches} for the {name} disk, kept on this Mac until it is attached; \
+             Repair or Start then moves it"
+        ),
         // Not attached yet: the link follows it when it is.
         Volume::Absent | Volume::NotMounted { .. } => {
             format!("Set up: {caches} on the {name} disk")

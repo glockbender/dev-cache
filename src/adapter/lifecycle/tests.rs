@@ -964,6 +964,29 @@ fn setup_asks_to_mark_the_disk_recorded_again_without_naming_it_twice() {
     assert_eq!(w.state().unwrap().volume_uuid.as_deref(), Some("U"));
 }
 
+#[test]
+fn setup_with_a_stopped_service_and_no_disk_says_repair_or_start_moves_the_link() {
+    let w = World::new();
+    let sys = w.sys();
+    assert_eq!(ended(&w.setup(&["go-build"], &RealFs, &sys)), DONE);
+    assert_eq!(ended(&w.run(&["stop"], &RealFs, &sys)), DONE);
+    let out = w.setup(&["go-build", "uv"], &RealFs, &sys);
+    assert_eq!(ended(&out), DONE, "{:?}", out.lines);
+    assert!(
+        text(&out).contains("until access to the disk is allowed; Repair or Start then moves it"),
+        "{}",
+        text(&out)
+    );
+    w.access("granted");
+    let out = w.setup(&["go-build", "uv"], &RealFs, &sys);
+    assert_eq!(ended(&out), DONE, "{:?}", out.lines);
+    assert!(
+        text(&out).contains("kept on this Mac until it is attached; Repair or Start then moves it"),
+        "{}",
+        text(&out)
+    );
+}
+
 /// A setup to interrupt: what it starts from and what it ends with.
 struct Sweep {
     /// Sets up what comes before, and gives the volume the setup takes

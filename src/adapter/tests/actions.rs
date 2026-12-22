@@ -998,6 +998,23 @@ fn prune_local_asks_again_for_a_token_expired_waiting_or_of_another_action() {
 }
 
 #[test]
+fn prune_local_confirms_after_a_switch_that_left_the_link_on_the_disk() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, external) = with_cargo(&paths, &sys);
+    let local = with_local_tools(&paths);
+    let ask = w.run_in(&PRUNE, &fs, &sys, &|_| ());
+    let token = field(result(&ask), "token").unwrap().to_owned();
+    // The LaunchAgent runs every minute, within each token's two minutes.
+    let ctx = ctx_of(&paths, &fs, &sys);
+    crate::switch::run(&ctx, std::time::Duration::ZERO).unwrap();
+    assert_eq!(std::fs::read_link(paths.link()).unwrap(), external);
+    let out = w.run_in(&confirmed_prune(&token), &fs, &sys, &|_| ());
+    assert_eq!(field(result(&out), "outcome"), Some("done"), "{out:?}");
+    assert!(!local.join("cargo-build/ab/cdef/lib.rlib").exists());
+}
+
+#[test]
 fn prune_local_asks_again_once_the_link_moved_since_the_question() {
     let (w, paths) = set_up();
     let sys = FakeSys::new(&w.home(), Steps::none());

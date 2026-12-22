@@ -7,6 +7,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::access;
 use crate::agent;
 use crate::app::Ctx;
 use crate::error::Result;
@@ -207,7 +208,12 @@ fn checks(ctx: &Ctx<'_>, agent_run: &Result<Option<sys::AgentRun>>) -> Vec<Check
     let stuck = matches!(agent_run, Ok(Some(r)) if r.elapsed > STUCK_AFTER);
     match agent_run {
         Ok(Some(r)) if r.elapsed > STUCK_AFTER => {
-            out.push(check("LaunchAgent run", Level::Warn, stuck_text(*r)));
+            let granted = access::granted(ctx.fs, &ctx.paths);
+            out.push(check(
+                "LaunchAgent run",
+                Level::Warn,
+                stuck_text(*r, granted),
+            ));
             out.push(check(
                 "volume",
                 Level::Warn,
@@ -247,14 +253,16 @@ fn checks(ctx: &Ctx<'_>, agent_run: &Result<Option<sys::AgentRun>>) -> Vec<Check
     out
 }
 
-fn stuck_text(run: sys::AgentRun) -> String {
+/// `granted`: the access record says granted, so macOS asks the run, the
+/// LaunchAgent's, nothing more (see [`volume::not_answering`]).
+fn stuck_text(run: sys::AgentRun, granted: bool) -> String {
     format!(
-        "the run with pid {} has lasted {} min. macOS may be waiting for someone at the Mac \
-         to allow dev-cache to access removable volumes; until then other programs' access \
-         to the volume may hang too. A recovery that checks the disk can also take minutes. \
-         While it lasts, doctor reads nothing on the volume and `--fix` repairs nothing",
+        "the run with pid {} has lasted {} min: {}; or a recovery is checking the disk, which \
+         can take minutes. While it lasts, other programs' access to the volume may hang too, \
+         doctor reads nothing on the volume and `--fix` repairs nothing",
         run.pid,
-        run.elapsed.as_secs() / 60
+        run.elapsed.as_secs() / 60,
+        volume::not_answering(granted)
     )
 }
 
@@ -302,7 +310,8 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
             "volume",
             Level::Warn,
             format!(
-                "{}; answer it, and until then ~/dev-cache points to the local folder",
+                "{}. Answer a disk access prompt if one is on screen; until the volume answers, \
+                 ~/dev-cache points to the local folder",
                 volume.describe()
             ),
         ),
@@ -1164,7 +1173,13 @@ mod tests {
                 agent.detail
             );
             assert!(
-                agent.detail.contains("removable volumes"),
+                agent
+                    .detail
+                    .contains("disk access prompt, which may be behind other windows")
+                    && agent
+                        .detail
+                        .contains("a system service is busy or restarting")
+                    && agent.detail.contains("a recovery is checking the disk"),
                 "{}",
                 agent.detail
             );
@@ -1204,6 +1219,50 @@ mod tests {
             (Level::Warn, "launchctl print failed")
         );
         assert!(d.checks.iter().any(|c| c.name == "link"));
+    }
+
+    #[test]
+    fn a_long_agent_run_with_access_granted_names_the_system_first() {
+        // macOS asks the run, the LaunchAgent's, nothing more.
+        let (_d, paths, sys) = setup();
+        let ctx = Ctx {
+            paths,
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        init(&ctx, &InitOptions::default()).unwrap();
+        *sys.agent_run.borrow_mut() = Ok(Some(sys::AgentRun {
+            pid: 4242,
+            elapsed: STUCK_AFTER + Duration::from_secs(60),
+        }));
+        let file = ctx.paths.access_file();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let granted = Json::obj([
+            ("version", Json::Int(1)),
+            ("state", Json::str("granted")),
+            ("requirement", Json::str("req")),
+            ("certificate_sha1", Json::Null),
+            ("changed_at", Json::Int(5)),
+        ]);
+        fs::write(&file, granted.to_line()).unwrap();
+        let d = run(&ctx, false).unwrap();
+        let agent = d
+            .checks
+            .iter()
+            .find(|c| c.name == "LaunchAgent run")
+            .unwrap();
+        assert!(
+            agent
+                .detail
+                .contains("has lasted 2 min: the disk or macOS is not answering")
+                && agent
+                    .detail
+                    .contains("a disk access prompt for another program")
+                && !agent.detail.contains("behind other windows"),
+            "{}",
+            agent.detail
+        );
     }
 
     #[test]

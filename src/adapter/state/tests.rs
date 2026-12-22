@@ -176,6 +176,15 @@ fn nothing_is_written_until_set_up_and_removing_it_twice_is_fine() {
                 ("enabled", Json::Bool(true))
             ]),
             Json::obj([("id", Json::str("doctor")), ("enabled", Json::Bool(true))]),
+            Json::obj([
+                ("id", Json::str("switch-force")),
+                ("enabled", Json::Bool(true))
+            ]),
+            Json::obj([
+                ("id", Json::str("prune-local")),
+                ("enabled", Json::Bool(false)),
+                ("reason", Json::str("The caches are not on the disk")),
+            ]),
         ])
     );
     remove(&w.ctx(&RealFs));
@@ -1036,4 +1045,91 @@ fn eject_is_offered_as_the_last_switch_found_the_volume() {
         actions.as_array().unwrap()[2],
         Json::obj([("id", Json::str("doctor")), ("enabled", Json::Bool(true))])
     );
+}
+
+#[test]
+fn the_file_stays_within_the_64_kb_agent_watch_reads() {
+    let w = World::new();
+    // 50 holders, each holding a file by a path of 1,800 bytes: about
+    // 100 KB as the file is written.
+    let holder = |pid: u32| Holding {
+        proc: Proc {
+            pid,
+            name: "vim".into(),
+        },
+        started_at: T0,
+        mode: Mode::Write,
+        path: Some(PathBuf::from("/x/".repeat(600))),
+        stoppable: false,
+        folder: None,
+        started_by: None,
+        started: Vec::new(),
+    };
+    w.write(&Update {
+        held_by: Some(Held::By {
+            reason: "switch",
+            list: (1..=50).map(holder).collect(),
+            lsof_failed: None,
+        }),
+        ..Update::default()
+    });
+    let text = std::fs::read_to_string(w.paths.adapter_state_file()).unwrap();
+    assert!(text.len() <= 64 * 1024, "{}", text.len());
+    let list = w.at_path(&["held_by", "list"]);
+    let list = list.as_array().unwrap();
+    // Whole holders went from the end; those kept are as they were.
+    assert!((10..50).contains(&list.len()), "{}", list.len());
+    assert_eq!(list.first(), Some(&holder(1).to_json()));
+    assert_eq!(
+        list.last(),
+        Some(&holder(u32::try_from(list.len()).unwrap()).to_json())
+    );
+    // The rest of the file is whole.
+    assert_eq!(w.at_path(&["held_by", "reason"]).as_str(), Some("switch"));
+}
+
+#[test]
+fn moving_the_caches_is_offered_off_the_disk_and_clearing_the_local_folder_on_it() {
+    let w = World::new();
+    w.state.save(&RealFs, &w.paths).unwrap();
+    let reason = |w: &World, id: &str| {
+        let actions = w.at_path(&["actions"]);
+        let entry = actions
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a.get("id").and_then(Json::as_str) == Some(id))
+            .unwrap_or_else(|| panic!("{id}: {actions:?}"))
+            .clone();
+        let reason = entry
+            .get("reason")
+            .and_then(Json::as_str)
+            .map(str::to_owned);
+        assert_eq!(entry.get("enabled"), Some(&Json::Bool(reason.is_none())));
+        reason
+    };
+    w.run(T0, w.ready());
+    assert_eq!(
+        reason(&w, "switch-force").as_deref(),
+        Some("The caches are on the disk")
+    );
+    assert_eq!(reason(&w, "prune-local"), None);
+    w.run(T0, Volume::Absent);
+    assert_eq!(
+        reason(&w, "switch-force").as_deref(),
+        Some("The disk is not attached")
+    );
+    assert_eq!(
+        reason(&w, "prune-local").as_deref(),
+        Some("The caches are not on the disk")
+    );
+    w.run(T0, Volume::NoAccess { mount: w.mount() });
+    for id in ["switch-force", "prune-local"] {
+        assert_eq!(reason(&w, id).as_deref(), Some("Disk access is needed"));
+    }
+    w.run(T0, w.ready());
+    w.run(T0, Volume::Denied { mount: w.mount() });
+    for id in ["switch-force", "prune-local"] {
+        assert_eq!(reason(&w, id).as_deref(), Some("macOS denies disk access"));
+    }
 }

@@ -741,6 +741,21 @@ pub fn wait_for_builds(
     external: &Path,
     deadline: SystemTime,
 ) -> Result<Builds> {
+    watch_builds(ctx, names, external, deadline, &mut |_| {})
+}
+
+/// [`wait_for_builds`], showing `seen` the builds each time it goes on
+/// waiting for them.
+///
+/// # Errors
+/// When `ps` fails.
+pub(crate) fn watch_builds(
+    ctx: &Ctx<'_>,
+    names: &[&str],
+    external: &Path,
+    deadline: SystemTime,
+    seen: &mut dyn FnMut(&[Proc]),
+) -> Result<Builds> {
     loop {
         // A pulled disk takes the folder with it. Only "not found" counts:
         // a flip to local on a passing error would leave the flag behind
@@ -756,6 +771,7 @@ pub fn wait_for_builds(
         if ctx.sys.now() >= deadline || ctx.sys.cancelled() {
             return Ok(Builds::Running(busy));
         }
+        seen(&busy);
         ctx.sys.sleep(BUILD_POLL);
     }
 }
@@ -905,20 +921,22 @@ fn record(ctx: &Ctx<'_>, state: &State, switched: &Result<Switch>) {
     if let Ok(s) = switched {
         note(ctx, s);
     }
-    // What holds the volume now, in Agent Watch's state file, whoever
-    // switched: the LaunchAgent, `switch`, `init` or `doctor --fix`.
+    adapter::write(ctx, &recorded(ctx, state, switched));
+}
+
+/// What Agent Watch's state file records of a switch: what holds the
+/// volume now, whoever switched (the LaunchAgent, `switch`, `init` or
+/// `doctor --fix`), and why it failed.
+fn recorded(ctx: &Ctx<'_>, state: &State, switched: &Result<Switch>) -> adapter::Update {
     let held = switched.as_ref().map_or_else(
         |_| adapter::held_now(ctx, state),
         |s| adapter::held_after(ctx, state, s),
     );
-    adapter::write(
-        ctx,
-        &adapter::Update {
-            held_by: Some(held),
-            switch_error: switched.as_ref().err().map(|e| e.message().to_owned()),
-            ..adapter::Update::default()
-        },
-    );
+    adapter::Update {
+        held_by: Some(held),
+        switch_error: switched.as_ref().err().map(|e| e.message().to_owned()),
+        ..adapter::Update::default()
+    }
 }
 
 /// The volume as a switch `by` may find it, as [`crate::access::gate`]
@@ -1109,13 +1127,38 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool) {
     }
 }
 
-/// [`note`] for a volume that is ready; returns the situation.
-fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) -> &'static str {
+/// Records in the event file, alone, the recovery the switch `s` ran, if
+/// any: for a switch that ends in an error after it (a cancel, a failed
+/// `ps`, a flag or link that cannot be written), or a forced one cancelled
+/// after it, which record nothing else of the switch, though recently
+/// written files were deleted.
+pub(crate) fn note_recovery(ctx: &Ctx<'_>, s: &Switch) {
+    if s.recovery.is_none() {
+        return;
+    }
+    watch::guarded(|| {
+        let mut ev = Events::load(ctx.fs, &ctx.paths);
+        if ev.from_newer_version() {
+            ctx.log("the event file is from a newer dev-cache: this recovery is not recorded");
+            return;
+        }
+        let now = events::secs(ctx.sys.now());
+        record_recovered(&mut ev, s, now, ctx.paths.volume_name());
+        ev.notify(ctx);
+        if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
+            ctx.log(&format!("could not record the recovery: {e}"));
+        }
+    });
+}
+
+/// Records the recovery the switch `s` ran, if any, after the detach it
+/// follows when no run noticed that (`s.reattached`) and no deferral since
+/// recorded it: `recovered_at` goes with the detach's record.
+fn record_recovered(ev: &mut Events, s: &Switch, now: i64, name: &str) {
     let was_deferred = ev
         .situation
         .as_deref()
         .is_some_and(|s| s.starts_with("deferred"));
-    let lsof_was_failing = ev.situation.as_deref() == Some("deferred-lsof");
     if s.reattached && !was_deferred {
         ev.record(
             now,
@@ -1136,6 +1179,16 @@ fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) 
             ),
         );
     }
+}
+
+/// [`note`] for a volume that is ready; returns the situation.
+fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) -> &'static str {
+    let was_deferred = ev
+        .situation
+        .as_deref()
+        .is_some_and(|s| s.starts_with("deferred"));
+    let lsof_was_failing = ev.situation.as_deref() == Some("deferred-lsof");
+    record_recovered(ev, s, now, name);
     match &s.outcome {
         Outcome::Deferred(busy) => {
             // A deferral that a failed lsof starts or stops holding is
@@ -1199,6 +1252,14 @@ fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) 
         }
         Outcome::Unchanged => "attached",
     }
+}
+
+/// Whether a flip onto the volume at `mount` from the local folder would
+/// recover it first: its dirty flag is there, and it was not left only
+/// because it stopped answering. Read only: a flag an eject saved aside
+/// is not looked at.
+pub(crate) fn recovery_owed(ctx: &Ctx<'_>, mount: &Path) -> bool {
+    ctx.fs.symlink_metadata(&dirty_flag(mount)).is_ok() && !left_only_hung(ctx, mount)
 }
 
 /// Whether the volume at `mount` was left only because it stopped
@@ -1316,21 +1377,37 @@ fn apply_with(
         // it was written in, and the next run would recover again.
         match ctx.fs.remove_file(&flag) {
             Err(e) if e.kind() != ErrorKind::NotFound => {
-                return Err(Error::io("remove", &flag, &e));
+                return Err(unrecorded(ctx, &result, Error::io("remove", &flag, &e)));
             }
             _ => {}
         }
         // A build that started during the recovery, which can take minutes,
         // resolved the link to the local folder.
-        if waits && !idle(&mut result, None)? {
-            return Ok(result);
+        if waits {
+            match idle(&mut result, None) {
+                Ok(true) => {}
+                Ok(false) => return Ok(result),
+                Err(e) => return Err(unrecorded(ctx, &result, e)),
+            }
         }
     }
-    ensure_target(ctx, &desired, state)?;
-    mark_dirty(ctx, &mount, &uuid)?;
-    flip(ctx, &desired)?;
+    let moved = ensure_target(ctx, &desired, state)
+        .and_then(|()| mark_dirty(ctx, &mount, &uuid))
+        .and_then(|()| flip(ctx, &desired));
+    if let Err(e) = moved {
+        return Err(unrecorded(ctx, &result, e));
+    }
     result.outcome = Outcome::Flipped;
     Ok(result)
+}
+
+/// `e`, ending the switch `s`, once its recovery, if it ran one, is
+/// recorded: nothing else records what it deleted, and once the flag is
+/// gone no later run recovers again (one whose flag could not be removed
+/// recovers again, and records that recovery in its turn).
+fn unrecorded(ctx: &Ctx<'_>, s: &Switch, e: Error) -> Error {
+    note_recovery(ctx, s);
+    e
 }
 
 /// Waits until `deadline` for [`busy`] to find nothing. Returns whether it
@@ -2387,8 +2464,14 @@ mod tests {
             w.log()
         );
         // Recovered, and the flag removed before the fresh one failed: the
-        // link stays local and no recovery repeats.
+        // link stays local and no recovery repeats, so this one is recorded.
         assert!(!dirty_flag(&w.mount()).exists(), "{before}");
+        let ev = Events::load(&RealFs, &w.paths);
+        let text = &ev.last(Kind::Recovered).expect("recovery recorded").text;
+        assert!(text.contains("recently written files deleted"), "{text}");
+        // After the detach no run noticed, which goes with it.
+        assert!(ev.last(Kind::Detached).is_some());
+        assert!(ev.unclean.as_ref().unwrap().recovered_at.is_some());
         assert_eq!(w.link(), Some(w.paths.local_target()));
         let s = w.switch_at(t0 + 2 * HOUR + MIN, w.ready()).unwrap();
         assert_eq!(s.outcome, Outcome::Flipped);

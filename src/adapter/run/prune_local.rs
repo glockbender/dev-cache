@@ -6,12 +6,18 @@
 //! folder, looks for what keeps them, and ends `needs_confirmation` with
 //! the total and a token naming the tools it measured. Run again with that
 //! token, it waits for the lock, checks all again, and deletes for good
-//! what the token names. Each step needs the link on the volume.
+//! what the token names. Each step needs the link on the volume, and the
+//! token the link as the question found it: moved since (an eject and the
+//! disk attached again), what was written to the local folder meanwhile
+//! was not shown, and it asks again.
 
-use super::token::{self, Claimed};
+use std::os::unix::fs::MetadataExt as _;
+
+use super::token;
 use super::{End, Ran, cancelled, held, load_state, preflight, queued, unready};
 use crate::adapter::state::holdings;
 use crate::app::Ctx;
+use crate::error::{Error, Result};
 use crate::events::secs;
 use crate::json::Json;
 use crate::paths::Paths;
@@ -24,10 +30,71 @@ use crate::volume::{self, Volume};
 /// Its id, in `describe`, its tokens and the state file.
 pub(super) const ID: &str = local::ACTION;
 
-/// Runs it, with the confirmation `claimed`, if `--confirm` gave a good
-/// token.
-pub(super) fn run(ctx: &Ctx<'_>, claimed: Option<&Claimed>, progress: &dyn Fn(&Json)) -> Ran {
-    let Some(claimed) = claimed else {
+/// What a token of the asking step agreed to: the tool folders it
+/// measured, until when, and the link as it found it (see [`link_seen`]).
+struct Agreed {
+    tools: Vec<String>,
+    expires_at: i64,
+    link: String,
+}
+
+impl Agreed {
+    fn from_json(subject: &Json) -> Option<Self> {
+        Some(Self {
+            tools: subject
+                .get("tools")?
+                .as_array()?
+                .iter()
+                .map(|t| t.as_str().map(str::to_owned))
+                .collect::<Option<_>>()?,
+            expires_at: subject.get("expires_at")?.as_i64()?,
+            link: subject.get("link")?.as_str()?.to_owned(),
+        })
+    }
+}
+
+/// The link `~/dev-cache` as it is now: each flip makes a new one, so its
+/// file number and change time, to the nanosecond, tell whether it moved
+/// since.
+///
+/// # Errors
+/// When it cannot be looked at.
+fn link_seen(ctx: &Ctx<'_>) -> Result<String> {
+    let link = ctx.paths.link();
+    let meta = ctx
+        .fs
+        .symlink_metadata(&link)
+        .map_err(|e| Error::io("inspect", &link, &e))?;
+    Ok(format!(
+        "{}:{}.{}",
+        meta.ino(),
+        meta.ctime(),
+        meta.ctime_nsec()
+    ))
+}
+
+/// A token for deleting the folders of `tools`, bound to the link as it is
+/// now: returns it and when it expires.
+///
+/// # Errors
+/// When the link cannot be looked at, or the token cannot be stored.
+pub(in crate::adapter) fn issue(ctx: &Ctx<'_>, tools: &[&str]) -> Result<(String, i64)> {
+    let subject = Json::obj([
+        (
+            "tools",
+            Json::Arr(tools.iter().map(|&t| Json::str(t)).collect()),
+        ),
+        // Its own copy of the token's end, to look at once the lock is held.
+        ("expires_at", Json::Int(secs(ctx.sys.now()) + token::LIFE)),
+        ("link", Json::str(link_seen(ctx)?)),
+    ]);
+    token::issue_for(ctx, ID, subject)
+}
+
+/// Runs it, with what a token agreed to, `subject`, if `--confirm` gave a
+/// good one.
+pub(super) fn run(ctx: &Ctx<'_>, subject: Option<&Json>, progress: &dyn Fn(&Json)) -> Ran {
+    let Some(subject) = subject else {
         let state = match load_state(ctx.fs, &ctx.paths) {
             Ok(state) => state,
             Err(ran) => return ran,
@@ -45,10 +112,14 @@ pub(super) fn run(ctx: &Ctx<'_>, claimed: Option<&Claimed>, progress: &dyn Fn(&J
     if let Some(ran) = preflight(ctx, true).or_else(|| reached(ctx, &state)) {
         return ran;
     }
-    // Expired while it waited for the lock: asked again.
-    if secs(ctx.sys.now()) >= claimed.expires_at {
+    // Expired while it waited for the lock, or asked before the link last
+    // moved: asked again.
+    let now = secs(ctx.sys.now());
+    let Some(claimed) = Agreed::from_json(subject)
+        .filter(|a| now < a.expires_at && link_seen(ctx).is_ok_and(|l| l == a.link))
+    else {
         return ask(ctx, &state);
-    }
+    };
     let agreed: Vec<&str> = claimed.tools.iter().map(String::as_str).collect();
     match local::locked(ctx, &state, &agreed) {
         Err(e) if ctx.sys.cancelled() => cancelled(e.message()),
@@ -103,7 +174,7 @@ fn ask(ctx: &Ctx<'_>, state: &State) -> Ran {
         return ran;
     }
     let tools: Vec<&str> = local.sizes.iter().map(|s| s.tool).collect();
-    let (token, expires_at) = match token::issue_for_tools(ctx, ID, &tools) {
+    let (token, expires_at) = match issue(ctx, &tools) {
         Ok(t) => t,
         Err(e) => return (End::Failed, e.message().to_owned(), Vec::new()),
     };

@@ -738,7 +738,7 @@ fn prune_local_off_the_disk_is_refused_and_records_nothing() {
     let (fs, _) = local_with_cargo(&paths, &sys);
     let local = with_local_tools(&paths);
     let ctx = ctx_of(&paths, &fs, &sys);
-    let (token, _) = token::issue_for_tools(&ctx, "prune-local", &["cargo-build"]).unwrap();
+    let (token, _) = run::prune_local::issue(&ctx, &["cargo-build"]).unwrap();
     for args in [&PRUNE[..], &confirmed_prune(&token)[..]] {
         let out = w.run_in(args, &fs, &sys, &|_| ());
         let reply = result(&out);
@@ -839,8 +839,8 @@ fn a_confirmed_prune_local_cancelled_while_it_looks_names_none_and_records_it() 
     let local = with_local_tools(&paths);
     let ctx = ctx_of(&paths, &fs, &sys);
     let tools = ["cargo-build", "go-build"];
-    let (first, _) = token::issue_for_tools(&ctx, "prune-local", &tools).unwrap();
-    let (second, _) = token::issue_for_tools(&ctx, "prune-local", &tools).unwrap();
+    let (first, _) = run::prune_local::issue(&ctx, &tools).unwrap();
+    let (second, _) = run::prune_local::issue(&ctx, &tools).unwrap();
     sys.run_proc(40, 1, "/usr/bin/vim");
     let vim = Proc {
         pid: 40,
@@ -954,6 +954,33 @@ fn prune_local_asks_again_for_a_token_expired_waiting_or_of_another_action() {
         "{out:?}"
     );
     assert!(local.join("cargo-build/ab/cdef/lib.rlib").exists());
+}
+
+#[test]
+fn prune_local_asks_again_once_the_link_moved_since_the_question() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, external) = with_cargo(&paths, &sys);
+    let local = with_local_tools(&paths);
+    let ask = w.run_in(&PRUNE, &fs, &sys, &|_| ());
+    let token = field(result(&ask), "token").unwrap().to_owned();
+    // Ejected and attached again within the two minutes, even in the same
+    // second: what was written to the local folder meanwhile was not shown.
+    let ctx = ctx_of(&paths, &fs, &sys);
+    crate::switch::flip(&ctx, &paths.local_target()).unwrap();
+    crate::switch::flip(&ctx, &external).unwrap();
+    let out = w.run_in(&confirmed_prune(&token), &fs, &sys, &|_| ());
+    assert_eq!(
+        field(result(&out), "outcome"),
+        Some("needs_confirmation"),
+        "{out:?}"
+    );
+    assert!(local.join("cargo-build/ab/cdef/lib.rlib").exists());
+    // Its new token, with the link where it was, deletes.
+    let token = field(result(&out), "token").unwrap().to_owned();
+    let out = w.run_in(&confirmed_prune(&token), &fs, &sys, &|_| ());
+    assert_eq!(field(result(&out), "outcome"), Some("done"), "{out:?}");
+    assert!(!local.join("cargo-build/ab/cdef/lib.rlib").exists());
 }
 
 #[test]

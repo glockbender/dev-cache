@@ -5,7 +5,9 @@
 //! the LaunchAgent. An action that changes things waits for the lock
 //! without a limit, telling who holds it, unless another eject does: then
 //! there is nothing to wait for. `adapter cancel` stops each of them
-//! between its steps and in its waits.
+//! between its steps and in its waits. While an eject waits for builds and
+//! open files, it prints whom it waits for in a `holders` line each time
+//! that changes.
 //!
 //! `eject-force` asks first: run without `--confirm`, it lists who holds
 //! the volume and ends `needs_confirmation` with a token, changing nothing
@@ -258,7 +260,9 @@ fn eject(ctx: &Ctx<'_>, claimed: Option<&Claimed>, progress: &dyn Fn(&Json)) -> 
         Ok(!uncovered)
     };
     let force: Option<eject::Confirm<'_>> = shown.map(|_| &check as eject::Confirm<'_>);
-    eject::locked(ctx, &state, &lock, EJECT_WAIT, force, |result, cancel| {
+    let told = Told::new(progress);
+    let tell = |holders: &[Holding]| told.tell(holders);
+    let finish = |result: Result<eject::Eject>, cancel| {
         let ran = match result {
             Ok(e) if e.succeeded() => (End::Done, e.lines().join("; "), Vec::new()),
             Ok(e) if cancel => cancelled(&e.lines().join("; ")),
@@ -282,9 +286,10 @@ fn eject(ctx: &Ctx<'_>, claimed: Option<&Claimed>, progress: &dyn Fn(&Json)) -> 
             End::Failed => eject::Record::Failed(ran.1.clone()),
             _ => eject::Record::Outcome,
         };
-        (ran, record)
-    })
-    .unwrap_or_else(|found| not_ready(&state, &found))
+        (told.unrepeated(ran), record)
+    };
+    eject::locked(ctx, &state, &lock, EJECT_WAIT, force, Some(&tell), finish)
+        .unwrap_or_else(|found| not_ready(&state, &found))
 }
 
 /// The holders left after a confirmed stop, when one came that no token
@@ -418,8 +423,53 @@ fn count(n: usize) -> String {
 /// `refused` `held`, the holders in a `holders` line too.
 fn held(text: &str, holders: &[Holding]) -> Ran {
     let holders = holdings_json(fitting(holders));
-    let line = Json::obj([("type", Json::str("holders")), ("holders", holders.clone())]);
-    (End::Held(holders), text.to_owned(), vec![line])
+    (
+        End::Held(holders.clone()),
+        text.to_owned(),
+        vec![holders_line(holders)],
+    )
+}
+
+/// A `holders` line: the whole list, which replaces the one before.
+fn holders_line(holders: Json) -> Json {
+    Json::obj([("type", Json::str("holders")), ("holders", holders)])
+}
+
+/// The `holders` lines an action prints as it waits: each only when the
+/// list differs from the last one printed, and an empty one only after one
+/// that was not.
+struct Told<'a> {
+    progress: &'a dyn Fn(&Json),
+    /// The last list printed; none printed is an empty one.
+    last: RefCell<Json>,
+}
+
+impl<'a> Told<'a> {
+    fn new(progress: &'a dyn Fn(&Json)) -> Self {
+        Self {
+            progress,
+            last: RefCell::new(Json::Arr(Vec::new())),
+        }
+    }
+
+    fn tell(&self, holders: &[Holding]) {
+        let list = holdings_json(fitting(holders));
+        if *self.last.borrow() != list {
+            (self.progress)(&holders_line(list.clone()));
+            *self.last.borrow_mut() = list;
+        }
+    }
+
+    /// `ran` without a `holders` line that would repeat the last list
+    /// printed: its result still names them.
+    fn unrepeated(&self, mut ran: Ran) -> Ran {
+        let last = self.last.borrow();
+        ran.2.retain(|line| {
+            line.get("type").and_then(Json::as_str) != Some("holders")
+                || line.get("holders") != Some(&*last)
+        });
+        ran
+    }
 }
 
 /// How an eject ended: done, or refused for its holders, which a `holders`

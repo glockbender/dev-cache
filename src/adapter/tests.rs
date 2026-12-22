@@ -1517,8 +1517,12 @@ fn a_renewed_question_without_a_token_fails_in_the_state_file_too() {
         ],
         &fs,
         &sys,
-        &|_| {
-            // The token is claimed by now: no new one can be stored.
+        &|line| {
+            // Told it waits for the lock, the token is claimed: no new one
+            // can be stored. The holders it waits for come after.
+            if field(line, "type") != Some("progress") {
+                return;
+            }
             let confirm = paths.state_dir().join("confirm");
             std::fs::remove_dir_all(&confirm).unwrap();
             std::fs::write(&confirm, "").unwrap();
@@ -2171,5 +2175,162 @@ fn a_lock_holder_with_a_long_command_line_is_told_within_the_cap() {
         field(&told[0], "text")
             .unwrap()
             .starts_with("Waiting for another dev-cache run")
+    );
+}
+
+/// [`mounted_volume`], with Cargo's build folder set up.
+fn with_cargo(paths: &Paths, sys: &FakeSys) -> (crate::testutil::Mounted, PathBuf) {
+    use crate::state::{Previous, Status, ToolRecord};
+    let mounted = mounted_volume(paths, sys);
+    let mut state = State::load(&RealFs, paths).unwrap().unwrap();
+    state.tools.insert(
+        "cargo-build".into(),
+        ToolRecord {
+            status: Status::Enabled,
+            var: "CARGO_TARGET_DIR".into(),
+            previous: Previous::EnvVar {
+                launchctl: None,
+                zshenv_line: String::new(),
+            },
+            enabled_at: None,
+        },
+    );
+    state.save(&RealFs, paths).unwrap();
+    mounted
+}
+
+/// Each holder of a `holders` line, by pid and mode.
+fn told_holders(line: &Json) -> Vec<(i64, String)> {
+    assert_eq!(field(line, "type"), Some("holders"), "{line:?}");
+    let pid = |h: &Json| match h.get("pid") {
+        Some(Json::Int(n)) => *n,
+        other => panic!("{other:?}"),
+    };
+    line.get("holders")
+        .and_then(Json::as_array)
+        .unwrap()
+        .iter()
+        .map(|h| (pid(h), field(h, "mode").unwrap().to_owned()))
+        .collect()
+}
+
+#[test]
+fn run_eject_tells_whom_it_waits_for_each_time_that_changes() {
+    use crate::sys::Proc;
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, external) = with_cargo(&paths, &sys);
+    // A build for three looks, then a file held for two.
+    sys.run_proc(7, 1, "/Users/me/.cargo/bin/cargo");
+    sys.procs.borrow_mut().push(Proc {
+        pid: 7,
+        name: "cargo".into(),
+    });
+    sys.procs_for_calls.set(3);
+    sys.run_proc(30, 1, "/usr/local/go/bin/go");
+    let go = Proc {
+        pid: 30,
+        name: "go".into(),
+    };
+    sys.open
+        .borrow_mut()
+        .push((external.join("go-build/x"), go));
+    sys.open_for_calls.set(2);
+    let told = std::cell::RefCell::new(Vec::new());
+    let out = w.run_in(&EJECT, &fs, &sys, &|line| {
+        told.borrow_mut().push(line.clone());
+    });
+    assert_eq!(field(result(&out), "outcome"), Some("done"), "{out:?}");
+    let told: Vec<_> = told.borrow().iter().map(told_holders).collect();
+    // The build, named from `ps`; then the file's holder, named by `lsof`;
+    // then none, as the eject goes on.
+    let running = || (7, "running".to_owned());
+    let writing = || (30, "write".to_owned());
+    assert_eq!(told, [vec![running()], vec![writing()], vec![]]);
+}
+
+#[test]
+fn a_wait_tells_the_same_holders_once_and_its_refusal_does_not_repeat_them() {
+    use crate::sys::Proc;
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, external) = mounted_volume(&paths, &sys);
+    sys.run_proc(30, 1, "/usr/local/go/bin/go");
+    let go = Proc {
+        pid: 30,
+        name: "go".into(),
+    };
+    sys.open
+        .borrow_mut()
+        .push((external.join("go-build/x"), go));
+    let told = std::cell::RefCell::new(Vec::new());
+    let out = w.run_in(&EJECT, &fs, &sys, &|line| {
+        told.borrow_mut().push(line.clone());
+    });
+    let reply = result(&out);
+    assert_eq!(field(reply, "code"), Some("held"), "{out:?}");
+    let told = told.borrow();
+    // Looked at each second for 30 s: told once, listed with few `ps`.
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told_holders(&told[0]), [(30, "write".to_owned())]);
+    assert!(sys.table_reads.get() < 10, "{}", sys.table_reads.get());
+    // The result names them; no line repeats them.
+    assert_eq!(reply.get("holders"), told[0].get("holders"));
+    assert!(
+        out.lines
+            .iter()
+            .all(|l| field(l, "type") != Some("holders")),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_refusal_names_its_holders_in_a_line_when_they_differ_from_those_told() {
+    use crate::sys::{Proc, ProcInfo};
+    use crate::testutil::TableChange;
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, external) = mounted_volume(&paths, &sys);
+    sys.run_proc(30, 1, "/usr/local/go/bin/go");
+    let holds = |pid, name: &str, file| {
+        let proc = Proc {
+            pid,
+            name: name.into(),
+        };
+        sys.open.borrow_mut().push((external.join(file), proc));
+    };
+    holds(30, "go", "go-build/x");
+    // vim holds a file all along, but `ps` shows it only once the first
+    // holders were told: the wait's own `lsof` saw no change, the
+    // refusal's listing finds it.
+    holds(31, "vim", "go-build/y");
+    let told = std::cell::RefCell::new(Vec::new());
+    let out = w.run_in(&EJECT, &fs, &sys, &|line| {
+        told.borrow_mut().push(line.clone());
+        let vim = ProcInfo {
+            pid: 31,
+            ppid: 1,
+            uid: 501,
+            started_at: 1_000_031,
+            path: "/usr/bin/vim".into(),
+        };
+        let next = sys.table_reads.get() + 1;
+        sys.table_changes
+            .borrow_mut()
+            .push((next, TableChange::Start(vim)));
+    });
+    assert_eq!(field(result(&out), "code"), Some("held"), "{out:?}");
+    let told = told.borrow();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told_holders(&told[0]), [(30, "write".to_owned())]);
+    let lines: Vec<&Json> = out
+        .lines
+        .iter()
+        .filter(|l| field(l, "type") == Some("holders"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{out:?}");
+    assert_eq!(
+        told_holders(lines[0]),
+        [(30, "write".to_owned()), (31, "write".to_owned())]
     );
 }

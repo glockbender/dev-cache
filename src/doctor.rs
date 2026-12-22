@@ -248,6 +248,13 @@ fn checks(ctx: &Ctx<'_>, agent_run: &Result<Option<sys::AgentRun>>) -> Vec<Check
         Level::Ok,
         ctx.paths.state_file().display().to_string(),
     )];
+    let missing = access::missing(ctx);
+    out.extend(
+        missing
+            .iter()
+            .map(|m| check("disk access", Level::Warn, m.text.clone())),
+    );
+    let missing = missing.filter(|m| m.keeps_off);
     let stuck = matches!(agent_run, Ok(Some(r)) if r.elapsed > STUCK_AFTER);
     match agent_run {
         Ok(Some(r)) if r.elapsed > STUCK_AFTER => {
@@ -267,7 +274,7 @@ fn checks(ctx: &Ctx<'_>, agent_run: &Result<Option<sys::AgentRun>>) -> Vec<Check
             if let Err(e) = other {
                 out.push(check("LaunchAgent run", Level::Warn, e.message()));
             }
-            out.extend(volume_checks(ctx, &state));
+            out.extend(volume_checks(ctx, &state, missing.as_ref()));
         }
     }
     let local = ctx.paths.local_target();
@@ -310,8 +317,9 @@ fn stuck_text(run: sys::AgentRun, granted: bool) -> String {
     )
 }
 
-/// The link and the volume: both read the volume.
-fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
+/// The link and the volume: both read the volume. `missing`: the access that
+/// keeps the link off it, if any.
+fn volume_checks(ctx: &Ctx<'_>, state: &State, missing: Option<&access::Missing>) -> Vec<Check> {
     let mut out = Vec::new();
     let volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
     let local = ctx.paths.local_target();
@@ -348,7 +356,16 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
         Ok(Some(p)) if *p == local => check(
             "link",
             Level::Warn,
-            flip_waits_text(state, recovering, lsof_failed.as_deref()),
+            missing.map_or_else(
+                || flip_waits_text(state, recovering, lsof_failed.as_deref()),
+                |m| {
+                    format!(
+                        "~/dev-cache -> {}, {}",
+                        p.display(),
+                        m.of_link("not on the disk until dev-cache has access to it")
+                    )
+                },
+            ),
         ),
         Ok(Some(p)) => check(
             "link",

@@ -450,6 +450,10 @@ fn init_choices(
     else {
         return Ok(None);
     };
+    let recorded = recorded_uuid(ctx, state);
+    if recorded.is_none() {
+        ops::check_uuid(ctx)?;
+    }
     let views = ops::tool_views(ctx, state);
     let mut selected: Vec<bool> = views
         .iter()
@@ -497,23 +501,29 @@ fn init_choices(
         state.and_then(|s| s.volume_uuid.as_deref()),
     );
     if let Volume::Unmarked { mount } = &volume {
-        let uuid = ctx
-            .sys
-            .volume_uuid(mount)
-            .unwrap_or_else(|_| "unknown".to_owned());
-        let instead = recorded_uuid(ctx, state)
-            .filter(|old| *old != uuid)
-            .map_or_else(String::new, |old| {
-                format!(" in place of the disk set up before (UUID {old}),")
-            });
-        if yes(&ask(
-            prompt,
-            &format!(
-                "Use {} (UUID {uuid}) as the dev-cache volume{instead} and mark it? [y/N] ",
-                mount.display()
-            ),
-        )?) {
-            options.adopt = Adopt::Asked(uuid);
+        match ctx.sys.volume_uuid(mount) {
+            Ok(uuid) => {
+                let instead = recorded
+                    .filter(|old| *old != uuid)
+                    .map_or_else(String::new, |old| {
+                        format!(" in place of the disk set up before (UUID {old}),")
+                    });
+                if yes(&ask(
+                    prompt,
+                    &format!(
+                        "Use {} (UUID {uuid}) as the dev-cache volume{instead} and mark it? [y/N] ",
+                        mount.display()
+                    ),
+                )?) {
+                    options.adopt = Adopt::Asked(uuid);
+                }
+            }
+            // No disk a yes could name: `init` may mark the one recorded,
+            // should its UUID be read by then, and no other.
+            Err(e) => match recorded {
+                Some(uuid) => options.adopt = Adopt::Recorded(uuid.to_owned()),
+                None => return Err(ops::no_uuid(mount, &e)),
+            },
         }
     }
     let plan = format!(
@@ -625,8 +635,8 @@ fn init_cmd(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<Rep
         let note = match why {
             LeftUnmarked::Replaces(old) => format!(
                 "{mount} was left unmarked: a disk was set up under this name before (UUID \
-                 {old}); to use this one in its place, run `dev-cache init` without --yes, \
-                 which asks"
+                 {old}); to use this one in its place, run `dev-cache init` {}, which asks",
+                if *confirmed { "without --yes" } else { "again" }
             ),
             LeftUnmarked::UuidUnreadable(e) => format!(
                 "{mount} was left unmarked: its UUID cannot be read ({e}); dev-cache takes a \
@@ -954,7 +964,9 @@ pub fn execute(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<
         Command::Disable(list) => toggle_cmd(ctx, list, false),
         Command::Switch(wait) => {
             let s = switch::run(ctx, *wait)?;
-            Ok(Report::ok(s.lines(), s.to_json()))
+            let mut lines = s.lines();
+            lines.extend(agent::eject_note(ctx));
+            Ok(Report::ok(lines, s.to_json()))
         }
         Command::SwitchForce(confirmed) => switch_force_cmd(ctx, *confirmed, prompt),
         Command::Eject {

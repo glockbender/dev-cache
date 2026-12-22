@@ -16,6 +16,7 @@ use super::{
     holding_writers, note, procs_json, reach, record, recorded,
 };
 use crate::adapter::state as adapter;
+use crate::agent;
 use crate::app::Ctx;
 use crate::eject::{self, Confirm, Detail, Record, Stop};
 use crate::error::{Error, Result};
@@ -55,6 +56,19 @@ impl Forced {
     }
 }
 
+impl Switch {
+    /// Its lines as one text for Agent Watch, which may cut a long one, and
+    /// what was stopped can fill it: the eject note comes first.
+    pub(crate) fn told(&self) -> String {
+        let mut lines = self.lines();
+        if let Some(note) = self.forced.as_ref().and_then(|f| f.eject_note.as_ref()) {
+            lines.retain(|l| l != note);
+            lines.insert(0, note.clone());
+        }
+        lines.join("; ")
+    }
+}
+
 /// How many times one forced switch stops what holds it: builds that keep
 /// starting refuse it after that.
 const ROUNDS: usize = 3;
@@ -68,12 +82,17 @@ pub struct Forced {
     /// What it stopped.
     pub stopped: Vec<Target>,
     /// Refused as `switch` refuses the recovery of a disk attached again
-    /// unnoticed, for the Cargo builds that hold it: nothing was asked or
+    /// unnoticed, for the Cargo or Swift builds that hold it: nothing was asked or
     /// stopped.
     pub waits: bool,
     /// What would hold it, started after the last look and no later than
     /// the flip: not stopped, and it may mix both folders.
     pub late: Late,
+    /// Whether the service is stopped: no run of it follows.
+    pub service_stopped: bool,
+    /// What to do before unplugging the disk, when the service is stopped
+    /// and the link ends on it.
+    pub eject_note: Option<String>,
 }
 
 /// What a look right after the flip found.
@@ -126,8 +145,12 @@ impl Forced {
         }
         if self.waits {
             lines.push(format!(
-                "{NAME} stops no build for the recovery of a disk attached again unnoticed; \
-                 the LaunchAgent runs it once they end"
+                "{NAME} stops no build for the recovery of a disk attached again unnoticed; {}",
+                if self.service_stopped {
+                    "run it again once they end"
+                } else {
+                    "the LaunchAgent runs it once they end"
+                }
             ));
         } else if !self.holders.is_empty() {
             let held: Vec<String> = self.holders.iter().map(Holding::line).collect();
@@ -192,7 +215,12 @@ pub fn force(ctx: &Ctx<'_>, state: &State, volume: Volume, confirm: Confirm<'_>)
         return refused;
     }
     locked(ctx, state, volume, confirm, |switched, _| {
-        (switched, Record::Outcome)
+        // Told with what is still to be done; a terminal cuts nothing.
+        let told = switched.map_err(|e| match agent::eject_note(ctx) {
+            Some(note) => e.with_note(&note),
+            None => e,
+        });
+        (told, Record::Outcome)
     })
 }
 
@@ -239,14 +267,19 @@ pub(crate) fn locked<T>(
     // recorded in full, as without one.
     let done = matches!(&switched, Ok(s) if !matches!(s.outcome, Outcome::Deferred(_)));
     let cancelled = !done && ctx.sys.cancelled();
-    let lines = |s: &Switch| s.lines().join("; ");
+    let lines = Switch::told;
     let (outcome, text) = match &switched {
         Ok(s) if done => ("done", lines(s)),
         Ok(s) if cancelled => ("cancelled", lines(s)),
         Ok(s) if s.lsof_failed.is_some() => ("failed", lines(s)),
         Ok(s) => ("refused", lines(s)),
-        Err(e) if cancelled => ("cancelled", e.message().to_owned()),
-        Err(e) => ("failed", e.message().to_owned()),
+        Err(e) => {
+            let text = agent::eject_note(ctx).map_or_else(
+                || e.message().to_owned(),
+                |note| adapter::with_note(e.message(), &note),
+            );
+            (if cancelled { "cancelled" } else { "failed" }, text)
+        }
     };
     let mut update = if cancelled {
         if let Ok(s) = &switched {
@@ -335,6 +368,8 @@ fn switch(
                 stopped: detail.stopped,
                 waits,
                 late,
+                service_stopped: agent::stopped(ctx),
+                eject_note: agent::eject_note(ctx),
             });
         }
         // Once a signal went out, an error still records what got it.

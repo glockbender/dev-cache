@@ -494,7 +494,8 @@ fn agent_hook() -> Json {
     ])
 }
 
-/// `go`, `cargo` and `rustup`: where each is, and the tools that need it.
+/// `go`, `cargo`, `rustup` and `git`: where each is, and the tools that need
+/// it.
 fn requirements(get: &dyn Fn(&str) -> Option<String>, fs: &dyn Fs, paths: &Paths) -> Json {
     let dirs = programs::search_dirs(
         get("PATH").as_deref(),

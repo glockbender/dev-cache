@@ -328,7 +328,7 @@ fn stop(ctx: &Ctx<'_>) -> Ran {
             } else {
                 "The service was stopped already".to_owned()
             };
-            if let Some(note) = eject_note(ctx) {
+            if let Some(note) = agent::eject_note(ctx) {
                 let _ = write!(text, "; {note}");
             }
             // Only the service sets them at login (`launchctl setenv`).
@@ -371,31 +371,38 @@ fn start(ctx: &Ctx<'_>) -> Ran {
     ran
 }
 
-/// Whether the link points at a volume.
-fn link_on_disk(ctx: &Ctx<'_>) -> bool {
-    ctx.fs
-        .read_link(&ctx.paths.link())
-        .is_ok_and(|t| t.starts_with(ctx.paths.volumes_dir()))
+/// `ran` of a command that may have moved the link, with the eject note of
+/// a stopped service, both in what Agent Watch shows of a text. Done, the
+/// note comes first: the rest may be cut. Cancelled or failed, why comes
+/// first, cut to its end, with all of it in a `log` line.
+pub(super) fn with_eject_note(ctx: &Ctx<'_>, mut ran: Ran) -> Ran {
+    if !matches!(ran.0, End::Done | End::Cancelled | End::Failed) {
+        return ran;
+    }
+    let Some(note) = agent::eject_note(ctx) else {
+        return ran;
+    };
+    if ran.0 == End::Done {
+        ran.1 = format!("{note}; {}", ran.1);
+        return ran;
+    }
+    let text = adapter_state::with_note(&ran.1, &note);
+    if !text.starts_with(&ran.1) {
+        ran.2.extend(logs(std::slice::from_ref(&ran.1)));
+    }
+    ran.1 = text;
+    ran
 }
 
-/// For a stopped service with the link on the disk: nothing moves it off.
-fn eject_note(ctx: &Ctx<'_>) -> Option<String> {
-    link_on_disk(ctx).then(|| {
-        format!(
-            "~/dev-cache stays on the {} disk: run `dev-cache eject` before unplugging it",
-            ctx.paths.volume_name()
-        )
-    })
-}
-
-/// `ran` of a `setup` or `repair` that may have moved the link, then the
-/// eject note of a stopped service: done, cancelled or failed alike.
-fn with_eject_note(ctx: &Ctx<'_>, mut ran: Ran) -> Ran {
-    if matches!(ran.0, End::Done | End::Cancelled | End::Failed)
-        && agent::stopped(ctx)
-        && let Some(note) = eject_note(ctx)
+/// A finished `repair`, then what it cannot bring back: with no cache in
+/// the settings (an `init` or `setup` that stopped before it saved them, or
+/// one asked for none), it has none to set up.
+fn with_no_caches_note(ctx: &Ctx<'_>, mut ran: Ran) -> Ran {
+    if ran.0 == End::Done
+        && State::load(ctx.fs, &ctx.paths).is_ok_and(|s| s.is_some_and(|s| s.tools.is_empty()))
     {
-        let _ = write!(ran.1, "; {note}");
+        ran.1
+            .push_str("; no caches are set up: set up again to choose them");
     }
     ran
 }
@@ -444,6 +451,7 @@ fn repair(ctx: &Ctx<'_>) -> Ran {
         Err(e) if ctx.sys.cancelled() => cancelled(&format!("{}; repair again", e.message())),
         Err(e) => failed(&e),
     };
+    let ran = with_no_caches_note(ctx, ran);
     // A stopped service leaves the link where the repair put it.
     let ran = with_eject_note(ctx, ran);
     finish(ctx, "repair", started_at, &ran);
@@ -678,7 +686,14 @@ fn setup_locked(
                     takes.replaces = expected.filter(|old| *old != uuid).map(str::to_owned);
                     takes.mark = Some((mount, uuid));
                 }
-                Err(e) => return failed(&e),
+                // Why comes last: Agent Watch cuts a long text.
+                Err(e) => {
+                    return failed(&Error::new(format!(
+                        "Cannot use {}: its UUID cannot be read. Check it with `diskutil info`, \
+                         detach it or name another volume, then set up again ({e})",
+                        mount.display()
+                    )));
+                }
             },
             // Foreign only for the UUID recorded: the answers name it.
             Volume::Foreign { .. } if expected.is_some() => {
@@ -813,7 +828,9 @@ fn finished_text(ctx: &Ctx<'_>, answers: &Answers, gate: &Gate, found: &Volume) 
                  allowed{then}"
             )
         }
-        Volume::Ready { .. } if link_on_disk(ctx) => format!("Set up: {caches} on the {name} disk"),
+        Volume::Ready { .. } if agent::link_on_disk(ctx) => {
+            format!("Set up: {caches} on the {name} disk")
+        }
         // The switch waits: a build runs, or a recovery is owed.
         Volume::Ready { .. } => {
             let then = if agent::stopped(ctx) {
@@ -836,7 +853,7 @@ fn finished_text(ctx: &Ctx<'_>, answers: &Answers, gate: &Gate, found: &Volume) 
             format!("Set up: {caches} on the {name} disk")
         }
         // Rejected, and the link left where it was (`denied`, `hung`).
-        rejected if link_on_disk(ctx) => {
+        rejected if agent::link_on_disk(ctx) => {
             format!(
                 "Set up: {caches} on the {name} disk; {}",
                 rejected.describe()

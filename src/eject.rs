@@ -35,9 +35,9 @@ pub enum Eject {
     /// `--force` does not stop these, or they outlived it; nothing was
     /// unmounted.
     Held(PathBuf, Vec<Proc>, Left, Detail),
-    /// Builds were running, so the link was left alone: Cargo's build folder
-    /// is not content-addressed, and a build that changes folders halfway
-    /// can link outputs from both.
+    /// Builds were running, so the link was left alone: Cargo's and SwiftPM's
+    /// build folders are not content-addressed, and a build that changes
+    /// folders halfway can link outputs from both.
     Busy(PathBuf, Vec<Proc>, Detail),
 }
 
@@ -508,7 +508,7 @@ pub(crate) fn locked<T>(
 ///
 /// # Errors
 /// When a step fails; the link is then pointed back where it was, unless
-/// Cargo builds started in the local folder meanwhile.
+/// Cargo or Swift builds started in the local folder meanwhile.
 pub fn eject_mount(
     ctx: &Ctx<'_>,
     state: &State,
@@ -726,8 +726,8 @@ fn move_off(
     Ok(Ok(Some(departure)))
 }
 
-/// Refuses the eject for Cargo builds that still run, with the link on
-/// the volume.
+/// Refuses the eject for Cargo or Swift builds that still run, with the
+/// link on the volume.
 fn busy_refusal(ctx: &Ctx<'_>, mount: &Path, busy: Vec<Proc>, mut forced: Detail) -> Eject {
     ctx.log(&format!("eject refused: busy {}", describe_procs(&busy)));
     note_stopped(ctx, &forced.stopped);
@@ -754,7 +754,7 @@ fn mark_in_use(ctx: &Ctx<'_>, mount: &Path, uuid: &str, left: bool) -> Result<()
 
 /// After an eject that did not finish, points the link back at the volume
 /// it was on, its `departure`, unless that would move it under Cargo
-/// builds that started in the local folder meanwhile: those get up to
+/// or Swift builds that started in the local folder meanwhile: those get up to
 /// `timeout` to end. The Go commands that ran across the moves are named,
 /// and kept for `status`, as a switch onto the volume names them.
 ///
@@ -2417,6 +2417,54 @@ mod tests {
         assert!(err.is_err(), "{err:?}");
         assert!(!w.sys.signals.borrow().is_empty());
         assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
+        assert_eq!(stop_recorded_at(&w), Some(events::secs(w.sys.now.get())));
+    }
+
+    /// The real file system, where no link can be written.
+    struct NoLink;
+
+    impl crate::fs::Fs for NoLink {
+        fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.create_dir_all(path)
+        }
+        fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+            RealFs.write_atomic(path, data)
+        }
+        fn replace_symlink(&self, _: &Path, _: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::other("disk full"))
+        }
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.remove_file(path)
+        }
+        fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.remove_dir_all(path)
+        }
+    }
+
+    #[test]
+    fn a_stop_is_recorded_when_the_link_cannot_be_moved() {
+        let w = World::with_tools(&["go-build", "cargo-build"]);
+        w.attach();
+        cargo_building(&w);
+        outlives_sigint(&w);
+        let asked = std::cell::Cell::new(0);
+        let confirm = yes_to_all(&asked);
+        let err = eject_with(
+            &Ctx {
+                fs: &NoLink,
+                ..w.ctx()
+            },
+            &w.state,
+            &w.mount(),
+            "U",
+            Duration::from_secs(3),
+            Some(&confirm),
+        )
+        .unwrap_err();
+        assert!(err.message().contains("disk full"), "{err}");
+        assert!(!w.sys.signals.borrow().is_empty());
+        assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
+        assert!(switch::dirty_flag(&w.mount()).exists());
         assert_eq!(stop_recorded_at(&w), Some(events::secs(w.sys.now.get())));
     }
 

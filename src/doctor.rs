@@ -451,11 +451,20 @@ fn agent_checks(ctx: &Ctx<'_>) -> Vec<Check> {
         check(
             "LaunchAgent file",
             Level::Fail,
-            format!(
-                "{} is missing or does not run {}",
-                ctx.paths.agent_plist().display(),
-                ctx.exe.display()
-            ),
+            // An update of the program does not renew the list.
+            if agent::program(ctx).as_ref() == Some(&ctx.exe) {
+                format!(
+                    "{} is not as this dev-cache writes it (an older one wrote it, or it was \
+                     edited); `dev-cache doctor --fix` writes it anew and reloads the LaunchAgent",
+                    ctx.paths.agent_plist().display()
+                )
+            } else {
+                format!(
+                    "{} is missing or does not run {}",
+                    ctx.paths.agent_plist().display(),
+                    ctx.exe.display()
+                )
+            },
         )
     });
     out.push(match ctx.sys.agent_loaded() {
@@ -1409,6 +1418,29 @@ mod tests {
         let d = run(&ctx, false).unwrap();
         assert!(d.healthy(), "{:#?}", d.checks);
         assert_eq!(d.to_json().get("healthy").unwrap().as_bool(), Some(true));
+
+        // An older dev-cache's list, which an update of the program keeps.
+        let plist = paths.agent_plist();
+        let old = fs::read_to_string(&plist)
+            .unwrap()
+            .replace("<string>Standard</string>", "<string>Background</string>");
+        fs::write(&plist, old).unwrap();
+        let list = |d: &Doctor| {
+            let c = d.checks.iter().find(|c| c.name == "LaunchAgent file");
+            c.map(|c| (c.level, c.detail.clone())).unwrap()
+        };
+        let (level, detail) = list(&run(&ctx, false).unwrap());
+        assert_eq!(level, Level::Fail);
+        assert!(detail.contains("an older one wrote it"), "{detail}");
+        assert!(detail.contains("doctor --fix"), "{detail}");
+        let d = run(&ctx, true).unwrap();
+        assert!(d.healthy() && sys.loaded.get(), "{:#?}", d.checks);
+        assert!(d.fixed.iter().any(|f| f.contains("LaunchAgent rewritten")));
+        // Another program's list is told apart.
+        fs::write(&plist, agent::plist_text(Path::new("/y"), &paths, &[])).unwrap();
+        let (_, detail) = list(&run(&ctx, false).unwrap());
+        assert!(detail.contains("does not run /x"), "{detail}");
+        run(&ctx, true).unwrap();
 
         // Drift: Go setting reset, session variable lost, agent unloaded, link gone.
         sys.go_file.borrow_mut().remove("GOCACHE");

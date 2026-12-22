@@ -51,7 +51,9 @@ certificate once per Mac (see "Signing identity"); without it `make install`
 stops and changes nothing. `make install SIGN_IDENTITY=-` signs ad hoc instead.
 `INSTALL_DIR=<folder>` installs elsewhere. The LaunchAgent never sees a
 half-installed program: `make install` builds in `target/install-stage`, then
-signs a copy next to the installed one and renames it over it. Cargo's install
+signs a copy next to the installed one and renames it over it. After an update,
+run `dev-cache doctor --fix` once: the LaunchAgent keeps the settings an earlier
+version gave it until then, and `doctor` says when they are old. Cargo's install
 record is not updated. If you once installed with `cargo install`, that old
 record stays: `cargo install --list` shows its version, and `cargo uninstall
 dev-cache` deletes the copy `make install` put there. To remove dev-cache,

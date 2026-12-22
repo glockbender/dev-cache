@@ -1347,24 +1347,29 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool, by: By) {
             if let Some(h) = &mut ev.hang {
                 h.probe = *probe;
             } else {
+                let left_volume =
+                    left || s.from.as_deref() == Some(Paths::external_target(mount).as_path());
                 ev.hang = Some(Hang {
                     since: now,
                     mount: mount.clone(),
                     probe: *probe,
-                    left_volume: left
-                        || s.from.as_deref() == Some(Paths::external_target(mount).as_path()),
+                    left_volume,
                 });
                 // A grant is the LaunchAgent's: a terminal is asked in its
                 // own name.
                 let granted = by == By::Agent && access::granted(ctx.fs, &ctx.paths);
                 let why = volume::not_answering(granted);
+                // Only a move under them can fail builds.
+                let link = if left_volume {
+                    "~/dev-cache points to the local folder; builds running then may fail: \
+                     rerun them"
+                } else {
+                    "~/dev-cache stays on the local folder"
+                };
                 ev.record(
                     now,
                     Kind::Hung,
-                    format!(
-                        "{name} does not answer: {why}. Until it answers, ~/dev-cache points to \
-                         the local folder; builds running then may fail: rerun them."
-                    ),
+                    format!("{name} does not answer: {why}. Until it answers, {link}."),
                 );
             }
             "hung"
@@ -2048,8 +2053,9 @@ mod tests {
         let w = World::new();
         w.attach_at("B-1", w.sys.now.get());
         access(&w, access::State::Granted, Some("req"));
+        w.noted(w.sys.now.get(), w.ready());
         w.noted(w.sys.now.get() + MIN, w.hung());
-        let told = &w.shown()[0];
+        let told = &w.shown()[1];
         assert!(
             told.starts_with("devcache does not answer: the disk or macOS is not answering")
                 && told.contains("or a disk access prompt for another program is waiting")
@@ -2057,6 +2063,23 @@ mod tests {
             "{told}"
         );
         assert!(told.contains("builds running then may fail"), "{told}");
+    }
+
+    #[test]
+    fn a_hang_with_the_link_already_local_moves_nothing_under_builds() {
+        // A link left by eject, or by a disk that went: nothing moved.
+        let w = World::new();
+        w.attach_at("B-1", w.sys.now.get());
+        flip(&w.ctx(&RealFs), &w.paths.local_target()).unwrap();
+        let s = w.noted(w.sys.now.get() + MIN, w.hung());
+        assert_eq!(s.outcome, Outcome::Unchanged);
+        assert!(!w.events().hang.unwrap().left_volume);
+        let told = &w.shown()[0];
+        assert!(
+            told.ends_with("Until it answers, ~/dev-cache stays on the local folder.")
+                && !told.contains("builds running then may fail"),
+            "{told}"
+        );
     }
 
     #[test]

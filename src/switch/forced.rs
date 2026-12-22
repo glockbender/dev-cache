@@ -181,7 +181,7 @@ pub fn force(ctx: &Ctx<'_>, state: &State, volume: Volume, confirm: Confirm<'_>)
     })
 }
 
-/// [`force`] for the ready `volume`, recorded in Agent Watch's state file
+/// [`force()`] for the ready `volume`, recorded in Agent Watch's state file
 /// as its action [`ACTION`], whoever runs it, as eject records itself: at
 /// its start once it finds the link off the volume, and at its end in the
 /// write that records the switch. With the link on the volume nothing is

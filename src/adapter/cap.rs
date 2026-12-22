@@ -47,7 +47,7 @@ pub(super) fn line(line: Json) -> Json {
 
 /// The state file's document, cut until it fits in 64 KB as it is
 /// written: `held_by`'s list loses holders from its end first, then as
-/// [`line`] cuts, on the best it can do.
+/// [`line()`] cuts, on the best it can do.
 pub(super) fn state_file(mut doc: Json) -> Json {
     let size = |j: &Json| j.to_pretty().len();
     while size(&doc) > MAX_BYTES && pop_held(&mut doc) {}

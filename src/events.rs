@@ -103,6 +103,17 @@ pub struct Hang {
     pub left_volume: bool,
 }
 
+/// The latest hang, kept after [`Hang`] is cleared: whether `~/dev-cache`
+/// pointed to the volume when it stopped answering. The agent hook (see
+/// [`crate::hook`]) tells a hang only when it did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LastHang {
+    /// [`Hang::since`], also the `hung` event's time.
+    pub since: i64,
+    /// [`Hang::left_volume`].
+    pub left_volume: bool,
+}
+
 /// The latest detach without eject, as Agent Watch's state file gives it
 /// (`unclean_detach`): kept apart from the events, which roll over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +172,8 @@ pub struct Events {
     /// The latest detach without eject. Like `stopped`, a field an older
     /// dev-cache drops when it saves the file.
     pub unclean: Option<Unclean>,
+    /// The latest hang, set with its `hung` event. Like `stopped`, a field.
+    pub last_hang: Option<LastHang>,
     /// Since when, and why, no switch could tell whether dev-cache may
     /// access removable volumes, `{since, text}`; cleared by the next switch
     /// made. Like `stopped`, a field.
@@ -199,6 +212,7 @@ impl Default for Events {
             stopped: None,
             seen_in_use: None,
             unclean: None,
+            last_hang: None,
             access_unknown: None,
             crossed: None,
             events: Vec::new(),
@@ -313,6 +327,13 @@ impl Events {
                     u.recovered_at = Some(at);
                 }
             }
+            // The switch sets `hang` before it records the event.
+            Kind::Hung => {
+                self.last_hang = Some(LastHang {
+                    since: at,
+                    left_volume: self.hang.as_ref().is_some_and(|h| h.left_volume),
+                });
+            }
             _ => {}
         }
         self.events.push(Event {
@@ -380,6 +401,15 @@ impl Events {
                 self.unclean.as_ref().map_or(Json::Null, Unclean::to_json),
             ),
             (
+                "last_hang",
+                self.last_hang.as_ref().map_or(Json::Null, |h| {
+                    Json::obj([
+                        ("since", Json::Int(h.since)),
+                        ("left_volume", Json::Bool(h.left_volume)),
+                    ])
+                }),
+            ),
+            (
                 "access_unknown",
                 self.access_unknown.clone().unwrap_or(Json::Null),
             ),
@@ -433,6 +463,12 @@ impl Events {
             stopped: json.get("stopped").filter(|s| **s != Json::Null).cloned(),
             seen_in_use: opt_int("seen_in_use"),
             unclean: json.get("unclean_detach").and_then(Unclean::from_json),
+            last_hang: json.get("last_hang").and_then(|h| {
+                Some(LastHang {
+                    since: h.get("since")?.as_i64()?,
+                    left_volume: h.get("left_volume")?.as_bool()?,
+                })
+            }),
             access_unknown: json
                 .get("access_unknown")
                 .filter(|s| **s != Json::Null)
@@ -507,6 +543,43 @@ mod tests {
         assert_eq!(back.next_id, 27);
         assert_eq!(back.last(Kind::Detached).unwrap().text, "gone 24");
         assert!(back.last(Kind::Hung).is_none());
+    }
+
+    #[test]
+    fn a_hung_event_keeps_whether_the_link_left_the_volume() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let mut ev = Events::default();
+        let hang = |left_volume| Hang {
+            since: 5,
+            mount: "/Volumes/devcache".into(),
+            probe: Probe { pid: 7, started: 3 },
+            left_volume,
+        };
+        ev.hang = Some(hang(true));
+        ev.record(5, Kind::Hung, "hung");
+        // Kept once the hang itself is over.
+        ev.hang = None;
+        ev.save(&RealFs, &paths).unwrap();
+        let mut back = Events::load(&RealFs, &paths);
+        let left = LastHang {
+            since: 5,
+            left_volume: true,
+        };
+        assert_eq!(back.last_hang, Some(left));
+        // Only the latest is kept, and a hang off the volume says so.
+        back.hang = Some(Hang {
+            since: 9,
+            ..hang(false)
+        });
+        back.record(9, Kind::Hung, "hung");
+        assert_eq!(
+            back.last_hang,
+            Some(LastHang {
+                since: 9,
+                left_volume: false
+            })
+        );
     }
 
     #[test]

@@ -608,6 +608,7 @@ fn eject_watched(
                 note_stopped(ctx, &forced.stopped);
                 switch::ensure_target(ctx, &local, state)?;
                 switch::flip(ctx, &local)?;
+                note_gone(ctx);
                 return Err(Error::new(format!(
                     "{} disappeared while eject waited for builds; ~/dev-cache now points to the local folder",
                     mount.display()
@@ -749,9 +750,14 @@ fn point_back(
         return Ok(Left::Local);
     };
     let external = Paths::external_target(mount);
+    // Not unmounted by this eject, which did not finish: pulled.
+    let pulled = || {
+        note_gone(ctx);
+        Ok(Left::Gone)
+    };
     let gone = |e: &std::io::Error| e.kind() == ErrorKind::NotFound;
     if matches!(ctx.fs.symlink_metadata(&external), Err(e) if gone(&e)) {
-        return Ok(Left::Gone);
+        return pulled();
     }
     let not_back = |e: Error| {
         Error::new(format!(
@@ -778,7 +784,7 @@ fn point_back(
         let deadline = ctx.sys.now() + timeout;
         match switch::wait_for_builds(ctx, &names, &external, deadline).map_err(not_back)? {
             switch::Builds::Done => {}
-            switch::Builds::VolumeGone => return Ok(Left::Gone),
+            switch::Builds::VolumeGone => return pulled(),
             switch::Builds::Running(busy) => return Ok(building(busy)),
         }
     }
@@ -1295,6 +1301,27 @@ fn note_ejected_now(ctx: &Ctx<'_>, stopped: &[Target]) {
     if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
         ctx.log(&format!("could not record the eject: {e}"));
     }
+}
+
+/// Records in the event file that the volume was pulled while eject waited,
+/// whether the link was still on it or had just left it: the next switch
+/// finds the link local already, and would record no detach.
+fn note_gone(ctx: &Ctx<'_>) {
+    crate::watch::guarded(|| {
+        let mut ev = Events::load(ctx.fs, &ctx.paths);
+        if ev.from_newer_version() {
+            ctx.log("the event file is from a newer dev-cache: this detach is not recorded");
+            return;
+        }
+        let text = switch::gone_text(ctx.paths.volume_name());
+        ev.record(events::secs(ctx.sys.now()), Kind::Detached, text);
+        ev.hang = None;
+        ev.situation = Some("absent".to_owned());
+        ev.notify(ctx);
+        if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
+            ctx.log(&format!("could not record the detach: {e}"));
+        }
+    });
 }
 
 /// Notes in the event file what `eject --force` stopped, when the eject
@@ -2340,6 +2367,19 @@ mod tests {
         assert!(switch::dirty_flag(&w.mount()).exists());
     }
 
+    /// The eject recorded the detach, and the next switch, which finds the
+    /// link local, records none.
+    fn assert_detached_once(w: &World) {
+        let kinds = || {
+            let ev = Events::load(&RealFs, &w.paths);
+            ev.events.iter().map(|e| e.kind).collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(), [Kind::Detached]);
+        let s = switch::apply(&w.ctx(), &w.state, Volume::Absent, Duration::ZERO).unwrap();
+        switch::note(&w.ctx(), &s, switch::By::Agent);
+        assert_eq!(kinds(), [Kind::Detached]);
+    }
+
     #[test]
     fn a_volume_gone_before_pointing_back_leaves_the_link_local() {
         let w = World::new();
@@ -2348,9 +2388,29 @@ mod tests {
         std::fs::remove_dir_all(w.mount()).unwrap();
         let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
         assert!(matches!(e, Eject::Refused(_, _, Left::Gone, _)));
+        assert_detached_once(&w);
         assert_eq!(w.link(), Some(w.paths.local_target()));
         assert!(e.lines()[1].contains("disappeared"));
         assert_eq!(e.to_json().get("link").unwrap().as_str(), Some("local"));
+    }
+
+    #[test]
+    fn a_volume_pulled_while_pointing_back_waits_for_a_build_is_recorded() {
+        let w = World::with_tools(&["cargo-build"]);
+        w.attach();
+        w.sys.procs.borrow_mut().push(proc(7, "cargo"));
+        w.sys.procs_start_after.set(1);
+        let mount = w.mount();
+        *w.sys.on_sleep.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(move |sys| {
+            // The wait for open files is over: this one is for the build.
+            assert_eq!(sys.procs.borrow().len(), 1);
+            std::fs::remove_dir_all(&mount).unwrap();
+        })));
+        *w.sys.unmount_error.borrow_mut() = Some("Resource busy".into());
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(9));
+        assert!(e.unwrap_err().message().contains("disappeared"));
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert_detached_once(&w);
     }
 
     #[test]
@@ -2397,6 +2457,7 @@ mod tests {
         assert!(err.message().contains("disappeared"), "{err}");
         assert_eq!(w.link(), Some(w.paths.local_target()));
         assert!(w.sys.now.get() < start + Duration::from_secs(30));
+        assert_detached_once(&w);
     }
 
     #[test]

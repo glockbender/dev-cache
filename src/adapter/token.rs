@@ -29,8 +29,6 @@ pub(super) struct Shown {
 pub(super) struct Claimed {
     pub expires_at: i64,
     pub holders: Vec<Shown>,
-    /// The tool folders a question about deleting them named.
-    pub tools: Vec<String>,
 }
 
 impl Shown {
@@ -57,31 +55,6 @@ impl Shown {
 /// # Errors
 /// When no random bytes can be read, or the file cannot be written.
 pub(super) fn issue(ctx: &Ctx<'_>, command: &str, holders: &[Holding]) -> Result<(String, i64)> {
-    store(ctx, command, holders, &[])
-}
-
-/// [`issue`] for a question about deleting the tool folders `tools`.
-///
-/// # Errors
-/// As [`issue`].
-pub(super) fn issue_for_tools(
-    ctx: &Ctx<'_>,
-    command: &str,
-    tools: &[&str],
-) -> Result<(String, i64)> {
-    store(ctx, command, &[], tools)
-}
-
-fn store(
-    ctx: &Ctx<'_>,
-    command: &str,
-    holders: &[Holding],
-    tools: &[&str],
-) -> Result<(String, i64)> {
-    let now = secs(ctx.sys.now());
-    forget_expired(ctx, now);
-    let token = random_hex()?;
-    let expires_at = now + LIFE;
     let shown = holders.iter().map(|h| {
         Shown {
             pid: h.proc.pid,
@@ -90,14 +63,27 @@ fn store(
         }
         .to_json()
     });
+    store(ctx, command, "holders", Json::Arr(shown.collect()))
+}
+
+/// Stores a token for `command` and what it asked about, `subject`, which
+/// [`take_for`] gives back; returns it and when it expires.
+///
+/// # Errors
+/// As [`issue`].
+pub(super) fn issue_for(ctx: &Ctx<'_>, command: &str, subject: Json) -> Result<(String, i64)> {
+    store(ctx, command, "subject", subject)
+}
+
+fn store(ctx: &Ctx<'_>, command: &str, key: &str, value: Json) -> Result<(String, i64)> {
+    let now = secs(ctx.sys.now());
+    forget_expired(ctx, now);
+    let token = random_hex()?;
+    let expires_at = now + LIFE;
     let doc = Json::obj([
         ("command", Json::str(command)),
         ("expires_at", Json::Int(expires_at)),
-        ("holders", Json::Arr(shown.collect())),
-        (
-            "tools",
-            Json::Arr(tools.iter().map(|&t| Json::str(t)).collect()),
-        ),
+        (key, value),
     ]);
     let dir = ctx.paths.state_dir().join("confirm");
     let file = dir.join(&token);
@@ -112,6 +98,28 @@ fn store(
 /// one this dev-cache handed out for `command` and it has not expired. It
 /// is gone afterwards, whether it was good or not.
 pub(super) fn take(ctx: &Ctx<'_>, token: &str, command: &str) -> Option<Claimed> {
+    let (expires_at, doc) = claim(ctx, token, command)?;
+    let holders = doc
+        .get("holders")?
+        .as_array()?
+        .iter()
+        .map(Shown::from_json)
+        .collect::<Option<_>>()?;
+    Some(Claimed {
+        expires_at,
+        holders,
+    })
+}
+
+/// Uses `token` for `command`: the subject [`issue_for`] stored, if it is
+/// one handed out for `command` and it has not expired. It is gone
+/// afterwards, whether it was good or not.
+pub(super) fn take_for(ctx: &Ctx<'_>, token: &str, command: &str) -> Option<Json> {
+    claim(ctx, token, command).and_then(|(_, doc)| doc.get("subject").cloned())
+}
+
+/// The document of `token`, with when it expires, if good for `command`.
+fn claim(ctx: &Ctx<'_>, token: &str, command: &str) -> Option<(i64, Json)> {
     // Only what `issue` makes names a file: nothing else is read.
     if !published(token) {
         return None;
@@ -127,25 +135,7 @@ pub(super) fn take(ctx: &Ctx<'_>, token: &str, command: &str) -> Option<Claimed>
     if doc.get("command")?.as_str()? != command || secs(ctx.sys.now()) >= expires_at {
         return None;
     }
-    let holders = doc
-        .get("holders")?
-        .as_array()?
-        .iter()
-        .map(Shown::from_json)
-        .collect::<Option<_>>()?;
-    // Tokens of an older dev-cache name no tools.
-    let tools = doc
-        .get("tools")
-        .and_then(Json::as_array)
-        .unwrap_or_default()
-        .iter()
-        .map(|t| t.as_str().map(str::to_owned))
-        .collect::<Option<_>>()?;
-    Some(Claimed {
-        expires_at,
-        holders,
-        tools,
-    })
+    Some((expires_at, doc))
 }
 
 fn published(name: &str) -> bool {

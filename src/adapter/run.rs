@@ -36,7 +36,7 @@ use crate::paths::Paths;
 use crate::state::State;
 use crate::volume::{self, Volume};
 
-mod prune_local;
+pub(super) mod prune_local;
 mod switch_force;
 
 /// How long eject waits for builds and open files, as in a terminal.
@@ -151,8 +151,8 @@ fn checked(ctx: &Ctx<'_>, action: &str, confirm: Option<&str>, progress: &dyn Fn
             switch_force::run(ctx, claimed.as_ref(), progress)
         }
         prune_local::ID => {
-            let claimed = confirm.and_then(|t| token::take(ctx, t, action));
-            prune_local::run(ctx, claimed.as_ref(), progress)
+            let agreed = confirm.and_then(|t| token::take_for(ctx, t, action));
+            prune_local::run(ctx, agreed.as_ref(), progress)
         }
         _ => confirm
             .and_then(|t| token::take(ctx, t, action))

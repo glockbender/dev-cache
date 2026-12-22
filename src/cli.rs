@@ -46,17 +46,24 @@ Commands:
   status             where ~/dev-cache points and why
   doctor [--fix]     check (and repair) the whole setup
   prune [--older-than DAYS] [--dry-run]
-                     remove Cargo build folders with no build for DAYS (30)
+                     remove Cargo and SwiftPM build folders with no build for
+                     DAYS (30), and SwiftPM ones of packages gone
   prune --local [--dry-run] [--yes]
                      with ~/dev-cache on the volume, delete for good what the
                      local folder holds (after a confirmation, or with --yes)
+  swiftpm add|remove <repo>
+                     link .build in every worktree of a Swift package
+                     repository, now and as worktrees are made (or stop)
+  swiftpm link|unlink <package>
+                     link one package's .build into ~/dev-cache/swiftpm
+                     (only a missing or empty one), or remove that link
   uninstall [--yes]  restore every tool, remove the LaunchAgent and link; keep data
   tools              list supported tools
   agent              what the LaunchAgent runs: re-apply app variables, then switch
   adapter <describe|status> --json --contract 1
                      Agent Watch's tool adapter commands (JSON lines)
 
-Tools: go-build, go-mod, cargo-build, tart, huggingface, uv
+Tools: go-build, go-mod, cargo-build, tart, huggingface, uv, swiftpm
 ";
 
 /// A parsed command.
@@ -108,6 +115,8 @@ pub enum Command {
         /// `--yes`.
         yes: bool,
     },
+    /// `swiftpm <command> <path>`.
+    Swiftpm(crate::swiftpm::Command, PathBuf),
     /// `uninstall`.
     Uninstall(bool),
     /// `tools`.
@@ -330,6 +339,19 @@ fn command(a: &Args<'_>) -> Result<Command> {
     })
 }
 
+/// `swiftpm <command> <path>`.
+fn swiftpm_command(a: &Args<'_>) -> Result<Command> {
+    a.only(&[], true)?;
+    let usage = || {
+        Error::usage("usage: dev-cache swiftpm add|remove <repo>, swiftpm link|unlink <package>")
+    };
+    let (Some(word), Some(path), None) = (a.words.first(), a.words.get(1), a.words.get(2)) else {
+        return Err(usage());
+    };
+    let sub = crate::swiftpm::Command::parse(word).ok_or_else(usage)?;
+    Ok(Command::Swiftpm(sub, PathBuf::from(path)))
+}
+
 /// Parses the arguments after the program name.
 ///
 /// # Errors
@@ -339,6 +361,7 @@ pub fn parse(args: &[String]) -> Result<Cli> {
     let mut rest = args.iter().filter(|a| *a != "--json").map(String::as_str);
     let command = match rest.next() {
         None => Command::Help,
+        Some("swiftpm") => swiftpm_command(&Args::split("swiftpm", rest)?)?,
         Some(name) => command(&Args::split(name, rest)?)?,
     };
     // The question would go to standard output, into the JSON.
@@ -587,6 +610,11 @@ fn toggle_cmd(ctx: &Ctx<'_>, list: &[&'static Tool], on: bool) -> Result<Report>
         };
         changes.push((tool.id, change));
     }
+    // The LaunchAgent watches added repositories; disabling forgets them.
+    if list.iter().any(|t| t.id == crate::swiftpm::TOOL) && ctx.sys.agent_loaded().unwrap_or(false)
+    {
+        agent::install(ctx)?;
+    }
     Ok(Report::ok(
         ops::change_lines(&changes),
         ops::changes_json(&changes),
@@ -815,7 +843,20 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
         events::access_reached(ctx);
     }
     ctx.log(&format!("agent: {}", s.lines().join("; ")));
+    // After the switch, so the folders go where the link now points. It
+    // never fails the run: a worktree it cannot link waits for the next.
+    let swept = crate::swiftpm::sweep(ctx, &state);
+    // Changes only: a worktree that holds a build is left alone at every
+    // run, and the log would get a line a minute for it.
+    let changed = crate::swiftpm::Sweep {
+        left: Vec::new(),
+        ..swept.clone()
+    };
+    for line in changed.lines() {
+        ctx.log(&format!("agent: {line}"));
+    }
     let mut lines = s.lines();
+    lines.extend(swept.lines());
     if !set.is_empty() {
         lines.insert(0, format!("re-applied for apps: {}", set.join(", ")));
     }
@@ -825,6 +866,7 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
             Json::Arr(set.into_iter().map(Json::Str).collect()),
         ),
         ("switch", s.to_json()),
+        ("swiftpm", swept.to_json()),
     ]);
     Ok(Report::ok(lines, json))
 }
@@ -884,6 +926,10 @@ pub fn execute(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<
             })
         }
         Command::PruneLocal { dry_run, yes } => prune_local_cmd(ctx, *dry_run, *yes, prompt),
+        Command::Swiftpm(sub, path) => {
+            let (lines, json) = crate::swiftpm::run(ctx, *sub, path)?;
+            Ok(Report::ok(lines, json))
+        }
         Command::Uninstall(confirmed) => uninstall_cmd(ctx, *confirmed, prompt),
         Command::Agent => agent_cmd(ctx),
     }

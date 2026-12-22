@@ -1360,16 +1360,18 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool, by: By) {
                 let granted = by == By::Agent && access::granted(ctx.fs, &ctx.paths);
                 let why = volume::not_answering(granted);
                 // Only a move under them can fail builds.
-                let link = if left_volume {
-                    "~/dev-cache points to the local folder; builds running then may fail: \
-                     rerun them"
+                let builds = if left_volume {
+                    "; builds running then may fail: rerun them"
                 } else {
-                    "~/dev-cache stays on the local folder"
+                    ""
                 };
                 ev.record(
                     now,
                     Kind::Hung,
-                    format!("{name} does not answer: {why}. Until it answers, {link}."),
+                    format!(
+                        "{name} does not answer: {why}. Until it answers, ~/dev-cache points to \
+                         the local folder{builds}."
+                    ),
                 );
             }
             "hung"
@@ -2076,7 +2078,7 @@ mod tests {
         assert!(!w.events().hang.unwrap().left_volume);
         let told = &w.shown()[0];
         assert!(
-            told.ends_with("Until it answers, ~/dev-cache stays on the local folder.")
+            told.ends_with("Until it answers, ~/dev-cache points to the local folder.")
                 && !told.contains("builds running then may fail"),
             "{told}"
         );

@@ -801,16 +801,18 @@ pub(crate) fn stop_holders(
     if found.targets().is_empty() {
         return Ok(Stop::Done);
     }
-    let stopped = force::stop(ctx, found.targets(), by);
+    let mut stopping = forced.stopped.clone();
+    stopping.extend(found.targets().iter().cloned());
+    // Recorded as soon as the first signals went out: what follows (the
+    // rest of the signal ladder, a recovery of minutes, the waits, the
+    // unmount) may be cut short by a cancel and its kill, and the stopped
+    // builds must not go unrecorded.
+    let stopped = force::stop(ctx, found.targets(), by, &|| note_stopped(ctx, &stopping));
     if stopped.signalled {
         forced
             .followed
             .extend(stopped.followed.iter().map(|p| p.pid));
-        forced.stopped.extend(found.targets().iter().cloned());
-        // Recorded now: what follows (a recovery of minutes, the waits, the
-        // unmount) may be cut short by a cancel and its kill, and the
-        // stopped builds must not go unrecorded.
-        note_stopped(ctx, &forced.stopped);
+        forced.stopped = stopping;
     }
     stopped.error.map_or(Ok(Stop::Done), Err)
 }

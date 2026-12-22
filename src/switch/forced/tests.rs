@@ -865,3 +865,30 @@ fn a_cancel_that_defers_it_after_the_recovery_records_what_it_deleted() {
     let text = &ev.last(Kind::Recovered).expect("recovery recorded").text;
     assert!(text.contains("recently written files deleted"), "{text}");
 }
+
+#[test]
+fn what_it_stops_is_recorded_once_the_first_signals_went_out() {
+    let w = World::new();
+    w.cargo_building();
+    // Neither ends before SIGKILL: the ladder takes all three steps.
+    w.sys.ends_at.borrow_mut().insert(7, Some(Signal::Kill));
+    w.sys.ends_at.borrow_mut().insert(8, Some(Signal::Kill));
+    *w.sys.file_at_signal.borrow_mut() = Some(w.paths.events_file());
+    let asked = Cell::new(0);
+    let s = w.force(&answering(true, &asked)).unwrap();
+    assert_eq!(s.outcome, Outcome::Flipped);
+    let read = w.sys.read_at_signal.borrow();
+    let at_term = read
+        .iter()
+        .find(|(signal, _)| *signal == Signal::Term)
+        .and_then(|(_, text)| text.as_deref())
+        .expect("the event file at SIGTERM");
+    let ev = Json::parse(at_term).unwrap();
+    let stopped = ev.get("stopped").and_then(|s| s.get("processes"));
+    assert!(
+        stopped
+            .and_then(Json::as_array)
+            .is_some_and(|p| !p.is_empty()),
+        "{at_term}"
+    );
+}

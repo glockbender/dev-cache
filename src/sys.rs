@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
 use crate::paths::AGENT_LABEL;
+use crate::patience::Patience;
 
 /// Environment variable that turns on the sandbox (tests only).
 pub const SANDBOX_ENV: &str = "DEV_CACHE_SANDBOX";
@@ -24,11 +25,23 @@ pub const SANDBOX_ENV: &str = "DEV_CACHE_SANDBOX";
 /// The hidden subcommand a volume probe runs as (see [`Sys::probe_volume`]).
 pub const PROBE_ARG: &str = "__probe-volume";
 
+/// The hidden subcommand a probe of the internal disk runs as (see
+/// [`Sys::probe_internal`]).
+pub const INTERNAL_PROBE_ARG: &str = "__probe-internal";
+
 /// A file in the sandbox folder that makes every volume probe hang, as one
 /// does while macOS waits for an answer to a disk access prompt.
 pub const HANG_SWITCH: &str = "volume-hangs";
 
-/// How long a volume has to answer a probe.
+/// A file in the sandbox folder that makes every probe hang, the internal
+/// disk's too, as on a Mac that is slow as a whole.
+pub const SLOW_SWITCH: &str = "mac-is-slow";
+
+/// A file in the sandbox folder with other limits than
+/// [`Patience::default`], in seconds: `<alone> <total>`.
+const PATIENCE_FILE: &str = "patience";
+
+/// How long a disk has to answer a probe before it counts as silent.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long a system-wide `lsof` may run. It takes a fraction of a second,
@@ -101,6 +114,31 @@ fn wait_up_to(child: &mut std::process::Child, timeout: Duration) -> bool {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Starts this program as the hidden subcommand `arg` on `path`.
+fn spawn_probe(arg: &str, path: &Path) -> Result<std::process::Child> {
+    let exe = std::env::current_exe().map_err(|e| {
+        Error::new(format!(
+            "cannot find this program to probe {}: {e}",
+            path.display()
+        ))
+    })?;
+    Command::new(exe)
+        .arg(arg)
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| Error::new(format!("cannot probe {}: {e}", path.display())))
+}
+
+/// Kills a probe. It is reaped when it dies now; one blocked by macOS stays
+/// until the prompt is answered, and `probe_waiting` finds it.
+fn give_up(child: &mut std::process::Child) {
+    let _ = child.kill();
+    wait_up_to(child, Duration::from_millis(500));
 }
 
 /// What a notifier child does (see [`Sys::notify`]): shows the notification
@@ -629,15 +667,31 @@ pub trait Sys {
     /// When `diskutil`, the device node or `sysctl` cannot be read.
     fn attachment(&self, mount: &Path) -> Result<Attachment>;
 
-    /// Whether the volume at `mount` answers within `timeout`. A child of
-    /// this program reads it, so macOS asks for access in dev-cache's name,
-    /// and no wait blocks this process. `None` when it answered, whatever
-    /// it found; otherwise the child. That child was killed, but one
-    /// blocked by macOS may live on until its prompt is answered.
+    /// Reads the marker and looks at the `dev-cache` folder of `mount` in
+    /// a child process, which a volume that does not answer can hold up
+    /// without holding up this one. While the child runs, `wait` is asked,
+    /// with how long it has run, whether to go on waiting; `Some` when it
+    /// was given up (killed, though one blocked by macOS may live on).
     ///
     /// # Errors
     /// When the child cannot be started.
-    fn probe_volume(&self, mount: &Path, timeout: Duration) -> Result<Option<Probe>>;
+    fn probe_volume(
+        &self,
+        mount: &Path,
+        wait: &mut dyn FnMut(Duration) -> bool,
+    ) -> Result<Option<Probe>>;
+
+    /// Whether `file`, on the internal disk, is read within `timeout` in a
+    /// child process started as [`Self::probe_volume`]'s is.
+    ///
+    /// # Errors
+    /// When the child cannot be started.
+    fn probe_internal(&self, file: &Path, timeout: Duration) -> Result<bool>;
+
+    /// How long a silent volume is given.
+    fn patience(&self) -> Patience {
+        Patience::default()
+    }
 
     /// Whether `probe` is still running and waiting for an answer.
     fn probe_waiting(&self, probe: Probe) -> bool;
@@ -1550,22 +1604,14 @@ impl Sys for RealSys {
         Ok(out.status.success())
     }
 
-    fn probe_volume(&self, mount: &Path, timeout: Duration) -> Result<Option<Probe>> {
-        let exe = std::env::current_exe().map_err(|e| {
-            Error::new(format!(
-                "cannot find this program to probe {}: {e}",
-                mount.display()
-            ))
-        })?;
+    fn probe_volume(
+        &self,
+        mount: &Path,
+        wait: &mut dyn FnMut(Duration) -> bool,
+    ) -> Result<Option<Probe>> {
         let started = epoch_secs(SystemTime::now());
-        let mut child = Command::new(exe)
-            .arg(PROBE_ARG)
-            .arg(mount)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| Error::new(format!("cannot probe {}: {e}", mount.display())))?;
+        let mut child = spawn_probe(PROBE_ARG, mount)?;
+        let start = Instant::now();
         let probe = Probe {
             pid: child.id(),
             started,
@@ -1580,16 +1626,50 @@ impl Sys for RealSys {
                 .and_then(|mut f| writeln!(f, "{}", probe.pid));
             sandbox.join("probe-survives").exists()
         });
-        if wait_up_to(&mut child, timeout) {
+        loop {
+            if wait_up_to(&mut child, Duration::ZERO) {
+                return Ok(None);
+            }
+            if !wait(start.elapsed()) {
+                break;
+            }
+            std::thread::sleep(if start.elapsed() < PROBE_TIMEOUT {
+                Duration::from_millis(20)
+            } else {
+                Duration::from_millis(200)
+            });
+        }
+        // `wait` may have taken seconds.
+        if wait_up_to(&mut child, Duration::ZERO) {
             return Ok(None);
         }
         if !survives {
-            let _ = child.kill();
-            // Reaped when it dies now; one blocked by macOS stays until the
-            // prompt is answered, and `probe_waiting` finds it.
-            wait_up_to(&mut child, Duration::from_millis(500));
+            give_up(&mut child);
         }
         Ok(Some(probe))
+    }
+
+    fn probe_internal(&self, file: &Path, timeout: Duration) -> Result<bool> {
+        let mut child = spawn_probe(INTERNAL_PROBE_ARG, file)?;
+        let answered = wait_up_to(&mut child, timeout);
+        if !answered {
+            give_up(&mut child);
+        }
+        Ok(answered)
+    }
+
+    fn patience(&self) -> Patience {
+        self.sandbox
+            .as_ref()
+            .and_then(|s| fs::read_to_string(s.join(PATIENCE_FILE)).ok())
+            .and_then(|text| {
+                let mut secs = text.split_whitespace().map(|n| n.parse().ok());
+                Some(Patience {
+                    alone: Duration::from_secs(secs.next()??),
+                    total: Duration::from_secs(secs.next()??),
+                })
+            })
+            .unwrap_or_default()
     }
 
     fn probe_waiting(&self, probe: Probe) -> bool {

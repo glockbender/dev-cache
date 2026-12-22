@@ -18,12 +18,15 @@ struct World {
 }
 
 impl World {
-    /// Set up with go-build, the LaunchAgent loaded, no volume.
+    /// Set up with go-build, the LaunchAgent installed and loaded, no
+    /// volume.
     fn new() -> Self {
         let dir = TempDir::new();
         let paths = test_paths(&dir);
         let sys = FakeSys::new(paths.home(), Steps::none());
         sys.loaded.set(true);
+        std::fs::create_dir_all(paths.launch_agents_dir()).unwrap();
+        std::fs::write(paths.agent_plist(), "<plist/>").unwrap();
         let mut state = State::new("devcache".into());
         state.tools.insert(
             "go-build".into(),
@@ -260,6 +263,39 @@ fn a_run_is_written_at_its_start_and_its_end_and_a_failed_one_says_why() {
             .unwrap()
             .contains("not loaded")
     );
+    assert_eq!(
+        w.at_path(&["repair_reason"]).as_str(),
+        Some("The LaunchAgent is not loaded")
+    );
+    assert_eq!(w.at_path(&["setup"]).as_str(), Some("done"));
+
+    // Stopped by `adapter stop`: stopped as asked, nothing to repair.
+    let ctx = w.ctx(&RealFs);
+    w.sys.loaded.set(true);
+    assert!(crate::agent::stop(&ctx).unwrap());
+    w.write(&Update::default());
+    assert_eq!(w.at_path(&["service", "state"]).as_str(), Some("stopped"));
+    assert_eq!(w.at_path(&["advice"]), Json::Null);
+    assert_eq!(w.at_path(&["repair_reason"]), Json::Null);
+    assert_eq!(w.at_path(&["setup"]).as_str(), Some("done"));
+    // A stop that left its job loaded says so.
+    w.sys.loaded.set(true);
+    w.write(&Update::default());
+    assert_eq!(w.at_path(&["service", "state"]).as_str(), Some("stopped"));
+    assert!(
+        w.at_path(&["advice"])
+            .as_str()
+            .unwrap()
+            .contains("Stop again")
+    );
+    assert_eq!(w.at_path(&["repair_reason"]), Json::Null);
+
+    // No service at all: a setup cut short before it installed one.
+    std::fs::remove_file(w.paths.service_stopped()).unwrap();
+    w.sys.loaded.set(false);
+    w.write(&Update::default());
+    assert_eq!(w.at_path(&["setup"]).as_str(), Some("partial"));
+    assert_eq!(w.at_path(&["service", "state"]).as_str(), Some("stopped"));
 }
 
 #[test]

@@ -158,10 +158,35 @@ pub fn run(ctx: &Ctx<'_>, fix: bool) -> Result<Doctor> {
 }
 
 fn repair(ctx: &Ctx<'_>) -> Result<Vec<String>> {
-    let mut fixed = Vec::new();
     let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
+    repair_locked(ctx, switch::By::Terminal, &|| false).map(|r| r.fixed)
+}
+
+/// What a repair did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repaired {
+    /// What it fixed, for people.
+    pub fixed: Vec<String>,
+    /// Whether it got to its end; otherwise it was stopped between steps,
+    /// and repairing again finishes.
+    pub done: bool,
+}
+
+/// The repairs of `doctor --fix`, with the lock held.
+///
+/// They are the switch as `by` switches, each tool, the LaunchAgent (a stopped one stays stopped for the agent, a person's loads it) and
+/// SwiftPM's links. `stop` is asked between the steps whether to end there.
+///
+/// # Errors
+/// When a step fails; repairing again goes on from there.
+pub fn repair_locked(ctx: &Ctx<'_>, by: switch::By, stop: &dyn Fn() -> bool) -> Result<Repaired> {
+    let mut fixed = Vec::new();
     // The link first: re-applying a tool needs it.
-    let s = switch::run_locked(ctx, &ctx.require_state()?, Duration::ZERO)?;
+    let state = ctx.require_state()?;
+    let s = match by {
+        switch::By::Agent => switch::run_for_agent(ctx, &state)?,
+        switch::By::Terminal => switch::run_locked(ctx, &state, Duration::ZERO)?,
+    };
     if s.outcome == switch::Outcome::Flipped {
         fixed.push(format!("~/dev-cache now points to {}", s.to.display()));
     }
@@ -172,6 +197,9 @@ fn repair(ctx: &Ctx<'_>) -> Result<Vec<String>> {
         .map(|(id, r)| (id.clone(), r.status))
         .collect();
     for (id, status) in records {
+        if stop() {
+            return Ok(Repaired { fixed, done: false });
+        }
         if status == Status::Restoring {
             ops::disable(ctx, &mut state, &id)?;
             fixed.push(format!("{id}: finished restoring the previous setting"));
@@ -180,11 +208,23 @@ fn repair(ctx: &Ctx<'_>) -> Result<Vec<String>> {
             fixed.push(format!("{id}: settings re-applied"));
         }
     }
-    if agent::install(ctx)? {
-        fixed.push("LaunchAgent rewritten and loaded".to_owned());
+    if stop() {
+        return Ok(Repaired { fixed, done: false });
+    }
+    // A person's `--fix` loads a LaunchAgent `adapter stop` stopped, as it
+    // loads one that is not loaded; Agent Watch's `repair` keeps it stopped.
+    if by == switch::By::Terminal && agent::forget_stop(ctx)? {
+        agent::install(ctx)?;
+        fixed.push("the LaunchAgent `dev-cache adapter stop` stopped is loaded again".to_owned());
+    } else if agent::install(ctx)? {
+        fixed.push(if agent::stopped(ctx) {
+            "the stopped LaunchAgent is now this copy's; it stays stopped".to_owned()
+        } else {
+            "LaunchAgent rewritten and loaded".to_owned()
+        });
     }
     fixed.extend(swiftpm::sweep(ctx, &state).lines());
-    Ok(fixed)
+    Ok(Repaired { fixed, done: true })
 }
 
 fn checks(ctx: &Ctx<'_>, agent_run: &Result<Option<sys::AgentRun>>) -> Vec<Check> {
@@ -376,6 +416,22 @@ fn recovery_check(
 /// is signed.
 fn agent_checks(ctx: &Ctx<'_>) -> Vec<Check> {
     let mut out = Vec::new();
+    // Stopped on purpose: a warning, not a failure, and no property list is
+    // expected.
+    if agent::stopped(ctx) {
+        out.push(match ctx.sys.agent_loaded() {
+            Ok(false) => check("LaunchAgent", Level::Warn, STOPPED),
+            Ok(true) => check(
+                "LaunchAgent",
+                Level::Warn,
+                "stopped, but its job stays loaded until logout: the stop did not finish; \
+                 `dev-cache adapter stop --json --contract 1` finishes it",
+            ),
+            Err(e) => check("LaunchAgent", Level::Warn, e.message()),
+        });
+        out.push(signature_check(ctx));
+        return out;
+    }
     out.push(if agent::plist_current(ctx) {
         check(
             "LaunchAgent file",
@@ -401,6 +457,16 @@ fn agent_checks(ctx: &Ctx<'_>) -> Vec<Check> {
     out.push(signature_check(ctx));
     out
 }
+
+/// Why apps lack a variable while the service is stopped.
+pub const ENV_STOPPED: &str = "the service is stopped (`dev-cache adapter stop`), and only it \
+     sets the variable at login, so they use their own folders on this Mac until it starts \
+     (`dev-cache doctor --fix` starts it)";
+
+/// What `doctor` says of a LaunchAgent `adapter stop` stopped.
+pub const STOPPED: &str = "stopped by `dev-cache adapter stop`: the link does not follow the disk \
+     until it starts again (`dev-cache doctor --fix` starts it); before unplugging the disk, run \
+     `dev-cache eject`";
 
 fn signature_check(ctx: &Ctx<'_>) -> Check {
     let exe = ctx.exe.display();
@@ -927,6 +993,12 @@ fn env_checks(ctx: &Ctx<'_>, id: &str, var: &str, expected: &str) -> Vec<Check> 
     }
     out.push(match ctx.sys.launchctl_getenv(var) {
         Ok(Some(v)) if v == expected => check(id, Level::Ok, format!("apps get {var} = {v}")),
+        // As `stop` said: at login only the service sets it.
+        Ok(None) if agent::stopped(ctx) => check(
+            id,
+            Level::Warn,
+            format!("apps opened from the Dock or Finder do not get {var}: {ENV_STOPPED}"),
+        ),
         Ok(v) => check(
             id,
             Level::Fail,
@@ -1280,6 +1352,91 @@ mod tests {
         assert!(d.healthy(), "{:#?}", d.checks);
         assert!(d.fixed.iter().any(|f| f.contains("now points to")));
         assert!(d.lines().iter().any(|l| l.starts_with("fixed:")));
+    }
+
+    #[test]
+    fn a_stopped_agent_is_a_warning_that_init_and_fix_load_again() {
+        let (_d, paths, sys) = setup();
+        let ctx = Ctx {
+            paths,
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        let options = InitOptions {
+            enable: vec![tools::find("go-build").unwrap()],
+            ..InitOptions::default()
+        };
+        init(&ctx, &options).unwrap();
+        agent::stop(&ctx).unwrap();
+        let d = run(&ctx, false).unwrap();
+        assert!(d.healthy(), "{:#?}", d.checks);
+        let agent = d.checks.iter().find(|c| c.name == "LaunchAgent").unwrap();
+        assert_eq!((agent.level, agent.detail.as_str()), (Level::Warn, STOPPED));
+        assert!(!d.checks.iter().any(|c| c.name == "LaunchAgent file"));
+        // After a login nothing sets the variables apps get: a warning
+        // while it is stopped, not a failure.
+        let uv = tools::find("uv").unwrap();
+        ops::enable(
+            &ctx,
+            &mut State::load(&RealFs, &ctx.paths).unwrap().unwrap(),
+            uv,
+        )
+        .unwrap();
+        sys.launchctl.borrow_mut().remove("UV_CACHE_DIR");
+        let d = run(&ctx, false).unwrap();
+        assert!(d.healthy(), "{:#?}", d.checks);
+        assert!(
+            d.checks
+                .iter()
+                .any(|c| c.level == Level::Warn && c.detail.ends_with(ENV_STOPPED)),
+            "{:#?}",
+            d.checks
+        );
+        // Agent Watch's repair fixes the rest and keeps it stopped, taking
+        // it over for another copy.
+        sys.go_file.borrow_mut().remove("GOCACHE");
+        let other = Ctx {
+            exe: PathBuf::from("/y"),
+            ..ctx
+        };
+        let r = repair_locked(&other, switch::By::Agent, &|| false).unwrap();
+        assert!(
+            r.done
+                && r.fixed
+                    .iter()
+                    .any(|f| f.contains("GOCACHE") || f.contains("go-build"))
+        );
+        assert!(
+            r.fixed.iter().any(|f| f.contains("stays stopped")),
+            "{:?}",
+            r.fixed
+        );
+        assert!(agent::stopped(&other) && !sys.loaded.get());
+        // A stop that left its job loaded is still a warning.
+        sys.loaded.set(true);
+        let d = run(&other, false).unwrap();
+        let agent = d.checks.iter().find(|c| c.name == "LaunchAgent").unwrap();
+        assert_eq!(agent.level, Level::Warn);
+        assert!(agent.detail.contains("until logout"), "{}", agent.detail);
+        // A person's `--fix` and `init` load it again, as they load one that
+        // is not loaded.
+        sys.loaded.set(false);
+        let d = run(&other, true).unwrap();
+        assert!(d.healthy(), "{:#?}", d.checks);
+        assert!(!agent::stopped(&other) && sys.loaded.get());
+        assert!(
+            d.fixed.iter().any(|f| f.contains("loaded again")),
+            "{:?}",
+            d.fixed
+        );
+        agent::stop(&other).unwrap();
+        let report = init(&other, &options).unwrap();
+        assert!(report.agent_changed && !agent::stopped(&other) && sys.loaded.get());
+        // Started again, a missing job is a failure again.
+        sys.loaded.set(false);
+        let d = run(&other, false).unwrap();
+        assert!(!d.healthy());
     }
 
     #[test]

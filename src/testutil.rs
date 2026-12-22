@@ -221,9 +221,21 @@ pub fn designated() -> Designated {
     }
 }
 
+/// What a [`FakeSys`] does at its first `sleep`.
+pub struct OnSleep(pub Box<dyn FnOnce(&FakeSys)>);
+
+impl std::fmt::Debug for OnSleep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnSleep")
+    }
+}
+
 /// A scripted operating system.
 #[derive(Debug)]
 pub struct FakeSys {
+    /// Runs once, at the first `sleep`: what happens while a lock is
+    /// awaited.
+    pub on_sleep: RefCell<Option<OnSleep>>,
     steps: Rc<Steps>,
     /// Volume UUID per mount point.
     pub uuids: RefCell<BTreeMap<PathBuf, String>>,
@@ -409,6 +421,7 @@ impl FakeSys {
         Self {
             steps,
             uuids: RefCell::default(),
+            on_sleep: RefCell::default(),
             go_file: RefCell::default(),
             go_defaults,
             launchctl: RefCell::default(),
@@ -603,6 +616,8 @@ impl Sys for FakeSys {
     fn agent_unload(&self) -> Result<()> {
         self.step("agent unload")?;
         self.loaded.set(false);
+        // An unloaded job runs no program.
+        self.agent_program.borrow_mut().take();
         Ok(())
     }
     fn agent_loaded(&self) -> Result<bool> {
@@ -929,5 +944,9 @@ impl Sys for FakeSys {
     }
     fn sleep(&self, d: Duration) {
         self.now.set(self.now.get() + d);
+        let hook = self.on_sleep.borrow_mut().take();
+        if let Some(OnSleep(hook)) = hook {
+            hook(self);
+        }
     }
 }

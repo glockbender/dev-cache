@@ -251,12 +251,22 @@ fn each_way_to_end_pairs_its_exit_code_with_its_outcome_and_code() {
         assert_eq!(field(r, "code"), code, "{args:?}");
         assert!(!field(r, "text").unwrap().is_empty());
     }
-    let out = w.run(&["setup", "--json", "--contract", "1"]);
-    assert!(
-        field(result(&out), "text")
-            .unwrap()
-            .contains("no `adapter setup` yet")
-    );
+    // The lifecycle commands: setup needs its answers, start and stop take
+    // no token.
+    for (args, says) in [
+        (&["setup", "--json", "--contract", "1"][..], "--answers"),
+        (
+            &["start", "--confirm", "t", "--json", "--contract", "1"],
+            "`--confirm`",
+        ),
+    ] {
+        let out = w.run(args);
+        assert_eq!(out.exit_code, 2, "{args:?}");
+        assert!(
+            field(result(&out), "text").unwrap().contains(says),
+            "{args:?}"
+        );
+    }
 }
 
 #[test]
@@ -323,12 +333,12 @@ fn describe_names_the_programs_it_found_by_their_files() {
     assert_eq!(actions[4].get("menu"), None);
     assert_eq!(actions[4].get("may_stop_processes"), None);
     assert_eq!(actions[4].get("deferrable"), None);
-    // The access step `grant-access` takes; no setup step until dev-cache
-    // backs one. The hook is optional, and left out.
+    // The access step `grant-access` takes, and setup's questions (see the
+    // lifecycle's tests). The hook is optional, and left out.
     let access = d.get("access").unwrap();
     assert_eq!(field(access, "kind"), Some("removable_volumes"));
     assert_eq!(field(access, "title"), Some("Access to removable volumes"));
-    assert_eq!(d.get("setup"), Some(&Json::Null));
+    assert!(d.get("setup").unwrap().get("questions").is_some());
     assert!(d.get("agent_hook").is_none());
     let reqs = d.get("requirements").unwrap().as_array().unwrap();
     let by = |name: &str| {

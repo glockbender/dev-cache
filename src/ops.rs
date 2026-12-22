@@ -156,6 +156,62 @@ fn tool_dir_value(ctx: &Ctx<'_>, tool: &Tool) -> String {
     ctx.paths.tool_value(tool)
 }
 
+/// Records `tool`'s previous setting, `applying`, unless it has a record:
+/// from then on an interruption leaves it for `doctor --fix` to finish.
+///
+/// # Errors
+/// When the setting cannot be read or the state file written.
+pub fn record_previous(ctx: &Ctx<'_>, state: &mut State, tool: &'static Tool) -> Result<()> {
+    if add_previous(ctx, state, tool)? {
+        ctx.save(state)?;
+        ctx.log(&format!(
+            "{}: recorded previous setting of {}",
+            tool.id,
+            tool.mechanism.var()
+        ));
+    }
+    Ok(())
+}
+
+/// [`record_previous`] without the save, for a caller that saves several
+/// records at once; `true` when it added one.
+///
+/// # Errors
+/// When the setting cannot be read.
+pub fn add_previous(ctx: &Ctx<'_>, state: &mut State, tool: &'static Tool) -> Result<bool> {
+    if state.tools.contains_key(tool.id) {
+        return Ok(false);
+    }
+    let var = tool.mechanism.var();
+    let value = tool_dir_value(ctx, tool);
+    let previous = match tool.mechanism {
+        Mechanism::GoEnv(_) => Previous::GoEnv {
+            value: ctx.sys.go_env_file_value(var)?,
+        },
+        Mechanism::EnvVar(_) => {
+            let (_, _, exists) = zshenv_file(ctx)?;
+            if !exists {
+                state.zshenv_created = true;
+            }
+            Previous::EnvVar {
+                launchctl: ctx.sys.launchctl_getenv(var)?,
+                zshenv_line: zshenv::export_line(var, &value),
+            }
+        }
+        Mechanism::Link(_) => Previous::Links,
+    };
+    state.tools.insert(
+        tool.id.to_owned(),
+        ToolRecord {
+            status: Status::Applying,
+            var: var.to_owned(),
+            previous,
+            enabled_at: None,
+        },
+    );
+    Ok(true)
+}
+
 /// Points `tool` at `~/dev-cache/<tool>`.
 ///
 /// # Errors
@@ -167,42 +223,13 @@ pub fn enable(ctx: &Ctx<'_>, state: &mut State, tool: &'static Tool) -> Result<C
             "~/dev-cache does not exist yet; run `dev-cache init` first",
         ));
     }
-    let var = tool.mechanism.var();
-    let value = tool_dir_value(ctx, tool);
     let was_enabled = state
         .tools
         .get(tool.id)
         .is_some_and(|r| r.status == Status::Enabled);
-
-    if !state.tools.contains_key(tool.id) {
-        let previous = match tool.mechanism {
-            Mechanism::GoEnv(_) => Previous::GoEnv {
-                value: ctx.sys.go_env_file_value(var)?,
-            },
-            Mechanism::EnvVar(_) => {
-                let (_, _, exists) = zshenv_file(ctx)?;
-                if !exists {
-                    state.zshenv_created = true;
-                }
-                Previous::EnvVar {
-                    launchctl: ctx.sys.launchctl_getenv(var)?,
-                    zshenv_line: zshenv::export_line(var, &value),
-                }
-            }
-            Mechanism::Link(_) => Previous::Links,
-        };
-        state.tools.insert(
-            tool.id.to_owned(),
-            ToolRecord {
-                status: Status::Applying,
-                var: var.to_owned(),
-                previous,
-                enabled_at: None,
-            },
-        );
-        ctx.save(state)?;
-        ctx.log(&format!("{}: recorded previous setting of {var}", tool.id));
-    }
+    record_previous(ctx, state, tool)?;
+    let var = tool.mechanism.var();
+    let value = tool_dir_value(ctx, tool);
 
     // The folder first, so the tool never sees a missing directory.
     ctx.mkdir(&ctx.paths.local_target().join(tool.id))?;
@@ -345,8 +372,39 @@ pub struct InitOptions {
     pub enable: Vec<&'static Tool>,
     /// Tools to disable.
     pub disable: Vec<&'static Tool>,
-    /// Write the marker on an attached, unmarked volume.
-    pub adopt_volume: bool,
+    /// Whether to write the marker on an attached, unmarked volume.
+    pub adopt: Adopt,
+}
+
+/// Whether `init` marks an attached disk with no marker. Decided under the
+/// lock, from the settings and the disk as they are then.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Adopt {
+    /// It leaves it alone.
+    #[default]
+    No,
+    /// Unasked (`--yes`): only where no UUID is recorded for the name, or
+    /// the disk is the one recorded and lost its marker.
+    Unasked,
+    /// A person's yes to the disk of this UUID.
+    Asked(String),
+}
+
+/// Why `init` left a disk with no marker alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeftUnmarked {
+    /// Unasked, and the settings record another disk for the name: its
+    /// UUID.
+    Replaces(String),
+    /// Unasked, and the disk's UUID cannot be read: why.
+    UuidUnreadable(String),
+    /// The disk is not the one a person said yes to.
+    Changed {
+        /// The UUID asked about.
+        asked: String,
+        /// The UUID it has now.
+        now: String,
+    },
 }
 
 /// What `init` did.
@@ -356,6 +414,8 @@ pub struct InitReport {
     pub volume: Volume,
     /// Whether the marker was written now.
     pub marked: bool,
+    /// Why a disk with no marker was left alone, where it was asked for.
+    pub left_unmarked: Option<LeftUnmarked>,
     /// The link.
     pub switch: Switch,
     /// Per-tool changes.
@@ -435,6 +495,54 @@ pub fn change_lines(changes: &[(&str, Change)]) -> Vec<String> {
         .collect()
 }
 
+/// Marks the volume at `mount` as dev-cache's, naming its UUID, which it
+/// returns.
+///
+/// # Errors
+/// When the UUID cannot be read or the marker written.
+pub fn mark_volume(ctx: &Ctx<'_>, mount: &std::path::Path) -> Result<String> {
+    let uuid = ctx.sys.volume_uuid(mount)?;
+    write_marker(ctx, mount, &uuid)?;
+    Ok(uuid)
+}
+
+fn write_marker(ctx: &Ctx<'_>, mount: &std::path::Path, uuid: &str) -> Result<()> {
+    let marker_file = mount.join(MARKER_NAME);
+    ctx.fs
+        .write_atomic(&marker_file, marker_text(uuid).as_bytes())
+        .map_err(|e| Error::io("write", &marker_file, &e))?;
+    ctx.log(&format!("marked {} (UUID {uuid})", mount.display()));
+    Ok(())
+}
+
+/// The UUID to mark the disk at `mount` with, or why it is left alone.
+/// Called under the lock, with the settings read under it: a disk swapped
+/// or another UUID recorded while the lock was awaited counts.
+fn adoption(
+    ctx: &Ctx<'_>,
+    state: &State,
+    mount: &std::path::Path,
+    adopt: &Adopt,
+) -> Result<Option<std::result::Result<String, LeftUnmarked>>> {
+    Ok(Some(match (adopt, state.volume_uuid.as_deref()) {
+        (Adopt::No, _) => return Ok(None),
+        // The first one, as before: its UUID it must have.
+        (Adopt::Unasked, None) => Ok(ctx.sys.volume_uuid(mount)?),
+        (Adopt::Unasked, Some(old)) => match ctx.sys.volume_uuid(mount) {
+            Ok(uuid) if uuid == old => Ok(uuid),
+            Ok(_) => Err(LeftUnmarked::Replaces(old.to_owned())),
+            Err(e) => Err(LeftUnmarked::UuidUnreadable(e.message().to_owned())),
+        },
+        (Adopt::Asked(asked), _) => match ctx.sys.volume_uuid(mount)? {
+            uuid if uuid == *asked => Ok(uuid),
+            now => Err(LeftUnmarked::Changed {
+                asked: asked.clone(),
+                now,
+            }),
+        },
+    }))
+}
+
 /// First setup: targets, marker, link, tools, LaunchAgent. Safe to re-run.
 ///
 /// # Errors
@@ -446,23 +554,32 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
     let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
     let mut state = State::load(ctx.fs, &ctx.paths)?
         .unwrap_or_else(|| State::new(ctx.paths.volume_name().to_owned()));
-    ctx.paths.volume_name().clone_into(&mut state.volume_name);
+    if state.volume_name != ctx.paths.volume_name() {
+        // The UUID was the old volume's.
+        ctx.paths.volume_name().clone_into(&mut state.volume_name);
+        state.volume_uuid = None;
+    }
     ctx.save(&state)?;
     ctx.mkdir(&ctx.paths.local_target())?;
 
     let mut volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
     let mut marked = false;
-    if let Volume::Unmarked { mount } = &volume
-        && options.adopt_volume
-    {
-        let uuid = ctx.sys.volume_uuid(mount)?;
-        let marker_file = mount.join(MARKER_NAME);
-        ctx.fs
-            .write_atomic(&marker_file, marker_text(&uuid).as_bytes())
-            .map_err(|e| Error::io("write", &marker_file, &e))?;
-        ctx.log(&format!("marked {} (UUID {uuid})", mount.display()));
-        marked = true;
-        volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, Some(&uuid));
+    let mut left_unmarked = None;
+    if let Volume::Unmarked { mount } = &volume {
+        match adoption(ctx, &state, mount, &options.adopt)? {
+            // The disk just marked is the volume, whatever was recorded: a
+            // replaced or reformatted one a person said yes to would
+            // otherwise read as foreign.
+            Some(Ok(uuid)) => {
+                write_marker(ctx, mount, &uuid)?;
+                marked = true;
+                state.volume_uuid = Some(uuid.clone());
+                ctx.save(&state)?;
+                volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, Some(&uuid));
+            }
+            Some(Err(why)) => left_unmarked = Some(why),
+            None => {}
+        }
     }
     if let Volume::Ready { uuid, .. } = &volume
         && state.volume_uuid.is_none()
@@ -490,10 +607,13 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
             }
         });
     }
-    let agent_changed = agent::install(ctx)?;
+    // A person's `init` loads a LaunchAgent `adapter stop` stopped, as it
+    // did before there was a stop; Agent Watch's `setup` does not.
+    let agent_changed = agent::forget_stop(ctx)? | agent::install(ctx)?;
     Ok(InitReport {
         volume,
         marked,
+        left_unmarked,
         switch: switched,
         changes,
         agent_changed,
@@ -517,6 +637,29 @@ fn uninstall_with(
     probe: impl FnOnce(Option<&str>) -> Volume,
 ) -> Result<Vec<(&'static str, Change)>> {
     let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
+    uninstall_locked(ctx, probe, &|| false).map(|u| u.changes)
+}
+
+/// What an uninstall did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Uninstalled {
+    /// Per-tool changes.
+    pub changes: Vec<(&'static str, Change)>,
+    /// Whether it got to its end; otherwise it was stopped before
+    /// removing the service, and running it again finishes.
+    pub done: bool,
+}
+
+/// [`uninstall`] with the lock held, asking `stop` before each tool and
+/// before removing the service whether to end there.
+///
+/// # Errors
+/// When a step fails; re-running finishes the job.
+pub fn uninstall_locked(
+    ctx: &Ctx<'_>,
+    probe: impl FnOnce(Option<&str>) -> Volume,
+    stop: &dyn Fn() -> bool,
+) -> Result<Uninstalled> {
     let mut changes = Vec::new();
     let state = State::load(ctx.fs, &ctx.paths)?;
     // The flag an eject cut off before its unmount cleared goes back on its
@@ -531,10 +674,22 @@ fn uninstall_with(
     if let Some(mut state) = state {
         let ids: Vec<String> = state.tools.keys().cloned().collect();
         for id in ids {
+            if stop() {
+                return Ok(Uninstalled {
+                    changes,
+                    done: false,
+                });
+            }
             let change = disable(ctx, &mut state, &id)?;
             let id = crate::tools::find(&id).map_or("unknown", |t| t.id);
             changes.push((id, change));
         }
+    }
+    if stop() {
+        return Ok(Uninstalled {
+            changes,
+            done: false,
+        });
     }
     agent::remove(ctx)?;
     // In one guarded section: a takeover in between would point the link to
@@ -553,7 +708,10 @@ fn uninstall_with(
         Events::remove(ctx.fs, &ctx.paths)
     })?;
     ctx.log("uninstalled; data left in place");
-    Ok(changes)
+    Ok(Uninstalled {
+        changes,
+        done: true,
+    })
 }
 
 #[cfg(test)]

@@ -1364,8 +1364,19 @@ pub fn run(ctx: &Ctx<'_>, command: Command, path: &Path) -> Result<(Vec<String>,
     let (lines, extra) = match command {
         Command::Add => add(ctx, &state, &mut registry, &path)?,
         Command::Remove => {
-            let main = repository(ctx, &path).unwrap_or_else(|_| path.clone());
-            registry.repos.retain(|r| *r != path && *r != main);
+            let main = repository(ctx, &path);
+            let before = registry.repos.len();
+            registry
+                .repos
+                .retain(|r| *r != path && main.as_ref() != Ok(r));
+            // `path` may be a worktree of a recorded repository, which only
+            // git can tell; a folder that is gone is what was recorded.
+            if registry.repos.len() == before
+                && path.is_dir()
+                && let Err(e) = main
+            {
+                return Err(e.with_note("nothing was removed"));
+            }
             registry.save(ctx.fs, &ctx.paths)?;
             let mut lines: Vec<String> =
                 crate::agent::rewatch_note(ctx, false).into_iter().collect();

@@ -830,6 +830,46 @@ fn a_cancel_while_prune_local_looks_for_holders_names_none() {
 }
 
 #[test]
+fn a_confirmed_prune_local_cancelled_while_it_looks_names_none_and_records_it() {
+    use crate::sys::Proc;
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, _) = with_cargo(&paths, &sys);
+    let local = with_local_tools(&paths);
+    let ctx = ctx_of(&paths, &fs, &sys);
+    let tools = ["cargo-build", "go-build"];
+    let (first, _) = token::issue_for_tools(&ctx, "prune-local", &tools).unwrap();
+    let (second, _) = token::issue_for_tools(&ctx, "prune-local", &tools).unwrap();
+    sys.run_proc(40, 1, "/usr/bin/vim");
+    let vim = Proc {
+        pid: 40,
+        name: "vim".into(),
+    };
+    sys.open
+        .borrow_mut()
+        .push((local.join("go-build/00/a"), vim));
+    sys.cancel_looks.set(0);
+    let out = w.run_in(&confirmed_prune(&first), &fs, &sys, &|_| ());
+    assert_eq!(field(result(&out), "code"), Some("held"), "{out:?}");
+    // Its last look comes once `lsof` and `ps` found them: cancelled there.
+    sys.cancel_from.set(Some(sys.cancel_looks.replace(0)));
+    let lsof_runs = sys.lsof_runs.replace(0);
+    let out = w.run_in(&confirmed_prune(&second), &fs, &sys, &|_| ());
+    let reply = result(&out);
+    assert_eq!(out.exit_code, 130, "{out:?}");
+    assert_eq!(field(reply, "outcome"), Some("cancelled"));
+    assert!(
+        !out.lines
+            .iter()
+            .any(|l| field(l, "type") == Some("holders")),
+        "{out:?}"
+    );
+    assert_eq!(sys.lsof_runs.get(), lsof_runs - 1);
+    assert!(local.join("cargo-build/ab/cdef/lib.rlib").exists());
+    assert_eq!(field(&last_action(&paths), "outcome"), Some("cancelled"));
+}
+
+#[test]
 fn prune_local_looks_again_once_confirmed() {
     use crate::sys::Proc;
     let (w, paths) = set_up();

@@ -16,6 +16,7 @@ use super::{
     holding_writers, note, procs_json, reach, record, recorded,
 };
 use crate::adapter::state as adapter;
+use crate::agent;
 use crate::app::Ctx;
 use crate::eject::{self, Confirm, Detail, Record, Stop};
 use crate::error::{Error, Result};
@@ -74,6 +75,9 @@ pub struct Forced {
     /// What would hold it, started after the last look and no later than
     /// the flip: not stopped, and it may mix both folders.
     pub late: Late,
+    /// What to do before unplugging the disk, when the service is stopped
+    /// and the link ends on it.
+    pub eject_note: Option<String>,
 }
 
 /// What a look right after the flip found.
@@ -239,7 +243,16 @@ pub(crate) fn locked<T>(
     // recorded in full, as without one.
     let done = matches!(&switched, Ok(s) if !matches!(s.outcome, Outcome::Deferred(_)));
     let cancelled = !done && ctx.sys.cancelled();
-    let lines = |s: &Switch| s.lines().join("; ");
+    // The state file cuts a long text, and what was stopped can fill it: what
+    // is still to be done comes first.
+    let lines = |s: &Switch| {
+        let mut lines = s.lines();
+        if let Some(note) = s.forced.as_ref().and_then(|f| f.eject_note.as_ref()) {
+            lines.retain(|l| l != note);
+            lines.insert(0, note.clone());
+        }
+        lines.join("; ")
+    };
     let (outcome, text) = match &switched {
         Ok(s) if done => ("done", lines(s)),
         Ok(s) if cancelled => ("cancelled", lines(s)),
@@ -335,6 +348,7 @@ fn switch(
                 stopped: detail.stopped,
                 waits,
                 late,
+                eject_note: agent::eject_note(ctx),
             });
         }
         // Once a signal went out, an error still records what got it.

@@ -358,6 +358,7 @@ impl Switch {
                 )
             }
         });
+        lines.extend(self.forced.as_ref().and_then(|f| f.eject_note.clone()));
         if let Some(c) = &self.crossed
             && c.tells()
         {

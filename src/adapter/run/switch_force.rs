@@ -11,11 +11,13 @@
 //! before any run noticed is left to the LaunchAgent, which a mount starts.
 
 use std::cell::RefCell;
+use std::fmt::Write as _;
 
 use super::token::Claimed;
 use super::{
     End, Ran, cancelled, confirmation, count, held, preflight, queued, uncovered, unready,
 };
+use crate::agent;
 use crate::app::Ctx;
 use crate::eject::Record;
 use crate::error::Result;
@@ -56,10 +58,13 @@ pub(super) fn run(ctx: &Ctx<'_>, claimed: Option<&Claimed>, progress: &dyn Fn(&J
         Err(e) => return (End::Failed, e.message().to_owned(), Vec::new()),
     };
     if link.as_deref() == Some(Paths::external_target(mount).as_path()) {
-        let text = format!(
+        let mut text = format!(
             "The caches are already on the {} disk; nothing was changed",
             state.volume_name
         );
+        if let Some(note) = agent::eject_note(ctx) {
+            let _ = write!(text, "; {note}");
+        }
         return (End::Done, text, Vec::new());
     }
     match claimed {

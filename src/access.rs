@@ -235,6 +235,39 @@ pub enum Gate {
 /// record that says `granted`.
 #[must_use]
 pub fn gate(ctx: &Ctx<'_>) -> Gate {
+    gate_of(ctx, &ctx.exe)
+}
+
+/// Why the LaunchAgent keeps off the volume and what to do about it, for
+/// `status` and `doctor`; `None` with access, and without a record.
+///
+/// It goes by the program the LaunchAgent runs, not this one, which may be
+/// another build. Nothing of the volume is read.
+#[must_use]
+pub fn missing(ctx: &Ctx<'_>) -> Option<String> {
+    let program = agent::program(ctx).unwrap_or_else(|| ctx.exe.clone());
+    let ask = "with the disk attached and you at the Mac, run `dev-cache adapter grant-access \
+               --json --contract 1`";
+    let off = "so the LaunchAgent does not use the disk";
+    match gate_of(ctx, &program) {
+        Gate::Open => None,
+        // Refused once, macOS likely asks no more: only its settings allow
+        // it then.
+        Gate::Closed(why) if denied(ctx) => Some(format!(
+            "{why}, {off}: allow it in System Settings > Privacy & Security > Files & Folders > \
+             dev-cache > Removable Volumes, then, {ask}"
+        )),
+        Gate::Closed(why) => Some(format!("{why}, {off}: {ask}")),
+        Gate::Unknown(why) => Some(format!("{why}, so no switch changes anything: {ask}")),
+    }
+}
+
+fn denied(ctx: &Ctx<'_>) -> bool {
+    matches!(Record::load(ctx.fs, &ctx.paths), Ok(Some(r)) if r.state == State::Denied)
+}
+
+/// [`gate`] for `program`.
+fn gate_of(ctx: &Ctx<'_>, program: &Path) -> Gate {
     let unknown = |why: &str| {
         Gate::Unknown(format!(
             "cannot tell whether dev-cache may access removable volumes: {why}"
@@ -256,12 +289,12 @@ pub fn gate(ctx: &Ctx<'_>) -> Gate {
         }
         State::Granted => {}
     }
-    match ctx.sys.designated(&ctx.exe) {
+    match ctx.sys.designated(program) {
         Ok(now) if now.requirement == record.requirement => Gate::Open,
         Ok(_) => Gate::Closed(format!(
             "{} is signed otherwise than the dev-cache that was granted access to removable \
              volumes",
-            ctx.exe.display()
+            program.display()
         )),
         Err(e) => unknown(e.message()),
     }

@@ -382,6 +382,8 @@ pub struct FakeSys {
     pub agent_run: RefCell<std::result::Result<Option<AgentRun>, String>>,
     /// Result of `signature`.
     pub signature: RefCell<std::result::Result<Signature, String>>,
+    /// The programs `designated` was asked about.
+    pub designated_of: RefCell<Vec<PathBuf>>,
     /// Result of `designated`.
     pub designated: RefCell<std::result::Result<Designated, String>>,
     /// The property lists of the launchd jobs started, as they were then.
@@ -508,6 +510,7 @@ impl FakeSys {
                 identifier: "io.github.glockbender.dev-cache".to_owned(),
                 authority: "dev-cache local signing".to_owned(),
             })),
+            designated_of: RefCell::default(),
             designated: RefCell::new(Ok(designated())),
             jobs: RefCell::default(),
             job_answer: RefCell::default(),
@@ -682,7 +685,8 @@ impl Sys for FakeSys {
     fn signature(&self, _program: &Path) -> Result<Signature> {
         self.signature.borrow().clone().map_err(Error::new)
     }
-    fn designated(&self, _program: &Path) -> Result<Designated> {
+    fn designated(&self, program: &Path) -> Result<Designated> {
+        self.designated_of.borrow_mut().push(program.to_path_buf());
         self.access_looks.set(self.access_looks.get() + 1);
         self.designated.borrow().clone().map_err(Error::new)
     }

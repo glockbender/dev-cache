@@ -688,3 +688,146 @@ fn the_probe_writes_what_it_found() {
     .unwrap_err();
     assert!(err.message().contains("result.json"), "{err:?}");
 }
+
+/// What `status` and `doctor` say of access, and `doctor`'s exit.
+fn said(ctx: &Ctx<'_>) -> (Option<String>, Option<String>, bool) {
+    let status = crate::status::run(ctx).unwrap();
+    let lines = status.lines();
+    let line = lines.iter().find_map(|l| l.strip_prefix("disk access: "));
+    assert_eq!(
+        status.to_json().get("access").unwrap().as_str(),
+        line,
+        "{lines:?}"
+    );
+    let doctor = crate::doctor::run(ctx, false).unwrap();
+    let mut checks = doctor.checks.iter().filter(|c| c.name == "disk access");
+    let check = checks.next();
+    assert!(check.is_none_or(|c| c.level == crate::doctor::Level::Warn));
+    assert_eq!(checks.next(), None);
+    (
+        line.map(str::to_owned),
+        check.map(|c| c.detail.clone()),
+        doctor.healthy(),
+    )
+}
+
+#[test]
+fn status_and_doctor_say_why_the_launchagent_keeps_off_the_disk() {
+    let dir = TempDir::new();
+    let paths = test_paths(&dir);
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    let ctx = ctx(&paths, &sys);
+    crate::ops::init(&ctx, &crate::ops::InitOptions::default()).unwrap();
+    // Without a record nothing is said, and no `codesign` runs.
+    sys.designated_of.borrow_mut().clear();
+    assert_eq!(said(&ctx), (None, None, true));
+    assert!(sys.designated_of.borrow().is_empty());
+    recorded(&ctx, State::Granted, Some(REQUIREMENT), 5);
+    assert_eq!(said(&ctx), (None, None, true));
+
+    let command = "with the disk attached and you at the Mac, run `dev-cache adapter \
+                   grant-access --json --contract 1`";
+    let off = "so the LaunchAgent does not use the disk";
+    let expect = |text: String| {
+        let (status, doctor, healthy) = said(&ctx);
+        assert_eq!(status.as_deref(), Some(text.as_str()));
+        assert_eq!(doctor.as_deref(), Some(text.as_str()));
+        // A warning: the caches work, on this Mac.
+        assert!(healthy);
+    };
+    recorded(&ctx, State::Needed, None, 5);
+    expect(format!(
+        "dev-cache has not been granted access to removable volumes, {off}: {command}"
+    ));
+    recorded(&ctx, State::Denied, Some(REQUIREMENT), 5);
+    expect(format!(
+        "macOS denied dev-cache access to removable volumes, {off}: allow it in System Settings \
+         > Privacy & Security > Files & Folders > dev-cache > Removable Volumes, then, {command}"
+    ));
+    recorded(&ctx, State::Granted, Some("cdhash H\"35cf\""), 5);
+    expect(format!(
+        "/a/dev-cache is signed otherwise than the dev-cache that was granted access to removable \
+         volumes, {off}: {command}"
+    ));
+    std::fs::write(paths.access_file(), "not json").unwrap();
+    expect(format!(
+        "cannot tell whether dev-cache may access removable volumes: {} is not a record this \
+         dev-cache reads, so no switch changes anything: {command}",
+        paths.access_file().display()
+    ));
+}
+
+#[test]
+fn status_judges_the_access_of_the_program_the_launchagent_runs() {
+    let dir = TempDir::new();
+    let paths = test_paths(&dir);
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    let installed = ctx(&paths, &sys);
+    crate::ops::init(&installed, &crate::ops::InitOptions::default()).unwrap();
+    recorded(&installed, State::Granted, Some(REQUIREMENT), 5);
+    sys.designated_of.borrow_mut().clear();
+    // Run from another build, which was granted nothing.
+    let other = Ctx {
+        exe: PathBuf::from("/target/debug/dev-cache"),
+        ..ctx(&paths, &sys)
+    };
+    assert_eq!(crate::status::run(&other).unwrap().access, None);
+    assert_eq!(*sys.designated_of.borrow(), [PathBuf::from("/a/dev-cache")]);
+}
+
+#[test]
+fn without_access_nothing_says_the_switch_waits_for_builds() {
+    let dir = TempDir::new();
+    let paths = test_paths(&dir);
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    let mount = paths.volumes_dir().join("devcache");
+    std::fs::create_dir_all(&mount).unwrap();
+    sys.uuids.borrow_mut().insert(mount.clone(), "U".to_owned());
+    let attached = crate::testutil::Mounted(mount.clone());
+    let ctx = Ctx {
+        fs: &attached,
+        ..ctx(&paths, &sys)
+    };
+    let options = crate::ops::InitOptions {
+        adopt: crate::ops::Adopt::Unasked,
+        ..crate::ops::InitOptions::default()
+    };
+    crate::ops::init(&ctx, &options).unwrap();
+    RealFs
+        .replace_symlink(&paths.local_target(), &paths.link())
+        .unwrap();
+    let pending = |ctx: &Ctx<'_>| {
+        let lines = crate::status::run(ctx).unwrap().lines();
+        lines.into_iter().find(|l| l.starts_with("switch pending"))
+    };
+    let link = |ctx: &Ctx<'_>| {
+        let checks = crate::doctor::run(ctx, false).unwrap().checks;
+        checks.into_iter().find(|c| c.name == "link").unwrap()
+    };
+    let target = Paths::external_target(&mount);
+    assert_eq!(
+        pending(&ctx),
+        Some(format!(
+            "switch pending: should point to {}",
+            target.display()
+        ))
+    );
+    assert!(link(&ctx).detail.contains("the switch waits"));
+    recorded(&ctx, State::Needed, None, 5);
+    assert_eq!(
+        pending(&ctx),
+        Some(format!(
+            "switch pending: should point to {}; it waits for disk access",
+            target.display()
+        ))
+    );
+    let link = link(&ctx);
+    assert_eq!(link.level, crate::doctor::Level::Warn);
+    assert_eq!(
+        link.detail,
+        format!(
+            "~/dev-cache -> {}, not on the disk until dev-cache has access to it",
+            paths.local_target().display()
+        )
+    );
+}

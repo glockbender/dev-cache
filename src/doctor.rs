@@ -248,6 +248,9 @@ fn checks(ctx: &Ctx<'_>, agent_run: &Result<Option<sys::AgentRun>>) -> Vec<Check
         Level::Ok,
         ctx.paths.state_file().display().to_string(),
     )];
+    let missing = access::missing(ctx);
+    let reaches = missing.is_none();
+    out.extend(missing.map(|why| check("disk access", Level::Warn, why)));
     let stuck = matches!(agent_run, Ok(Some(r)) if r.elapsed > STUCK_AFTER);
     match agent_run {
         Ok(Some(r)) if r.elapsed > STUCK_AFTER => {
@@ -267,7 +270,7 @@ fn checks(ctx: &Ctx<'_>, agent_run: &Result<Option<sys::AgentRun>>) -> Vec<Check
             if let Err(e) = other {
                 out.push(check("LaunchAgent run", Level::Warn, e.message()));
             }
-            out.extend(volume_checks(ctx, &state));
+            out.extend(volume_checks(ctx, &state, reaches));
         }
     }
     let local = ctx.paths.local_target();
@@ -310,8 +313,9 @@ fn stuck_text(run: sys::AgentRun, granted: bool) -> String {
     )
 }
 
-/// The link and the volume: both read the volume.
-fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
+/// The link and the volume: both read the volume. `reaches`: nothing keeps
+/// the LaunchAgent off it for want of access.
+fn volume_checks(ctx: &Ctx<'_>, state: &State, reaches: bool) -> Vec<Check> {
     let mut out = Vec::new();
     let volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
     let local = ctx.paths.local_target();
@@ -344,6 +348,14 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
             "link",
             Level::Warn,
             format!("~/dev-cache -> {}", p.display()),
+        ),
+        Ok(Some(p)) if *p == local && !reaches => check(
+            "link",
+            Level::Warn,
+            format!(
+                "~/dev-cache -> {}, not on the disk until dev-cache has access to it",
+                p.display()
+            ),
         ),
         Ok(Some(p)) if *p == local => check(
             "link",

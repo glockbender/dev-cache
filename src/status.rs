@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::access;
 use crate::app::Ctx;
 use crate::doctor;
 use crate::error::Result;
@@ -26,6 +27,9 @@ pub struct Status {
     pub desired: PathBuf,
     /// The volume.
     pub volume: Volume,
+    /// Why the LaunchAgent keeps off the volume, and what to do about it;
+    /// `None` with access, or while no record tells.
+    pub access: Option<String>,
     /// Dirty flag, when the volume is ready.
     pub dirty: Option<bool>,
     /// Whether the disk was detached and attached again while the link
@@ -209,6 +213,7 @@ impl Status {
                 Json::Bool(self.link.as_ref() != Some(&self.desired)),
             ),
             ("volume", self.volume.to_json()),
+            ("access", Json::opt_str(self.access.clone())),
             ("dirty", self.dirty.map_or(Json::Null, Json::Bool)),
             (
                 "reattached_unnoticed",
@@ -260,14 +265,19 @@ impl Status {
             lines.push(format!(
                 "switch pending: should point to {}{}",
                 self.desired.display(),
-                self.lsof_failed
-                    .as_ref()
-                    .map_or_else(String::new, |e| format!(
-                        "; it waits until dev-cache can list open files ({e})"
-                    ))
+                match (&self.access, &self.lsof_failed) {
+                    // Off the volume, a switch needs no access.
+                    (Some(_), _) if matches!(self.volume, Volume::Ready { .. }) =>
+                        "; it waits for disk access".to_owned(),
+                    (_, Some(e)) => format!("; it waits until dev-cache can list open files ({e})"),
+                    (_, None) => String::new(),
+                }
             ));
         }
         lines.push(format!("volume: {}", self.volume.describe()));
+        if let Some(why) = &self.access {
+            lines.push(format!("disk access: {why}"));
+        }
         if let Some(m) = &self.moved {
             lines.push(self.moved_line(m));
         }
@@ -413,6 +423,8 @@ pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
     });
     Ok(Status {
         moved,
+        // Before `init` no LaunchAgent waits for it.
+        access: state.as_ref().and_then(|_| access::missing(ctx)),
         last_detach: ev.last(Kind::Detached).cloned(),
         // Only while it does not answer: a record outlives that until the
         // next switch.
@@ -648,6 +660,7 @@ mod tests {
     #[test]
     fn dirty_flag_shows_for_a_ready_volume() {
         let s = Status {
+            access: None,
             set_up: true,
             link: None,
             desired: PathBuf::from("/v/dev-cache"),
@@ -751,6 +764,7 @@ mod tests {
         assert!(!paths.log_file().exists(), "status writes no log");
 
         let with = |c: Cleared| Status {
+            access: None,
             set_up: true,
             link: Some(paths.local_target()),
             desired: Paths::external_target(&mount),
@@ -777,10 +791,9 @@ mod tests {
         assert!(other.contains("remove ~/Library/Application Support/dev-cache/cleared-flag"));
         let own = lines(own);
         assert!(
-            own.contains("it comes back once the volume is ready again"),
+            own.contains("it comes back once the volume is ready again") && !own.contains("remove"),
             "{own}"
         );
-        assert!(!own.contains("remove"), "{own}");
         let unread = Cleared {
             volume: None,
             here: false,
@@ -842,6 +855,7 @@ mod tests {
         assert!(!paths.log_file().exists(), "status writes no log");
 
         let s = Status {
+            access: None,
             set_up: true,
             link: Some(Paths::external_target(&mount)),
             desired: Paths::external_target(&mount),
@@ -888,6 +902,7 @@ mod tests {
     fn a_switch_held_by_a_failed_lsof_says_so() {
         let mount = PathBuf::from("/Volumes/devcache");
         let held = Status {
+            access: None,
             set_up: true,
             link: Some(PathBuf::from("/local")),
             desired: Paths::external_target(&mount),

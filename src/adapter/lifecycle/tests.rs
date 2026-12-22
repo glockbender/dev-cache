@@ -413,8 +413,36 @@ fn a_confirmed_setup_moves_the_service_before_it_refuses_for_access() {
     assert!(text(&out).contains("now runs this copy"), "{}", text(&out));
     // `grant-access` from this copy is no longer refused for the service.
     assert_eq!(crate::agent::other_copy(&ctx(&paths, &sys)), None);
-    assert!(w.access_state().is_none());
+    // Its first run finds the gate closed until `grant-access`.
+    assert_eq!(w.access_state().as_deref(), Some("needed"));
     assert_eq!(sys.probes.get(), 0);
+}
+
+#[test]
+fn a_moved_service_is_loaded_only_after_access_is_recorded_needed() {
+    for at in 0..64 {
+        let w = World::new();
+        let steps = Steps::none();
+        let sys = FakeSys::new(w.paths().home(), steps.clone());
+        let fs = w.mount(&sys, true);
+        w.other_copy();
+        let file = w.answers(&["go-build"], None);
+        let out = w.run(&["setup", "--answers", &file], &fs, &sys);
+        let token = field(result(&out), "token").unwrap().to_owned();
+        steps.reset(Some(at));
+        let out = w.run(
+            &["setup", "--answers", &file, "--confirm", &token],
+            &fs,
+            &sys,
+        );
+        // The load fails: by then the record is there.
+        if text(&out).contains("agent load") {
+            assert_eq!(ended(&out), (1, "failed", None), "{:?}", out.lines);
+            assert_eq!(w.access_state().as_deref(), Some("needed"));
+            return;
+        }
+    }
+    panic!("the service was never loaded");
 }
 
 fn ctx<'a>(paths: &Paths, sys: &'a FakeSys) -> crate::app::Ctx<'a> {

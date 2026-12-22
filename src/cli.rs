@@ -610,15 +610,14 @@ fn toggle_cmd(ctx: &Ctx<'_>, list: &[&'static Tool], on: bool) -> Result<Report>
         };
         changes.push((tool.id, change));
     }
+    let mut lines = ops::change_lines(&changes);
     // The LaunchAgent watches added repositories; disabling forgets them.
-    if list.iter().any(|t| t.id == crate::swiftpm::TOOL) && ctx.sys.agent_loaded().unwrap_or(false)
+    if list.iter().any(|t| t.id == crate::swiftpm::TOOL)
+        && let Some(note) = agent::rewatch_note(ctx, false)
     {
-        agent::install(ctx)?;
+        lines.push(note);
     }
-    Ok(Report::ok(
-        ops::change_lines(&changes),
-        ops::changes_json(&changes),
-    ))
+    Ok(Report::ok(lines, ops::changes_json(&changes)))
 }
 
 fn uninstall_cmd(ctx: &Ctx<'_>, confirmed: bool, prompt: &dyn Prompt) -> Result<Report> {
@@ -846,17 +845,14 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
     // After the switch, so the folders go where the link now points. It
     // never fails the run: a worktree it cannot link waits for the next.
     let swept = crate::swiftpm::sweep(ctx, &state);
-    // Changes only: a worktree that holds a build is left alone at every
-    // run, and the log would get a line a minute for it.
-    let changed = crate::swiftpm::Sweep {
-        left: Vec::new(),
-        ..swept.clone()
-    };
-    for line in changed.lines() {
+    // Changes only, in the log and in what launchd appends to its own log:
+    // what stays the same would get a line a minute. The JSON has it all.
+    let swept_lines = crate::swiftpm::log_lines(ctx, &swept);
+    for line in &swept_lines {
         ctx.log(&format!("agent: {line}"));
     }
     let mut lines = s.lines();
-    lines.extend(swept.lines());
+    lines.extend(swept_lines);
     if !set.is_empty() {
         lines.insert(0, format!("re-applied for apps: {}", set.join(", ")));
     }

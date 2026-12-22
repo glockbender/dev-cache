@@ -629,6 +629,65 @@ fn each_unit_goes_in_a_guarded_step_of_its_own() {
 }
 
 #[test]
+fn swiftpm_folders_go_a_module_at_a_time_and_a_recorded_one_comes_back_empty() {
+    let mut w = World::new();
+    w.state.tools.insert(
+        crate::swiftpm::TOOL.into(),
+        ToolRecord {
+            status: Status::Enabled,
+            var: crate::swiftpm::LINKED.into(),
+            previous: Previous::Links,
+            enabled_at: None,
+        },
+    );
+    let package = w.dir.path().join("pkg");
+    crate::swiftpm::Registry {
+        repos: Vec::new(),
+        packages: vec![package.clone()],
+        ..Default::default()
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    let local = w.paths.local_target();
+    let recorded = format!("swiftpm/{}", crate::swiftpm::folder_name(&package));
+    // As Swift Build 6.4.2 lays out one module's intermediates.
+    let module = format!("{recorded}/out/Intermediates.noindex/P.build/debug/T.build");
+    let other = "swiftpm/0123456789abcdef";
+    let other_module = format!("{other}/out/Intermediates.noindex/Q.build/release/U.build");
+    lay_out(
+        &local,
+        &[
+            &format!("{module}/a.o"),
+            &format!("{module}/sub/b.o"),
+            &format!("{recorded}/debug.yaml"),
+            &format!("{recorded}/out/Products/debug/T"),
+            &format!("{other_module}/c.o"),
+        ],
+    );
+    let rec = Recording::new(|_, _| {});
+    let yes = |_: &[Size]| Ok(true);
+    let done = prune(&w.ctx_with(&rec), &w.state, &|| w.ready(), false, &yes).unwrap();
+    assert!(done.failed.is_empty(), "{:?}", done.failed);
+    // A module goes whole; nothing in it goes one by one.
+    let mut modules = vec![local.join(&module), local.join(&other_module)];
+    modules.sort();
+    assert_eq!(rec.paths("tree"), modules);
+    let files = rec.paths("file");
+    for file in [
+        format!("{recorded}/debug.yaml"),
+        format!("{recorded}/out/Products/debug/T"),
+    ] {
+        assert!(files.contains(&local.join(&file)), "{file}: {files:?}");
+    }
+    assert!(!files.iter().any(|f| f.starts_with(local.join(&module))));
+    // The recorded package's folder is made again, empty, so that its link
+    // leads somewhere after a flip back; one of no package's stays gone.
+    assert!(local.join(&recorded).is_dir());
+    assert_eq!(fs::read_dir(local.join(&recorded)).unwrap().count(), 0);
+    assert!(!local.join(other).exists());
+}
+
+#[test]
 fn a_folder_swapped_for_a_link_while_emptied_leads_nowhere_outside() {
     let w = World::new();
     let local = w.paths.local_target();

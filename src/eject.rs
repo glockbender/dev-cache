@@ -608,6 +608,7 @@ fn eject_watched(
                 note_stopped(ctx, &forced.stopped);
                 switch::ensure_target(ctx, &local, state)?;
                 switch::flip(ctx, &local)?;
+                note_gone(ctx);
                 return Err(Error::new(format!(
                     "{} disappeared while eject waited for builds; ~/dev-cache now points to the local folder",
                     mount.display()
@@ -1295,6 +1296,27 @@ fn note_ejected_now(ctx: &Ctx<'_>, stopped: &[Target]) {
     if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
         ctx.log(&format!("could not record the eject: {e}"));
     }
+}
+
+/// Records in the event file that the volume was pulled while eject waited
+/// with the link on it: the next switch finds the link local already, and
+/// would record no detach.
+fn note_gone(ctx: &Ctx<'_>) {
+    crate::watch::guarded(|| {
+        let mut ev = Events::load(ctx.fs, &ctx.paths);
+        if ev.from_newer_version() {
+            ctx.log("the event file is from a newer dev-cache: this detach is not recorded");
+            return;
+        }
+        let text = switch::gone_text(ctx.paths.volume_name());
+        ev.record(events::secs(ctx.sys.now()), Kind::Detached, text);
+        ev.hang = None;
+        ev.situation = Some("absent".to_owned());
+        ev.notify(ctx);
+        if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
+            ctx.log(&format!("could not record the detach: {e}"));
+        }
+    });
 }
 
 /// Notes in the event file what `eject --force` stopped, when the eject
@@ -2397,6 +2419,15 @@ mod tests {
         assert!(err.message().contains("disappeared"), "{err}");
         assert_eq!(w.link(), Some(w.paths.local_target()));
         assert!(w.sys.now.get() < start + Duration::from_secs(30));
+        // Recorded here, once: the next switch finds the link local.
+        let kinds = || {
+            let ev = Events::load(&RealFs, &w.paths);
+            ev.events.iter().map(|e| e.kind).collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(), [Kind::Detached]);
+        let s = switch::apply(&w.ctx(), &w.state, Volume::Absent, Duration::ZERO).unwrap();
+        switch::note(&w.ctx(), &s, switch::By::Agent);
+        assert_eq!(kinds(), [Kind::Detached]);
     }
 
     #[test]

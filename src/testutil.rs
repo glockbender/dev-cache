@@ -391,6 +391,8 @@ pub struct FakeSys {
     pub hung: RefCell<Vec<PathBuf>>,
     /// Whether the last hung probe is still waiting.
     pub probe_still_waiting: Cell<bool>,
+    /// How long telling the time of day takes, really slept.
+    pub clock_takes: Cell<Duration>,
     /// How many probes were started.
     pub probes: Cell<usize>,
     /// How long every process has run, as `ps` tells.
@@ -498,6 +500,7 @@ impl FakeSys {
             })),
             hung: RefCell::default(),
             probe_still_waiting: Cell::new(false),
+            clock_takes: Cell::new(Duration::ZERO),
             probes: Cell::new(0),
             age: Cell::new(None),
             notifications: RefCell::default(),
@@ -930,7 +933,12 @@ impl Sys for FakeSys {
     fn process_age(&self, _pid: u32) -> Option<Duration> {
         self.age.get()
     }
-    fn local_clock(&self, secs: i64) -> Option<String> {
+    fn local_clock_within(&self, secs: i64, limit: Duration) -> Option<String> {
+        let takes = self.clock_takes.get();
+        std::thread::sleep(takes.min(limit));
+        if takes > limit {
+            return None;
+        }
         // UTC stands for the Mac's own zone.
         let day = secs.rem_euclid(86_400);
         Some(format!(

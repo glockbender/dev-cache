@@ -241,15 +241,15 @@ DESIGN.md).
 
 ### Agent hook
 
-`dev-cache hook` tells a coding agent, once per event in each session, that
-the errors of its commands came from the cache disk: detached without
-`dev-cache eject`, not answering, a forced eject or switch that stopped
-commands, or a switch onto the volume while Go commands ran. The agent then
-reruns the command instead of fixing an error that is not there. Otherwise it
-prints nothing, and it always exits 0 within 5 s. Agent Watch installs it for
-Claude Code and Codex. Without Agent Watch, add it by hand; for Claude Code,
-in `~/.claude/settings.json` (the path is where `make install` put the
-program):
+`dev-cache hook` tells a coding agent, once per event in each session (a new
+subagent keeps its own context and hears it again), that the errors of its
+commands came from the cache disk: detached without `dev-cache eject`, not
+answering, a forced eject or switch that stopped commands, or a switch onto
+the volume while Go commands ran. The agent then reruns the command instead of
+fixing an error that is not there. Otherwise it prints nothing, and it always
+exits 0 within 5 s. Agent Watch installs it for Claude Code and Codex. Without
+Agent Watch, add it by hand; for Claude Code, in `~/.claude/settings.json`
+(the path is where `make install` put the program):
 
 ```json
 {
@@ -262,10 +262,10 @@ program):
 }
 ```
 
-Codex takes the same groups in its `hooks.json`, with `PostToolUse` in place
-of `PostToolUseFailure`, and runs them only once you trust them in `/hooks`.
-Neither entry has been tried on a live agent yet. Each call costs the agent
-a program start; see DESIGN.md, "Agent hook".
+Codex takes the same groups in `~/.codex/hooks.json`, with `PostToolUse` in
+place of `PostToolUseFailure`, and runs them only once you trust them in
+`/hooks`. Neither entry has been tried on a live agent yet. Each call costs
+the agent a program start; see DESIGN.md, "Agent hook".
 
 ## Development
 

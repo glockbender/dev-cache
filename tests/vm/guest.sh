@@ -227,7 +227,7 @@ t0=$(date +%s)
 said=$(printf '%s' "$hook_in" | dc hook 2>&1; echo "exit $?")
 again=$(printf '%s' "$hook_in" | dc hook 2>&1; echo "exit $?")
 took=$(($(date +%s) - t0))
-if [[ $said == '{"hookSpecificOutput":{"hookEventName":"PostToolUseFailure","additionalContext":"dev-cache: the cache disk devcache was detached without eject; dev-cache noticed it at '*'fix nothing."}}'$'\n''exit 0' ]] &&
+if [[ $said == '{"hookSpecificOutput":{"hookEventName":"PostToolUseFailure","additionalContext":"dev-cache: the cache disk \"devcache\" was detached without eject; dev-cache noticed it at '*'fix nothing."}}'$'\n''exit 0' ]] &&
     [[ $again == "exit 0" ]] && ((took <= 5)); then
     pass "agent hook tells the detach once (${took}s)"
 else

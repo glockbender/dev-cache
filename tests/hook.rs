@@ -29,7 +29,11 @@ impl Home {
         let base = fs::canonicalize(std::env::temp_dir()).unwrap();
         let home = base.join(format!("dev-cache-hook-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&home);
-        fs::create_dir_all(home.join("Library/Application Support/dev-cache")).unwrap();
+        let state_dir = home.join("Library/Application Support/dev-cache");
+        fs::create_dir_all(&state_dir).unwrap();
+        let state =
+            r#"{"version": 1, "volume_name": "devcache", "volume_uuid": null, "tools": {}}"#;
+        fs::write(state_dir.join("state.json"), state).unwrap();
         Self(home)
     }
 

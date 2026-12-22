@@ -1423,15 +1423,7 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool, by: By) {
                     .as_deref()
                     .is_some_and(|p| p != ctx.paths.local_target());
             if left_hung || left_now {
-                ev.record(
-                    now,
-                    Kind::Detached,
-                    format!(
-                        "{name} was detached without eject. Builds running then may fail with \
-                         odd errors (SIGBUS, missing files): rerun them. It is recovered when \
-                         attached again."
-                    ),
-                );
+                ev.record(now, Kind::Detached, gone_text(&name));
             }
             "absent"
         }
@@ -1453,6 +1445,14 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool, by: By) {
     if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
         ctx.log(&format!("could not record the switch: {e}"));
     }
+}
+
+/// The text of the `detached` event for a volume that is gone.
+pub(crate) fn gone_text(name: &str) -> String {
+    format!(
+        "{name} was detached without eject. Builds running then may fail with odd errors \
+         (SIGBUS, missing files): rerun them. It is recovered when attached again."
+    )
 }
 
 /// Records in the event file, alone, the recovery the switch `s` ran, if

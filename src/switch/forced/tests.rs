@@ -1199,6 +1199,43 @@ fn put_off_without_its_disk_it_records_the_recovery_and_the_detach_before() {
 }
 
 #[test]
+fn put_off_by_a_failed_lsof_without_its_disk_it_tells_both() {
+    let w = World::saved();
+    owing(&w);
+    w.cargo_building();
+    let pull = |_: &[Holding]| {
+        w.pull();
+        *w.sys.open_error.borrow_mut() = Some("lsof timed out".into());
+        Ok(true)
+    };
+    let err = w.force(&pull).unwrap_err();
+    let said = format!("{NO_DISK} (lsof timed out); ~/dev-cache points to ");
+    assert!(err.message().starts_with(&said), "{err}");
+    assert_eq!(w.action().0, "refused");
+}
+
+#[test]
+fn a_folder_left_after_the_pull_hides_it_unless_the_switch_waits_to_leave_the_disk() {
+    // With Cargo set up, the switch looks for the disk's own folder before
+    // it leaves it.
+    for (tools, told) in [
+        (&["go-build", "cargo-build"][..], true),
+        (&["go-build"], false),
+    ] {
+        let w = World::with_tools(tools);
+        w.attached_since(1);
+        w.force(&never).unwrap();
+        w.attached_since(2);
+        let fs = Left(w.pulled_at(Some(dirty_flag(&w.mount()))));
+        let ctx = Ctx { fs: &fs, ..w.ctx() };
+        let err = force(&ctx, &w.state, w.ready(), &never).unwrap_err();
+        assert_eq!(err.message().starts_with(NO_DISK), told, "{err}");
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert_eq!(w.count(Kind::Detached), 1);
+    }
+}
+
+#[test]
 fn a_cancel_goes_before_a_missing_disk() {
     let w = World::saved();
     w.cargo_building();
@@ -1268,6 +1305,31 @@ fn stopped_an_error_says_to_eject_only_while_the_link_is_on_the_disk() {
         assert!(!doc.contains(advice), "{doc}");
         let detached = w.events().events.iter().any(|e| e.kind == Kind::Detached);
         assert_eq!(detached, left);
+    }
+}
+
+/// [`Pulled`], with an empty folder left where the disk was.
+struct Left(Pulled);
+
+impl crate::fs::Fs for Left {
+    fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        if path.starts_with(&self.0.mount) && !dirty_flag(&self.0.mount).exists() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        RealFs.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+        self.0.write_atomic(path, data)?;
+        std::fs::create_dir_all(&self.0.mount)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+        self.0.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        self.0.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        self.0.remove_dir_all(path)
     }
 }
 

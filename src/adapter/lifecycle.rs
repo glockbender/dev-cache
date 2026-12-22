@@ -278,7 +278,7 @@ fn finish(ctx: &Ctx<'_>, id: &'static str, started_at: i64, ran: &Ran) {
 }
 
 /// `lines`, each a `log` line.
-fn logs(lines: &[String]) -> Vec<Json> {
+pub(super) fn logs(lines: &[String]) -> Vec<Json> {
     lines
         .iter()
         .map(|text| {

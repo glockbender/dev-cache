@@ -240,14 +240,32 @@ pub(crate) enum Met {
 /// ready, `why` being the step that failed for it.
 fn no_disk(ctx: &Ctx<'_>, why: Option<&Error>) -> Error {
     let why = why.map_or_else(String::new, |e| format!(" ({})", e.message()));
+    let gone = no_disk_text(ctx);
     let at = match current_link(ctx) {
         Ok(Some(at)) => format!("; ~/dev-cache points to {}", at.display()),
         _ => String::new(),
     };
-    Error::new(format!(
-        "not switched: the {} disk is no longer mounted{why}{at}",
+    Error::new(format!("{gone}{why}{at}"))
+}
+
+/// What [`no_disk`] says first.
+fn no_disk_text(ctx: &Ctx<'_>) -> String {
+    format!(
+        "not switched: the {} disk is no longer mounted",
         ctx.paths.volume_name()
-    ))
+    )
+}
+
+/// What Agent Watch shows of the error `e` of a switch that met `met`, with
+/// what to do before unplugging the disk the link is on, if anything. That
+/// leaves no room for all of a missing disk's error, which says what matters
+/// first: only that stays.
+pub(crate) fn error_text(ctx: &Ctx<'_>, e: &Error, met: Met) -> String {
+    match agent::eject_note(ctx) {
+        None => e.message().to_owned(),
+        Some(note) if met == Met::NoDisk => adapter::with_note(&no_disk_text(ctx), &note),
+        Some(note) => adapter::with_note(e.message(), &note),
+    }
 }
 
 /// [`force()`] for the ready `volume`, recorded in Agent Watch's state file
@@ -319,8 +337,11 @@ pub(crate) fn locked<T>(
     }
     let switched = match switched {
         Err(e) if met == Met::NoDisk => Err(no_disk(ctx, Some(&e))),
-        // Put off, for builds that no longer hold anything.
-        Ok(_) if met == Met::NoDisk && !left => Err(no_disk(ctx, None)),
+        // Put off: by builds, which hold nothing any more, or by an `lsof`
+        // that failed.
+        Ok(s) if met == Met::NoDisk && !left => {
+            Err(no_disk(ctx, s.lsof_failed.map(Error::new).as_ref()))
+        }
         switched => switched,
     };
     let lines = Switch::told;
@@ -330,16 +351,12 @@ pub(crate) fn locked<T>(
         Ok(s) if s.lsof_failed.is_some() => ("failed", lines(s)),
         Ok(s) => ("refused", lines(s)),
         Err(e) => {
-            let text = agent::eject_note(ctx).map_or_else(
-                || e.message().to_owned(),
-                |note| adapter::with_note(e.message(), &note),
-            );
             let outcome = match met {
                 Met::Nothing => "failed",
                 Met::Cancel => "cancelled",
                 Met::NoDisk => "refused",
             };
-            (outcome, text)
+            (outcome, error_text(ctx, e, met))
         }
     };
     let mut update = if cancelled {

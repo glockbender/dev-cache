@@ -23,6 +23,7 @@ use std::fs::Metadata;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::app::Ctx;
 use crate::error::{Error, Result};
@@ -31,6 +32,7 @@ use crate::json::Json;
 use crate::paths::Paths;
 use crate::state::{State, Status};
 use crate::switch;
+use crate::sys::{GIT_COMMAND_TIMEOUT, GIT_TIMEOUT};
 
 /// The tool's id and its folder under `~/dev-cache`.
 pub const TOOL: &str = "swiftpm";
@@ -105,8 +107,8 @@ pub struct Registry {
     pub packages: Vec<PathBuf>,
     /// Recorded packages a prune found missing along with the folder they
     /// were in, as on a disk that is not mounted, and since when (seconds
-    /// since 1970): once that is longer ago than prune's age limit, prune
-    /// takes them for deleted. Only recorded packages' entries are kept.
+    /// since 1970): once that is longer ago than prune's age limit, and than
+    /// 30 days, prune takes them for deleted. Only recorded packages' entries are kept.
     pub missing: Vec<(PathBuf, i64)>,
 }
 
@@ -1059,7 +1061,7 @@ fn glob_literal(text: &str) -> String {
 ///
 /// # Errors
 /// When git fails for another reason than "not a git repository".
-fn exclude_entry(ctx: &Ctx<'_>, package: &Path) -> Result<Option<ExcludeEntry>> {
+fn exclude_entry(ctx: &Ctx<'_>, package: &Path, limit: Duration) -> Result<Option<ExcludeEntry>> {
     let args = [
         "rev-parse",
         "--path-format=absolute",
@@ -1067,11 +1069,7 @@ fn exclude_entry(ctx: &Ctx<'_>, package: &Path) -> Result<Option<ExcludeEntry>> 
         "--show-prefix",
     ];
     // git runs with `LC_ALL=C` (see `Sys::git`), so its words are English.
-    // Only commands someone typed come here, never the sweep.
-    let text = match ctx
-        .sys
-        .git_within(package, &args, crate::sys::GIT_COMMAND_TIMEOUT)
-    {
+    let text = match ctx.sys.git_within(package, &args, limit) {
         Ok(t) => t,
         Err(e) if e.message().contains("not a git repository") => return Ok(None),
         Err(e) => return Err(e),
@@ -1158,7 +1156,7 @@ fn without(text: &str, lines: &[&str]) -> Option<String> {
 /// # Errors
 /// When git fails or the file cannot be written.
 pub fn exclude(ctx: &Ctx<'_>, package: &Path) -> Result<Option<PathBuf>> {
-    let Some(entry) = exclude_entry(ctx, package)? else {
+    let Some(entry) = exclude_entry(ctx, package, GIT_COMMAND_TIMEOUT)? else {
         return Ok(None);
     };
     let line = entry.line();
@@ -1216,7 +1214,7 @@ pub fn exclude(ctx: &Ctx<'_>, package: &Path) -> Result<Option<PathBuf>> {
 /// # Errors
 /// When git fails or the file cannot be written.
 pub fn unexclude(ctx: &Ctx<'_>, package: &Path) -> Result<()> {
-    let Some(entry) = exclude_entry(ctx, package)? else {
+    let Some(entry) = exclude_entry(ctx, package, GIT_TIMEOUT)? else {
         return Ok(());
     };
     let (line, unescaped) = (entry.line(), entry.unescaped());
@@ -1396,7 +1394,7 @@ type Ran = (Vec<String>, Vec<(String, Json)>);
 /// worktree: the sweep links each worktree's top `.build`, which would not
 /// be the package's.
 fn repository(ctx: &Ctx<'_>, path: &Path) -> Result<PathBuf> {
-    let Some(entry) = exclude_entry(ctx, path)? else {
+    let Some(entry) = exclude_entry(ctx, path, GIT_COMMAND_TIMEOUT)? else {
         return Err(Error::usage(format!(
             "{} is not in a git repository; `swiftpm link` links a package alone",
             path.display()
@@ -1529,15 +1527,15 @@ fn unlink(ctx: &Ctx<'_>, registry: &mut Registry, package: &Path) -> Result<Ran>
 /// # Errors
 /// When git cannot tell which line is `package`'s.
 fn line_needed(ctx: &Ctx<'_>, registry: &Registry, package: &Path) -> Result<bool> {
-    let Some(mine) = exclude_entry(ctx, package)? else {
+    let Some(mine) = exclude_entry(ctx, package, GIT_TIMEOUT)? else {
         return Ok(false);
     };
     let mut failed = Vec::new();
     let others = candidates(ctx, registry, &mut failed).packages;
     Ok(!failed.is_empty()
-        || others
-            .iter()
-            .any(|p| exclude_entry(ctx, p).map_or(true, |e| e.as_ref() == Some(&mine))))
+        || others.iter().any(|p| {
+            exclude_entry(ctx, p, GIT_TIMEOUT).map_or(true, |e| e.as_ref() == Some(&mine))
+        }))
 }
 
 fn worktree_of(ctx: &Ctx<'_>, repo: &Path, path: &Path) -> bool {

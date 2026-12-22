@@ -290,15 +290,15 @@ fn a_folder_that_cannot_be_made_is_logged_once_until_that_changes() {
             .collect::<Vec<_>>()
     };
     assert!(run().is_empty());
-    // A file where the tool's folder goes, in one target only.
-    fs::remove_dir_all(&local).unwrap();
-    fs::create_dir(&local).unwrap();
-    fs::write(local.join(TOOL), "x").unwrap();
+    // A file where the package's folder goes, in one target only.
+    let blocked = local.join(TOOL).join(folder_name(&a));
+    fs::remove_dir(&blocked).unwrap();
+    fs::write(&blocked, "x").unwrap();
     let said = run();
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].contains(&folder_name(&a)), "{said:?}");
     assert!(run().is_empty(), "the same failure again");
-    fs::remove_file(local.join(TOOL)).unwrap();
+    fs::remove_file(&blocked).unwrap();
     let said = run();
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].contains("every package has its folder in"));
@@ -590,15 +590,13 @@ fn unlink_keeps_the_exclude_line_when_git_cannot_tell_whose_it_is() {
 
 #[test]
 fn git_gets_longer_in_a_command_someone_typed_than_in_the_sweep() {
-    use crate::sys::{GIT_COMMAND_TIMEOUT, GIT_TIMEOUT};
     assert!(GIT_COMMAND_TIMEOUT > GIT_TIMEOUT);
     let w = World::new();
     let repo = repo(&w, "repo");
     exclude(&w.ctx(), &repo).unwrap();
     repository(&w.ctx(), &repo).unwrap();
-    unexclude(&w.ctx(), &repo).unwrap();
     let runs = w.sys.git_runs.take();
-    assert_eq!(runs.len(), 3);
+    assert_eq!(runs.len(), 2);
     assert!(
         runs.iter().all(|(_, l)| *l == GIT_COMMAND_TIMEOUT),
         "{runs:?}"
@@ -611,8 +609,12 @@ fn git_gets_longer_in_a_command_someone_typed_than_in_the_sweep() {
     .save(&RealFs, &w.paths)
     .unwrap();
     assert_eq!(sweep(&w.ctx(), &state(true)).linked, [repo]);
+    assert!(!w.sys.git_runs.borrow().is_empty());
+    // `disable` asks once for each package, and goes on without an answer.
+    let before = w.sys.git_runs.borrow().len();
+    unlink_all(&w.ctx()).unwrap();
     let runs = w.sys.git_runs.take();
-    assert!(!runs.is_empty());
+    assert_eq!(runs.len(), before + 1);
     assert!(runs.iter().all(|(_, l)| *l == GIT_TIMEOUT), "{runs:?}");
 }
 
@@ -1075,12 +1077,13 @@ fn prune_with_few_days_does_not_forget_a_package_whose_disk_is_away() {
     let p = prune(0);
     assert_eq!(p.removed.len(), 1);
     assert!(!w.folder(&away).join("build.db").exists());
+    // Day 30 is the first that may forget it.
     for day in [0, 1, 29] {
         assert!(prune(day).removed.iter().all(|f| !f.package_gone));
         assert_eq!(w.registry().packages, std::slice::from_ref(&away));
         assert!(w.folder(&away).is_dir());
     }
-    prune(31);
+    prune(30);
     assert!(w.registry().packages.is_empty());
 }
 

@@ -938,6 +938,41 @@ fn setup_asks_to_use_a_disk_marked_for_itself_in_place_of_the_one_recorded() {
 }
 
 #[test]
+fn a_setup_token_is_refused_once_the_disk_recorded_changes() {
+    let w = World::new();
+    let sys = w.sys();
+    let mount = set_up_before(&w, &sys, &["go-build"]);
+    std::fs::write(
+        mount.join(paths::MARKER_NAME),
+        crate::volume::marker_text("V"),
+    )
+    .unwrap();
+    sys.uuids.borrow_mut().insert(mount.clone(), "V".to_owned());
+    let fs = Mounted(mount);
+    let file = w.answers(&["go-build"], None);
+    let out = w.run(&["setup", "--answers", &file], &fs, &sys);
+    assert_eq!(ended(&out).1, "needs_confirmation", "{:?}", out.lines);
+    let token = field(result(&out), "token").unwrap().to_owned();
+    // Another disk is recorded before the answer comes.
+    let mut state = w.state().unwrap();
+    state.volume_uuid = Some("W".to_owned());
+    state.save(&RealFs, &w.paths()).unwrap();
+    let out = w.run(
+        &["setup", "--answers", &file, "--confirm", &token],
+        &fs,
+        &sys,
+    );
+    assert_eq!(ended(&out).1, "needs_confirmation", "{:?}", out.lines);
+    assert!(
+        text(&out).contains("in place of the disk set up before (UUID W)"),
+        "{}",
+        text(&out)
+    );
+    assert_ne!(field(result(&out), "token"), Some(token.as_str()));
+    assert_eq!(w.state().unwrap().volume_uuid.as_deref(), Some("W"));
+}
+
+#[test]
 fn setup_asks_to_mark_the_disk_recorded_again_without_naming_it_twice() {
     let w = World::new();
     let sys = w.sys();

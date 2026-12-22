@@ -7,7 +7,7 @@
 //! something, never when it refuses or asks first.
 //!
 //! `setup` is `init` with Agent Watch's answers. It asks before it takes
-//! anything over (another copy's service, an unmarked volume), in the
+//! anything over (another copy's service, a volume to mark), in the
 //! contract's two steps, with a token bound to the answers and to what it
 //! asked. `start` and `stop` never touch the volume.
 
@@ -593,13 +593,16 @@ fn setup(
 struct Takes {
     /// The other copy the service runs.
     service_from: Option<PathBuf>,
-    /// An unmarked volume of the name, and its UUID.
-    unmarked: Option<(PathBuf, String)>,
+    /// The volume of the name it marks, and its UUID: one with no marker,
+    /// or one marked for itself though not the disk the settings name (a
+    /// disk reformatted or replaced under the same name, or a setup that
+    /// stopped between the mark and its save).
+    mark: Option<(PathBuf, String)>,
 }
 
 impl Takes {
     const fn asks(&self) -> bool {
-        self.service_from.is_some() || self.unmarked.is_some()
+        self.service_from.is_some() || self.mark.is_some()
     }
 
     /// What a token stands for: the answers and what was asked.
@@ -618,7 +621,7 @@ impl Takes {
             ),
             (
                 "mark",
-                self.unmarked.as_ref().map_or(Json::Null, |(mount, uuid)| {
+                self.mark.as_ref().map_or(Json::Null, |(mount, uuid)| {
                     Json::obj([
                         ("mount", Json::str(mount.display().to_string())),
                         ("uuid", Json::str(uuid)),
@@ -648,7 +651,7 @@ fn setup_locked(
     }
     let mut takes = Takes {
         service_from: agent::other_copy(ctx),
-        unmarked: None,
+        mark: None,
     };
     // Only with access is the volume looked at.
     if gate == Gate::Open {
@@ -657,11 +660,20 @@ fn setup_locked(
             .as_ref()
             .filter(|s| s.volume_name == ctx.paths.volume_name())
             .and_then(|s| s.volume_uuid.as_deref());
-        if let Volume::Unmarked { mount } = volume::probe(ctx.fs, ctx.sys, &ctx.paths, expected) {
-            match ctx.sys.volume_uuid(&mount) {
-                Ok(uuid) => takes.unmarked = Some((mount, uuid)),
+        match volume::probe(ctx.fs, ctx.sys, &ctx.paths, expected) {
+            Volume::Unmarked { mount } => match ctx.sys.volume_uuid(&mount) {
+                Ok(uuid) => takes.mark = Some((mount, uuid)),
                 Err(e) => return failed(&e),
+            },
+            // Foreign only for the UUID recorded: the answers name it.
+            Volume::Foreign { .. } if expected.is_some() => {
+                if let Volume::Ready { mount, uuid } =
+                    volume::probe(ctx.fs, ctx.sys, &ctx.paths, None)
+                {
+                    takes.mark = Some((mount, uuid));
+                }
             }
+            _ => {}
         }
     }
     if ctx.sys.cancelled() {
@@ -714,7 +726,7 @@ fn setup_locked(
     }
     let started_at = begin(ctx, "setup");
     let mut saved = false;
-    let ran = match steps(ctx, state, answers, takes.unmarked.as_ref(), &mut saved) {
+    let ran = match steps(ctx, state, answers, takes.mark.as_ref(), &mut saved) {
         Ok((lines, true)) => (End::Done, finished_text(ctx, answers, &gate), logs(&lines)),
         Ok((lines, false)) => {
             let mut ran = cancelled("the setup is not finished; Repair finishes it");
@@ -776,7 +788,7 @@ fn ask(ctx: &Ctx<'_>, takes: &Takes, subject: Json) -> Ran {
             ctx.exe.display()
         ));
     }
-    if let Some((mount, _)) = &takes.unmarked {
+    if let Some((mount, _)) = &takes.mark {
         what.push(format!(
             "take the volume at {} for dev-cache",
             mount.display()
@@ -804,7 +816,7 @@ fn steps(
     ctx: &Ctx<'_>,
     state: Option<State>,
     answers: &Answers,
-    unmarked: Option<&(PathBuf, String)>,
+    mark: Option<&(PathBuf, String)>,
     saved: &mut bool,
 ) -> Result<(Vec<String>, bool)> {
     let mut lines = Vec::new();
@@ -843,7 +855,7 @@ fn steps(
     // marks a disk, and Repair could not finish that. The disk just marked
     // is the volume, whatever was recorded: a replaced or reformatted one
     // would otherwise read as foreign.
-    if let Some((mount, _)) = unmarked {
+    if let Some((mount, _)) = mark {
         let uuid = ops::mark_volume(ctx, mount)?;
         lines.push(format!("marked {} (UUID {uuid})", mount.display()));
         state.volume_uuid = Some(uuid);

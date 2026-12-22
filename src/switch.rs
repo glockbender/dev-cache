@@ -1127,6 +1127,40 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool) {
     }
 }
 
+/// Records in the event file, alone, the recovery the switch `s` ran, if
+/// any: for a forced switch that ends in an error after it (a cancel, a
+/// failed `ps`), which records nothing else of the switch, though recently
+/// written files were deleted.
+pub(crate) fn note_recovery(ctx: &Ctx<'_>, s: &Switch) {
+    let Some(r) = &s.recovery else {
+        return;
+    };
+    watch::guarded(|| {
+        let mut ev = Events::load(ctx.fs, &ctx.paths);
+        if ev.from_newer_version() {
+            ctx.log("the event file is from a newer dev-cache: this recovery is not recorded");
+            return;
+        }
+        let now = events::secs(ctx.sys.now());
+        record_recovery(&mut ev, r, now, ctx.paths.volume_name());
+        ev.notify(ctx);
+        if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
+            ctx.log(&format!("could not record the recovery: {e}"));
+        }
+    });
+}
+
+fn record_recovery(ev: &mut Events, r: &recovery::Report, now: i64, name: &str) {
+    ev.record(
+        now,
+        Kind::Recovered,
+        format!(
+            "{name} was not ejected cleanly: {} recently written files deleted.",
+            r.recent
+        ),
+    );
+}
+
 /// [`note`] for a volume that is ready; returns the situation.
 fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) -> &'static str {
     let was_deferred = ev
@@ -1145,14 +1179,7 @@ fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) 
         );
     }
     if let Some(r) = &s.recovery {
-        ev.record(
-            now,
-            Kind::Recovered,
-            format!(
-                "{name} was not ejected cleanly: {} recently written files deleted.",
-                r.recent
-            ),
-        );
+        record_recovery(ev, r, now, name);
     }
     match &s.outcome {
         Outcome::Deferred(busy) => {

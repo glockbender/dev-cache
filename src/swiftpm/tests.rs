@@ -571,6 +571,24 @@ fn the_line_an_earlier_version_wrote_unescaped_goes_too() {
 }
 
 #[test]
+fn unlink_keeps_the_exclude_line_when_git_cannot_tell_whose_it_is() {
+    let w = World::new();
+    let repo = repo(&w, "repo");
+    link(&w.ctx(), &mut w.registry(), &repo).unwrap();
+    let info = repo.join(".git/info/exclude");
+    let before = fs::read_to_string(&info).unwrap();
+    assert!(before.contains(EXCLUDE_MARK));
+    w.sys.git_stalls.set(true);
+    let (lines, _) = unlink(&w.ctx(), &mut w.registry(), &repo).unwrap();
+    assert!(
+        lines[0].contains("info/exclude kept: git did not end"),
+        "{lines:?}"
+    );
+    assert_eq!(fs::read_to_string(&info).unwrap(), before);
+    assert!(!pkg_build(&repo).exists());
+}
+
+#[test]
 fn git_gets_longer_in_a_command_someone_typed_than_in_the_sweep() {
     use crate::sys::{GIT_COMMAND_TIMEOUT, GIT_TIMEOUT};
     assert!(GIT_COMMAND_TIMEOUT > GIT_TIMEOUT);

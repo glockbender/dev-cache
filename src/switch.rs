@@ -452,7 +452,8 @@ pub fn desired_target(paths: &Paths, volume: &Volume) -> PathBuf {
     }
 }
 
-/// Creates `target` and the folder of every managed tool in it.
+/// Creates `target` and the folder of every managed tool in it, and of
+/// every package whose `.build` is linked there.
 ///
 /// # Errors
 /// When a folder cannot be created.
@@ -461,7 +462,8 @@ pub fn ensure_target(ctx: &Ctx<'_>, target: &Path, state: &State) -> Result<()> 
     for id in state.tools.keys() {
         ctx.mkdir(&target.join(id))?;
     }
-    Ok(())
+    // A link to a folder that does not exist fails every Swift build.
+    crate::swiftpm::ensure_folders(ctx, target, state)
 }
 
 /// Points the link at `target` atomically.

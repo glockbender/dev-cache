@@ -9,14 +9,17 @@ pub enum Mechanism {
     /// An environment variable: a line in `~/.zshenv` for shells and
     /// `launchctl setenv` for apps.
     EnvVar(&'static str),
+    /// No setting: a folder of each package, named here, is replaced by a
+    /// symlink into `~/dev-cache/<tool>` (see `swiftpm`).
+    Link(&'static str),
 }
 
 impl Mechanism {
-    /// The variable name.
+    /// The variable name, or for [`Self::Link`] the folder linked.
     #[must_use]
     pub const fn var(self) -> &'static str {
         match self {
-            Self::GoEnv(v) | Self::EnvVar(v) => v,
+            Self::GoEnv(v) | Self::EnvVar(v) | Self::Link(v) => v,
         }
     }
 }
@@ -74,9 +77,9 @@ pub struct Tool {
     /// local target. Go's do not hold it, for the reason [`Self::crosses_flip`]
     /// gives: agent sessions run Go almost without pause, and a `go run`
     /// program, mapped from the build cache, lives as long as it serves, so
-    /// the wait could last all day. Cargo and tart write in place, and a
-    /// Hugging Face or uv download renames into place: a flip under one
-    /// fails a large download.
+    /// the wait could last all day. Cargo, tart and SwiftPM write in place,
+    /// and a Hugging Face or uv download renames into place: a flip under
+    /// one fails a large download.
     pub switch_waits: bool,
     /// Cleanup after an unclean disconnect.
     pub recovery: Recovery,
@@ -278,6 +281,41 @@ pub const TOOLS: &[Tool] = &[
         },
         needs: None,
     },
+    Tool {
+        id: "swiftpm",
+        what: "SwiftPM build folders (each linked package's .build)",
+        mechanism: Mechanism::Link(".build"),
+        default_location: "<package>/.build",
+        old_default: None,
+        // One folder per package, named by a hash of its path, as Cargo's
+        // {workspace-path-hash} names one per workspace.
+        value_suffix: "/{package-path-hash}",
+        // `swift run` replaces itself with the product, so it holds nothing
+        // once built. Cargo writes there too where a project points
+        // CARGO_TARGET_DIR into .build, as Agent Watch's Taskfile does.
+        writers: &[
+            "swift-build",
+            "swift-test",
+            "swift-run",
+            "swift-package",
+            "cargo",
+            "rustc",
+        ],
+        // Like Cargo's, a SwiftPM build folder is not content-addressed.
+        unsafe_to_mix: true,
+        crosses_flip: false,
+        // A build writes in place, as Cargo's does.
+        switch_waits: true,
+        // A build rebuilds what is missing; a dependency clone in
+        // `repositories/` cut short needs `swift package reset`, as it
+        // would after any cut.
+        recovery: Recovery {
+            recent: &[""],
+            leftovers: &[],
+            go_partial: false,
+        },
+        needs: None,
+    },
 ];
 
 /// Looks a tool up by id.
@@ -313,7 +351,7 @@ mod tests {
         assert!(find("cargo").is_none());
         assert_eq!(
             ids(),
-            "go-build, go-mod, cargo-build, tart, huggingface, uv"
+            "go-build, go-mod, cargo-build, tart, huggingface, uv, swiftpm"
         );
     }
 

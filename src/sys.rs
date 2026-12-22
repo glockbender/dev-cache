@@ -50,6 +50,10 @@ const JOB_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 /// fraction of a second; several run under the lock.
 pub const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The longest a `git` run may take: it only reads a repository's own
+/// records, which takes milliseconds.
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How long `ps` may take to list processes or tell one's age. It takes a
 /// fraction of a second, even at a high load; it runs under the lock and
 /// on the hang watcher's thread.
@@ -505,6 +509,31 @@ pub trait Sys {
     /// When `ps` fails.
     fn processes_named(&self, names: &[&str]) -> Result<Vec<Proc>>;
 
+    /// The standard output of `git -C <dir> <args>`, run within
+    /// [`GIT_TIMEOUT`]. Only commands that read a repository are run, so
+    /// the tests' doubles run the real one.
+    ///
+    /// # Errors
+    /// When git cannot run, fails or runs too long.
+    fn git(&self, dir: &Path, args: &[&str]) -> Result<String> {
+        let git = crate::programs::locate("git");
+        let mut all = vec!["-C", path_arg(dir)?];
+        all.extend_from_slice(args);
+        // English words, which callers match; and the repository of `dir`,
+        // not one a calling git hook names.
+        let env = [
+            ("LC_ALL", Some("C")),
+            ("GIT_DIR", None),
+            ("GIT_WORK_TREE", None),
+            ("GIT_COMMON_DIR", None),
+            ("GIT_INDEX_FILE", None),
+            ("GIT_OBJECT_DIRECTORY", None),
+            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", None),
+        ];
+        let out = run_within_env(&git, &all, &env, GIT_TIMEOUT)?;
+        succeeded("git", &all, &out)
+    }
+
     /// Processes with a file open under any of `dirs` but not under any of
     /// `except`, or open for writing under any of `written`, from one `lsof`
     /// run.
@@ -667,7 +696,7 @@ impl RealSys {
         run_within_env(
             program,
             args,
-            &[("LC_ALL", "C"), ("TZ", "UTC")],
+            &[("LC_ALL", Some("C")), ("TZ", Some("UTC"))],
             self.timeout.unwrap_or(PS_TIMEOUT),
         )
     }
@@ -739,11 +768,12 @@ fn run_within(program: &Path, args: &[&str], timeout: Duration) -> Result<Output
     run_within_env(program, args, &[], timeout)
 }
 
-/// [`run_within`], with `env` added to the environment.
+/// [`run_within`], with `env` set in the environment, or taken out of it
+/// where the value is `None`.
 fn run_within_env(
     program: &Path,
     args: &[&str],
-    env: &[(&str, &str)],
+    env: &[(&str, Option<&str>)],
     timeout: Duration,
 ) -> Result<Output> {
     let name = program.file_name().map_or_else(
@@ -751,9 +781,15 @@ fn run_within_env(
         |n| n.to_string_lossy().into_owned(),
     );
     let cannot = |e: std::io::Error| Error::new(format!("cannot run {name}: {e}"));
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    for (key, value) in env {
+        match value {
+            Some(v) => command.env(key, v),
+            None => command.env_remove(key),
+        };
+    }
+    let mut child = command
         .args(args)
-        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -59,7 +59,7 @@ impl Agreed {
 ///
 /// # Errors
 /// When it cannot be looked at.
-fn link_seen(ctx: &Ctx<'_>) -> Result<String> {
+pub(in crate::adapter) fn link_seen(ctx: &Ctx<'_>) -> Result<String> {
     let link = ctx.paths.link();
     let meta = ctx
         .fs
@@ -73,12 +73,17 @@ fn link_seen(ctx: &Ctx<'_>) -> Result<String> {
     ))
 }
 
-/// A token for deleting the folders of `tools`, bound to the link as it is
-/// now: returns it and when it expires.
+/// A token for deleting the folders of `tools`, bound to `link`, as
+/// [`link_seen`] found it before they were measured: returns it and when it
+/// expires.
 ///
 /// # Errors
-/// When the link cannot be looked at, or the token cannot be stored.
-pub(in crate::adapter) fn issue(ctx: &Ctx<'_>, tools: &[&str]) -> Result<(String, i64)> {
+/// When the token cannot be stored.
+pub(in crate::adapter) fn issue(
+    ctx: &Ctx<'_>,
+    tools: &[&str],
+    link: &str,
+) -> Result<(String, i64)> {
     let subject = Json::obj([
         (
             "tools",
@@ -86,7 +91,7 @@ pub(in crate::adapter) fn issue(ctx: &Ctx<'_>, tools: &[&str]) -> Result<(String
         ),
         // Its own copy of the token's end, to look at once the lock is held.
         ("expires_at", Json::Int(secs(ctx.sys.now()) + token::LIFE)),
-        ("link", Json::str(link_seen(ctx)?)),
+        ("link", Json::str(link)),
     ]);
     token::issue_for(ctx, ID, subject)
 }
@@ -161,6 +166,12 @@ fn reached(ctx: &Ctx<'_>, state: &State) -> Option<Ran> {
 /// The asking step, with the link on the volume: each tool's size as a
 /// `log` line, and a token naming the tools. It changes nothing.
 fn ask(ctx: &Ctx<'_>, state: &State) -> Ran {
+    // Seen before the size walk, which can take minutes: a flip during it
+    // must not bind the new link to sizes measured before.
+    let link = match link_seen(ctx) {
+        Ok(l) => l,
+        Err(e) => return (End::Failed, e.message().to_owned(), Vec::new()),
+    };
     let local = match local::measured(ctx, state, false) {
         Ok(l) => l,
         Err(_) if ctx.sys.cancelled() => return cancelled("nothing was changed"),
@@ -174,7 +185,7 @@ fn ask(ctx: &Ctx<'_>, state: &State) -> Ran {
         return ran;
     }
     let tools: Vec<&str> = local.sizes.iter().map(|s| s.tool).collect();
-    let (token, expires_at) = match issue(ctx, &tools) {
+    let (token, expires_at) = match issue(ctx, &tools, &link) {
         Ok(t) => t,
         Err(e) => return (End::Failed, e.message().to_owned(), Vec::new()),
     };

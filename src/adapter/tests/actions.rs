@@ -629,6 +629,49 @@ fn last_action(paths: &Paths) -> Json {
 
 /// [`crate::testutil::Mounted`], whose removals under `under` fail for a
 /// file named `fail`, or, with `cancel`, are followed by a cancel.
+/// A `prune-local` token for `tools`, bound to the link as it is.
+fn prune_token(ctx: &Ctx<'_>, tools: &[&str]) -> String {
+    let link = run::prune_local::link_seen(ctx).unwrap();
+    run::prune_local::issue(ctx, tools, &link).unwrap().0
+}
+
+/// Moves the link to the local folder and back, once, as the size walk
+/// looks at the tool folder `at`.
+struct FlipsWhileMeasured<'a> {
+    inner: crate::testutil::Mounted,
+    paths: &'a Paths,
+    at: PathBuf,
+    back: PathBuf,
+    flipped: std::cell::Cell<bool>,
+}
+
+impl Fs for FlipsWhileMeasured<'_> {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.inner.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        self.inner.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        self.inner.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.inner.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.inner.remove_dir_all(path)
+    }
+    fn symlink_metadata(&self, path: &Path) -> io::Result<std::fs::Metadata> {
+        if path == self.at && !self.flipped.replace(true) {
+            let link = self.paths.link();
+            self.inner
+                .replace_symlink(&self.paths.local_target(), &link)?;
+            self.inner.replace_symlink(&self.back, &link)?;
+        }
+        self.inner.symlink_metadata(path)
+    }
+}
+
 struct Hooked<'a> {
     inner: crate::testutil::Mounted,
     sys: &'a FakeSys,
@@ -757,7 +800,7 @@ fn prune_local_off_the_disk_is_refused_and_records_nothing() {
     let (fs, _) = local_with_cargo(&paths, &sys);
     let local = with_local_tools(&paths);
     let ctx = ctx_of(&paths, &fs, &sys);
-    let (token, _) = run::prune_local::issue(&ctx, &["cargo-build"]).unwrap();
+    let token = prune_token(&ctx, &["cargo-build"]);
     for args in [&PRUNE[..], &confirmed_prune(&token)[..]] {
         let out = w.run_in(args, &fs, &sys, &|_| ());
         let reply = result(&out);
@@ -858,8 +901,8 @@ fn a_confirmed_prune_local_cancelled_while_it_looks_names_none_and_records_it() 
     let local = with_local_tools(&paths);
     let ctx = ctx_of(&paths, &fs, &sys);
     let tools = ["cargo-build", "go-build"];
-    let (first, _) = run::prune_local::issue(&ctx, &tools).unwrap();
-    let (second, _) = run::prune_local::issue(&ctx, &tools).unwrap();
+    let first = prune_token(&ctx, &tools);
+    let second = prune_token(&ctx, &tools);
     sys.run_proc(40, 1, "/usr/bin/vim");
     let vim = Proc {
         pid: 40,
@@ -944,7 +987,7 @@ fn prune_local_asks_without_the_lock_and_deletes_only_behind_a_run_not_an_eject(
     held_by(&paths, &["agent"]);
     let lock = std::cell::RefCell::new(Some(flock(&paths)));
     let ctx = ctx_of(&paths, &fs, &sys);
-    let (token, _) = run::prune_local::issue(&ctx, &["cargo-build"]).unwrap();
+    let token = prune_token(&ctx, &["cargo-build"]);
     let told = std::cell::RefCell::new(Vec::new());
     let out = w.run_in(&confirmed_prune(&token), &fs, &sys, &|line| {
         told.borrow_mut().push(line.clone());
@@ -1039,6 +1082,31 @@ fn prune_local_asks_again_once_the_link_moved_since_the_question() {
     let out = w.run_in(&confirmed_prune(&token), &fs, &sys, &|_| ());
     assert_eq!(field(result(&out), "outcome"), Some("done"), "{out:?}");
     assert!(!local.join("cargo-build/ab/cdef/lib.rlib").exists());
+}
+
+#[test]
+fn a_prune_local_token_binds_the_link_as_it_was_before_the_sizes() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (inner, external) = with_cargo(&paths, &sys);
+    let local = with_local_tools(&paths);
+    let fs = FlipsWhileMeasured {
+        inner,
+        paths: &paths,
+        at: local.join("cargo-build"),
+        back: external,
+        flipped: std::cell::Cell::new(false),
+    };
+    let ask = w.run_in(&PRUNE, &fs, &sys, &|_| ());
+    let token = field(result(&ask), "token").unwrap().to_owned();
+    assert!(fs.flipped.get());
+    let out = w.run_in(&confirmed_prune(&token), &fs, &sys, &|_| ());
+    assert_eq!(
+        field(result(&out), "outcome"),
+        Some("needs_confirmation"),
+        "{out:?}"
+    );
+    assert!(local.join("cargo-build/ab/cdef/lib.rlib").exists());
 }
 
 #[test]

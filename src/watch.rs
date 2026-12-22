@@ -47,8 +47,8 @@ pub fn stopped() -> String {
 struct Shared {
     /// Whether this process holds the lock.
     holding: bool,
-    /// The lock file, to release the lock before the process ends.
-    lock_file: Option<File>,
+    /// What a takeover must release before the process ends.
+    early_release: Option<(File, Option<crate::lock::HolderRecord>)>,
     /// The volumes this process found ready while it held the lock.
     mounts: Vec<PathBuf>,
     /// Whether this process's switch found that it may reach the volume
@@ -85,7 +85,7 @@ impl Watch {
         Self {
             shared: Mutex::new(Shared {
                 holding: false,
-                lock_file: None,
+                early_release: None,
                 mounts: Vec::new(),
                 may_reach: false,
                 left: Vec::new(),
@@ -99,12 +99,11 @@ impl Watch {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The process took the lock; `file`, the lock file, lets a takeover
-    /// release it.
-    pub fn hold(&self, file: Option<File>) {
+    /// The process took the lock, which a takeover may release early.
+    pub(crate) fn hold(&self, early_release: Option<(File, Option<crate::lock::HolderRecord>)>) {
         let mut s = self.lock();
         s.holding = true;
-        s.lock_file = file;
+        s.early_release = early_release;
         s.may_reach = false;
     }
 
@@ -117,7 +116,7 @@ impl Watch {
             wait_for_exit();
         }
         s.holding = false;
-        s.lock_file = None;
+        s.early_release = None;
         s.mounts.clear();
         s.may_reach = false;
         s.left.clear();
@@ -194,8 +193,11 @@ impl Watch {
     /// Releases the lock of a process taken over. It may not end at once:
     /// a thread blocked by macOS can hold up the end of its process.
     pub fn unlock_early(&self) {
-        let file = self.lock().lock_file.take();
-        if let Some(file) = file {
+        let early_release = self.lock().early_release.take();
+        if let Some((file, record)) = early_release {
+            if let Some(record) = record {
+                record.remove();
+            }
             let _ = file.unlock();
         }
     }
@@ -256,10 +258,26 @@ fn look(ctx: &Ctx<'_>, mut mounts: Vec<PathBuf>) -> Option<Volume> {
     volume::unanswered_among(ctx.fs, ctx.sys, &ctx.paths, &mounts)
 }
 
+/// Who is told when the watcher takes the process over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Told {
+    /// A LaunchAgent run, which ends quietly.
+    Agent,
+    /// A command in a terminal, told [`stopped`] as an error, as JSON with
+    /// `--json`.
+    Terminal {
+        /// `--json`.
+        json: bool,
+    },
+    /// An `adapter` command: a `result` line, `failed`, as Agent Watch's
+    /// contract has it.
+    Adapter,
+}
+
 /// Starts the watcher. It probes only while the process holds the lock.
-/// `agent`: a LaunchAgent run, which ends quietly; another command reports
-/// [`stopped`] and fails.
-pub fn start(paths: Paths, sys: RealSys, exe: PathBuf, json: bool, agent: bool) {
+/// A command but the LaunchAgent's run reports [`stopped`] and fails.
+pub fn start(paths: Paths, sys: RealSys, exe: PathBuf, told: Told) {
+    let agent = told == Told::Agent;
     thread::spawn(move || {
         loop {
             thread::sleep(EVERY);
@@ -286,8 +304,10 @@ pub fn start(paths: Paths, sys: RealSys, exe: PathBuf, json: bool, agent: bool) 
             };
             hand_over(&ctx, hung, asked_by(agent));
             WATCH.unlock_early();
-            if !agent {
-                output::emit_error(&Error::new(stopped()), json);
+            match told {
+                Told::Agent => {}
+                Told::Terminal { json } => output::emit_error(&Error::new(stopped()), json),
+                Told::Adapter => output::emit_lines(&[crate::adapter::stopped()]),
             }
             drop(end);
         }
@@ -672,7 +692,7 @@ mod tests {
         let file = File::create(&path).unwrap();
         file.lock().unwrap();
         let watch = Watch::new();
-        watch.hold(Some(file.try_clone().unwrap()));
+        watch.hold(Some((file.try_clone().unwrap(), None)));
         assert!(watch.take_over(v()));
         let other = File::open(&path).unwrap();
         assert!(other.try_lock().is_err());

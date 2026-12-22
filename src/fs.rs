@@ -146,6 +146,18 @@ pub fn ctime(meta: &fs::Metadata) -> Option<SystemTime> {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealFs;
 
+/// The process that writes `path`, when it is a staging file of
+/// [`Fs::write_atomic`]: `.<name>.tmp-<pid>-<n>`. One left behind belongs
+/// to a process that ended mid-write.
+#[must_use]
+pub fn staging_writer(path: &Path) -> Option<u32> {
+    let name = path.file_name()?.to_str()?.strip_prefix('.')?;
+    let (_, rest) = name.rsplit_once(".tmp-")?;
+    let (pid, n) = rest.split_once('-')?;
+    n.parse::<u64>().ok()?;
+    pid.parse().ok()
+}
+
 fn tmp_sibling(path: &Path) -> io::Result<PathBuf> {
     let name = path
         .file_name()
@@ -345,6 +357,22 @@ mod tests {
             0o600
         );
         assert_eq!(RealFs.read_dir(dir.path()).unwrap(), vec![file]);
+    }
+
+    #[test]
+    fn a_staging_name_gives_its_writer() {
+        let dir = Path::new("/d");
+        let tmp = tmp_sibling(&dir.join("10-5.running")).unwrap();
+        assert_eq!(staging_writer(&tmp), Some(std::process::id()));
+        for other in [
+            "10-5.running",
+            ".x.tmp-1",
+            ".x.tmp-a-1",
+            "x.tmp-1-2",
+            ".x.tmp-1-b",
+        ] {
+            assert_eq!(staging_writer(&dir.join(other)), None, "{other}");
+        }
     }
 
     #[test]

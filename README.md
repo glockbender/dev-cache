@@ -29,7 +29,9 @@ dev-cache uninstall               # restore every previous setting; the data sta
 ```
 
 Every command takes `--json`. `init --enable go-build,go-mod --yes` runs
-without questions. A disk pulled without `dev-cache eject` is checked on its
+without questions; it marks a disk with no dev-cache marker only when no disk
+was set up under that name before or it is that disk, and a plain `init` asks to use one in
+place of the disk set up before. A disk pulled without `dev-cache eject` is checked on its
 return, and what the caches got in the minutes before the pull is deleted,
 so builds redo it. A restart with the disk attached counts as such a pull
 once: it also deletes what the caches got after the restart until the first
@@ -79,6 +81,37 @@ shows the last detach without eject. The switch onto the volume does not wait
 for Go: `dev-cache status` and the notification name the `go` commands that
 ran when the link moved, since one of them may fail once; rerun it.
 
+### Agent Watch
+
+Agent Watch, a menu bar app, runs dev-cache as
+`dev-cache adapter <command> --json --contract 1`. Each command prints JSON
+lines and ends with a result; DESIGN.md describes them. Besides `describe`,
+`status`, `run`, `grant-access` and `cancel`, these change the setup:
+
+- `setup --answers <file>` does what `dev-cache init` does, with the caches
+  and the volume name Agent Watch asked for. Before it takes an unmarked
+  volume, or moves the LaunchAgent from another installed copy, it asks: the
+  result carries a token to give back with `--confirm`. While the disk is
+  attached and access to removable volumes is not allowed, it refuses:
+  `grant-access` comes first.
+- `repair` does what `dev-cache doctor --fix` does, and `uninstall` what
+  `dev-cache uninstall` does.
+- `stop` unloads the LaunchAgent and removes its property list, so
+  `~/dev-cache` stops following the disk. It stays stopped through `setup`,
+  `repair` and new logins, until `start`, or until you run `dev-cache init`
+  or `dev-cache doctor --fix`; `doctor` shows a warning. Run `dev-cache eject` before you unplug a disk
+  that the link still points to; `setup` and `repair` say so too when they
+  move it there while the service is stopped. From the next login until `start`, apps
+  opened from the Dock or Finder lose the variables of `cargo-build`, `tart`,
+  `huggingface` and `uv` (a shell keeps them), and `stop` names those set up.
+- `start` loads the LaunchAgent again, or starts a run when it is loaded.
+
+Each waits up to 10 s for another dev-cache command to finish, then ends
+`busy`. The program carries an `Info.plist` in its `__TEXT,__info_plist`
+section: its identifier, its version and the contract versions it speaks.
+Agent Watch reads it without running the program, and `codesign` binds it
+into the signature.
+
 ### Signing identity
 
 Once per Mac, create a self-signed code-signing certificate in your login
@@ -124,6 +157,31 @@ security find-identity -p codesigning   # lists "dev-cache local signing"
   certificate to be trusted, and `make install` looks it up without `-v`.
 - Another name works too: `make install SIGN_IDENTITY="<name or SHA-1>"`.
 
+### Agent Watch actions
+
+Agent Watch, a menu bar app, runs `dev-cache adapter run <action> --json
+--contract 1`. Besides `eject`, `eject-force` and `doctor`, two actions ask
+first: run without `--confirm`, each changes nothing and ends with a question
+and a token; run again with `--confirm <token>` within 2 minutes, it acts.
+
+- `switch-force` ("Move Caches to Disk Now") does what `dev-cache switch
+  --force` does. The question names the Cargo and Swift builds and tart VMs
+  it would stop; with the token it stops only those and moves the link. Go,
+  Hugging Face and files open in the local folder never hold it.
+- `prune-local` ("Clear Local Fallback Caches", not in the menu) does what
+  `dev-cache prune --local` does, and only while `~/dev-cache` points to the
+  disk. The question lists each tool's size; with the token it deletes for
+  good the folders it measured. Files open in `~/.dev-cache-local`, or a
+  tool that started before the link last moved, keep it from deleting
+  anything: it stops no process.
+
+While `eject` or a confirmed `eject-force` waits, it prints a `holders` line
+each time the list of what it waits for changes. Every line, and Agent
+Watch's state file, stays within the contract's 64 KB. `adapter cancel`
+stops either action between steps: a forced switch before its next round of
+stopping, a prune before its next file, keeping what it deleted. Both are
+recorded as Agent Watch's last action, also when run from the terminal.
+
 ### Moving tart VMs
 
 tart keeps every VM in one `TART_HOME`, and a clone shares blocks with its
@@ -166,7 +224,11 @@ links one package, also one in a subfolder. Only a missing or empty
 names those. Install the new dev-cache before `enable swiftpm`: an older one
 cannot read the state file afterwards. The first build after linking, and
 after each move between the volume and the local folder, starts from scratch.
-`swift package reset` removes the link; the LaunchAgent puts it back. dev-cache
+`swift package reset` removes the link; the LaunchAgent puts it back. So that
+a link does not keep git from deleting a worktree, the LaunchAgent leaves alone
+worktrees in a `.worktree-quarantine` folder, worktrees without a
+`Package.swift`, and worktrees with tracked files missing (a deletion not yet
+staged counts), which `dev-cache doctor` names. dev-cache
 adds `/.build` to the repository's `.git/info/exclude`, because `.build/` in a
 `.gitignore` does not match a link. `dev-cache prune` removes the folders of
 worktrees that are gone. An editor that runs sourcekit-lsp on a linked package
@@ -197,8 +259,11 @@ and `brew install shellcheck`.
 - `tests/host.rs` runs the real binary against APFS sparse images made with
   `hdiutil`, inside a temporary `HOME`. `DEV_CACHE_VOLUMES_DIR` moves
   `/Volumes` and `DEV_CACHE_SANDBOX` keeps `launchctl` and process lookups in
-  a folder, so these tests never touch the real account. They are part of
-  `make check`.
+  a folder, so these tests never touch the real account; with
+  `AGENT_WATCH_ADAPTER_SANDBOX` they run the adapter's commands as Agent
+  Watch runs them. They are part of `make check`.
+- `tests/info_plist.rs` reads the `Info.plist` back from the built program
+  with `otool`, and `tests/install.sh` checks that the signature binds it.
 - `tests/sparse-copy.sh` checks `scripts/sparse-copy.py` on a small sparse
   folder; it is part of `make check`.
 - `make vm-test` (`scripts/vm-test.sh`) clones a tart VM, runs

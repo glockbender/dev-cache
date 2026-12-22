@@ -1114,6 +1114,111 @@ fn agent_watchs_sandbox_takes_the_session_and_the_volumes_away_from_any_other() 
 }
 
 #[test]
+fn agent_watch_sets_up_stops_starts_and_removes_dev_cache_in_its_sandbox() {
+    let mut w = World::new();
+    let aw = w.root.join("aw");
+    fs::create_dir_all(aw.join("Volumes")).unwrap();
+    let img = w.image("devcache");
+    let mount = w.images[img].attach(&aw.join("Volumes"));
+    let answers = w.root.join("answers.json");
+    fs::write(&answers, r#"{"tools": ["go-build"], "volume": "devcache"}"#).unwrap();
+    let answers = answers.to_str().unwrap();
+    let adapter = |args: &[&str]| {
+        let mut all = args.to_vec();
+        all.extend(["--json", "--contract", "1"]);
+        let (code, lines) = w.adapter(&all, Some(&aw));
+        let last = lines.last().unwrap().clone();
+        (code, last)
+    };
+    let loaded = aw.join("launchctl/loaded");
+    let plist = w
+        .home
+        .join("Library/LaunchAgents/io.github.glockbender.dev-cache.plist");
+    let doctor = || {
+        let mut cmd = w.command(env!("CARGO_BIN_EXE_dev-cache"));
+        let out = cmd
+            .env("AGENT_WATCH_ADAPTER_SANDBOX", &aw)
+            .args(["--json", "doctor"])
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap(),
+            Json::parse(&String::from_utf8_lossy(&out.stdout)).unwrap(),
+        )
+    };
+
+    // The disk is attached and nothing allows it yet.
+    let (code, r) = adapter(&["setup", "--answers", answers]);
+    assert_eq!(
+        (code, s(&r, &["code"])),
+        (1, "no_access"),
+        "{}",
+        r.to_line()
+    );
+    let (code, r) = adapter(&["grant-access", "--answers", answers]);
+    assert_eq!(code, 0, "{}", r.to_line());
+    // The volume is not dev-cache's yet: asked first.
+    let (code, r) = adapter(&["setup", "--answers", answers]);
+    assert_eq!(
+        (code, s(&r, &["outcome"])),
+        (0, "needs_confirmation"),
+        "{}",
+        r.to_line()
+    );
+    let token = s(&r, &["token"]).to_owned();
+    let (code, r) = adapter(&["setup", "--answers", answers, "--confirm", &token]);
+    assert_eq!((code, s(&r, &["outcome"])), (0, "done"), "{}", r.to_line());
+    assert_eq!(w.link(), mount.join("dev-cache"));
+    assert!(loaded.exists() && plist.exists());
+    assert!(!w.sandbox.join("launchctl/loaded").exists());
+
+    // Stopped: no job and no property list, and it stays so.
+    let (code, r) = adapter(&["stop"]);
+    assert_eq!(code, 0, "{}", r.to_line());
+    assert!(!loaded.exists() && !plist.exists());
+    assert_eq!(w.link(), mount.join("dev-cache"), "stop moves nothing");
+    let (code, json) = doctor();
+    assert_eq!(code, 0, "a warning only: {}", json.to_pretty());
+    let agent = json
+        .get("checks")
+        .and_then(Json::as_array)
+        .unwrap()
+        .iter()
+        .find(|c| s(c, &["name"]) == "LaunchAgent")
+        .cloned()
+        .unwrap_or_else(|| panic!("{}", json.to_pretty()));
+    assert_eq!(s(&agent, &["level"]), "warn", "{}", json.to_pretty());
+    assert!(
+        s(&agent, &["detail"]).starts_with("stopped by `dev-cache adapter stop`"),
+        "{}",
+        json.to_pretty()
+    );
+    let (code, r) = adapter(&["repair"]);
+    assert_eq!(code, 0, "{}", r.to_line());
+    assert!(
+        s(&r, &["text"]).contains("dev-cache eject"),
+        "{}",
+        r.to_line()
+    );
+    let (code, r) = adapter(&["setup", "--answers", answers]);
+    assert_eq!((code, s(&r, &["outcome"])), (0, "done"), "{}", r.to_line());
+    assert!(!loaded.exists() && !plist.exists());
+
+    let (code, r) = adapter(&["start"]);
+    assert_eq!(code, 0, "{}", r.to_line());
+    assert!(loaded.exists() && plist.exists());
+
+    let (code, r) = adapter(&["uninstall"]);
+    assert_eq!(code, 0, "{}", r.to_line());
+    assert!(!loaded.exists() && !plist.exists());
+    assert!(fs::symlink_metadata(w.home.join("dev-cache")).is_err());
+    assert!(
+        mount.join("dev-cache").exists(),
+        "the data stays on the disk"
+    );
+}
+
+#[test]
 fn agent_watchs_state_file_follows_runs_ejects_and_uninstall() {
     let mut w = World::new();
     let img = w.image("devcache");
@@ -1600,5 +1705,290 @@ fn a_go_build_across_flips_of_its_cache_link_may_fail_once_and_never_hangs() {
         );
         let out = run(&mut Command::new(w.root.join("hello")));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42 200");
+    }
+}
+
+const RUN_EJECT: [&str; 5] = ["run", "eject", "--json", "--contract", "1"];
+
+/// The contract's state file, `agentwatch-state.json`.
+fn agentwatch_state(w: &World) -> Json {
+    let file = w
+        .home
+        .join("Library/Application Support/dev-cache/agentwatch-state.json");
+    Json::parse(&fs::read_to_string(file).unwrap()).unwrap()
+}
+
+#[test]
+fn adapter_run_eject_names_who_holds_the_volume_and_ends_with_a_closed_output() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    // Held: a holders line, then the refusal with them, after its wait.
+    let held = fs::File::create(mount.join("dev-cache/go-build/held")).unwrap();
+    let (code, lines) = w.adapter(&RUN_EJECT, None);
+    assert_eq!(code, 1, "{lines:?}");
+    let [holders, result] = &lines[..] else {
+        panic!("{lines:?}")
+    };
+    assert_eq!(s(holders, &["type"]), "holders");
+    assert_eq!(s(result, &["code"]), "held");
+    assert_eq!(result.get("holders"), holders.get("holders"));
+    let me = i64::from(std::process::id());
+    assert!(
+        holders
+            .get("holders")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| {
+                h.get("pid").and_then(Json::as_i64) == Some(me)
+                    && h.get("mode").and_then(Json::as_str) == Some("write")
+            }),
+        "{lines:?}"
+    );
+    assert_eq!(w.link(), mount.join("dev-cache"));
+    drop(held);
+
+    // Nobody reads its output: it ejects all the same, and records how.
+    let mut child = w
+        .command(env!("CARGO_BIN_EXE_dev-cache"))
+        .arg("adapter")
+        .args(RUN_EJECT)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    drop(child.stderr.take());
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert_eq!(w.link(), w.local());
+    assert!(!mount.join("dev-cache").exists(), "unmounted");
+    let last = agentwatch_state(&w);
+    let last = last.get("last_action").unwrap();
+    assert_eq!(s(last, &["id"]), "eject");
+    assert_eq!(s(last, &["outcome"]), "done");
+}
+
+#[test]
+fn adapter_run_taken_over_by_the_watcher_ends_with_a_result_line() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    let hung = hang_mid_run(&w);
+    let (code, lines) = w.adapter(&RUN_EJECT, None);
+    hung.join().unwrap();
+    assert_eq!(code, 1, "{lines:?}");
+    let result = lines.last().unwrap();
+    assert_eq!(s(result, &["type"]), "result");
+    assert_eq!(s(result, &["outcome"]), "failed");
+    assert!(s(result, &["text"]).contains("stopped answering"));
+    assert_eq!(w.link(), w.local());
+    fs::remove_file(w.sandbox.join("volume-hangs")).unwrap();
+    w.ok(&["agent"]);
+    assert_eq!(w.link(), mount.join("dev-cache"));
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .cast_signed()
+}
+
+#[test]
+fn adapter_eject_force_asks_first_and_stops_only_what_its_token_covers() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    let ask = ["run", "eject-force", "--json", "--contract", "1"];
+    // This test started it: never stopped, so there is nothing to confirm.
+    let held = fs::File::create(mount.join("dev-cache/go-build/held")).unwrap();
+    let (code, lines) = w.adapter(&ask, None);
+    assert_eq!(code, 1, "{lines:?}");
+    let result = lines.last().unwrap();
+    assert_eq!(s(result, &["code"]), "held");
+    let me = i64::from(std::process::id());
+    let mine = result.get("holders").unwrap().as_array().unwrap();
+    assert!(mine.iter().any(|h| {
+        h.get("pid").and_then(Json::as_i64) == Some(me)
+            && h.get("stoppable").and_then(Json::as_bool) == Some(false)
+    }));
+    drop(held);
+
+    // A process only working in the volume is shown, and left running.
+    let mut worker = Command::new("/bin/sleep")
+        .arg("120")
+        .current_dir(mount.join("dev-cache/go-build"))
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (code, lines) = w.adapter(&ask, None);
+    assert_eq!(code, 0, "{lines:?}");
+    let [result] = &lines[..] else {
+        panic!("{lines:?}")
+    };
+    assert_eq!(s(result, &["outcome"]), "needs_confirmation");
+    let token = s(result, &["token"]).to_owned();
+    assert!(token.len() <= 256 && token.is_ascii(), "{token}");
+    let expires_at = result.get("expires_at").unwrap().as_i64().unwrap();
+    assert!(
+        (now_secs()..=now_secs() + 120).contains(&expires_at),
+        "{expires_at}"
+    );
+    let worker_pid = i64::from(worker.id());
+    let shown = result.get("holders").unwrap().as_array().unwrap();
+    assert!(
+        shown.iter().any(|h| {
+            h.get("pid").and_then(Json::as_i64) == Some(worker_pid)
+                && h.get("mode").and_then(Json::as_str) == Some("cwd")
+        }),
+        "{lines:?}"
+    );
+    // Asking changed nothing.
+    assert_eq!(w.link(), mount.join("dev-cache"));
+
+    // A token it did not hand out asks again.
+    let mut wrong = ask.to_vec();
+    wrong.extend(["--confirm", "00000000000000000000000000000000"]);
+    let (code, lines) = w.adapter(&wrong, None);
+    assert_eq!(code, 0);
+    assert_eq!(s(&lines[0], &["outcome"]), "needs_confirmation");
+    assert_ne!(s(&lines[0], &["token"]), token);
+
+    let mut confirmed = ask.to_vec();
+    confirmed.extend(["--confirm", &token]);
+    let (code, lines) = w.adapter(&confirmed, None);
+    assert_eq!(code, 0, "{lines:?}");
+    assert_eq!(s(lines.last().unwrap(), &["outcome"]), "done");
+    assert!(!mount.join(".dev-cache-volume").exists(), "unmounted");
+    assert!(worker.try_wait().unwrap().is_none(), "still running");
+    assert!(!w.sandbox.join("signals").exists(), "nothing signalled");
+    let state = agentwatch_state(&w);
+    assert_eq!(s(&state, &["last_action", "id"]), "eject-force");
+    assert_eq!(s(&state, &["last_action", "outcome"]), "done");
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+}
+
+#[test]
+fn adapter_cancel_stops_an_eject_waiting_for_open_files_and_points_the_link_back() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    let held = fs::File::create(mount.join("dev-cache/go-build/held")).unwrap();
+    let mut eject = w
+        .command(env!("CARGO_BIN_EXE_dev-cache"))
+        .arg("adapter")
+        .args(RUN_EJECT)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Off the volume, it waits for the open file.
+    let start = Instant::now();
+    while w.link() != w.local() {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "never moved the link"
+        );
+        sleep(Duration::from_millis(100));
+    }
+    let pid = eject.id().to_string();
+    let (code, lines) = w.adapter(
+        &["cancel", "--pid", &pid, "--json", "--contract", "1"],
+        None,
+    );
+    assert_eq!((code, s(&lines[0], &["outcome"])), (0, "done"), "{lines:?}");
+    let asked = Instant::now();
+    let status = eject.wait().unwrap();
+    // The contract's limit, from `done`.
+    assert!(
+        asked.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(status.code(), Some(130));
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut eject.stdout.take().unwrap(), &mut out).unwrap();
+    let last = Json::parse(out.lines().last().unwrap()).unwrap();
+    assert_eq!(s(&last, &["outcome"]), "cancelled", "{out}");
+    assert_eq!(w.link(), mount.join("dev-cache"), "pointed back");
+    let state = agentwatch_state(&w);
+    assert_eq!(s(&state, &["last_action", "outcome"]), "cancelled");
+    let marks = w.home.join("Library/Application Support/dev-cache/cancel");
+    assert_eq!(fs::read_dir(marks).unwrap().count(), 0, "its mark is gone");
+    // Nothing runs with that pid now.
+    let (code, lines) = w.adapter(
+        &["cancel", "--pid", &pid, "--json", "--contract", "1"],
+        None,
+    );
+    assert_eq!((code, s(&lines[0], &["code"])), (1, "not_running"));
+    drop(held);
+}
+
+#[test]
+fn adapter_eject_force_asks_again_for_a_holder_its_token_does_not_cover() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    let ask = ["run", "eject-force", "--json", "--contract", "1"];
+    // Shown: a process only working in the volume.
+    let mut worker = Command::new("/bin/sleep")
+        .arg("120")
+        .current_dir(mount.join("dev-cache/go-build"))
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (code, lines) = w.adapter(&ask, None);
+    assert_eq!(code, 0, "{lines:?}");
+    let token = s(&lines[0], &["token"]).to_owned();
+    // Not shown: a writer that starts after the answer, which the token
+    // does not let it stop.
+    let file = mount.join("dev-cache/go-build/late");
+    let mut writer = Command::new("/bin/sh")
+        .args(["-c", "exec 3>\"$0\"; exec /bin/sleep 120"])
+        .arg(&file)
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !file.exists() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        sleep(Duration::from_millis(50));
+    }
+    let mut confirmed = ask.to_vec();
+    confirmed.extend(["--confirm", &token]);
+    let (code, lines) = w.adapter(&confirmed, None);
+    assert_eq!(code, 0, "{lines:?}");
+    let result = lines.last().unwrap();
+    assert_eq!(s(result, &["outcome"]), "needs_confirmation", "{lines:?}");
+    assert_ne!(s(result, &["token"]), token);
+    let writer_pid = i64::from(writer.id());
+    assert!(
+        result
+            .get("holders")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| {
+                h.get("pid").and_then(Json::as_i64) == Some(writer_pid)
+                    && h.get("stoppable").and_then(Json::as_bool) == Some(true)
+            }),
+        "{lines:?}"
+    );
+    assert!(!w.sandbox.join("signals").exists(), "nothing signalled");
+    assert!(writer.try_wait().unwrap().is_none(), "the writer runs");
+    assert_eq!(w.link(), mount.join("dev-cache"), "pointed back");
+    for child in [&mut worker, &mut writer] {
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 }

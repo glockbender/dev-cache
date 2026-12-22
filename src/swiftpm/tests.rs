@@ -267,6 +267,63 @@ fn folders_of_recorded_packages_are_made_in_any_target() {
 }
 
 #[test]
+fn a_folder_that_cannot_be_made_is_logged_once_until_that_changes() {
+    let w = World::new();
+    let a = w.package("a");
+    let reg = Registry {
+        packages: vec![a.clone()],
+        ..Default::default()
+    };
+    reg.save(&RealFs, &w.paths).unwrap();
+    let local = w.dir.path().join("one");
+    let volume = w.dir.path().join("two");
+    // An agent's run: the local folder, then the volume's.
+    let run = || {
+        let before = log_text(&w).lines().count();
+        for target in [&local, &volume] {
+            ensure_folders(&w.ctx(), target, &state(true)).unwrap();
+        }
+        let log = log_text(&w);
+        log.lines()
+            .skip(before)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert!(run().is_empty());
+    // A file where the package's folder goes, in one target only.
+    let blocked = local.join(TOOL).join(folder_name(&a));
+    fs::remove_dir(&blocked).unwrap();
+    fs::write(&blocked, "x").unwrap();
+    let said = run();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains(&folder_name(&a)), "{said:?}");
+    assert!(run().is_empty(), "the same failure again");
+    fs::remove_file(&blocked).unwrap();
+    let said = run();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("every package has its folder in"));
+    assert!(!w.paths.swiftpm_folders_failed_file().exists());
+    // A record that cannot be read, the same way.
+    fs::write(w.paths.swiftpm_file(), "{").unwrap();
+    assert_eq!(run().len(), 2, "once for each target");
+    assert!(run().is_empty());
+    // What was logged cannot be written: that is logged, and tried again.
+    fs::remove_file(w.paths.swiftpm_folders_failed_file()).unwrap();
+    let fail_fs = FailFs(Steps::failing_at(0));
+    ensure_folders(&w.ctx_with(&fail_fs), &local, &state(true)).unwrap();
+    assert!(log_text(&w).contains("are logged again next time"));
+    assert_eq!(run().len(), 2);
+    // `disable` forgets it with the rest.
+    reg.save(&RealFs, &w.paths).unwrap();
+    unlink_all(&w.ctx()).unwrap();
+    assert!(!w.paths.swiftpm_folders_failed_file().exists());
+}
+
+fn log_text(w: &World) -> String {
+    fs::read_to_string(w.paths.log_file()).unwrap_or_default()
+}
+
+#[test]
 fn the_record_round_trips_and_an_empty_one_is_removed() {
     let w = World::new();
     assert_eq!(w.registry(), Registry::default());
@@ -514,6 +571,78 @@ fn the_line_an_earlier_version_wrote_unescaped_goes_too() {
 }
 
 #[test]
+fn remove_fails_when_git_cannot_tell_which_repository_a_worktree_is_of() {
+    let w = World::new();
+    let repo = repo(&w, "repo");
+    let linked = w.dir.path().join("linked");
+    git(&repo, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+    let linked = fs::canonicalize(&linked).unwrap();
+    w.ctx().save(&state(true)).unwrap();
+    Registry {
+        repos: vec![repo.clone()],
+        ..Default::default()
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    w.sys.git_stalls.set(true);
+    let e = run(&w.ctx(), Command::Remove, &linked).unwrap_err();
+    assert!(e.message().contains("git did not end"), "{e:?}");
+    assert_eq!(w.registry().repos, std::slice::from_ref(&repo));
+    // The recorded path itself needs no answer from git.
+    w.sys.git_stalls.set(true);
+    run(&w.ctx(), Command::Remove, &repo).unwrap();
+    assert!(w.registry().repos.is_empty());
+}
+
+#[test]
+fn unlink_keeps_the_exclude_line_when_git_cannot_tell_whose_it_is() {
+    let w = World::new();
+    let repo = repo(&w, "repo");
+    link(&w.ctx(), &mut w.registry(), &repo).unwrap();
+    let info = repo.join(".git/info/exclude");
+    let before = fs::read_to_string(&info).unwrap();
+    assert!(before.contains(EXCLUDE_MARK));
+    w.sys.git_stalls.set(true);
+    let (lines, _) = unlink(&w.ctx(), &mut w.registry(), &repo).unwrap();
+    assert!(
+        lines[0].contains("info/exclude kept: git did not end"),
+        "{lines:?}"
+    );
+    assert_eq!(fs::read_to_string(&info).unwrap(), before);
+    assert!(!pkg_build(&repo).exists());
+}
+
+#[test]
+fn git_gets_longer_only_where_add_and_link_fail_without_it() {
+    assert!(GIT_COMMAND_TIMEOUT > GIT_TIMEOUT);
+    let w = World::new();
+    let repo = repo(&w, "repo");
+    exclude(&w.ctx(), &repo).unwrap();
+    repository(&w.ctx(), &repo).unwrap();
+    let runs = w.sys.git_runs.take();
+    assert_eq!(runs.len(), 2);
+    assert!(
+        runs.iter().all(|(_, l)| *l == GIT_COMMAND_TIMEOUT),
+        "{runs:?}"
+    );
+    // The sweep holds the lock a switch waits for, and comes again.
+    Registry {
+        repos: vec![repo.clone()],
+        ..Default::default()
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    assert_eq!(sweep(&w.ctx(), &state(true)).linked, [repo]);
+    assert!(!w.sys.git_runs.borrow().is_empty());
+    // `disable` asks once for each package, and goes on without an answer.
+    let before = w.sys.git_runs.borrow().len();
+    unlink_all(&w.ctx()).unwrap();
+    let runs = w.sys.git_runs.take();
+    assert_eq!(runs.len(), before + 1);
+    assert!(runs.iter().all(|(_, l)| *l == GIT_TIMEOUT), "{runs:?}");
+}
+
+#[test]
 fn unlinking_all_removes_only_dev_caches_links_and_keeps_the_builds() {
     let w = World::new();
     let a = w.package("a");
@@ -523,9 +652,12 @@ fn unlinking_all_removes_only_dev_caches_links_and_keeps_the_builds() {
     // b's link was replaced by a build folder since.
     fs::create_dir_all(pkg_build(&b)).unwrap();
     let gone = w.dir.path().join("gone");
+    // A folder on the way to a package became a file.
+    let file = w.dir.path().join("file");
+    fs::write(&file, "x").unwrap();
     Registry {
         repos: vec![a.clone()],
-        packages: vec![a.clone(), b.clone(), gone],
+        packages: vec![file.join("p"), a.clone(), b.clone(), gone],
         ..Default::default()
     }
     .save(&RealFs, &w.paths)
@@ -941,6 +1073,42 @@ fn prune_keeps_a_package_whose_disk_is_away() {
     assert!(p.removed.is_empty(), "{p:?}");
     assert!(w.folder(&away).is_dir());
     assert_eq!(w.registry().packages, vec![away]);
+}
+
+#[test]
+fn prune_with_few_days_does_not_forget_a_package_whose_disk_is_away() {
+    let w = World::new();
+    let away = w.dir.path().join("Volumes/away/p");
+    fs::create_dir_all(w.folder(&away)).unwrap();
+    fs::write(w.folder(&away).join("build.db"), "x").unwrap();
+    Registry {
+        packages: vec![away.clone()],
+        ..Default::default()
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    let start = w.sys.now.get();
+    let prune = |days: u64| {
+        w.sys
+            .now
+            .set(start + Duration::from_secs(days * 86_400 + 1));
+        let mut p = Prune::new(0, false);
+        prune_swiftpm(&w.ctx(), &[w.paths.local_target().join(TOOL)], &mut p);
+        assert!(p.failed.is_empty(), "{p:?}");
+        p
+    };
+    // Its build goes at once, as asked; the package stays recorded.
+    let p = prune(0);
+    assert_eq!(p.removed.len(), 1);
+    assert!(!w.folder(&away).join("build.db").exists());
+    // Day 30 is the first that may forget it.
+    for day in [0, 1, 29] {
+        assert!(prune(day).removed.iter().all(|f| !f.package_gone));
+        assert_eq!(w.registry().packages, std::slice::from_ref(&away));
+        assert!(w.folder(&away).is_dir());
+    }
+    prune(30);
+    assert!(w.registry().packages.is_empty());
 }
 
 #[test]

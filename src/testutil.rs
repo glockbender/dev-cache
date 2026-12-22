@@ -428,6 +428,10 @@ pub struct FakeSys {
     pub kickstart: Cell<bool>,
     /// How often the agent was kickstarted.
     pub kickstarts: Cell<usize>,
+    /// Each `git` run's first argument and time limit.
+    pub git_runs: RefCell<Vec<(String, Duration)>>,
+    /// Makes the next `git` run fail as one that ran too long.
+    pub git_stalls: Cell<bool>,
 }
 
 impl FakeSys {
@@ -441,16 +445,13 @@ impl FakeSys {
 
     /// A fake with Go defaults under `home`.
     pub fn new(home: &Path, steps: Rc<Steps>) -> Self {
-        let mut go_defaults = BTreeMap::new();
-        go_defaults.insert(
-            "GOCACHE".to_owned(),
-            home.join("Library/Caches/go-build").display().to_string(),
-        );
-        go_defaults.insert(
-            "GOMODCACHE".to_owned(),
-            home.join("go/pkg/mod").display().to_string(),
-        );
-        go_defaults.insert("GOPATH".to_owned(), home.join("go").display().to_string());
+        let go_defaults = [
+            ("GOCACHE", "Library/Caches/go-build"),
+            ("GOMODCACHE", "go/pkg/mod"),
+            ("GOPATH", "go"),
+        ]
+        .map(|(key, dir)| (key.to_owned(), home.join(dir).display().to_string()))
+        .into();
         Self {
             steps,
             uuids: RefCell::default(),
@@ -530,6 +531,8 @@ impl FakeSys {
             notifications: RefCell::default(),
             kickstart: Cell::new(false),
             kickstarts: Cell::new(0),
+            git_runs: RefCell::default(),
+            git_stalls: Cell::new(false),
             open_after_signal: RefCell::default(),
             cancel_at_signal: Cell::new(false),
             file_at_signal: RefCell::default(),
@@ -643,6 +646,13 @@ impl Sys for FakeSys {
         self.step(&format!("launchctl unsetenv {var}"))?;
         self.launchctl.borrow_mut().remove(var);
         Ok(())
+    }
+    fn git_within(&self, dir: &Path, args: &[&str], limit: Duration) -> Result<String> {
+        self.git_runs.borrow_mut().push((args[0].to_owned(), limit));
+        if self.git_stalls.take() {
+            return Err(Error::new("git did not end within 10s"));
+        }
+        crate::sys::run_git(dir, args, limit)
     }
     fn agent_load(&self, _plist: &Path) -> Result<()> {
         self.step("agent load")?;

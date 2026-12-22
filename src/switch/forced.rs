@@ -27,7 +27,7 @@ use crate::lock;
 use crate::paths::Paths;
 use crate::state::State;
 use crate::sys::{Hold, Holder, Holders, Proc, ProcInfo};
-use crate::volume::Volume;
+use crate::volume::{self, Volume};
 
 /// The command, as logs and lines name it.
 const NAME: &str = "switch --force";
@@ -224,19 +224,65 @@ pub fn force(ctx: &Ctx<'_>, state: &State, volume: Volume, confirm: Confirm<'_>)
     })
 }
 
+/// What a forced switch that did not move the link onto the volume met,
+/// beyond its result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Met {
+    /// Nothing the result does not say.
+    Nothing,
+    /// A cancel.
+    Cancel,
+    /// The disk is no longer mounted: the result is the error that says so.
+    NoDisk,
+}
+
+/// The error of a forced switch whose disk went away after it was found
+/// ready, `why` being the step that failed for it.
+fn no_disk(ctx: &Ctx<'_>, why: Option<&Error>) -> Error {
+    let why = why.map_or_else(String::new, |e| format!(" ({})", e.message()));
+    let gone = no_disk_text(ctx);
+    let at = match current_link(ctx) {
+        Ok(Some(at)) => format!("; ~/dev-cache points to {}", at.display()),
+        _ => String::new(),
+    };
+    Error::new(format!("{gone}{why}{at}"))
+}
+
+/// What [`no_disk`] says first.
+fn no_disk_text(ctx: &Ctx<'_>) -> String {
+    format!(
+        "not switched: the {} disk is no longer mounted",
+        ctx.paths.volume_name()
+    )
+}
+
+/// What Agent Watch shows of the error `e` of a switch that met `met`, with
+/// what to do before unplugging the disk the link is on, if anything. That
+/// leaves no room for all of a missing disk's error, which says what matters
+/// first: only that stays.
+pub(crate) fn error_text(ctx: &Ctx<'_>, e: &Error, met: Met) -> String {
+    match agent::eject_note(ctx) {
+        None => e.message().to_owned(),
+        Some(note) if met == Met::NoDisk => adapter::with_note(&no_disk_text(ctx), &note),
+        Some(note) => adapter::with_note(e.message(), &note),
+    }
+}
+
 /// [`force()`] for the ready `volume`, recorded in Agent Watch's state file
 /// as its action [`ACTION`], whoever runs it, as eject records itself: at
 /// its start once it finds the link off the volume, and at its end in the
 /// write that records the switch. With the link on the volume nothing is
 /// moved, and only the switch is recorded. A cancel records nothing of the
-/// switch but what was stopped. `finish` returns the reply and what of it
-/// the state file records.
+/// switch but what was stopped. A disk that goes away meanwhile ends it in
+/// an error ([`Met::NoDisk`]), though the link then moved where it should
+/// without the disk: it was to go onto it. `finish` returns the reply and
+/// what of it the state file records.
 pub(crate) fn locked<T>(
     ctx: &Ctx<'_>,
     state: &State,
     volume: Volume,
     confirm: Confirm<'_>,
-    finish: impl FnOnce(Result<Switch>, bool) -> (T, Record),
+    finish: impl FnOnce(Result<Switch>, Met) -> (T, Record),
 ) -> T {
     let started_at = events::secs(ctx.sys.now());
     let action = |ended| adapter::Action {
@@ -265,8 +311,39 @@ pub(crate) fn locked<T>(
     // With the link where it goes, the switch is done, however late a
     // cancel came (during the flip, or the look for late builds after it):
     // recorded in full, as without one.
-    let done = matches!(&switched, Ok(s) if !matches!(s.outcome, Outcome::Deferred(_)));
-    let cancelled = !done && ctx.sys.cancelled();
+    let ended = matches!(&switched, Ok(s) if !matches!(s.outcome, Outcome::Deferred(_)));
+    let left = matches!(&switched, Ok(s) if s.volume == Volume::Absent);
+    let done = ended && !left;
+    let cancelled = !ended && ctx.sys.cancelled();
+    let met = if cancelled {
+        Met::Cancel
+    } else if left || !ended && volume::none_listed(ctx.fs, &ctx.paths) {
+        Met::NoDisk
+    } else {
+        Met::Nothing
+    };
+    if let Ok(s) = &switched {
+        if ended || met == Met::Nothing {
+            note(ctx, s, By::Terminal);
+        } else {
+            // Refused after its recovery (a build started during it, or a
+            // holder outlived the stop): the flag is gone, so no later run
+            // recovers again and records it. The same goes for a detach no
+            // run noticed. That the switch waits is not recorded: cancelled
+            // or without its disk, it does not.
+            eject::note_stopped(ctx, &stopped);
+            super::note_recovery(ctx, s);
+        }
+    }
+    let switched = match switched {
+        Err(e) if met == Met::NoDisk => Err(no_disk(ctx, Some(&e))),
+        // Put off: by builds, which hold nothing any more, or by an `lsof`
+        // that failed.
+        Ok(s) if met == Met::NoDisk && !left => {
+            Err(no_disk(ctx, s.lsof_failed.map(Error::new).as_ref()))
+        }
+        switched => switched,
+    };
     let lines = Switch::told;
     let (outcome, text) = match &switched {
         Ok(s) if done => ("done", lines(s)),
@@ -274,29 +351,26 @@ pub(crate) fn locked<T>(
         Ok(s) if s.lsof_failed.is_some() => ("failed", lines(s)),
         Ok(s) => ("refused", lines(s)),
         Err(e) => {
-            let text = agent::eject_note(ctx).map_or_else(
-                || e.message().to_owned(),
-                |note| adapter::with_note(e.message(), &note),
-            );
-            (if cancelled { "cancelled" } else { "failed" }, text)
+            let outcome = match met {
+                Met::Nothing => "failed",
+                Met::Cancel => "cancelled",
+                Met::NoDisk => "refused",
+            };
+            (outcome, error_text(ctx, e, met))
         }
     };
     let mut update = if cancelled {
-        if let Ok(s) = &switched {
-            eject::note_stopped(ctx, &stopped);
-            // Refused after its recovery (a build started during it, or a
-            // holder outlived the stop): the flag is gone, so no later run
-            // recovers again and records it.
-            super::note_recovery(ctx, s);
-        }
         adapter::Update::default()
     } else {
-        if let Ok(s) = &switched {
-            note(ctx, s, By::Terminal);
-        }
         recorded(ctx, state, &switched)
     };
-    let (reply, record) = finish(switched, cancelled);
+    // Recorded above as the move off the disk that it was.
+    let switched = if left {
+        Err(no_disk(ctx, None))
+    } else {
+        switched
+    };
+    let (reply, record) = finish(switched, met);
     if let Some(previous) = previous {
         match record {
             // Asked again having stopped and moved nothing: the previous

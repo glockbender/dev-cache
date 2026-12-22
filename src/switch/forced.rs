@@ -215,7 +215,12 @@ pub fn force(ctx: &Ctx<'_>, state: &State, volume: Volume, confirm: Confirm<'_>)
         return refused;
     }
     locked(ctx, state, volume, confirm, |switched, _| {
-        (switched, Record::Outcome)
+        // Told with what is still to be done; a terminal cuts nothing.
+        let told = switched.map_err(|e| match agent::eject_note(ctx) {
+            Some(note) => e.with_note(&note),
+            None => e,
+        });
+        (told, Record::Outcome)
     })
 }
 
@@ -268,8 +273,13 @@ pub(crate) fn locked<T>(
         Ok(s) if cancelled => ("cancelled", lines(s)),
         Ok(s) if s.lsof_failed.is_some() => ("failed", lines(s)),
         Ok(s) => ("refused", lines(s)),
-        Err(e) if cancelled => ("cancelled", e.message().to_owned()),
-        Err(e) => ("failed", e.message().to_owned()),
+        Err(e) => {
+            let text = agent::eject_note(ctx).map_or_else(
+                || e.message().to_owned(),
+                |note| adapter::with_note(e.message(), &note),
+            );
+            (if cancelled { "cancelled" } else { "failed" }, text)
+        }
     };
     let mut update = if cancelled {
         if let Ok(s) = &switched {
@@ -286,11 +296,6 @@ pub(crate) fn locked<T>(
         }
         recorded(ctx, state, &switched)
     };
-    // Recorded above as it was; told with what is still to be done.
-    let switched = switched.map_err(|e| match agent::eject_note(ctx) {
-        Some(note) => e.with_note(&note),
-        None => e,
-    });
     let (reply, record) = finish(switched, cancelled);
     if let Some(previous) = previous {
         match record {

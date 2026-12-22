@@ -785,6 +785,13 @@ fn init_yes_takes_no_disk_in_place_of_the_one_recorded() {
     let r = execute(&ctx, &parsed("init --yes --json"), &Script::new(false, &[])).unwrap();
     assert!(!marker.exists());
     assert_eq!(uuid().as_deref(), Some("U"));
+    // Nothing says to run `init` to adopt it, which `--yes` just did not.
+    assert!(
+        !format!("{:?}{:?}", r.lines, r.json).contains("to adopt it"),
+        "{:?}\n{:?}",
+        r.lines,
+        r.json
+    );
     let volume = r.json.get("volume").unwrap();
     assert_eq!(volume.get("state").unwrap().as_str(), Some("unmarked"));
     assert!(

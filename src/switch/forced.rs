@@ -219,10 +219,14 @@ pub(crate) fn locked<T>(
     });
     let (switched, stopped) = switch(ctx, state, volume, confirm);
     let ended_at = events::secs(ctx.sys.now());
-    let cancelled = ctx.sys.cancelled();
+    // With the link where it goes, the switch is done, however late a
+    // cancel came (during the flip, or the look for late builds after it):
+    // recorded in full, as without one.
+    let done = matches!(&switched, Ok(s) if !matches!(s.outcome, Outcome::Deferred(_)));
+    let cancelled = !done && ctx.sys.cancelled();
     let lines = |s: &Switch| s.lines().join("; ");
     let (outcome, text) = match &switched {
-        Ok(s) if !matches!(s.outcome, Outcome::Deferred(_)) => ("done", lines(s)),
+        Ok(s) if done => ("done", lines(s)),
         Ok(s) if cancelled => ("cancelled", lines(s)),
         Ok(s) if s.lsof_failed.is_some() => ("failed", lines(s)),
         Ok(s) => ("refused", lines(s)),

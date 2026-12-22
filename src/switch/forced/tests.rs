@@ -678,3 +678,56 @@ fn a_cancel_starts_no_look_and_no_recovery() {
     assert_eq!(w.link(), Some(w.paths.local_target()));
     assert!(dirty_flag(&w.mount()).exists(), "not recovered");
 }
+
+/// Cancels every look from the moment the link moves to `to`.
+struct CancelAtFlip<'a> {
+    sys: &'a FakeSys,
+    to: PathBuf,
+}
+
+impl crate::fs::Fs for CancelAtFlip<'_> {
+    fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+        RealFs.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+        if target == self.to {
+            self.sys.cancel_from.set(Some(0));
+        }
+        RealFs.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.remove_dir_all(path)
+    }
+}
+
+#[test]
+fn a_cancel_once_the_link_moved_records_the_switch_in_full() {
+    let w = World::new();
+    w.state.save(&RealFs, &w.paths).unwrap();
+    w.cargo_building();
+    let fs = CancelAtFlip {
+        sys: &w.sys,
+        to: w.external(),
+    };
+    let ctx = Ctx { fs: &fs, ..w.ctx() };
+    let asked = Cell::new(0);
+    let s = force(&ctx, &w.state, w.ready(), &answering(true, &asked)).unwrap();
+    assert_eq!(s.outcome, Outcome::Flipped);
+    assert_eq!(w.link(), Some(w.external()));
+    assert_eq!(w.sys.cancel_from.get(), Some(0), "cancelled at the flip");
+    // Recorded as without the cancel: the event naming what was stopped,
+    // and the action done.
+    let ev = w.events();
+    let text = &ev.last(Kind::Attached).unwrap().text;
+    assert!(text.contains("which stopped cargo (7)"), "{text}");
+    let doc = Json::parse(&std::fs::read_to_string(w.paths.adapter_state_file()).unwrap()).unwrap();
+    let action = doc.get("last_action").unwrap();
+    assert_eq!(action.get("outcome").and_then(Json::as_str), Some("done"));
+    assert_eq!(doc.get("held_by"), Some(&Json::Null));
+}

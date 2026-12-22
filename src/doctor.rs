@@ -174,7 +174,7 @@ pub struct Repaired {
 
 /// The repairs of `doctor --fix`, with the lock held.
 ///
-/// They are the switch as `by` switches, each tool, the LaunchAgent (a stopped one stays stopped) and
+/// They are the switch as `by` switches, each tool, the LaunchAgent (a stopped one stays stopped for the agent, a person's loads it) and
 /// SwiftPM's links. `stop` is asked between the steps whether to end there.
 ///
 /// # Errors
@@ -211,7 +211,12 @@ pub fn repair_locked(ctx: &Ctx<'_>, by: switch::By, stop: &dyn Fn() -> bool) -> 
     if stop() {
         return Ok(Repaired { fixed, done: false });
     }
-    if agent::install(ctx)? {
+    // A person's `--fix` loads a LaunchAgent `adapter stop` stopped, as it
+    // loads one that is not loaded; Agent Watch's `repair` keeps it stopped.
+    if by == switch::By::Terminal && agent::forget_stop(ctx)? {
+        agent::install(ctx)?;
+        fixed.push("the LaunchAgent `dev-cache adapter stop` stopped is loaded again".to_owned());
+    } else if agent::install(ctx)? {
         fixed.push(if agent::stopped(ctx) {
             "the stopped LaunchAgent is now this copy's; it stays stopped".to_owned()
         } else {
@@ -455,8 +460,8 @@ fn agent_checks(ctx: &Ctx<'_>) -> Vec<Check> {
 
 /// What `doctor` says of a LaunchAgent `adapter stop` stopped.
 pub const STOPPED: &str = "stopped by `dev-cache adapter stop`: the link does not follow the disk \
-     until it starts (`dev-cache adapter start --json --contract 1`); before unplugging the disk, \
-     run `dev-cache eject`";
+     until it starts again (`dev-cache doctor --fix` starts it); before unplugging the disk, run \
+     `dev-cache eject`";
 
 fn signature_check(ctx: &Ctx<'_>) -> Check {
     let exe = ctx.exe.display();
@@ -1339,7 +1344,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_agent_is_a_warning_that_init_and_fix_keep() {
+    fn a_stopped_agent_is_a_warning_that_init_and_fix_load_again() {
         let (_d, paths, sys) = setup();
         let ctx = Ctx {
             paths,
@@ -1358,29 +1363,24 @@ mod tests {
         let agent = d.checks.iter().find(|c| c.name == "LaunchAgent").unwrap();
         assert_eq!((agent.level, agent.detail.as_str()), (Level::Warn, STOPPED));
         assert!(!d.checks.iter().any(|c| c.name == "LaunchAgent file"));
-        // `--fix` and `init` repair the rest and keep it stopped.
+        // Agent Watch's repair fixes the rest and keeps it stopped, taking
+        // it over for another copy.
         sys.go_file.borrow_mut().remove("GOCACHE");
-        let d = run(&ctx, true).unwrap();
-        assert!(d.healthy(), "{:#?}", d.checks);
-        assert!(agent::stopped(&ctx) && !sys.loaded.get());
-        assert!(
-            !d.fixed.iter().any(|f| f.contains("LaunchAgent")),
-            "{:?}",
-            d.fixed
-        );
-        let report = init(&ctx, &options).unwrap();
-        assert!(report.agent_stopped && agent::stopped(&ctx) && !sys.loaded.get());
-        assert!(report.lines().last().unwrap().contains("adapter start"));
-        // Another copy's `--fix` takes the stopped service over, stopped.
         let other = Ctx {
             exe: PathBuf::from("/y"),
             ..ctx
         };
-        let d = run(&other, true).unwrap();
+        let r = repair_locked(&other, switch::By::Agent, &|| false).unwrap();
         assert!(
-            d.fixed.iter().any(|f| f.contains("stays stopped")),
+            r.done
+                && r.fixed
+                    .iter()
+                    .any(|f| f.contains("GOCACHE") || f.contains("go-build"))
+        );
+        assert!(
+            r.fixed.iter().any(|f| f.contains("stays stopped")),
             "{:?}",
-            d.fixed
+            r.fixed
         );
         assert!(agent::stopped(&other) && !sys.loaded.get());
         // A stop that left its job loaded is still a warning.
@@ -1389,8 +1389,21 @@ mod tests {
         let agent = d.checks.iter().find(|c| c.name == "LaunchAgent").unwrap();
         assert_eq!(agent.level, Level::Warn);
         assert!(agent.detail.contains("until logout"), "{}", agent.detail);
+        // A person's `--fix` and `init` load it again, as they load one that
+        // is not loaded.
+        sys.loaded.set(false);
+        let d = run(&other, true).unwrap();
+        assert!(d.healthy(), "{:#?}", d.checks);
+        assert!(!agent::stopped(&other) && sys.loaded.get());
+        assert!(
+            d.fixed.iter().any(|f| f.contains("loaded again")),
+            "{:?}",
+            d.fixed
+        );
+        agent::stop(&other).unwrap();
+        let report = init(&other, &options).unwrap();
+        assert!(report.agent_changed && !agent::stopped(&other) && sys.loaded.get());
         // Started again, a missing job is a failure again.
-        agent::start(&other).unwrap();
         sys.loaded.set(false);
         let d = run(&other, false).unwrap();
         assert!(!d.healthy());

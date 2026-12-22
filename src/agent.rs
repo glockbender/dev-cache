@@ -177,16 +177,23 @@ fn record_stop(ctx: &Ctx<'_>) -> Result<()> {
         .map_err(|e| Error::io("write", &file, &e))
 }
 
-/// Removes the stop record, if there is one.
-fn forget_stop(ctx: &Ctx<'_>) -> Result<()> {
+/// Removes the stop record, if there is one, and returns whether there was.
+///
+/// A person's `init` and `doctor --fix` call it before [`install`]: they
+/// load a stopped LaunchAgent, as they load one that is not loaded, where
+/// Agent Watch's `setup` and `repair` keep it stopped.
+///
+/// # Errors
+/// When the record cannot be removed.
+pub fn forget_stop(ctx: &Ctx<'_>) -> Result<bool> {
     let file = ctx.paths.service_stopped();
     match ctx.fs.remove_file(&file) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::io("remove", &file, &e)),
         Ok(()) => {
             ctx.log(&format!("removed {}", file.display()));
-            Ok(())
+            Ok(true)
         }
-        Err(_) => Ok(()),
+        Err(_) => Ok(false),
     }
 }
 
@@ -368,7 +375,7 @@ pub fn remove(ctx: &Ctx<'_>) -> Result<()> {
     let plist = ctx.paths.agent_plist();
     match ctx.fs.remove_file(&plist) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::io("remove", &plist, &e)),
-        _ => forget_stop(ctx),
+        _ => forget_stop(ctx).map(drop),
     }
 }
 

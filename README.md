@@ -91,9 +91,9 @@ lines and ends with a result; DESIGN.md describes them. Besides `describe`,
 - `repair` does what `dev-cache doctor --fix` does, and `uninstall` what
   `dev-cache uninstall` does.
 - `stop` unloads the LaunchAgent and removes its property list, so
-  `~/dev-cache` stops following the disk. It stays stopped through `init`,
-  `doctor --fix`, `setup`, `repair` and new logins, until `start`;
-  `doctor` shows a warning. Run `dev-cache eject` before you unplug a disk
+  `~/dev-cache` stops following the disk. It stays stopped through `setup`,
+  `repair` and new logins, until `start`, or until you run `dev-cache init`
+  or `dev-cache doctor --fix`; `doctor` shows a warning. Run `dev-cache eject` before you unplug a disk
   that the link still points to.
 - `start` loads the LaunchAgent again, or starts a run when it is loaded.
 

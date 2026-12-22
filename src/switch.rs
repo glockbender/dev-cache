@@ -1133,9 +1133,9 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool) {
 /// after it, which record nothing else of the switch, though recently
 /// written files were deleted.
 pub(crate) fn note_recovery(ctx: &Ctx<'_>, s: &Switch) {
-    let Some(r) = &s.recovery else {
+    if s.recovery.is_none() {
         return;
-    };
+    }
     watch::guarded(|| {
         let mut ev = Events::load(ctx.fs, &ctx.paths);
         if ev.from_newer_version() {
@@ -1143,7 +1143,7 @@ pub(crate) fn note_recovery(ctx: &Ctx<'_>, s: &Switch) {
             return;
         }
         let now = events::secs(ctx.sys.now());
-        record_recovery(&mut ev, r, now, ctx.paths.volume_name());
+        record_recovered(&mut ev, s, now, ctx.paths.volume_name());
         ev.notify(ctx);
         if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
             ctx.log(&format!("could not record the recovery: {e}"));
@@ -1151,24 +1151,14 @@ pub(crate) fn note_recovery(ctx: &Ctx<'_>, s: &Switch) {
     });
 }
 
-fn record_recovery(ev: &mut Events, r: &recovery::Report, now: i64, name: &str) {
-    ev.record(
-        now,
-        Kind::Recovered,
-        format!(
-            "{name} was not ejected cleanly: {} recently written files deleted.",
-            r.recent
-        ),
-    );
-}
-
-/// [`note`] for a volume that is ready; returns the situation.
-fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) -> &'static str {
+/// Records the recovery the switch `s` ran, if any, after the detach it
+/// follows when no run noticed that (`s.reattached`) and no deferral since
+/// recorded it: `recovered_at` goes with the detach's record.
+fn record_recovered(ev: &mut Events, s: &Switch, now: i64, name: &str) {
     let was_deferred = ev
         .situation
         .as_deref()
         .is_some_and(|s| s.starts_with("deferred"));
-    let lsof_was_failing = ev.situation.as_deref() == Some("deferred-lsof");
     if s.reattached && !was_deferred {
         ev.record(
             now,
@@ -1180,8 +1170,25 @@ fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) 
         );
     }
     if let Some(r) = &s.recovery {
-        record_recovery(ev, r, now, name);
+        ev.record(
+            now,
+            Kind::Recovered,
+            format!(
+                "{name} was not ejected cleanly: {} recently written files deleted.",
+                r.recent
+            ),
+        );
     }
+}
+
+/// [`note`] for a volume that is ready; returns the situation.
+fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) -> &'static str {
+    let was_deferred = ev
+        .situation
+        .as_deref()
+        .is_some_and(|s| s.starts_with("deferred"));
+    let lsof_was_failing = ev.situation.as_deref() == Some("deferred-lsof");
+    record_recovered(ev, s, now, name);
     match &s.outcome {
         Outcome::Deferred(busy) => {
             // A deferral that a failed lsof starts or stops holding is
@@ -1395,8 +1402,9 @@ fn apply_with(
 }
 
 /// `e`, ending the switch `s`, once its recovery, if it ran one, is
-/// recorded: the flag is gone by then, so no later run recovers again and
-/// records what this one deleted.
+/// recorded: nothing else records what it deleted, and once the flag is
+/// gone no later run recovers again (one whose flag could not be removed
+/// recovers again, and records that recovery in its turn).
 fn unrecorded(ctx: &Ctx<'_>, s: &Switch, e: Error) -> Error {
     note_recovery(ctx, s);
     e
@@ -2461,6 +2469,9 @@ mod tests {
         let ev = Events::load(&RealFs, &w.paths);
         let text = &ev.last(Kind::Recovered).expect("recovery recorded").text;
         assert!(text.contains("recently written files deleted"), "{text}");
+        // After the detach no run noticed, which goes with it.
+        assert!(ev.last(Kind::Detached).is_some());
+        assert!(ev.unclean.as_ref().unwrap().recovered_at.is_some());
         assert_eq!(w.link(), Some(w.paths.local_target()));
         let s = w.switch_at(t0 + 2 * HOUR + MIN, w.ready()).unwrap();
         assert_eq!(s.outcome, Outcome::Flipped);

@@ -852,6 +852,10 @@ fn a_cancel_that_defers_it_after_the_recovery_records_what_it_deleted() {
         build: true,
         stopped_then: Cell::new(None),
     };
+    // A detach a run noticed: the recovery's time goes with it.
+    let mut ev = w.events();
+    ev.record(1, Kind::Detached, "detached");
+    ev.save(&RealFs, &w.paths).unwrap();
     let ctx = Ctx { fs: &fs, ..w.ctx() };
     let cancelled = |_: &[Holding]| {
         w.sys.cancel_from.set(Some(0));
@@ -864,6 +868,7 @@ fn a_cancel_that_defers_it_after_the_recovery_records_what_it_deleted() {
     let ev = w.events();
     let text = &ev.last(Kind::Recovered).expect("recovery recorded").text;
     assert!(text.contains("recently written files deleted"), "{text}");
+    assert!(ev.unclean.as_ref().unwrap().recovered_at.is_some());
 }
 
 #[test]

@@ -496,10 +496,13 @@ fn init_choices(
             .sys
             .volume_uuid(mount)
             .unwrap_or_else(|_| "unknown".to_owned());
+        let instead = recorded_uuid(ctx, state).map_or_else(String::new, |old| {
+            format!(" in place of the disk set up before (UUID {old}),")
+        });
         options.adopt_volume = yes(&ask(
             prompt,
             &format!(
-                "Use {} (UUID {uuid}) as the dev-cache volume and mark it? [y/N] ",
+                "Use {} (UUID {uuid}) as the dev-cache volume{instead} and mark it? [y/N] ",
                 mount.display()
             ),
         )?);
@@ -549,6 +552,13 @@ fn tools_report() -> Report {
     Report::ok(lines, json)
 }
 
+/// The UUID the settings record for the volume of this name.
+fn recorded_uuid<'a>(ctx: &Ctx<'_>, state: Option<&'a State>) -> Option<&'a str> {
+    state
+        .filter(|s| s.volume_name == ctx.paths.volume_name())
+        .and_then(|s| s.volume_uuid.as_deref())
+}
+
 fn nothing_changed() -> Report {
     Report::ok(
         vec!["nothing changed".to_owned()],
@@ -571,7 +581,10 @@ fn init_cmd(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<Rep
         InitOptions {
             enable: enable.clone(),
             disable: disable.clone(),
-            adopt_volume: true,
+            // Marking takes the disk in place of one recorded, which may
+            // only be away while an unrelated disk of the name is attached:
+            // that takes a person's answer to a question naming both.
+            adopt_volume: recorded_uuid(ctx, state.as_ref()).is_none(),
         }
     } else if prompt.interactive() {
         match init_choices(ctx, prompt, state.as_ref(), command)? {

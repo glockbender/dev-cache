@@ -761,3 +761,40 @@ fn the_agent_logs_and_prints_a_sweep_failure_once() {
     let failed = second.json.get("swiftpm").unwrap().get("failed").unwrap();
     assert_eq!(failed.as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn init_yes_takes_no_disk_in_place_of_the_one_recorded() {
+    use crate::testutil::Mounted;
+    let w = World::new();
+    let mount = w.paths.volumes_dir().join("devcache");
+    std::fs::create_dir_all(&mount).unwrap();
+    w.sys
+        .uuids
+        .borrow_mut()
+        .insert(mount.clone(), "U".to_owned());
+    let on = Mounted(mount.clone());
+    let ctx = Ctx { fs: &on, ..w.ctx() };
+    let uuid = || State::load(&RealFs, &w.paths).unwrap().unwrap().volume_uuid;
+    let marker = mount.join(crate::paths::MARKER_NAME);
+    execute(&ctx, &parsed("init --yes"), &Script::new(false, &[])).unwrap();
+    assert_eq!(uuid().as_deref(), Some("U"));
+    // The disk recorded is away; an unrelated one of the name, unmarked,
+    // is attached. `--yes` leaves it alone.
+    std::fs::remove_file(&marker).unwrap();
+    w.sys.uuids.borrow_mut().insert(mount, "V".to_owned());
+    execute(&ctx, &parsed("init --yes"), &Script::new(false, &[])).unwrap();
+    assert!(!marker.exists());
+    assert_eq!(uuid().as_deref(), Some("U"));
+    // A person answering the question that names both takes it.
+    let script = Script::new(true, &["", "y", "y"]);
+    execute(&ctx, &parsed("init"), &script).unwrap();
+    assert!(
+        script.asked.borrow().iter().any(|q| q.contains(
+            "(UUID V) as the dev-cache volume in place of the disk set up before (UUID U),"
+        )),
+        "{:?}",
+        script.asked.borrow()
+    );
+    assert!(marker.exists());
+    assert_eq!(uuid().as_deref(), Some("V"));
+}

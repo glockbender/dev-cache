@@ -1631,3 +1631,23 @@ fn a_disk_the_settings_no_longer_name_is_left_with_repair() {
     let link = std::fs::read_link(w.paths().link()).unwrap();
     assert!(!link.starts_with(&mount), "{}", link.display());
 }
+
+#[test]
+fn setup_names_the_ways_on_from_a_disk_whose_uuid_cannot_be_read() {
+    let w = World::new();
+    let sys = w.sys();
+    let mount = w.mount(&sys, false);
+    w.access("granted");
+    sys.uuids.borrow_mut().clear();
+    let out = w.setup(&["go-build"], &mount, &sys);
+    assert_eq!(ended(&out), (1, "failed", None));
+    for way in [
+        "`diskutil info`",
+        "detach it",
+        "another volume",
+        "(no uuid)",
+    ] {
+        assert!(text(&out).contains(way), "{way}: {}", text(&out));
+    }
+    assert!(w.state().is_none());
+}

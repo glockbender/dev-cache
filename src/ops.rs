@@ -386,6 +386,9 @@ pub enum Adopt {
     /// Unasked (`--yes`): only where no UUID is recorded for the name, or
     /// the disk is the one recorded and lost its marker.
     Unasked,
+    /// Only the disk of this UUID, recorded when a person was asked nothing
+    /// about it, and only while it still is the one recorded.
+    Recorded(String),
     /// A person's yes to the disk of this UUID.
     Asked(String),
 }
@@ -553,9 +556,17 @@ fn adoption(
 ) -> Result<Option<std::result::Result<String, LeftUnmarked>>> {
     Ok(Some(match (adopt, state.volume_uuid.as_deref()) {
         (Adopt::No, _) => return Ok(None),
+        (Adopt::Recorded(then), now) if now != Some(then.as_str()) => {
+            return Err(Error::new(
+                "the settings changed while `dev-cache init` waited: they name another disk, or \
+                 none. Nothing was changed. Run `dev-cache init` again",
+            ));
+        }
         // The first one: its UUID it must have.
-        (Adopt::Unasked, None) => Ok(ctx.sys.volume_uuid(mount).map_err(|e| no_uuid(mount, &e))?),
-        (Adopt::Unasked, Some(old)) => match ctx.sys.volume_uuid(mount) {
+        (Adopt::Unasked | Adopt::Recorded(_), None) => {
+            Ok(ctx.sys.volume_uuid(mount).map_err(|e| no_uuid(mount, &e))?)
+        }
+        (Adopt::Unasked | Adopt::Recorded(_), Some(old)) => match ctx.sys.volume_uuid(mount) {
             Ok(uuid) if uuid == old => Ok(uuid),
             Ok(_) => Err(LeftUnmarked::Replaces(old.to_owned())),
             Err(e) => Err(LeftUnmarked::UuidUnreadable(e.message().to_owned())),

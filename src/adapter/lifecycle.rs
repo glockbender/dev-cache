@@ -686,7 +686,14 @@ fn setup_locked(
                     takes.replaces = expected.filter(|old| *old != uuid).map(str::to_owned);
                     takes.mark = Some((mount, uuid));
                 }
-                Err(e) => return failed(&e),
+                // Why comes last: Agent Watch cuts a long text.
+                Err(e) => {
+                    return failed(&Error::new(format!(
+                        "Cannot use {}: its UUID cannot be read. Check it with `diskutil info`, \
+                         detach it or name another volume, then set up again ({e})",
+                        mount.display()
+                    )));
+                }
             },
             // Foreign only for the UUID recorded: the answers name it.
             Volume::Foreign { .. } if expected.is_some() => {

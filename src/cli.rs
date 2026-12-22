@@ -515,13 +515,12 @@ fn init_choices(
                     options.adopt = Adopt::Asked(uuid);
                 }
             }
-            // No disk a yes could name. Unasked, `init` marks only the disk
-            // recorded, should its UUID be read by then, and otherwise says
-            // why it left this one alone.
-            Err(_) if recorded.is_some() => options.adopt = Adopt::Unasked,
-            // With none recorded it would mark whatever disk it finds under
-            // the lock, attached since the first look: nobody agreed to it.
-            Err(e) => return Err(ops::no_uuid(mount, &e)),
+            // No disk a yes could name: `init` may mark the one recorded,
+            // should its UUID be read by then, and no other.
+            Err(e) => match recorded {
+                Some(uuid) => options.adopt = Adopt::Recorded(uuid.to_owned()),
+                None => return Err(ops::no_uuid(mount, &e)),
+            },
         }
     }
     let plan = format!(

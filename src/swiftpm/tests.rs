@@ -608,9 +608,12 @@ fn unlinking_all_removes_only_dev_caches_links_and_keeps_the_builds() {
     // b's link was replaced by a build folder since.
     fs::create_dir_all(pkg_build(&b)).unwrap();
     let gone = w.dir.path().join("gone");
+    // A folder on the way to a package became a file.
+    let file = w.dir.path().join("file");
+    fs::write(&file, "x").unwrap();
     Registry {
         repos: vec![a.clone()],
-        packages: vec![a.clone(), b.clone(), gone],
+        packages: vec![file.join("p"), a.clone(), b.clone(), gone],
         ..Default::default()
     }
     .save(&RealFs, &w.paths)

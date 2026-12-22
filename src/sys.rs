@@ -703,7 +703,12 @@ pub trait Sys {
 
     /// `secs` seconds since 1970 as the time of day on this Mac's clock,
     /// `HH:MM:SS`; `None` when it cannot be told.
-    fn local_clock(&self, secs: i64) -> Option<String>;
+    fn local_clock(&self, secs: i64) -> Option<String> {
+        self.local_clock_within(secs, CLOCK_TIMEOUT)
+    }
+
+    /// [`Self::local_clock`], given up after `limit`.
+    fn local_clock_within(&self, secs: i64, limit: Duration) -> Option<String>;
 
     /// Shows a macOS notification and does not wait for it.
     ///
@@ -1710,12 +1715,12 @@ impl Sys for RealSys {
         self.process_elapsed(pid).ok().flatten()
     }
 
-    fn local_clock(&self, secs: i64) -> Option<String> {
+    fn local_clock_within(&self, secs: i64, limit: Duration) -> Option<String> {
         // The standard library knows no time zone; date does.
         let out = run_within(
             Path::new("/bin/date"),
             &["-r", &secs.to_string(), "+%H:%M:%S"],
-            CLOCK_TIMEOUT,
+            limit,
         )
         .ok()?;
         let clock = String::from_utf8_lossy(&out.stdout).trim().to_owned();

@@ -270,6 +270,35 @@ fn each_way_to_end_pairs_its_exit_code_with_its_outcome_and_code() {
 }
 
 #[test]
+fn describe_declares_the_agent_hook() {
+    let out = World::new().run(&["describe", "--json", "--contract", "1"]);
+    let d = &out.lines[0];
+    // The agent hook, optional, as the contract's version 1 has it: both
+    // triggers, `dev-cache hook`, at most 5 s, its note reaching the agent.
+    let hook = d.get("agent_hook").unwrap();
+    let words = |key: &str| -> Vec<&str> {
+        hook.get(key)
+            .and_then(Json::as_array)
+            .unwrap()
+            .iter()
+            .map(|w| w.as_str().unwrap())
+            .collect()
+    };
+    assert_eq!(words("triggers"), ["tool_failure", "turn_start"]);
+    assert_eq!(words("arguments"), [crate::hook::ARG]);
+    assert!(words("arguments").iter().all(|a| {
+        (1..=32).contains(&a.len())
+            && a.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }));
+    assert_eq!(hook.get("timeout"), Some(&Json::Int(5)));
+    assert!(crate::hook::DEADLINE < std::time::Duration::from_secs(5));
+    assert_eq!(hook.get("output_reaches_agent"), Some(&Json::Bool(true)));
+    assert_eq!(hook.get("optional"), Some(&Json::Bool(true)));
+    assert!(!field(hook, "purpose").unwrap().is_empty());
+}
+
+#[test]
 fn describe_names_the_programs_it_found_by_their_files() {
     let mut w = World::new();
     let bin = w.dir.path().join("bin");
@@ -334,12 +363,11 @@ fn describe_names_the_programs_it_found_by_their_files() {
     assert_eq!(actions[4].get("may_stop_processes"), None);
     assert_eq!(actions[4].get("deferrable"), None);
     // The access step `grant-access` takes, and setup's questions (see the
-    // lifecycle's tests). The hook is optional, and left out.
+    // lifecycle's tests).
     let access = d.get("access").unwrap();
     assert_eq!(field(access, "kind"), Some("removable_volumes"));
     assert_eq!(field(access, "title"), Some("Access to removable volumes"));
     assert!(d.get("setup").unwrap().get("questions").is_some());
-    assert!(d.get("agent_hook").is_none());
     let reqs = d.get("requirements").unwrap().as_array().unwrap();
     let by = |name: &str| {
         reqs.iter()

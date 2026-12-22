@@ -46,6 +46,9 @@ Commands:
                      what still holds it (after a confirmation, or with
                      --yes)
   status             where ~/dev-cache points and why
+  hook               the agent hook Agent Watch installs: reads the hook's
+                     JSON on stdin, tells the agent once when errors come
+                     from the cache disk, always exits 0
   doctor [--fix]     check (and repair) the whole setup
   prune [--older-than DAYS] [--dry-run]
                      remove Cargo and SwiftPM build folders with no build for

@@ -608,6 +608,7 @@ fn eject_watched(
                 note_stopped(ctx, &forced.stopped);
                 switch::ensure_target(ctx, &local, state)?;
                 switch::flip(ctx, &local)?;
+                note_gone(ctx);
                 return Err(Error::new(format!(
                     "{} disappeared while eject waited for builds; ~/dev-cache now points to the local folder",
                     mount.display()
@@ -638,7 +639,7 @@ fn eject_watched(
     // the next switch to recover what they left.
     let back = |ctx: &Ctx<'_>| {
         if forced.wrote() {
-            switch::mark_dirty(ctx, mount, uuid)?;
+            mark_in_use(ctx, mount, uuid, departure.is_some())?;
             Ok(Left::Recovering(forced.writers()))
         } else {
             point_back(ctx, state, mount, uuid, departure.clone(), timeout)
@@ -714,10 +715,15 @@ fn move_off(
         return Err(cancelled_in_use(mount));
     }
     switch::flip(ctx, &ctx.paths.local_target())?;
-    Ok(Ok(on_volume.then(|| switch::Departure {
+    if !on_volume {
+        return Ok(Ok(None));
+    }
+    let departure = switch::Departure {
         at: switch::flip_time(ctx),
         ran,
-    })))
+    };
+    switch::note_departure(ctx, &departure);
+    Ok(Ok(Some(departure)))
 }
 
 /// Refuses the eject for Cargo or Swift builds that still run, with the
@@ -727,6 +733,23 @@ fn busy_refusal(ctx: &Ctx<'_>, mount: &Path, busy: Vec<Proc>, mut forced: Detail
     note_stopped(ctx, &forced.stopped);
     forced.holders = holders_at_refusal(ctx, mount, &busy);
     Eject::Busy(mount.to_path_buf(), busy, forced)
+}
+
+/// Sets the dirty flag again after an eject that did not finish. When that
+/// fails because the disk was pulled, the detach is recorded: the link is
+/// local already, so no later switch would. The volumes folder tells, which
+/// is on the internal disk: a volume that is listed may only not answer.
+/// Without a move off the volume by this eject (`left` false), no command
+/// used it through the link, and there is no detach to tell.
+///
+/// # Errors
+/// When the flag cannot be written.
+fn mark_in_use(ctx: &Ctx<'_>, mount: &Path, uuid: &str, left: bool) -> Result<()> {
+    switch::mark_dirty(ctx, mount, uuid).inspect_err(|_| {
+        if left && !volume::listed(ctx.fs, &ctx.paths, mount) {
+            note_gone(ctx);
+        }
+    })
 }
 
 /// After an eject that did not finish, points the link back at the volume
@@ -749,9 +772,14 @@ fn point_back(
         return Ok(Left::Local);
     };
     let external = Paths::external_target(mount);
+    // Not unmounted by this eject, which did not finish: pulled.
+    let pulled = || {
+        note_gone(ctx);
+        Ok(Left::Gone)
+    };
     let gone = |e: &std::io::Error| e.kind() == ErrorKind::NotFound;
     if matches!(ctx.fs.symlink_metadata(&external), Err(e) if gone(&e)) {
-        return Ok(Left::Gone);
+        return pulled();
     }
     let not_back = |e: Error| {
         Error::new(format!(
@@ -761,7 +789,7 @@ fn point_back(
     };
     // In use again; set before the wait, so a disk pulled during it is
     // recovered.
-    switch::mark_dirty(ctx, mount, uuid).map_err(not_back)?;
+    mark_in_use(ctx, mount, uuid, true).map_err(not_back)?;
     let names = switch::unmixable_writers(state);
     let building = |busy: Vec<Proc>| {
         // Do not move the link under the builds. The flag stays: eject got
@@ -778,7 +806,7 @@ fn point_back(
         let deadline = ctx.sys.now() + timeout;
         match switch::wait_for_builds(ctx, &names, &external, deadline).map_err(not_back)? {
             switch::Builds::Done => {}
-            switch::Builds::VolumeGone => return Ok(Left::Gone),
+            switch::Builds::VolumeGone => return pulled(),
             switch::Builds::Running(busy) => return Ok(building(busy)),
         }
     }
@@ -1297,6 +1325,27 @@ fn note_ejected_now(ctx: &Ctx<'_>, stopped: &[Target]) {
     }
 }
 
+/// Records in the event file that the volume was pulled while eject waited,
+/// whether the link was still on it or had just left it: the next switch
+/// finds the link local already, and would record no detach.
+fn note_gone(ctx: &Ctx<'_>) {
+    crate::watch::guarded(|| {
+        let mut ev = Events::load(ctx.fs, &ctx.paths);
+        if ev.from_newer_version() {
+            ctx.log("the event file is from a newer dev-cache: this detach is not recorded");
+            return;
+        }
+        let text = switch::gone_text(ctx.paths.volume_name());
+        ev.record(events::secs(ctx.sys.now()), Kind::Detached, text);
+        ev.hang = None;
+        ev.situation = Some("absent".to_owned());
+        ev.notify(ctx);
+        if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
+            ctx.log(&format!("could not record the detach: {e}"));
+        }
+    });
+}
+
 /// Notes in the event file what `eject --force` stopped, when the eject
 /// did not finish: the record must not wait for a later one.
 pub(crate) fn note_stopped(ctx: &Ctx<'_>, stopped: &[Target]) {
@@ -1327,7 +1376,7 @@ mod tests {
     use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
 
     struct World {
-        dir: TempDir,
+        _dir: TempDir,
         sys: FakeSys,
         paths: Paths,
         state: State,
@@ -1354,7 +1403,7 @@ mod tests {
                 );
             }
             Self {
-                dir,
+                _dir: dir,
                 sys,
                 paths,
                 state,
@@ -1369,7 +1418,7 @@ mod tests {
             }
         }
         fn mount(&self) -> PathBuf {
-            self.dir.path().join("vol")
+            self.paths.volumes_dir().join("devcache")
         }
         fn attach(&self) {
             std::fs::create_dir_all(self.mount()).unwrap();
@@ -1415,8 +1464,9 @@ mod tests {
 
     #[test]
     fn an_eject_cut_off_before_its_unmount_leaves_a_record_of_the_flag() {
-        let w = World::new();
+        let w = World::with_tools(&["go-build"]);
         w.attach();
+        w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
         let flag = switch::dirty_flag(&w.mount());
         let text = std::fs::read_to_string(&flag).unwrap();
         *w.sys.panic_at.borrow_mut() = Some("before-unmount");
@@ -1429,6 +1479,9 @@ mod tests {
         assert_eq!(w.link(), Some(w.paths.local_target()));
         let saved = std::fs::read_to_string(w.paths.cleared_flag()).unwrap();
         assert_eq!(saved, format!("U\n{text}"));
+        // The Go command the move caught is recorded by then too.
+        let off = Events::load(&RealFs, &w.paths).crossed_off.unwrap();
+        assert_eq!(switch::Crossed::from_json(&off).unwrap().ran[0].pid, 3);
         // Ejected again, with the disk never gone: the record goes with the
         // unmount, and no flag is left for a recovery.
         *w.sys.panic_at.borrow_mut() = None;
@@ -1997,6 +2050,261 @@ mod tests {
         // Kept for `status`, as a switch keeps its record.
         let ev = Events::load(&RealFs, &w.paths);
         assert_eq!(ev.crossed, Some(c.to_json()));
+        // It tells of both moves: nothing is kept of the first alone.
+        assert_eq!(ev.crossed_off, None);
+        let notes = told(&w, "s1");
+        assert_eq!(notes.matches("dev-cache: ").count(), 1, "{notes}");
+        assert!(notes.contains("and moved back onto it"), "{notes}");
+    }
+
+    /// What the agent hook tells the session `name`, or nothing.
+    fn told(w: &World, name: &str) -> String {
+        w.state.save(&RealFs, &w.paths).unwrap();
+        // The moves have the link's own time, not this clock's.
+        let moved = u64::try_from(switch::flip_time(&w.ctx())).unwrap();
+        w.sys
+            .now
+            .set(std::time::UNIX_EPOCH + Duration::from_secs(moved + 1));
+        let input = format!(r#"{{"session_id": "{name}", "hook_event_name": "PostToolUse"}}"#);
+        let until = std::time::Instant::now() + crate::hook::DEADLINE;
+        crate::hook::respond(&w.ctx(), input.as_bytes(), until).unwrap_or_default()
+    }
+
+    #[test]
+    fn an_eject_under_a_go_command_is_told_to_the_agents_once() {
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+        w.sys.run_proc(4, 1, "/bin/zsh");
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(e.succeeded());
+        // No second look: it would hold up the eject.
+        assert_eq!(w.sys.table_reads.get(), 1);
+        let note = told(&w, "s1");
+        assert!(
+            note.contains("left the cache disk \\\"devcache\\\" for an eject at "),
+            "{note}"
+        );
+        assert!(
+            note.contains(
+                "while these Go commands ran: \\\"go\\\" (3). If one of yours failed then or later"
+            ),
+            "{note}"
+        );
+        assert_eq!(told(&w, "s1"), "");
+        // A switch back onto the volume, whose own record says nothing ran,
+        // leaves it for a session that was idle.
+        w.sys.table.borrow_mut().clear();
+        let ready = Volume::Ready {
+            mount: w.mount(),
+            uuid: "U".into(),
+        };
+        let s = switch::apply(&w.ctx(), &w.state, ready, Duration::ZERO).unwrap();
+        switch::note(&w.ctx(), &s, switch::By::Agent);
+        assert!(!s.crossed.unwrap().tells());
+        assert!(told(&w, "s2").contains("for an eject"));
+    }
+
+    #[test]
+    fn a_move_back_keeps_what_an_earlier_eject_caught() {
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(e.succeeded());
+        let first = Events::load(&RealFs, &w.paths).crossed_off;
+        assert!(first.is_some());
+        w.sys.table.borrow_mut().clear();
+        // The link's times have whole seconds: the next move gets another.
+        std::thread::sleep(Duration::from_millis(1100));
+        w.attach();
+        hold_a_file(&w);
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(
+            matches!(e, Eject::Refused(_, _, Left::Volume(Some(_)), _)),
+            "{e:?}"
+        );
+        assert_eq!(Events::load(&RealFs, &w.paths).crossed_off, first);
+    }
+
+    #[test]
+    fn an_eject_whose_go_commands_cannot_be_recorded_goes_on() {
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+        // From a newer dev-cache: never written over.
+        let file = w.paths.events_file();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "{\"version\": 99}").unwrap();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(e.succeeded(), "{e:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"version\": 99}");
+        let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
+        assert!(
+            log.contains("could not record the Go commands the eject's move caught"),
+            "{log}"
+        );
+    }
+
+    /// Pulls the disk right after `at` was looked at with the link local.
+    struct PulledAt<'a> {
+        w: &'a World,
+        at: PathBuf,
+    }
+
+    impl crate::fs::Fs for PulledAt<'_> {
+        fn symlink_metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
+            let found = RealFs.symlink_metadata(path);
+            if path == self.at && self.w.link() == Some(self.w.paths.local_target()) {
+                let _ = std::fs::remove_dir_all(self.w.mount());
+            }
+            found
+        }
+        fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.create_dir_all(path)
+        }
+        fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+            RealFs.write_atomic(path, data)
+        }
+        fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+            RealFs.replace_symlink(target, link)
+        }
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.remove_file(path)
+        }
+        fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.remove_dir_all(path)
+        }
+    }
+
+    #[test]
+    fn a_disk_pulled_after_a_forced_stop_is_recorded_once() {
+        // Gone; still listed, so it may only not answer; or gone with the
+        // link local since before the eject.
+        for (gone, linked) in [(true, true), (false, true), (true, false)] {
+            let w = World::with_tools(&["go-build"]);
+            w.attach();
+            if !linked {
+                switch::flip(&w.ctx(), &w.paths.local_target()).unwrap();
+            }
+            go_writing(&w);
+            // Ends at SIGTERM: the disk is pulled in the grace before it.
+            let term = Some(crate::sys::Signal::Term);
+            w.sys.ends_at.borrow_mut().insert(3, term);
+            let mount = w.mount();
+            *w.sys.on_sleep.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(move |_| {
+                let _ = std::fs::remove_dir_all(&mount);
+                if !gone {
+                    std::fs::write(&mount, "").unwrap();
+                }
+            })));
+            let asked = std::cell::Cell::new(0);
+            let err = eject_with(
+                &w.ctx(),
+                &w.state,
+                &w.mount(),
+                "U",
+                Duration::from_secs(3),
+                Some(&yes_to_all(&asked)),
+            )
+            .unwrap_err();
+            assert!(err.message().contains(".dev-cache-dirty"), "{err}");
+            assert_eq!(w.link(), Some(w.paths.local_target()));
+            if gone && linked {
+                assert_detached_once(&w);
+            } else {
+                assert!(Events::load(&RealFs, &w.paths).events.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_disk_pulled_right_before_the_link_points_back_is_recorded_once() {
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        hold_a_file(&w);
+        let fs = PulledAt {
+            w: &w,
+            at: Paths::external_target(&w.mount()),
+        };
+        let ctx = Ctx { fs: &fs, ..w.ctx() };
+        let err = eject_mount(&ctx, &w.state, &w.mount(), "U", Duration::ZERO).unwrap_err();
+        let note = "~/dev-cache could not be pointed back to the volume: write ";
+        assert!(err.message().contains(note), "{err}");
+        assert_detached_once(&w);
+    }
+
+    #[test]
+    fn an_eject_that_no_go_command_ran_across_is_not_told() {
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        w.sys.run_proc(4, 1, "/bin/zsh");
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(e.succeeded());
+        assert_eq!(told(&w, "s1"), "");
+        // Not kept either: it would write over what an earlier eject caught.
+        assert_eq!(Events::load(&RealFs, &w.paths).crossed_off, None);
+        // Nor one that found the link on the local folder.
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        switch::flip(&w.ctx(), &w.paths.local_target()).unwrap();
+        w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(e.succeeded());
+        assert_eq!(told(&w, "s1"), "");
+    }
+
+    #[test]
+    fn a_refused_eject_that_found_no_link_does_not_point_it_at_the_volume() {
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        std::fs::remove_file(w.paths.link()).unwrap();
+        hold_a_file(&w);
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(matches!(e, Eject::Refused(_, _, Left::Local, _)), "{e:?}");
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+    }
+
+    #[test]
+    fn a_forced_eject_tells_of_the_go_command_it_stopped_and_of_the_move() {
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        go_writing(&w);
+        let asked = std::cell::Cell::new(0);
+        assert!(forced_eject(&w, &yes_to_all(&asked)).succeeded());
+        let note = told(&w, "s1");
+        assert!(note.contains("signalled"), "{note}");
+        assert!(note.contains("for an eject"), "{note}");
+    }
+
+    #[test]
+    fn an_eject_that_could_not_list_the_go_commands_says_so() {
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        *w.sys.table_error.borrow_mut() = Some("ps failed".into());
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(e.succeeded());
+        let note = told(&w, "s1");
+        assert!(note.contains("could not list the Go commands"), "{note}");
+        assert!(note.contains("yours failed then, with"), "{note}");
+    }
+
+    #[test]
+    fn go_commands_are_told_also_when_the_link_stays_local() {
+        // A Cargo build started there meanwhile.
+        let w = World::with_tools(&["go-build", "cargo-build"]);
+        w.attach();
+        hold_a_file(&w);
+        w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+        w.sys.procs.borrow_mut().push(proc(7, "cargo"));
+        w.sys.procs_start_after.set(2);
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(
+            matches!(e, Eject::Refused(_, _, Left::Building(_), _)),
+            "{e:?}"
+        );
+        let note = told(&w, "s1");
+        assert!(note.contains("for an eject"), "{note}");
     }
 
     #[test]
@@ -2388,6 +2696,19 @@ mod tests {
         assert!(switch::dirty_flag(&w.mount()).exists());
     }
 
+    /// The eject recorded the detach, and the next switch, which finds the
+    /// link local, records none.
+    fn assert_detached_once(w: &World) {
+        let kinds = || {
+            let ev = Events::load(&RealFs, &w.paths);
+            ev.events.iter().map(|e| e.kind).collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(), [Kind::Detached]);
+        let s = switch::apply(&w.ctx(), &w.state, Volume::Absent, Duration::ZERO).unwrap();
+        switch::note(&w.ctx(), &s, switch::By::Agent);
+        assert_eq!(kinds(), [Kind::Detached]);
+    }
+
     #[test]
     fn a_volume_gone_before_pointing_back_leaves_the_link_local() {
         let w = World::new();
@@ -2396,9 +2717,29 @@ mod tests {
         std::fs::remove_dir_all(w.mount()).unwrap();
         let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
         assert!(matches!(e, Eject::Refused(_, _, Left::Gone, _)));
+        assert_detached_once(&w);
         assert_eq!(w.link(), Some(w.paths.local_target()));
         assert!(e.lines()[1].contains("disappeared"));
         assert_eq!(e.to_json().get("link").unwrap().as_str(), Some("local"));
+    }
+
+    #[test]
+    fn a_volume_pulled_while_pointing_back_waits_for_a_build_is_recorded() {
+        let w = World::with_tools(&["cargo-build"]);
+        w.attach();
+        w.sys.procs.borrow_mut().push(proc(7, "cargo"));
+        w.sys.procs_start_after.set(1);
+        let mount = w.mount();
+        *w.sys.on_sleep.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(move |sys| {
+            // The wait for open files is over: this one is for the build.
+            assert_eq!(sys.procs.borrow().len(), 1);
+            std::fs::remove_dir_all(&mount).unwrap();
+        })));
+        *w.sys.unmount_error.borrow_mut() = Some("Resource busy".into());
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(9));
+        assert!(e.unwrap_err().message().contains("disappeared"));
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert_detached_once(&w);
     }
 
     #[test]
@@ -2445,6 +2786,7 @@ mod tests {
         assert!(err.message().contains("disappeared"), "{err}");
         assert_eq!(w.link(), Some(w.paths.local_target()));
         assert!(w.sys.now.get() < start + Duration::from_secs(30));
+        assert_detached_once(&w);
     }
 
     #[test]

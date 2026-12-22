@@ -2,31 +2,37 @@
 //!
 //! Go, Hugging Face and uv run on across a flip (see
 //! [`crate::tools::Tool::crosses_flip`]), and so does whatever has files open
-//! under the local target. The others' processes (Cargo, tart) hold the
-//! flip: once a person agrees, they are stopped as `eject --force` stops
-//! builds. They are found from the process list alone: a system-wide `lsof`
-//! can take minutes under load, and runs only while a recovery is owed.
+//! under the local target. The others' processes (Cargo, tart, SwiftPM)
+//! hold the flip: once a person agrees, they are stopped as `eject --force`
+//! stops builds. They are found from the process list alone: a system-wide
+//! `lsof` can take minutes under load, and runs only while a recovery is
+//! owed.
 
 use std::path::Path;
 use std::time::Duration;
 
 use super::{
-    By, LOCK_TIMEOUT, Outcome, Switch, apply_with, describe_procs, flipped_at, holding_writers,
-    procs_json, reach, record,
+    By, LOCK_TIMEOUT, Outcome, Switch, apply_with, current_link, describe_procs, flipped_at,
+    holding_writers, note, procs_json, reach, record, recorded,
 };
+use crate::adapter::state as adapter;
 use crate::app::Ctx;
-use crate::eject::{self, Confirm, Detail, Stop};
+use crate::eject::{self, Confirm, Detail, Record, Stop};
 use crate::error::{Error, Result};
-use crate::force::{self, Holding, Target, holdings_json, targets_json};
+use crate::events;
+use crate::force::{self, Holding, Survey, Target, holdings_json, targets_json};
 use crate::json::Json;
 use crate::lock;
 use crate::paths::Paths;
 use crate::state::State;
-use crate::sys::{Hold, Holder, Holders, Proc};
+use crate::sys::{Hold, Holder, Holders, Proc, ProcInfo};
 use crate::volume::Volume;
 
 /// The command, as logs and lines name it.
 const NAME: &str = "switch --force";
+
+/// Agent Watch's action, as its state file records the switch.
+pub(crate) const ACTION: &str = "switch-force";
 
 impl Forced {
     /// What the look right after the flip found, for a person; `None` when
@@ -171,6 +177,106 @@ pub fn force(ctx: &Ctx<'_>, state: &State, volume: Volume, confirm: Confirm<'_>)
         record(ctx, state, &refused, By::Terminal);
         return refused;
     }
+    locked(ctx, state, volume, confirm, |switched, _| {
+        (switched, Record::Outcome)
+    })
+}
+
+/// [`force()`] for the ready `volume`, recorded in Agent Watch's state file
+/// as its action [`ACTION`], whoever runs it, as eject records itself: at
+/// its start once it finds the link off the volume, and at its end in the
+/// write that records the switch. With the link on the volume nothing is
+/// moved, and only the switch is recorded. A cancel records nothing of the
+/// switch but what was stopped. `finish` returns the reply and what of it
+/// the state file records.
+pub(crate) fn locked<T>(
+    ctx: &Ctx<'_>,
+    state: &State,
+    volume: Volume,
+    confirm: Confirm<'_>,
+    finish: impl FnOnce(Result<Switch>, bool) -> (T, Record),
+) -> T {
+    let started_at = events::secs(ctx.sys.now());
+    let action = |ended| adapter::Action {
+        id: ACTION,
+        started_at,
+        ended,
+    };
+    let from = current_link(ctx).ok();
+    let moves = match (&volume, &from) {
+        (Volume::Ready { mount, .. }, Some(from)) => {
+            from.as_deref() != Some(Paths::external_target(mount).as_path())
+        }
+        _ => false,
+    };
+    let previous = moves.then(|| {
+        adapter::start_action(
+            ctx,
+            &adapter::Update {
+                action: Some(action(None)),
+                ..adapter::Update::default()
+            },
+        )
+    });
+    let (switched, stopped) = switch(ctx, state, volume, confirm);
+    let ended_at = events::secs(ctx.sys.now());
+    // With the link where it goes, the switch is done, however late a
+    // cancel came (during the flip, or the look for late builds after it):
+    // recorded in full, as without one.
+    let done = matches!(&switched, Ok(s) if !matches!(s.outcome, Outcome::Deferred(_)));
+    let cancelled = !done && ctx.sys.cancelled();
+    let lines = |s: &Switch| s.lines().join("; ");
+    let (outcome, text) = match &switched {
+        Ok(s) if done => ("done", lines(s)),
+        Ok(s) if cancelled => ("cancelled", lines(s)),
+        Ok(s) if s.lsof_failed.is_some() => ("failed", lines(s)),
+        Ok(s) => ("refused", lines(s)),
+        Err(e) if cancelled => ("cancelled", e.message().to_owned()),
+        Err(e) => ("failed", e.message().to_owned()),
+    };
+    let mut update = if cancelled {
+        if let Ok(s) = &switched {
+            eject::note_stopped(ctx, &stopped);
+            // Refused after its recovery (a build started during it, or a
+            // holder outlived the stop): the flag is gone, so no later run
+            // recovers again and records it.
+            super::note_recovery(ctx, s);
+        }
+        adapter::Update::default()
+    } else {
+        if let Ok(s) = &switched {
+            note(ctx, s, By::Terminal);
+        }
+        recorded(ctx, state, &switched)
+    };
+    let (reply, record) = finish(switched, cancelled);
+    if let Some(previous) = previous {
+        match record {
+            // Asked again having stopped and moved nothing: the previous
+            // action stands.
+            Record::AskedAgain if stopped.is_empty() && current_link(ctx).ok() == from => {
+                update.restored = previous;
+            }
+            Record::Failed(text) => update.action = Some(action(Some((ended_at, "failed", text)))),
+            Record::Outcome | Record::AskedAgain => {
+                update.action = Some(action(Some((ended_at, outcome, text))));
+            }
+        }
+    }
+    if update != adapter::Update::default() {
+        adapter::write(ctx, &update);
+    }
+    reply
+}
+
+/// The forced switch onto the ready `volume`, unrecorded, and what it
+/// stopped.
+fn switch(
+    ctx: &Ctx<'_>,
+    state: &State,
+    volume: Volume,
+    confirm: Confirm<'_>,
+) -> (Result<Switch>, Vec<Target>) {
     let mut detail = Detail::default();
     // Whether it looked for holders before the flip and found none: with
     // the link missing or elsewhere, nothing is looked for.
@@ -194,6 +300,7 @@ pub fn force(ctx: &Ctx<'_>, state: &State, volume: Volume, confirm: Confirm<'_>)
             )
         },
     );
+    let stopped = detail.stopped.clone();
     match &mut switched {
         Ok(s) => {
             // Deferred before any look of its own: by the recovery of a disk
@@ -219,8 +326,53 @@ pub fn force(ctx: &Ctx<'_>, state: &State, volume: Volume, confirm: Confirm<'_>)
         // Once a signal went out, an error still records what got it.
         Err(_) => eject::note_stopped(ctx, &detail.stopped),
     }
-    record(ctx, state, &switched, By::Terminal);
-    switched
+    (switched, stopped)
+}
+
+/// What would hold a forced switch from the local folder onto the volume
+/// now, as its first look finds it, changing nothing: from `ps`, the
+/// processes of set-up tools that may not run on across the flip, and with
+/// `recovering`, the volume owed a recovery, what `lsof` finds open for
+/// writing in its `dev-cache` folder.
+///
+/// # Errors
+/// When `ps` or `lsof` fails.
+pub(crate) fn holders_now(
+    ctx: &Ctx<'_>,
+    state: &State,
+    recovering: Option<&Path>,
+) -> Result<Survey> {
+    let (table, running) = running_now(ctx, &holding_writers(state))?;
+    let writing = match recovering {
+        Some(mount) => writing_in(ctx, mount)?,
+        None => Holders::default(),
+    };
+    Ok(force::survey(ctx, &table, &writing, &running))
+}
+
+/// `ps`, and the processes of `names` it lists.
+///
+/// # Errors
+/// When `ps` fails.
+fn running_now(ctx: &Ctx<'_>, names: &[&str]) -> Result<(Vec<ProcInfo>, Vec<Proc>)> {
+    let table = ctx.sys.process_table()?;
+    let running = table
+        .iter()
+        .filter(|p| names.contains(&p.name()))
+        .map(|p| Proc {
+            pid: p.pid,
+            name: p.name().to_owned(),
+        })
+        .collect();
+    Ok((table, running))
+}
+
+/// The error of a forced switch cancelled before it moved the link.
+fn cancelled(ctx: &Ctx<'_>) -> Error {
+    Error::new(format!(
+        "not switched: cancelled; ~/dev-cache still points to {}",
+        ctx.paths.local_target().display()
+    ))
 }
 
 /// Clears the way for the flip: stops what holds it once `confirm` agrees,
@@ -239,15 +391,12 @@ fn clear(
     let names = holding_writers(state);
     let mut rounds = 0;
     loop {
-        let table = ctx.sys.process_table()?;
-        let running: Vec<Proc> = table
-            .iter()
-            .filter(|p| names.contains(&p.name()))
-            .map(|p| Proc {
-                pid: p.pid,
-                name: p.name().to_owned(),
-            })
-            .collect();
+        // Before each round of looking and stopping: no stop, and no
+        // recovery after the last look, once cancelled.
+        if ctx.sys.cancelled() {
+            return Err(cancelled(ctx));
+        }
+        let (table, running) = running_now(ctx, &names)?;
         let writing = match recovering {
             Some(mount) => match writing_in(ctx, mount) {
                 Ok(holders) => holders,
@@ -264,6 +413,10 @@ fn clear(
             None => Holders::default(),
         };
         if running.is_empty() && writing.list.is_empty() {
+            // Asked once more: a recovery, minutes long, may come next.
+            if ctx.sys.cancelled() {
+                return Err(cancelled(ctx));
+            }
             *looked = true;
             return Ok(true);
         }

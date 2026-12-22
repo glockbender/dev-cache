@@ -69,7 +69,7 @@ impl World {
         Paths::external_target(&self.mount())
     }
     fn link(&self) -> Option<PathBuf> {
-        switch::current_link(&self.ctx()).unwrap()
+        current_link(&self.ctx()).unwrap()
     }
     fn force(&self, confirm: Confirm<'_>) -> Result<Switch> {
         force(&self.ctx(), &self.state, self.ready(), confirm)
@@ -119,6 +119,8 @@ fn it_stops_cargo_and_flips_while_go_runs_without_listing_open_files() {
     let w = World::new();
     w.cargo_building();
     w.go_running();
+    // The compiler ends at its own SIGINT, not with cargo's.
+    w.sys.ends_at.borrow_mut().insert(8, Some(Signal::Int));
     let asked = Cell::new(0);
     let s = w.force(&answering(true, &asked)).unwrap();
     assert_eq!(s.outcome, Outcome::Flipped);
@@ -600,4 +602,357 @@ fn it_refuses_a_volume_that_is_not_ready_and_changes_nothing() {
     }
     assert_eq!(w.link(), Some(w.paths.local_target()));
     assert!(w.events().events.is_empty());
+}
+
+/// Keeps each version of Agent Watch's state file as it is written.
+struct Writes<'a> {
+    file: PathBuf,
+    seen: &'a std::cell::RefCell<Vec<Json>>,
+}
+
+impl crate::fs::Fs for Writes<'_> {
+    fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+        if path == self.file {
+            let text = String::from_utf8_lossy(data);
+            self.seen.borrow_mut().push(Json::parse(&text).unwrap());
+        }
+        RealFs.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+        RealFs.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.remove_dir_all(path)
+    }
+}
+
+#[test]
+fn the_state_file_records_it_as_an_action_ended_in_the_write_of_the_switch() {
+    let w = World::new();
+    w.state.save(&RealFs, &w.paths).unwrap();
+    w.cargo_building();
+    let seen = std::cell::RefCell::new(Vec::new());
+    let fs = Writes {
+        file: w.paths.adapter_state_file(),
+        seen: &seen,
+    };
+    let ctx = Ctx { fs: &fs, ..w.ctx() };
+    let asked = Cell::new(0);
+    let s = force(&ctx, &w.state, w.ready(), &answering(true, &asked)).unwrap();
+    assert_eq!(s.outcome, Outcome::Flipped);
+    let seen = seen.borrow();
+    let field = |doc: &Json, key: &str| {
+        doc.get("last_action")
+            .and_then(|a| a.get(key))
+            .and_then(Json::as_str)
+            .map(str::to_owned)
+    };
+    // Its start, then its end with the switch: no write between them
+    // finds it ended `failed`.
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(field(&seen[0], "id").as_deref(), Some("switch-force"));
+    assert_eq!(field(&seen[0], "outcome"), None);
+    assert_eq!(field(&seen[1], "id").as_deref(), Some("switch-force"));
+    assert_eq!(field(&seen[1], "outcome").as_deref(), Some("done"));
+    assert!(
+        field(&seen[1], "text")
+            .unwrap()
+            .contains("switch --force stopped cargo (7)"),
+        "{seen:?}"
+    );
+    assert_eq!(seen[1].get("held_by"), Some(&Json::Null));
+}
+
+#[test]
+fn with_the_link_on_the_volume_only_the_switch_is_recorded() {
+    let w = World::new();
+    w.state.save(&RealFs, &w.paths).unwrap();
+    w.force(&never).unwrap();
+    assert_eq!(w.link(), Some(w.external()));
+    let doc = |w: &World| {
+        let text = std::fs::read_to_string(w.paths.adapter_state_file()).unwrap();
+        Json::parse(&text).unwrap()
+    };
+    let first = doc(&w);
+    // Forced again with the link already there: nothing to move.
+    w.force(&never).unwrap();
+    assert_eq!(doc(&w).get("last_action"), first.get("last_action"));
+    assert_eq!(
+        first
+            .get("last_action")
+            .and_then(|a| a.get("id"))
+            .and_then(Json::as_str),
+        Some("switch-force")
+    );
+}
+
+#[test]
+fn a_refusal_ends_the_action_refused() {
+    let w = World::new();
+    w.state.save(&RealFs, &w.paths).unwrap();
+    w.cargo_building();
+    let asked = Cell::new(0);
+    let s = w.force(&answering(false, &asked)).unwrap();
+    assert!(matches!(s.outcome, Outcome::Deferred(_)));
+    let text = std::fs::read_to_string(w.paths.adapter_state_file()).unwrap();
+    let doc = Json::parse(&text).unwrap();
+    let action = doc.get("last_action").unwrap();
+    assert_eq!(
+        action.get("id").and_then(Json::as_str),
+        Some("switch-force")
+    );
+    assert_eq!(
+        action.get("outcome").and_then(Json::as_str),
+        Some("refused")
+    );
+}
+
+#[test]
+fn a_cancel_starts_no_look_and_no_recovery() {
+    // Cancelled before its first look: not even a `ps`.
+    let w = World::new();
+    std::fs::write(dirty_flag(&w.mount()), "dirty\n").unwrap();
+    let reads = w.sys.table_reads.get();
+    w.sys.cancel_from.set(Some(w.sys.cancel_looks.get() + 1));
+    let e = w.force(&never).unwrap_err();
+    assert!(e.message().contains("not switched: cancelled"), "{e}");
+    assert_eq!(w.sys.table_reads.get(), reads, "no ps after the cancel");
+    assert_eq!(w.link(), Some(w.paths.local_target()));
+    assert!(dirty_flag(&w.mount()).exists());
+    // Cancelled while the look that found nothing ran: the recovery it
+    // would start next does not.
+    let w = World::new();
+    std::fs::write(dirty_flag(&w.mount()), "dirty\n").unwrap();
+    let reads = w.sys.table_reads.get();
+    w.sys.cancel_from.set(Some(w.sys.cancel_looks.get() + 2));
+    let e = w.force(&never).unwrap_err();
+    assert!(e.message().contains("not switched: cancelled"), "{e}");
+    assert!(w.sys.table_reads.get() > reads, "it looked");
+    assert_eq!(w.link(), Some(w.paths.local_target()));
+    assert!(dirty_flag(&w.mount()).exists(), "not recovered");
+}
+
+/// Cancels every look from the moment the link moves to `to`.
+struct CancelAtFlip<'a> {
+    sys: &'a FakeSys,
+    to: PathBuf,
+}
+
+impl crate::fs::Fs for CancelAtFlip<'_> {
+    fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+        RealFs.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+        if target == self.to {
+            self.sys.cancel_from.set(Some(0));
+        }
+        RealFs.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.remove_dir_all(path)
+    }
+}
+
+#[test]
+fn a_cancel_once_the_link_moved_records_the_switch_in_full() {
+    let w = World::new();
+    w.state.save(&RealFs, &w.paths).unwrap();
+    w.cargo_building();
+    let fs = CancelAtFlip {
+        sys: &w.sys,
+        to: w.external(),
+    };
+    let ctx = Ctx { fs: &fs, ..w.ctx() };
+    let asked = Cell::new(0);
+    let s = force(&ctx, &w.state, w.ready(), &answering(true, &asked)).unwrap();
+    assert_eq!(s.outcome, Outcome::Flipped);
+    assert_eq!(w.link(), Some(w.external()));
+    assert_eq!(w.sys.cancel_from.get(), Some(0), "cancelled at the flip");
+    // Recorded as without the cancel: the event naming what was stopped,
+    // and the action done.
+    let ev = w.events();
+    let text = &ev.last(Kind::Attached).unwrap().text;
+    assert!(text.contains("which stopped cargo (7)"), "{text}");
+    let doc = Json::parse(&std::fs::read_to_string(w.paths.adapter_state_file()).unwrap()).unwrap();
+    let action = doc.get("last_action").unwrap();
+    assert_eq!(action.get("outcome").and_then(Json::as_str), Some("done"));
+    assert_eq!(doc.get("held_by"), Some(&Json::Null));
+}
+
+/// At the first removal under `under` (a recovery deleting what was
+/// written lately), notes whether the event file names what was stopped
+/// yet, and with `cancel` cancels every look from then on.
+struct AtRecovery<'a> {
+    sys: &'a FakeSys,
+    paths: &'a Paths,
+    under: PathBuf,
+    cancel: bool,
+    /// Whether cargo starts a build there, in the local folder.
+    build: bool,
+    stopped_then: Cell<Option<bool>>,
+}
+
+impl crate::fs::Fs for AtRecovery<'_> {
+    fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+        RealFs.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+        RealFs.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        if path.starts_with(&self.under) && self.stopped_then.get().is_none() {
+            let ev = Events::load(&RealFs, self.paths);
+            self.stopped_then.set(Some(ev.stopped.is_some()));
+            if self.cancel {
+                self.sys.cancel_from.set(Some(0));
+            }
+            if self.build {
+                self.sys.run_proc(7, 1, "/Users/me/.cargo/bin/cargo");
+            }
+        }
+        RealFs.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.remove_dir_all(path)
+    }
+    // The test's clock dates the files: the kernel's change time is real.
+    fn changed(&self, _meta: &std::fs::Metadata) -> Option<SystemTime> {
+        None
+    }
+}
+
+/// [`owing`], with a file written lately on the volume, by the test's
+/// clock, which the recovery deletes.
+fn owing_with_a_recent_file(w: &World) -> PathBuf {
+    owing(w);
+    let recent = w.external().join("go-build/recent");
+    std::fs::create_dir_all(recent.parent().unwrap()).unwrap();
+    std::fs::write(&recent, "x").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&recent)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(w.sys.now.get()))
+        .unwrap();
+    recent
+}
+
+#[test]
+fn what_it_stopped_is_recorded_before_the_recovery_starts() {
+    let w = World::new();
+    let recent = owing_with_a_recent_file(&w);
+    w.cargo_building();
+    let fs = AtRecovery {
+        sys: &w.sys,
+        paths: &w.paths,
+        under: w.external(),
+        cancel: false,
+        build: false,
+        stopped_then: Cell::new(None),
+    };
+    let ctx = Ctx { fs: &fs, ..w.ctx() };
+    let asked = Cell::new(0);
+    let s = force(&ctx, &w.state, w.ready(), &answering(true, &asked)).unwrap();
+    assert_eq!(s.outcome, Outcome::Flipped);
+    assert!(!recent.exists(), "recovered");
+    // A process killed during the recovery, minutes long, would leave the
+    // record of the stopped build unwritten otherwise.
+    assert_eq!(fs.stopped_then.get(), Some(true));
+}
+
+#[test]
+fn a_cancel_after_the_recovery_records_what_it_deleted() {
+    let w = World::new();
+    let recent = owing_with_a_recent_file(&w);
+    let fs = AtRecovery {
+        sys: &w.sys,
+        paths: &w.paths,
+        under: w.external(),
+        cancel: true,
+        build: false,
+        stopped_then: Cell::new(None),
+    };
+    let ctx = Ctx { fs: &fs, ..w.ctx() };
+    let e = force(&ctx, &w.state, w.ready(), &never).unwrap_err();
+    assert!(e.message().contains("not switched: cancelled"), "{e}");
+    assert!(!recent.exists(), "recovered");
+    assert_eq!(w.link(), Some(w.paths.local_target()));
+    let ev = w.events();
+    let text = &ev.last(Kind::Recovered).unwrap().text;
+    assert!(text.contains("recently written files deleted"), "{text}");
+}
+
+#[test]
+fn a_cancel_that_defers_it_after_the_recovery_records_what_it_deleted() {
+    let w = World::new();
+    let recent = owing_with_a_recent_file(&w);
+    // A build starts during the recovery; the cancel comes during the look
+    // that finds it, and the question is declined for it.
+    let fs = AtRecovery {
+        sys: &w.sys,
+        paths: &w.paths,
+        under: w.external(),
+        cancel: false,
+        build: true,
+        stopped_then: Cell::new(None),
+    };
+    // A detach a run noticed: the recovery's time goes with it.
+    let mut ev = w.events();
+    ev.record(1, Kind::Detached, "detached");
+    ev.save(&RealFs, &w.paths).unwrap();
+    let ctx = Ctx { fs: &fs, ..w.ctx() };
+    let cancelled = |_: &[Holding]| {
+        w.sys.cancel_from.set(Some(0));
+        Ok(false)
+    };
+    let _ = force(&ctx, &w.state, w.ready(), &cancelled);
+    assert!(!recent.exists(), "recovered");
+    assert_eq!(w.link(), Some(w.paths.local_target()));
+    assert!(!dirty_flag(&w.mount()).exists(), "no second recovery owed");
+    let ev = w.events();
+    let text = &ev.last(Kind::Recovered).expect("recovery recorded").text;
+    assert!(text.contains("recently written files deleted"), "{text}");
+    assert!(ev.unclean.as_ref().unwrap().recovered_at.is_some());
+}
+
+#[test]
+fn what_it_stops_is_recorded_once_the_first_signals_went_out() {
+    let w = World::new();
+    w.cargo_building();
+    // Neither ends before SIGKILL: the ladder takes all three steps.
+    w.sys.ends_at.borrow_mut().insert(7, Some(Signal::Kill));
+    w.sys.ends_at.borrow_mut().insert(8, Some(Signal::Kill));
+    *w.sys.file_at_signal.borrow_mut() = Some(w.paths.events_file());
+    let asked = Cell::new(0);
+    let s = w.force(&answering(true, &asked)).unwrap();
+    assert_eq!(s.outcome, Outcome::Flipped);
+    let read = w.sys.read_at_signal.borrow();
+    let at_term = read
+        .iter()
+        .find(|(signal, _)| *signal == Signal::Term)
+        .and_then(|(_, text)| text.as_deref())
+        .expect("the event file at SIGTERM");
+    let ev = Json::parse(at_term).unwrap();
+    let stopped = ev.get("stopped").and_then(|s| s.get("processes"));
+    assert!(
+        stopped
+            .and_then(Json::as_array)
+            .is_some_and(|p| !p.is_empty()),
+        "{at_term}"
+    );
 }

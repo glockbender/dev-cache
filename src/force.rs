@@ -148,12 +148,13 @@ pub struct Holding {
     pub path: Option<PathBuf>,
     /// Whether `eject --force` stops it once the list is confirmed. A
     /// process only working in the volume is left running, and the volume
-    /// unmounted under it, unless it runs a build that holds files there.
+    /// unmounted under it, unless it runs a build that holds files there
+    /// or runs under a process that is stopped, which the stop follows.
     pub stoppable: bool,
     /// Its working folder (the project it works for), when known.
     pub folder: Option<PathBuf>,
-    /// The build driver it is stopped through, when not itself: the
-    /// nearest `cargo` or `go` above it.
+    /// What it is stopped through, when not itself: the nearest `cargo`
+    /// or `go` above it, or a process above it that is stopped.
     pub started_by: Option<Proc>,
     /// For a build driver listed only because it is stopped for others:
     /// those it started.
@@ -305,7 +306,7 @@ fn table_by_pid(table: &[ProcInfo]) -> BTreeMap<u32, &ProcInfo> {
 /// processes [`stop`] never signals; such a driver that holds nothing
 /// itself is listed as a running build. A holder that is never signalled,
 /// or one that only works in the volume, is not stoppable, unless it is
-/// such a driver.
+/// such a driver or runs under a process that is stopped.
 #[must_use]
 pub fn survey(ctx: &Ctx<'_>, table: &[ProcInfo], holders: &Holders, running: &[Proc]) -> Survey {
     let by_pid = table_by_pid(table);
@@ -384,7 +385,40 @@ pub fn survey(ctx: &Ctx<'_>, table: &[ProcInfo], holders: &Holders, running: &[P
             });
         }
     }
+    list_followed(&mut survey, &by_pid, &guard);
     survey
+}
+
+/// A stop follows what the processes it signals started, at any depth the
+/// guard allows (see `Tracked::grow`): a holder among those that only
+/// works in the volume is stopped too, and is listed so, through them.
+fn list_followed(survey: &mut Survey, by_pid: &BTreeMap<u32, &ProcInfo>, guard: &Guard) {
+    let through: BTreeMap<u32, Proc> = survey
+        .targets
+        .iter()
+        .flat_map(|t| {
+            std::iter::once(t.proc.pid)
+                .chain(t.holders.iter().map(|(p, _)| p.pid))
+                .map(move |pid| (pid, t.proc.clone()))
+        })
+        .collect();
+    for h in survey.holders.iter_mut().filter(|h| !h.stoppable) {
+        let Some(info) = by_pid.get(&h.proc.pid).filter(|i| guard.allows(i)) else {
+            continue;
+        };
+        let mut at = info.ppid;
+        for _ in 0..64 {
+            if let Some(by) = through.get(&at) {
+                h.stoppable = true;
+                h.started_by.get_or_insert_with(|| by.clone());
+                break;
+            }
+            match by_pid.get(&at) {
+                Some(p) if guard.allows(p) => at = p.ppid,
+                _ => break,
+            }
+        }
+    }
 }
 
 /// The build driver that runs `start`, or `start` itself.
@@ -443,6 +477,19 @@ impl Tracked {
         }
     }
 
+    /// [`Tracked::alive`], each with its start.
+    fn alive_since(&self, table: &[ProcInfo]) -> Vec<(Proc, i64)> {
+        self.0
+            .iter()
+            .filter(|(p, start)| {
+                table
+                    .iter()
+                    .any(|t| t.pid == p.pid && t.started_at == *start)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// The tracked processes still running: same pid, same start.
     fn alive(&self, table: &[ProcInfo]) -> Vec<Proc> {
         self.0
@@ -476,30 +523,39 @@ pub struct Stopped {
 /// [`GRACE`] to work, while any of them runs. Only these processes are
 /// signalled, and only while they are the same ones (pid and start time).
 /// When `ps` fails, it ends there, and says what it signalled before.
-/// `by`, the command that stops them, names it in the log.
+/// `by`, the command that stops them, names it in the log. `signalled` is
+/// called once, as soon as the first round's signals went out, before the
+/// [`GRACE`] that follows: what is stopped can be recorded then, not after
+/// a ladder up to three graces long that a kill may cut short.
 #[must_use]
-pub fn stop(ctx: &Ctx<'_>, targets: &[Target], by: &str) -> Stopped {
+pub fn stop(ctx: &Ctx<'_>, targets: &[Target], by: &str, signalled: &dyn Fn()) -> Stopped {
     let mut tracked = Tracked(
         targets
             .iter()
             .flat_map(|t| std::iter::once((t.proc.clone(), t.started_at)).chain(t.holders.clone()))
             .collect(),
     );
-    let mut signalled = false;
-    let error = ladder(ctx, &mut tracked, &mut signalled, by).err();
+    let mut sent = false;
+    let error = ladder(ctx, &mut tracked, &mut sent, by, signalled).err();
     Stopped {
         followed: tracked.0.into_iter().map(|(p, _)| p).collect(),
-        signalled,
+        signalled: sent,
         error,
     }
 }
 
-fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool, by: &str) -> Result<()> {
+fn ladder(
+    ctx: &Ctx<'_>,
+    tracked: &mut Tracked,
+    signalled: &mut bool,
+    by: &str,
+    first: &dyn Fn(),
+) -> Result<()> {
     for signal in [Signal::Int, Signal::Term, Signal::Kill] {
         let table = ctx.sys.process_table()?;
         let guard = Guard::new(ctx, &table_by_pid(&table));
         tracked.grow(&table, &guard);
-        let sent = tracked.alive(&table);
+        let sent = tracked.alive_since(&table);
         if sent.is_empty() {
             break;
         }
@@ -508,22 +564,55 @@ fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool, by: &str) 
             ctx.log(&format!("{by} was cancelled; it signals no further"));
             break;
         }
-        *signalled = true;
-        for p in &sent {
-            if let Err(e) = ctx.sys.signal(p.pid, signal) {
+        let mut told = Vec::new();
+        let mut failed = None;
+        let before = *signalled;
+        for (p, start) in sent {
+            // The snapshot is older than this signal by the survey and the
+            // signals before it: a pid freed and taken since is another
+            // process. Asked again right before, the window is one `ps`
+            // long; macOS has no call that signals a process by identity.
+            // A `ps` that fails ends the stop, as a failed table does.
+            let now = match ctx.sys.start_of(p.pid) {
+                Ok(now) => now,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            };
+            if now != Some(start) {
                 ctx.log(&format!(
+                    "{} ({}) ended before SIG{}; not signalled",
+                    p.name,
+                    p.pid,
+                    signal.as_str()
+                ));
+                continue;
+            }
+            *signalled = true;
+            match ctx.sys.signal(p.pid, signal) {
+                Ok(()) => told.push(p),
+                Err(e) => ctx.log(&format!(
                     "could not send SIG{} to {} ({}): {e}",
                     signal.as_str(),
                     p.name,
                     p.pid
-                ));
+                )),
             }
         }
-        ctx.log(&format!(
-            "{by} sent SIG{} to {}",
-            signal.as_str(),
-            describe_procs(&sent)
-        ));
+        if !told.is_empty() {
+            ctx.log(&format!(
+                "{by} sent SIG{} to {}",
+                signal.as_str(),
+                describe_procs(&told)
+            ));
+        }
+        if !before && *signalled {
+            first();
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
         let deadline = ctx.sys.now() + GRACE;
         loop {
             let table = ctx.sys.process_table()?;

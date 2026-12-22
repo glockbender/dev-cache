@@ -262,10 +262,24 @@ impl Paths {
         self.state_dir().join("cleared-flag")
     }
 
+    /// The record `adapter stop` leaves while the LaunchAgent is stopped:
+    /// the program it ran (see [`crate::agent::stopped`]).
+    #[must_use]
+    pub fn service_stopped(&self) -> PathBuf {
+        self.state_dir().join("service-stopped")
+    }
+
     /// The SwiftPM packages and repositories `.build` links are kept for.
     #[must_use]
     pub fn swiftpm_file(&self) -> PathBuf {
         self.state_dir().join("swiftpm.json")
+    }
+
+    /// What the LaunchAgent's sweep last logged as failing (see
+    /// `swiftpm::log_lines`).
+    #[must_use]
+    pub fn swiftpm_failed_file(&self) -> PathBuf {
+        self.state_dir().join("swiftpm-failed.json")
     }
 
     /// The step log.

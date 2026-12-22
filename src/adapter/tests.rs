@@ -6,6 +6,8 @@ use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
+mod actions;
+
 /// Fails on reads of the volume, and on writes outside the cancel
 /// directory: everywhere for a command that never registers for a cancel.
 struct Guard {
@@ -249,12 +251,51 @@ fn each_way_to_end_pairs_its_exit_code_with_its_outcome_and_code() {
         assert_eq!(field(r, "code"), code, "{args:?}");
         assert!(!field(r, "text").unwrap().is_empty());
     }
-    let out = w.run(&["setup", "--json", "--contract", "1"]);
-    assert!(
-        field(result(&out), "text")
+    // The lifecycle commands: setup needs its answers, start and stop take
+    // no token.
+    for (args, says) in [
+        (&["setup", "--json", "--contract", "1"][..], "--answers"),
+        (
+            &["start", "--confirm", "t", "--json", "--contract", "1"],
+            "`--confirm`",
+        ),
+    ] {
+        let out = w.run(args);
+        assert_eq!(out.exit_code, 2, "{args:?}");
+        assert!(
+            field(result(&out), "text").unwrap().contains(says),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn describe_declares_the_agent_hook() {
+    let out = World::new().run(&["describe", "--json", "--contract", "1"]);
+    let d = &out.lines[0];
+    // The agent hook, optional, as the contract's version 1 has it: both
+    // triggers, `dev-cache hook`, at most 5 s, its note reaching the agent.
+    let hook = d.get("agent_hook").unwrap();
+    let words = |key: &str| -> Vec<&str> {
+        hook.get(key)
+            .and_then(Json::as_array)
             .unwrap()
-            .contains("no `adapter setup` yet")
-    );
+            .iter()
+            .map(|w| w.as_str().unwrap())
+            .collect()
+    };
+    assert_eq!(words("triggers"), ["tool_failure", "turn_start"]);
+    assert_eq!(words("arguments"), [crate::hook::ARG]);
+    assert!(words("arguments").iter().all(|a| {
+        (1..=32).contains(&a.len())
+            && a.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }));
+    assert_eq!(hook.get("timeout"), Some(&Json::Int(5)));
+    assert!(crate::hook::DEADLINE < std::time::Duration::from_secs(5));
+    assert_eq!(hook.get("output_reaches_agent"), Some(&Json::Bool(true)));
+    assert_eq!(hook.get("optional"), Some(&Json::Bool(true)));
+    assert!(!field(hook, "purpose").unwrap().is_empty());
 }
 
 #[test]
@@ -279,7 +320,16 @@ fn describe_names_the_programs_it_found_by_their_files() {
     // What `run` does, with the ids Agent Watch accepts.
     let actions = d.get("actions").unwrap().as_array().unwrap();
     let ids: Vec<&str> = actions.iter().filter_map(|a| field(a, "id")).collect();
-    assert_eq!(ids, ["eject", "eject-force", "doctor"]);
+    assert_eq!(
+        ids,
+        [
+            "eject",
+            "eject-force",
+            "doctor",
+            "switch-force",
+            "prune-local"
+        ]
+    );
     for a in actions {
         let id = field(a, "id").unwrap();
         assert!(
@@ -301,35 +351,23 @@ fn describe_names_the_programs_it_found_by_their_files() {
     );
     assert_eq!(actions[1].get("deferrable"), None);
     assert_eq!(actions[2].get("menu"), None);
-    // The access step `grant-access` takes; no setup step until dev-cache
-    // backs one.
+    // Forcing the move onto the disk asks first too.
+    assert_eq!(actions[3].get("menu"), Some(&Json::Bool(true)));
+    assert_eq!(
+        actions[3].get("may_stop_processes"),
+        Some(&Json::Bool(true))
+    );
+    assert_eq!(actions[3].get("deferrable"), None);
+    // Clearing the local folder stops nothing, and stays out of the menu.
+    assert_eq!(actions[4].get("menu"), None);
+    assert_eq!(actions[4].get("may_stop_processes"), None);
+    assert_eq!(actions[4].get("deferrable"), None);
+    // The access step `grant-access` takes, and setup's questions (see the
+    // lifecycle's tests).
     let access = d.get("access").unwrap();
     assert_eq!(field(access, "kind"), Some("removable_volumes"));
     assert_eq!(field(access, "title"), Some("Access to removable volumes"));
-    assert_eq!(d.get("setup"), Some(&Json::Null));
-    // The agent hook, optional, as the contract's version 1 has it: both
-    // triggers, `dev-cache hook`, at most 5 s, its note reaching the agent.
-    let hook = d.get("agent_hook").unwrap();
-    let words = |key: &str| -> Vec<&str> {
-        hook.get(key)
-            .and_then(Json::as_array)
-            .unwrap()
-            .iter()
-            .map(|w| w.as_str().unwrap())
-            .collect()
-    };
-    assert_eq!(words("triggers"), ["tool_failure", "turn_start"]);
-    assert_eq!(words("arguments"), [crate::hook::ARG]);
-    assert!(words("arguments").iter().all(|a| {
-        (1..=32).contains(&a.len())
-            && a.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    }));
-    assert_eq!(hook.get("timeout"), Some(&Json::Int(5)));
-    assert!(crate::hook::DEADLINE < std::time::Duration::from_secs(5));
-    assert_eq!(hook.get("output_reaches_agent"), Some(&Json::Bool(true)));
-    assert_eq!(hook.get("optional"), Some(&Json::Bool(true)));
-    assert!(!field(hook, "purpose").unwrap().is_empty());
+    assert!(d.get("setup").unwrap().get("questions").is_some());
     let reqs = d.get("requirements").unwrap().as_array().unwrap();
     let by = |name: &str| {
         reqs.iter()
@@ -1539,8 +1577,12 @@ fn a_renewed_question_without_a_token_fails_in_the_state_file_too() {
         ],
         &fs,
         &sys,
-        &|_| {
-            // The token is claimed by now: no new one can be stored.
+        &|line| {
+            // Told it waits for the lock, the token is claimed: no new one
+            // can be stored. The holders it waits for come after.
+            if field(line, "type") != Some("progress") {
+                return;
+            }
             let confirm = paths.state_dir().join("confirm");
             std::fs::remove_dir_all(&confirm).unwrap();
             std::fs::write(&confirm, "").unwrap();
@@ -2116,4 +2158,75 @@ fn a_cancelled_grant_access_before_setup_leaves_the_state_file_absent() {
     assert!(!paths.adapter_state_file().exists());
     assert!(!paths.state_file().exists());
     assert!(!paths.access_file().exists());
+}
+
+#[test]
+fn a_result_the_cap_turns_failed_exits_as_a_failure() {
+    let ask = |n: usize| End::Confirm {
+        token: "0123456789abcdef0123456789abcdef".into(),
+        expires_at: 1,
+        holders: Json::Arr(vec![Json::str("é".repeat(8)); n]),
+    };
+    let (lines, code) = printed(&ask(1), "Eject?", Vec::new());
+    assert_eq!(field(&lines[0], "outcome"), Some("needs_confirmation"));
+    assert_eq!(code, 0);
+    // Too long for a line: printed `failed`, and exiting so.
+    let (lines, code) = printed(&ask(10_000), "Eject?", Vec::new());
+    assert_eq!(field(&lines[0], "outcome"), Some("failed"));
+    assert_eq!(code, 1);
+}
+
+#[test]
+fn a_question_too_long_to_list_its_holders_is_a_refusal_naming_how_many() {
+    use crate::force::{Holding, Mode};
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let ctx = Ctx {
+        paths: paths.clone(),
+        fs: &RealFs,
+        sys: &sys,
+        exe: PathBuf::from("/a/dev-cache"),
+    };
+    let holding = |pid: u32| Holding {
+        proc: crate::sys::Proc {
+            pid,
+            name: "p".to_owned(),
+        },
+        started_at: 1_000_000 + i64::from(pid),
+        mode: Mode::Read,
+        path: Some(PathBuf::from("/Volumes/devcache/".repeat(25))),
+        stoppable: true,
+        folder: None,
+        started_by: None,
+        started: Vec::new(),
+    };
+    let ask = |stopped: usize, _| format!("Stop {stopped}?");
+    // A list that fits is asked about.
+    let few: Vec<Holding> = (1..=3).map(holding).collect();
+    let (end, text, _) = run::confirmation(&ctx, "eject-force", &few, ask);
+    assert!(matches!(end, End::Confirm { .. }), "{end:?}");
+    assert_eq!(text, "Stop 3?");
+    // One cut to fit a line could never be confirmed: those left out stay
+    // uncovered, and a new question would cut it the same way.
+    let tokens = std::fs::read_dir(paths.state_dir().join("confirm")).map_or(0, Iterator::count);
+    let many: Vec<Holding> = (1..=200).map(holding).collect();
+    let (end, text, lines) = run::confirmation(&ctx, "eject-force", &many, ask);
+    let End::Held(listed) = &end else {
+        panic!("{end:?}");
+    };
+    let listed = listed.as_array().unwrap().len();
+    assert!(listed < 200, "{listed}");
+    assert!(text.contains("200 processes"), "{text}");
+    let log = lines
+        .iter()
+        .find(|l| field(l, "type") == Some("log"))
+        .unwrap();
+    assert_eq!(field(log, "level"), Some("warning"));
+    let left = format!("{} of the 200", 200 - listed);
+    assert!(field(log, "text").unwrap().contains(&left), "{log:?}");
+    assert_eq!(
+        std::fs::read_dir(paths.state_dir().join("confirm")).map_or(0, Iterator::count),
+        tokens,
+        "no token issued"
+    );
 }

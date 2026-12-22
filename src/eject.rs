@@ -1,7 +1,7 @@
 //! Planned disconnect: flip to local, wait for open files to close, clear the
 //! dirty flag and unmount the volume (never the other partitions of the disk).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ use crate::lock;
 use crate::paths::Paths;
 use crate::state::State;
 use crate::switch::{self, describe_procs, procs_json};
-use crate::sys::{Hold, Proc};
+use crate::sys::{Hold, Holders, Proc};
 use crate::volume::{self, Volume};
 
 const POLL: Duration = Duration::from_secs(1);
@@ -46,8 +46,112 @@ pub enum Eject {
 /// what each started, as Ctrl-C would.
 pub type Confirm<'a> = &'a dyn Fn(&[Holding]) -> Result<bool>;
 
+/// Told who an eject waits for, each time that changes: Agent Watch shows
+/// them while it waits.
+pub(crate) type Tell<'a> = &'a dyn Fn(&[Holding]);
+
 /// The command that stops holders here, as the log names it.
 const FORCE: &str = "eject --force";
+
+/// The least time from the end of one listing of whom the waits wait for
+/// to the start of the next, and from the start of one to the waits'
+/// deadline. A listing is a `ps`, and for open files an `lsof`, each up to
+/// 10 s on a loaded Mac: it must not keep a cancel waiting at each look.
+/// The deadline is not kept free of a listing's worst case (10 s for the
+/// builds, 20 s for open files): one begun 5 s before it can end 15 s
+/// after it, then the last look runs its own `lsof`, and the refusal its
+/// own full `ps` and `lsof`, up to 20 s more, all with the lock held. For
+/// open files the eject can so end about 35 s after its deadline instead
+/// of about 20 s, plus that last `lsof`. A margin of the worst case would
+/// instead print no change in the last 10 to 20 s of a 30 s wait, and both
+/// commands take well under a second on a Mac that is not loaded.
+const LIST_EVERY: Duration = Duration::from_secs(5);
+
+/// What the waits told last, so that they tell again only once the
+/// processes they wait for change: telling costs a `ps`, and for open
+/// files an `lsof`. A side output: it never fails or holds up the eject.
+#[derive(Default)]
+struct Watch<'a> {
+    tell: Option<Tell<'a>>,
+    pids: Option<BTreeSet<u32>>,
+    listed_at: Option<SystemTime>,
+}
+
+impl<'a> Watch<'a> {
+    const fn new(tell: Option<Tell<'a>>) -> Self {
+        Self {
+            tell,
+            pids: None,
+            listed_at: None,
+        }
+    }
+
+    /// Tells the holders `list` names when `procs` are not those told
+    /// last; none when there are none, at once. A listing starts only
+    /// [`LIST_EVERY`] after the last one ended and before the waits'
+    /// `deadline`: a change meanwhile is told at a later look, or by the
+    /// refusal. Cancelled, it tells nothing: no `ps` or `lsof` to wait for
+    /// after a cancel.
+    fn saw(
+        &mut self,
+        ctx: &Ctx<'_>,
+        procs: &[Proc],
+        deadline: SystemTime,
+        list: impl FnOnce() -> Result<Vec<Holding>>,
+    ) {
+        let Some(tell) = self.tell else {
+            return;
+        };
+        let pids: BTreeSet<u32> = procs.iter().map(|p| p.pid).collect();
+        if ctx.sys.cancelled() || self.pids.as_ref() == Some(&pids) {
+            return;
+        }
+        if procs.is_empty() {
+            self.pids = Some(pids);
+            tell(&[]);
+            return;
+        }
+        let now = ctx.sys.now();
+        let soon = |at: SystemTime| now < at + LIST_EVERY;
+        if self.listed_at.is_some_and(soon) || now + LIST_EVERY > deadline {
+            return;
+        }
+        self.pids = Some(pids);
+        let listed = list();
+        // From its end: a slow listing is not followed by one at each look.
+        self.listed_at = Some(ctx.sys.now());
+        match listed {
+            Ok(holders) => tell(&holders),
+            // Cut short by a cancel: nothing went wrong.
+            Err(_) if ctx.sys.cancelled() => {}
+            Err(e) => ctx.log(&format!("eject could not list whom it waits for: {e}")),
+        }
+    }
+}
+
+/// Who holds `mount`, for the wait for open files to tell: `ps`, then,
+/// unless cancelled meanwhile, `lsof`.
+///
+/// # Errors
+/// When `ps` or `lsof` fails, or a cancel came after `ps`.
+fn waited_for(ctx: &Ctx<'_>, mount: &Path) -> Result<Vec<Holding>> {
+    let table = ctx.sys.process_table()?;
+    if ctx.sys.cancelled() {
+        return Err(Error::new("cancelled"));
+    }
+    let holders = ctx.sys.holders(mount)?;
+    Ok(force::survey(ctx, &table, &holders, &[]).holders)
+}
+
+/// `procs` as holders, from `ps` alone: the builds eject waits for. An
+/// `lsof` each second would be a system-wide one each second.
+///
+/// # Errors
+/// When `ps` fails.
+fn building(ctx: &Ctx<'_>, procs: &[Proc]) -> Result<Vec<Holding>> {
+    let table = ctx.sys.process_table()?;
+    Ok(force::survey(ctx, &table, &Holders::default(), procs).holders)
+}
 
 /// Who held the volume when an eject stopped short, and what `--force` did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -100,10 +204,10 @@ pub enum Left {
     Volume(Option<Box<switch::Crossed>>),
     /// On the local folder, where it was before the eject.
     Local,
-    /// On the local folder, because Cargo builds started there during the
-    /// eject and outlasted the wait for them. The dirty flag stays: eject
-    /// gave up because the volume was in use, so a disk pulled now must be
-    /// recovered. The next switch recovers it and moves the link back once
+    /// On the local folder, because Cargo or Swift builds started there
+    /// during the eject and outlasted the wait for them. The dirty flag
+    /// stays: eject gave up because the volume was in use, so a disk pulled
+    /// now must be recovered. The next switch recovers it and moves the link back once
     /// the builds end.
     Building(Vec<Proc>),
     /// On the local folder, because the volume disappeared; its flag stays
@@ -146,8 +250,8 @@ impl Left {
             ))),
             Self::Volume(_) | Self::Local => None,
             Self::Building(busy) => Some(format!(
-                "~/dev-cache stays on the local folder: Cargo builds started there during the \
-                 eject ({}), and pointing it back would change their build folder halfway; the \
+                "~/dev-cache stays on the local folder: Cargo or Swift builds started there during \
+                 the eject ({}), and pointing it back would change their build folder halfway; the \
                  volume was in use, so it keeps its dirty flag, and `dev-cache switch` (the \
                  LaunchAgent runs it every minute) recovers it and moves the link back once they end",
                 describe_procs(busy)
@@ -309,7 +413,7 @@ fn refused(mount: &Path, open: &[Proc]) -> String {
 pub fn run(ctx: &Ctx<'_>, timeout: Duration, force: Option<Confirm<'_>>) -> Result<Eject> {
     let state = ctx.require_state()?;
     let lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
-    locked(ctx, &state, &lock, timeout, force, |result, _| {
+    locked(ctx, &state, &lock, timeout, force, None, |result, _| {
         (result, Record::Outcome)
     })
     .map_err(|found| Error::new(format!("nothing to eject: {}", found.describe())))?
@@ -328,8 +432,8 @@ pub(crate) enum Record {
 }
 
 /// [`run`] under `_lock`, with the volume as the error when there is
-/// nothing to eject. `finish` returns the reply and what of it the state
-/// file records.
+/// nothing to eject, telling `tell` whom its waits wait for. `finish`
+/// returns the reply and what of it the state file records.
 ///
 /// # Errors
 /// The probed volume when it is not ready.
@@ -339,6 +443,7 @@ pub(crate) fn locked<T>(
     _lock: &lock::Lock,
     timeout: Duration,
     force: Option<Confirm<'_>>,
+    tell: Option<Tell<'_>>,
     finish: impl FnOnce(Result<Eject>, bool) -> (T, Record),
 ) -> std::result::Result<T, Volume> {
     // In Agent Watch's state file as its actions, whoever runs it.
@@ -363,7 +468,8 @@ pub(crate) fn locked<T>(
         Some(Volume::Ready { mount, uuid }) => {
             let previous = adapter::start_action(ctx, &action(None));
             let from = force.and_then(|_| switch::current_link(ctx).ok());
-            let result = eject_with(ctx, state, &mount, &uuid, timeout, force);
+            let watch = Watch::new(tell);
+            let result = eject_watched(ctx, state, &mount, &uuid, timeout, force, watch);
             (result, previous, from)
         }
         Some(other) if !ctx.sys.cancelled() => return Err(other),
@@ -426,6 +532,19 @@ pub fn eject_with(
     timeout: Duration,
     force: Option<Confirm<'_>>,
 ) -> Result<Eject> {
+    eject_watched(ctx, state, mount, uuid, timeout, force, Watch::default())
+}
+
+/// [`eject_with`], telling `watch` whom its waits wait for.
+fn eject_watched(
+    ctx: &Ctx<'_>,
+    state: &State,
+    mount: &Path,
+    uuid: &str,
+    timeout: Duration,
+    force: Option<Confirm<'_>>,
+    mut watch: Watch<'_>,
+) -> Result<Eject> {
     switch::settle_cleared_flag(ctx, mount, uuid)?;
     let from = switch::current_link(ctx)?;
     let external = Paths::external_target(mount);
@@ -441,7 +560,9 @@ pub fn eject_with(
     let names = switch::unmixable_writers(state);
     let mut forced = Detail::default();
     if on_volume && !names.is_empty() {
-        let mut builds = switch::wait_for_builds(ctx, &names, &external, deadline)?;
+        let mut builds = switch::watch_builds(ctx, &names, &external, deadline, &mut |busy| {
+            watch.saw(ctx, busy, deadline, || building(ctx, busy));
+        })?;
         // Stopped, the builds no longer mix outputs; the link then moves.
         // What else holds the volume is stopped with them, in one list to
         // confirm: the wait for open files that follows is over by then.
@@ -495,24 +616,21 @@ pub fn eject_with(
         }
     }
 
-    if ctx.sys.cancelled() {
-        note_stopped(ctx, &forced.stopped);
-        return Err(Error::new(format!(
-            "not ejected: cancelled before ~/dev-cache moved; {} stays in use",
-            mount.display()
-        )));
-    }
     let stopped = noting(ctx, &forced.stopped);
+    if ctx.sys.cancelled() {
+        return Err(stopped(cancelled_in_use(mount)));
+    }
     switch::ensure_target(ctx, &local, state).map_err(stopped)?;
-    let departure = if from.as_deref() == Some(local.as_path()) {
-        None
-    } else {
-        match move_off(ctx, state, on_volume, &names).map_err(stopped)? {
-            Ok(departure) => departure,
+    let mut departure = None;
+    if from.as_deref() != Some(local.as_path()) {
+        match move_off(ctx, state, mount, on_volume, &names).map_err(stopped)? {
+            Ok(left) => departure = left,
             Err(busy) => return Ok(busy_refusal(ctx, mount, busy, forced)),
         }
-    };
-    let result = unmount_when_closed(ctx, mount, uuid, on_volume, deadline, force, &mut forced);
+    }
+    let result = wait_for_open(ctx, mount, deadline, &mut watch).and_then(|open| {
+        unmount_when_closed(ctx, mount, uuid, on_volume, open, force, &mut forced)
+    });
     if !result.as_ref().is_ok_and(Eject::succeeded) {
         note_stopped(ctx, &forced.stopped);
     }
@@ -557,14 +675,27 @@ fn noting<'a>(ctx: &'a Ctx<'_>, stopped: &'a [Target]) -> impl Fn(Error) -> Erro
     }
 }
 
-/// Moves the link to the local folder, for a move back to name the Go
-/// commands that ran across both moves: the departure, when it left the
-/// volume (with the link missing or elsewhere, no command used it there),
-/// or the builds started since the wait, which refuse it, `--force`
-/// included.
+/// The error of an eject cancelled before the link moved.
+fn cancelled_in_use(mount: &Path) -> Error {
+    Error::new(format!(
+        "not ejected: cancelled before ~/dev-cache moved; {} stays in use",
+        mount.display()
+    ))
+}
+
+/// Moves the link to the local folder. Returns the move off the volume,
+/// for a move back to name the Go commands that ran across both: `None`
+/// with the link missing or elsewhere (`on_volume` false), where no command
+/// used the volume. A build named in `names` that started since the wait
+/// for builds refuses the move, `--force` included, and is returned instead.
+///
+/// # Errors
+/// When `ps` fails for the builds, the eject was cancelled meanwhile, or
+/// the link cannot be written.
 fn move_off(
     ctx: &Ctx<'_>,
     state: &State,
+    mount: &Path,
     on_volume: bool,
     names: &[&str],
 ) -> Result<std::result::Result<Option<switch::Departure>, Vec<Proc>>> {
@@ -577,6 +708,11 @@ fn move_off(
         switch::Looked::Held(busy) => return Ok(Err(busy)),
         switch::Looked::Clear(ran) => ran,
     };
+    // The look takes seconds on a loaded Mac; moving off and back again
+    // would catch the Go commands twice for nothing.
+    if on_volume && ctx.sys.cancelled() {
+        return Err(cancelled_in_use(mount));
+    }
     switch::flip(ctx, &ctx.paths.local_target())?;
     Ok(Ok(on_volume.then(|| switch::Departure {
         at: switch::flip_time(ctx),
@@ -647,9 +783,15 @@ fn point_back(
         }
     }
     let crossing = switch::crossing_writers(state);
-    let before = match switch::look(ctx, &crossing, &names).map_err(not_back)? {
-        switch::Looked::Held(busy) => return Ok(building(busy)),
-        switch::Looked::Clear(ran) => ran,
+    // Cancelled, there are seconds left before a SIGTERM. The wait's `ps`
+    // just looked for builds, and no slow table was read since.
+    let before = if ctx.sys.cancelled() {
+        Err(switch::CANCELLED_LOOK.to_owned())
+    } else {
+        match switch::look(ctx, &crossing, &names).map_err(not_back)? {
+            switch::Looked::Held(busy) => return Ok(building(busy)),
+            switch::Looked::Clear(ran) => ran,
+        }
     };
     switch::flip(ctx, &external).map_err(not_back)?;
     if crossing.is_empty() {
@@ -693,7 +835,7 @@ fn survey(ctx: &Ctx<'_>, mount: &Path, running: &[Proc]) -> Result<Survey> {
 ///
 /// # Errors
 /// When `lsof` or `ps` fails.
-fn list_holders(ctx: &Ctx<'_>, mount: &Path) -> Result<(crate::sys::Holders, Survey)> {
+fn list_holders(ctx: &Ctx<'_>, mount: &Path) -> Result<(Holders, Survey)> {
     let table = ctx.sys.process_table()?;
     let holders = ctx.sys.holders(mount)?;
     let found = force::survey(ctx, &table, &holders, &[]);
@@ -772,12 +914,18 @@ pub(crate) fn stop_holders(
     if found.targets().is_empty() {
         return Ok(Stop::Done);
     }
-    let stopped = force::stop(ctx, found.targets(), by);
+    let mut stopping = forced.stopped.clone();
+    stopping.extend(found.targets().iter().cloned());
+    // Recorded as soon as the first signals went out: what follows (the
+    // rest of the signal ladder, a recovery of minutes, the waits, the
+    // unmount) may be cut short by a cancel and its kill, and the stopped
+    // builds must not go unrecorded.
+    let stopped = force::stop(ctx, found.targets(), by, &|| note_stopped(ctx, &stopping));
     if stopped.signalled {
         forced
             .followed
             .extend(stopped.followed.iter().map(|p| p.pid));
-        forced.stopped.extend(found.targets().iter().cloned());
+        forced.stopped = stopping;
     }
     stopped.error.map_or(Ok(Stop::Done), Err)
 }
@@ -831,19 +979,7 @@ fn force_open(
             // it now, whatever ended: a holder not on the list, or one that
             // outlived SIGKILL, keeps it.
             let (now, found) = list_holders(ctx, mount)?;
-            // Told by pid and start: one `ps` does not show, or a pid reused
-            // since the answer, is no process agreed to.
-            let left_running = |pid| {
-                found.holders.iter().any(|h| {
-                    h.proc.pid == pid && forced.confirmed.get(&(pid, h.started_at)) == Some(&false)
-                })
-            };
-            let still: Vec<Proc> = now
-                .list
-                .iter()
-                .filter(|h| h.hold > Hold::Cwd || !left_running(h.proc.pid))
-                .map(|h| h.proc.clone())
-                .collect();
+            let still = not_left_running(&now, &found, forced);
             if still.is_empty() {
                 return Ok(Cleared::Working(
                     now.list.into_iter().map(|h| h.proc).collect(),
@@ -858,27 +994,66 @@ fn force_open(
     }
 }
 
-/// With the link off the volume: waits until `deadline` for open files,
-/// then clears the flag and unmounts. With `force`, what still holds the
-/// volume is stopped first, except processes that only work in it: the
-/// unmount goes on with force under them. Leaves the link to the caller.
+/// The holders in `now` that are not working folders the person agreed to
+/// leave running. Told by pid and start (from `found`, the survey of the
+/// same listing): one `ps` does not show, or a pid reused since the
+/// answer, is no process agreed to.
+fn not_left_running(now: &Holders, found: &Survey, forced: &Detail) -> Vec<Proc> {
+    let left_running = |pid| {
+        found.holders.iter().any(|h| {
+            h.proc.pid == pid && forced.confirmed.get(&(pid, h.started_at)) == Some(&false)
+        })
+    };
+    now.list
+        .iter()
+        .filter(|h| h.hold > Hold::Cwd || !left_running(h.proc.pid))
+        .map(|h| h.proc.clone())
+        .collect()
+}
+
+/// With the link off the volume: waits until `deadline` for the files open
+/// on `mount` to close, telling `watch` who holds them. Returns what is
+/// still open then.
+///
+/// # Errors
+/// When `lsof` fails.
+fn wait_for_open(
+    ctx: &Ctx<'_>,
+    mount: &Path,
+    deadline: SystemTime,
+    watch: &mut Watch<'_>,
+) -> Result<Vec<Proc>> {
+    loop {
+        let open = ctx.sys.open_files_under(&[mount], &[], &[])?;
+        // The holders shown are gone: told so as the eject goes on.
+        if open.is_empty() {
+            watch.saw(ctx, &open, deadline, || Ok(Vec::new()));
+        }
+        // A cancelled command waits no longer, as at the deadline.
+        if open.is_empty() || ctx.sys.now() >= deadline || ctx.sys.cancelled() {
+            return Ok(open);
+        }
+        // Named by a survey of their own: what decides the wait stays the
+        // list of open files.
+        watch.saw(ctx, &open, deadline, || waited_for(ctx, mount));
+        ctx.sys.sleep(POLL);
+    }
+}
+
+/// With the link off the volume and `open` still open on it after the
+/// wait: clears the flag and unmounts once none is. With `force`, what
+/// still holds the volume is stopped first, except processes that only
+/// work in it: the unmount goes on with force under them. Leaves the link
+/// to the caller.
 fn unmount_when_closed(
     ctx: &Ctx<'_>,
     mount: &Path,
     uuid: &str,
     on_volume: bool,
-    deadline: SystemTime,
+    mut open: Vec<Proc>,
     force: Option<Confirm<'_>>,
     forced: &mut Detail,
 ) -> Result<Eject> {
-    let mut open = loop {
-        let open = ctx.sys.open_files_under(&[mount], &[], &[])?;
-        // A cancelled command waits no longer, as at the deadline.
-        if open.is_empty() || ctx.sys.now() >= deadline || ctx.sys.cancelled() {
-            break open;
-        }
-        ctx.sys.sleep(POLL);
-    };
     let mut working = Vec::new();
     // Cancelled, it stops nothing.
     if let (false, Some(confirm), false) = (open.is_empty(), force, ctx.sys.cancelled()) {
@@ -914,14 +1089,95 @@ fn unmount_when_closed(
     // here names its attachment or none, and none would come back at once.
     switch::settle_cleared_flag(ctx, mount, uuid)?;
 
-    // A flag found while the link points elsewhere is from an unclean
-    // disconnect whose recovery has not run yet; it must survive. So must
-    // one that names another attachment of the disk, or records when a run
-    // found one: it was detached and attached again before any run noticed,
-    // and its recovery is owed too. An attachment that cannot be read keeps
-    // it as well; that costs at most a needless recovery. So does one whose
-    // writers eject stopped (below): the recovery on the next attach
-    // removes what they left half written.
+    let unflagged = clear_flag_for_unmount(ctx, mount, uuid, on_volume, forced)?;
+    if forced.wrote() {
+        // Set when the link was elsewhere: the writers held files from
+        // before it moved.
+        switch::mark_dirty(ctx, mount, uuid)?;
+        ctx.log(&format!(
+            "eject keeps the dirty flag on {}: it stopped {}, which wrote to it",
+            mount.display(),
+            describe_procs(&forced.writers())
+        ));
+    }
+    ctx.sys.test_pause("before-unmount");
+    // The volume stays attached: the flag this run cleared goes back with
+    // the link. One an earlier eject saved stays as `settle_cleared_flag`
+    // left it: put on the volume with the link off it, it would start a
+    // needless recovery.
+    let put_back = || {
+        if unflagged {
+            switch::put_back_cleared_flag(ctx, mount, uuid)
+        } else {
+            Ok(())
+        }
+    };
+    let cancelled_here = || {
+        ctx.sys.cancelled().then(|| match put_back() {
+            Ok(()) => cancelled(),
+            Err(e) => cancelled().with_note(e.message()),
+        })
+    };
+    if let Some(e) = cancelled_here() {
+        return Err(e);
+    }
+    let late = came_before_unmount(ctx, mount, &working, forced)?;
+    // The listing can take as long as `lsof` does: asked once more.
+    if let Some(e) = cancelled_here() {
+        return Err(e);
+    }
+    if let Some((late, holders)) = late {
+        ctx.log(&format!(
+            "eject refused: {} came to hold the volume before its forced unmount",
+            describe_procs(&late)
+        ));
+        if let Err(e) = put_back() {
+            ctx.log(e.message());
+        }
+        let mut detail = forced.clone();
+        detail.holders = holders;
+        return Ok(Eject::Held(mount.to_path_buf(), late, Left::Local, detail));
+    }
+    ctx.sys.unmount_volume(mount, !working.is_empty())?;
+    crate::watch::WATCH.unmounted(mount);
+    switch::drop_cleared_flag(ctx, uuid);
+    if working.is_empty() {
+        ctx.log(&format!("ejected {}", mount.display()));
+    } else {
+        ctx.log(&format!(
+            "ejected {} with force: {} worked in it",
+            mount.display(),
+            describe_procs(&working)
+        ));
+    }
+    forced.working = working;
+    note_ejected(ctx, &forced.stopped);
+    Ok(Eject::Ejected(mount.to_path_buf(), forced.clone()))
+}
+
+/// Clears the volume's dirty flag for the unmount, once saved (see
+/// [`unflag`]), where it may go.
+///
+/// A flag found while the link points elsewhere is from an unclean
+/// disconnect whose recovery has not run yet; it must survive. So must
+/// one that names another attachment of the disk, or records when a run
+/// found one: it was detached and attached again before any run noticed,
+/// and its recovery is owed too. An attachment that cannot be read keeps
+/// it as well; that costs at most a needless recovery. So does one whose
+/// writers eject stopped (the caller sets it then): the recovery on the
+/// next attach removes what they left half written.
+///
+/// Returns whether it cleared the flag itself.
+///
+/// # Errors
+/// When the flag cannot be saved or removed.
+fn clear_flag_for_unmount(
+    ctx: &Ctx<'_>,
+    mount: &Path,
+    uuid: &str,
+    on_volume: bool,
+    forced: &Detail,
+) -> Result<bool> {
     let mut unflagged = false;
     if on_volume {
         let current = switch::recorded_attachment(ctx, mount)
@@ -951,47 +1207,29 @@ fn unmount_when_closed(
             }
         }
     }
-    if forced.wrote() {
-        // Set when the link was elsewhere: the writers held files from
-        // before it moved.
-        switch::mark_dirty(ctx, mount, uuid)?;
-        ctx.log(&format!(
-            "eject keeps the dirty flag on {}: it stopped {}, which wrote to it",
-            mount.display(),
-            describe_procs(&forced.writers())
-        ));
-    }
-    ctx.sys.test_pause("before-unmount");
-    if ctx.sys.cancelled() {
-        // The volume stays attached: the flag this run cleared goes back
-        // with the link. One an earlier eject saved stays as
-        // `settle_cleared_flag` left it: put on the volume with the link
-        // off it, it would start a needless recovery.
-        let back = if unflagged {
-            switch::put_back_cleared_flag(ctx, mount, uuid)
-        } else {
-            Ok(())
-        };
-        return Err(match back {
-            Ok(()) => cancelled(),
-            Err(e) => cancelled().with_note(e.message()),
-        });
-    }
-    ctx.sys.unmount_volume(mount, !working.is_empty())?;
-    crate::watch::WATCH.unmounted(mount);
-    switch::drop_cleared_flag(ctx, uuid);
+    Ok(unflagged)
+}
+
+/// What came to hold the volume since the list a forced unmount goes on
+/// under, `working`: the kernel would not refuse it, so it is looked for
+/// once more, as close to the unmount as `lsof` allows. The processes, and
+/// every holder for the reply; `None` when nothing came, or the unmount is
+/// not forced.
+///
+/// # Errors
+/// When `lsof` or `ps` fails.
+fn came_before_unmount(
+    ctx: &Ctx<'_>,
+    mount: &Path,
+    working: &[Proc],
+    forced: &Detail,
+) -> Result<Option<(Vec<Proc>, Vec<Holding>)>> {
     if working.is_empty() {
-        ctx.log(&format!("ejected {}", mount.display()));
-    } else {
-        ctx.log(&format!(
-            "ejected {} with force: {} worked in it",
-            mount.display(),
-            describe_procs(&working)
-        ));
+        return Ok(None);
     }
-    forced.working = working;
-    note_ejected(ctx, &forced.stopped);
-    Ok(Eject::Ejected(mount.to_path_buf(), forced.clone()))
+    let (now, found) = list_holders(ctx, mount)?;
+    let late = not_left_running(&now, &found, forced);
+    Ok((!late.is_empty()).then_some((late, found.holders)))
 }
 
 /// Removes the dirty flag on the volume `uuid` at `mount`, whose text is
@@ -1217,16 +1455,20 @@ mod tests {
         *w.sys.panic_at.borrow_mut() = None;
         w.sys.attachment.borrow_mut().as_mut().unwrap().since = 2;
         let deadline = w.sys.now.get() + Duration::from_secs(5);
-        let e = unmount_when_closed(
-            &w.ctx(),
-            &w.mount(),
-            "U",
-            false,
-            deadline,
-            None,
-            &mut Detail::default(),
-        )
-        .unwrap();
+        let ctx = w.ctx();
+        let e = wait_for_open(&ctx, &w.mount(), deadline, &mut Watch::default())
+            .and_then(|open| {
+                unmount_when_closed(
+                    &ctx,
+                    &w.mount(),
+                    "U",
+                    false,
+                    open,
+                    None,
+                    &mut Detail::default(),
+                )
+            })
+            .unwrap();
         assert!(e.succeeded());
         assert_eq!(std::fs::read_to_string(&flag).unwrap(), text);
         assert!(!w.paths.cleared_flag().exists());
@@ -1250,6 +1492,93 @@ mod tests {
             pid,
             name: name.into(),
         }
+    }
+
+    #[test]
+    fn a_watch_tells_each_change_once_and_nothing_once_cancelled() {
+        let w = World::new();
+        let ctx = w.ctx();
+        let told = std::cell::RefCell::new(Vec::new());
+        let tell = |holders: &[Holding]| {
+            let pids: Vec<u32> = holders.iter().map(|h| h.proc.pid).collect();
+            told.borrow_mut().push(pids);
+        };
+        let listed = std::cell::Cell::new(0);
+        let list = |procs: &[Proc]| {
+            listed.set(listed.get() + 1);
+            Ok(procs
+                .iter()
+                .map(|p| Holding {
+                    proc: p.clone(),
+                    started_at: 1,
+                    mode: force::Mode::Running,
+                    path: None,
+                    stoppable: true,
+                    folder: None,
+                    started_by: None,
+                    started: Vec::new(),
+                })
+                .collect())
+        };
+        let (cargo, go, sh) = ([proc(7, "cargo")], [proc(30, "go")], [proc(40, "sh")]);
+        let far = w.sys.now.get() + Duration::from_secs(3600);
+        let later = || w.sys.now.set(w.sys.now.get() + LIST_EVERY);
+        let mut watch = Watch::new(Some(&tell));
+        watch.saw(&ctx, &cargo, far, || list(&cargo));
+        // The same processes: neither listed nor told again.
+        watch.saw(&ctx, &cargo, far, || list(&cargo));
+        // Soon after a listing: none, and the change is told at a later look.
+        watch.saw(&ctx, &go, far, || panic!("listed too soon"));
+        later();
+        // A slow one: the next waits from its end, not its start.
+        watch.saw(&ctx, &go, far, || {
+            w.sys.now.set(w.sys.now.get() + 2 * LIST_EVERY);
+            list(&go)
+        });
+        watch.saw(&ctx, &sh, far, || {
+            panic!("listed right after a slow listing")
+        });
+        // None left: told so at once, with nothing to list.
+        watch.saw(&ctx, &[], far, || panic!("nothing to list"));
+        watch.saw(&ctx, &[], far, || panic!("nothing to list"));
+        later();
+        // A listing that fails is logged and tells nothing.
+        watch.saw(&ctx, &cargo, far, || Err(Error::new("ps: status 1")));
+        later();
+        // None close to the deadline.
+        let near = w.sys.now.get() + LIST_EVERY - Duration::from_secs(1);
+        watch.saw(&ctx, &go, near, || panic!("listed near the deadline"));
+        // One a cancel cut short is no failure.
+        watch.saw(&ctx, &sh, far, || {
+            w.sys.cancel_from.set(Some(0));
+            Err(Error::new("cancelled"))
+        });
+        // Cancelled: no listing to wait for.
+        watch.saw(&ctx, &go, far, || panic!("no listing once cancelled"));
+        assert_eq!(*told.borrow(), [vec![7], vec![30], vec![]]);
+        assert_eq!(listed.get(), 2);
+        let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
+        assert!(
+            log.contains("eject could not list whom it waits for: ps: status 1"),
+            "{log}"
+        );
+        assert!(!log.contains("waits for: cancelled"), "{log}");
+        // A watch with no one to tell lists nothing.
+        Watch::default().saw(&ctx, &go, far, || panic!("no one to tell"));
+    }
+
+    #[test]
+    fn the_wait_for_open_files_lists_with_no_lsof_once_cancelled_after_ps() {
+        let w = World::new();
+        let ctx = w.ctx();
+        let (reads, lsof) = (w.sys.table_reads.get(), w.sys.lsof_runs.get());
+        w.sys.cancel_from.set(Some(w.sys.cancel_looks.get() + 1));
+        assert!(waited_for(&ctx, &w.mount()).is_err());
+        assert_eq!(w.sys.table_reads.get(), reads + 1);
+        assert_eq!(w.sys.lsof_runs.get(), lsof, "no lsof after the cancel");
+        w.sys.cancel_from.set(None);
+        waited_for(&ctx, &w.mount()).unwrap();
+        assert_eq!(w.sys.lsof_runs.get(), lsof + 1);
     }
 
     #[test]
@@ -1322,7 +1651,7 @@ mod tests {
         // Asked once the link is local, before the second look at the
         // files: the wait for them ends then.
         let asked = std::cell::Cell::new(0);
-        w.sys.cancel_from.set(Some(3));
+        w.sys.cancel_from.set(Some(4));
         let e = forced_eject(&w, &yes_to_all(&asked));
         assert!(
             matches!(e, Eject::Refused(_, _, Left::Volume(_), _)),
@@ -1334,6 +1663,60 @@ mod tests {
         assert_eq!(asked.get(), 0);
         assert!(w.sys.signals.borrow().is_empty());
         assert_eq!(w.link(), external);
+    }
+
+    #[test]
+    fn a_cancel_during_the_look_before_the_move_leaves_the_link() {
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        let external = w.link();
+        w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+        // Not cancelled before the look, cancelled after it.
+        w.sys.cancel_from.set(Some(2));
+        let err = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap_err();
+        assert!(
+            err.message().contains("cancelled before ~/dev-cache moved"),
+            "{err}"
+        );
+        assert_eq!(w.sys.table_reads.get(), 1);
+        assert_eq!(w.sys.lsof_runs.get(), 0);
+        assert_eq!(w.link(), external);
+        assert!(Events::load(&RealFs, &w.paths).crossed.is_none());
+    }
+
+    #[test]
+    fn a_cancelled_eject_points_back_after_one_ps_and_names_what_it_saw_before() {
+        // `go` runs at the first move; whether one did is not known when
+        // that look saw none.
+        for go in [true, false] {
+            let w = World::with_tools(&["go-build", "cargo-build"]);
+            w.attach();
+            let external = w.link();
+            w.sys
+                .open
+                .borrow_mut()
+                .push((w.mount().join("dev-cache/go-build/x"), proc(9, "sh")));
+            if go {
+                w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+            }
+            // The wait for builds, the look after it, and one look for
+            // builds before pointing back; one more would fail.
+            *w.sys.procs_error.borrow_mut() = Some((3, "one ps too many".into()));
+            // Seen once the link is local, in the wait for open files.
+            w.sys.cancel_from.set(Some(4));
+            let e =
+                eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(3)).unwrap();
+            assert!(
+                matches!(e, Eject::Refused(_, _, Left::Volume(Some(_)), _)),
+                "{e:?}"
+            );
+            assert_eq!(w.sys.table_reads.get(), 1, "only before the first move");
+            assert_eq!(w.link(), external);
+            let crossed = Events::load(&RealFs, &w.paths).crossed.unwrap();
+            let crossed = switch::Crossed::from_json(&crossed).unwrap();
+            assert_eq!(crossed.ran.len(), usize::from(go));
+            assert_eq!(crossed.unknown.is_none(), go, "{crossed:?}");
+        }
     }
 
     #[test]
@@ -1389,7 +1772,7 @@ mod tests {
         go_writing(&w);
         let external = w.link();
         w.sys.open_for_calls.set(1);
-        w.sys.cancel_from.set(Some(3));
+        w.sys.cancel_from.set(Some(4));
         let result = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(3));
         assert!(result.unwrap_err().message().contains("cancelled"));
         assert!(w.sys.unmounted.borrow().is_empty());
@@ -1403,7 +1786,7 @@ mod tests {
         w.attach();
         let external = w.link();
         // The link moved and the dirty flag was saved for unmount.
-        w.sys.cancel_from.set(Some(4));
+        w.sys.cancel_from.set(Some(5));
         let result = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO);
         assert!(result.unwrap_err().message().contains("cancelled"));
         assert!(w.sys.unmounted.borrow().is_empty());
@@ -1420,7 +1803,7 @@ mod tests {
         let flag = switch::dirty_flag(&w.mount());
         let inode = std::fs::metadata(&flag).unwrap().ino();
         // Asked once the link is local, before the flag is looked at.
-        w.sys.cancel_from.set(Some(3));
+        w.sys.cancel_from.set(Some(4));
         let result = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO);
         assert!(result.unwrap_err().message().contains("cancelled"));
         assert!(w.sys.unmounted.borrow().is_empty());
@@ -1649,11 +2032,28 @@ mod tests {
         assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
     }
 
+    /// The compiler ends only at SIGTERM, a grace after the first signals
+    /// went out: the stop is recorded then, and what fails later has a later
+    /// time.
+    fn outlives_sigint(w: &World) {
+        w.sys
+            .ends_at
+            .borrow_mut()
+            .insert(8, Some(crate::sys::Signal::Term));
+    }
+
+    /// When the event file says builds were stopped.
+    fn stop_recorded_at(w: &World) -> Option<i64> {
+        let stopped = Events::load(&RealFs, &w.paths).stopped?;
+        stopped.get("at").and_then(Json::as_i64)
+    }
+
     #[test]
     fn a_stop_is_recorded_when_the_look_right_before_leaving_the_volume_fails() {
         let w = World::with_tools(&["go-build", "cargo-build"]);
         w.attach();
         cargo_building(&w);
+        outlives_sigint(&w);
         // The waits for builds work, before the stop and after it; the look
         // right before the flip fails.
         *w.sys.procs_error.borrow_mut() = Some((5, "ps failed".into()));
@@ -1671,13 +2071,17 @@ mod tests {
         assert!(err.message().contains("ps failed"), "{err}");
         assert_eq!(
             *w.sys.signals.borrow(),
-            vec![(7, crate::sys::Signal::Int), (8, crate::sys::Signal::Int)]
+            vec![
+                (7, crate::sys::Signal::Int),
+                (8, crate::sys::Signal::Int),
+                (8, crate::sys::Signal::Term)
+            ]
         );
         // Before the flip: the link and its flag stay on the volume, and
         // the stop is recorded.
         assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
         assert!(switch::dirty_flag(&w.mount()).exists());
-        assert!(Events::load(&RealFs, &w.paths).stopped.is_some());
+        assert_eq!(stop_recorded_at(&w), Some(events::secs(w.sys.now.get())));
     }
 
     #[test]
@@ -1685,6 +2089,7 @@ mod tests {
         let w = World::with_tools(&["go-build", "cargo-build"]);
         w.attach();
         cargo_building(&w);
+        outlives_sigint(&w);
         // A file where the local folder goes.
         let local = w.paths.local_target();
         if local.exists() {
@@ -1704,7 +2109,7 @@ mod tests {
         assert!(err.is_err(), "{err:?}");
         assert!(!w.sys.signals.borrow().is_empty());
         assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
-        assert!(Events::load(&RealFs, &w.paths).stopped.is_some());
+        assert_eq!(stop_recorded_at(&w), Some(events::secs(w.sys.now.get())));
     }
 
     #[test]
@@ -2149,6 +2554,92 @@ mod tests {
     }
 
     #[test]
+    fn a_holder_that_comes_right_before_a_forced_unmount_keeps_the_volume() {
+        let w = World::new();
+        w.attach();
+        let external = w.link();
+        let flag = switch::dirty_flag(&w.mount());
+        let text = std::fs::read_to_string(&flag).unwrap();
+        w.sys.run_proc(4, 1, "/bin/zsh");
+        w.sys.run_proc(6, 1, "/usr/bin/vim");
+        w.sys
+            .working
+            .borrow_mut()
+            .push((w.mount().join("dev-cache/go-mod"), proc(4, "zsh")));
+        // vim opens a file once every check before the unmount is done.
+        w.sys
+            .open_before_unmount
+            .borrow_mut()
+            .push((w.mount().join("dev-cache/go-build/x"), proc(6, "vim")));
+        let asked = std::cell::Cell::new(0);
+        let e = forced_eject(&w, &yes_to_all(&asked));
+        assert!(
+            matches!(&e, Eject::Held(_, kept, Left::Volume(_), _) if kept == &vec![proc(6, "vim")]),
+            "{e:?}"
+        );
+        assert!(w.sys.forced.borrow().is_empty());
+        assert!(w.sys.unmounted.borrow().is_empty());
+        assert_eq!(w.link(), external);
+        assert_eq!(
+            std::fs::read_to_string(&flag).unwrap(),
+            text,
+            "the flag goes back with the link"
+        );
+        assert!(!w.paths.cleared_flag().exists());
+        let holders: Vec<u32> = e.detail().holders.iter().map(|h| h.proc.pid).collect();
+        assert!(holders.contains(&6), "{holders:?}");
+    }
+
+    #[test]
+    fn a_pid_reused_before_a_forced_unmount_is_no_process_agreed_to() {
+        let w = World::new();
+        w.attach();
+        w.sys.run_proc(4, 1, "/bin/zsh");
+        w.sys
+            .working
+            .borrow_mut()
+            .push((w.mount().join("dev-cache/go-mod"), proc(4, "zsh")));
+        // The shell agreed to ends, and another takes its pid in the same
+        // folder, once every check before the unmount is done.
+        w.sys.reused_before_unmount.borrow_mut().push(4);
+        let asked = std::cell::Cell::new(0);
+        let e = forced_eject(&w, &yes_to_all(&asked));
+        assert!(
+            matches!(&e, Eject::Held(_, kept, _, _) if kept == &vec![proc(4, "zsh")]),
+            "{e:?}"
+        );
+        assert!(w.sys.forced.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_cancel_while_holders_are_listed_before_a_forced_unmount_stops_it() {
+        let w = World::new();
+        w.attach();
+        let external = w.link();
+        w.sys.run_proc(4, 1, "/bin/zsh");
+        w.sys
+            .working
+            .borrow_mut()
+            .push((w.mount().join("dev-cache/go-mod"), proc(4, "zsh")));
+        w.sys.cancel_in_last_listing.set(1);
+        let asked = std::cell::Cell::new(0);
+        let yes = yes_to_all(&asked);
+        let e = eject_with(
+            &w.ctx(),
+            &w.state,
+            &w.mount(),
+            "U",
+            Duration::from_secs(3),
+            Some(&yes),
+        )
+        .unwrap_err();
+        assert!(e.message().contains("cancelled"), "{e:?}");
+        assert!(w.sys.forced.borrow().is_empty());
+        assert!(w.sys.unmounted.borrow().is_empty());
+        assert_eq!(w.link(), external);
+    }
+
+    #[test]
     fn a_process_that_starts_working_in_the_volume_after_the_list_keeps_it() {
         let w = World::new();
         w.attach();
@@ -2535,6 +3026,11 @@ mod tests {
         let w = World::with_tools(&["cargo-build"]);
         w.attach();
         cargo_building(&w);
+        // The compiler ends at its own SIGINT, not with cargo's.
+        w.sys
+            .ends_at
+            .borrow_mut()
+            .insert(8, Some(crate::sys::Signal::Int));
         let asked = std::cell::Cell::new(0);
         let e = forced_eject(&w, &yes_to_all(&asked));
         assert!(e.succeeded(), "{e:?}");

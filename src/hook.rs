@@ -307,8 +307,9 @@ struct Found {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum What {
     /// The volume went away without eject while `~/dev-cache` pointed to
-    /// it, and maybe came back before a run noticed.
-    Detached,
+    /// it, and maybe came back before a run noticed; when a run last found
+    /// it in use, if the record says.
+    Detached(Option<i64>),
     /// The volume did not answer in time, and the link left it.
     Hung,
     /// A forced eject or a forced switch, the record does not say which,
@@ -332,12 +333,12 @@ fn found(ev: &Events) -> Vec<Found> {
         add(
             u.noticed_at,
             format!("detached:{}", u.noticed_at),
-            What::Detached,
+            What::Detached(u.seen_at),
         );
     }
     for e in &ev.events {
         match e.kind {
-            Kind::Detached => add(e.at, format!("detached:{}", e.at), What::Detached),
+            Kind::Detached => add(e.at, format!("detached:{}", e.at), What::Detached(None)),
             // A hang tells only when the link left the volume for it, which
             // only the latest hang keeps.
             Kind::Hung
@@ -400,6 +401,19 @@ fn note(ctx: &Ctx<'_>, due: &[Found], now: i64, cwd: Option<&Path>) -> String {
         .iter()
         .map(|f| {
             let when = when(ctx, f.at, now);
+            // Runs come a minute apart; with the service stopped, or the
+            // Mac asleep, the disk may have gone hours before one noticed.
+            if let What::Detached(Some(seen)) = f.what
+                && f.at - seen > SEEN_LONG_AGO
+            {
+                let seen = self::when(ctx, seen, now);
+                return format!(
+                    "dev-cache: {disk} was detached without eject: dev-cache last found it in use \
+                     {seen} and noticed the detach {when}. If a command of yours failed in between, \
+                     with errors such as {ERRORS}, that is the likely cause: rerun it, fix \
+                     nothing."
+                );
+            }
             paragraph(&f.what, &disk, &when, home, cwd)
         })
         .collect::<Vec<_>>()
@@ -429,6 +443,10 @@ fn when(ctx: &Ctx<'_>, at: i64, now: i64) -> String {
         .map_or_else(|| ago.clone(), |clock| format!("at {clock} ({ago})"))
 }
 
+/// How long after the last look at the volume in use a detach is told with
+/// both times, in seconds: longer than two of the LaunchAgent's runs apart.
+const SEEN_LONG_AGO: i64 = 180;
+
 /// What the errors look like, for every note.
 const ERRORS: &str = "SIGBUS, `package … is not in std`, build-cache errors or files missing \
                       under ~/dev-cache";
@@ -437,7 +455,7 @@ fn paragraph(what: &What, disk: &str, when: &str, home: &Path, cwd: Option<&Path
     match what {
         // Noticed, not detached: a disk attached again between two runs is
         // told by the next one, and then the link never left it.
-        What::Detached => format!(
+        What::Detached(_) => format!(
             "dev-cache: {disk} was detached without eject; dev-cache noticed it {when}. If a \
              command of yours failed around then, with errors such as {ERRORS}, that is the \
              cause: rerun it, fix nothing."

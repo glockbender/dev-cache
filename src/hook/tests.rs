@@ -239,6 +239,33 @@ fn the_latest_detach_is_told_after_its_event_rolled_over() {
 }
 
 #[test]
+fn a_detach_noticed_late_is_told_with_the_time_it_was_last_seen() {
+    let said = |gap: i64| {
+        let w = World::new();
+        let at = w.now() - 60;
+        w.events(|ev| {
+            ev.seen_in_use = Some(at - gap);
+            ev.record(at, Kind::Detached, "gone");
+        });
+        let event = "PostToolUseFailure";
+        note_of(&w.say(&input(event, "s1")).unwrap(), event)
+    };
+    // The service was stopped: hours between the two looks.
+    let note = said(3 * 3600);
+    assert!(note.contains("last found it in use at "), "{note}");
+    assert!(
+        note.contains("(3 h ago) and noticed the detach at "),
+        "{note}"
+    );
+    assert!(
+        note.contains("(1 min ago). If a command of yours failed in between"),
+        "{note}"
+    );
+    // The LaunchAgent's runs, a minute apart: one time says it.
+    assert!(said(60).contains("failed around then"));
+}
+
+#[test]
 fn a_hang_is_told_only_when_the_link_left_the_volume() {
     let hang = |w: &World, left_volume: bool| {
         let since = w.now() - 20;

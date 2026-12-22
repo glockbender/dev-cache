@@ -745,6 +745,20 @@ mod tests {
     }
 
     #[test]
+    fn a_list_for_the_real_volumes_folder_is_rewritten_as_install_writes_it() {
+        // No environment entry then: the first entry must be `/Volumes`.
+        let paths = Paths::new("/Users/u".into(), "/Volumes".into(), "devcache".into());
+        let program = Path::new("/opt/bin/dev-cache");
+        let installed = plist_text(program, &paths, &[]);
+        assert!(!installed.contains(VOLUMES_DIR_ENV));
+        let watch = [PathBuf::from("/r/.git/worktrees")];
+        let (text, changed) = with_watched(&installed, &watch).unwrap();
+        assert!(changed);
+        assert_eq!(text, plist_text(program, &paths, &watch));
+        assert_eq!(with_watched(&text, &watch), Some((text.clone(), false)));
+    }
+
+    #[test]
     fn reapplies_only_missing_session_variables() {
         let dir = TempDir::new();
         let paths = test_paths(&dir);

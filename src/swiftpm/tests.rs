@@ -1032,6 +1032,41 @@ fn prune_keeps_a_package_whose_disk_is_away() {
 }
 
 #[test]
+fn prune_with_few_days_does_not_forget_a_package_whose_disk_is_away() {
+    let w = World::new();
+    let away = w.dir.path().join("Volumes/away/p");
+    fs::create_dir_all(w.folder(&away)).unwrap();
+    fs::write(w.folder(&away).join("build.db"), "x").unwrap();
+    Registry {
+        packages: vec![away.clone()],
+        ..Default::default()
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    let start = w.sys.now.get();
+    let prune = |days: u64| {
+        w.sys
+            .now
+            .set(start + Duration::from_secs(days * 86_400 + 1));
+        let mut p = Prune::new(0, false);
+        prune_swiftpm(&w.ctx(), &[w.paths.local_target().join(TOOL)], &mut p);
+        assert!(p.failed.is_empty(), "{p:?}");
+        p
+    };
+    // Its build goes at once, as asked; the package stays recorded.
+    let p = prune(0);
+    assert_eq!(p.removed.len(), 1);
+    assert!(!w.folder(&away).join("build.db").exists());
+    for day in [0, 1, 29] {
+        assert!(prune(day).removed.iter().all(|f| !f.package_gone));
+        assert_eq!(w.registry().packages, std::slice::from_ref(&away));
+        assert!(w.folder(&away).is_dir());
+    }
+    prune(31);
+    assert!(w.registry().packages.is_empty());
+}
+
+#[test]
 fn a_package_missing_longer_than_the_age_limit_counts_as_deleted() {
     let w = World::new();
     let disk = w.dir.path().join("Volumes/away");

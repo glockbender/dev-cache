@@ -493,9 +493,16 @@ struct Judged {
     back: Vec<PathBuf>,
 }
 
+/// How long a package must have been missing, at the least, to count as
+/// deleted, however few days `prune` is given: `--older-than 0` twice in a
+/// row would otherwise forget every package on a disk that is not mounted.
+/// Forgetting frees no space: idle folders are emptied by age anyway.
+const MISSING_AT_LEAST: Duration = DAY.saturating_mul(30);
+
 /// Looks at each recorded package once, before any folder goes: one away
 /// has expired once the record says it has been missing since `limit`
-/// before `now` or earlier, and is then settled by [`settle_expired`].
+/// before `now` or earlier ([`MISSING_AT_LEAST`] when that is longer), and
+/// is then settled by [`settle_expired`].
 fn judge(
     ctx: &Ctx<'_>,
     registry: &swiftpm::Registry,
@@ -503,7 +510,8 @@ fn judge(
     roots: &[PathBuf],
     failed: &mut Vec<(PathBuf, String)>,
 ) -> Judged {
-    let secs = i64::try_from(limit.as_secs()).unwrap_or(i64::MAX);
+    let missing = limit.max(MISSING_AT_LEAST);
+    let secs = i64::try_from(missing.as_secs()).unwrap_or(i64::MAX);
     let mut judged = Judged {
         verdicts: Vec::new(),
         away_now: Vec::new(),
@@ -587,9 +595,9 @@ fn settle_expired(
 /// `<16 hex>` folders whose recorded package is gone go whatever their
 /// age, the others once idle for `prune.older_than_days`. A package missing
 /// along with the folder it was in counts as gone once it has been missing
-/// that long, from the first prune that found it so, and its folders in
-/// every root are empty or have been idle that long; until then none of
-/// them goes. The
+/// that long and at least 30 days, from the first prune that
+/// found it so, and its folders in every root are empty or have been idle
+/// for `prune.older_than_days`. The
 /// record keeps that time until a prune, a sweep or `swiftpm link` finds it
 /// again. A removed folder whose package still
 /// links it is made again, empty. Packages whose folder went are forgotten;

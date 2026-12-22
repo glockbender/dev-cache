@@ -143,10 +143,14 @@ pub fn program(ctx: &Ctx<'_>) -> Option<PathBuf> {
 /// dev-cache that put it back) makes the record stale.
 #[must_use]
 pub fn stopped(ctx: &Ctx<'_>) -> bool {
-    ctx.fs
-        .symlink_metadata(&ctx.paths.service_stopped())
-        .is_ok()
-        && ctx.fs.symlink_metadata(&ctx.paths.agent_plist()).is_err()
+    is_stopped(ctx.fs, &ctx.paths)
+}
+
+/// [`stopped`], from the files alone, as `describe` may read them.
+#[must_use]
+pub fn is_stopped(fs: &dyn crate::fs::Fs, paths: &Paths) -> bool {
+    fs.symlink_metadata(&paths.service_stopped()).is_ok()
+        && fs.symlink_metadata(&paths.agent_plist()).is_err()
 }
 
 /// The program the stop record names; none when it cannot be read.

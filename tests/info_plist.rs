@@ -1,12 +1,7 @@
 //! The program carries its `Info.plist` in its `__TEXT,__info_plist`
 //! section, which Agent Watch reads without running it: read back here from
 //! the built program with `otool`, and parsed with `plutil`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::panic,
-    missing_docs,
-    reason = "test code"
-)]
+#![allow(clippy::unwrap_used, clippy::panic, missing_docs, reason = "test code")]
 
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -20,7 +15,11 @@ fn section(program: &str) -> Vec<u8> {
         .args(["-X", "-s", "__TEXT", "__info_plist", program])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let mut bytes = Vec::new();
     for token in String::from_utf8(out.stdout)
         .unwrap()
@@ -68,7 +67,9 @@ fn the_program_carries_its_info_plist_for_agent_watch() {
         Some(dev_cache::paths::AGENT_LABEL)
     );
     assert_eq!(
-        plist.get("CFBundleShortVersionString").and_then(Json::as_str),
+        plist
+            .get("CFBundleShortVersionString")
+            .and_then(Json::as_str),
         Some(env!("CARGO_PKG_VERSION"))
     );
     assert_eq!(

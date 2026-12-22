@@ -601,8 +601,10 @@ struct Takes {
     /// disk reformatted or replaced under the same name, or a setup that
     /// stopped between the mark and its save).
     mark: Option<(PathBuf, String)>,
-    /// For one marked for itself: the UUID of the disk it replaces.
+    /// The UUID of the disk it replaces, when one is recorded for the name.
     replaces: Option<String>,
+    /// Whether it carries a marker of its own UUID already.
+    marked: bool,
 }
 
 impl Takes {
@@ -659,6 +661,7 @@ fn setup_locked(
         service_from: agent::other_copy(ctx),
         mark: None,
         replaces: None,
+        marked: false,
     };
     // Only with access is the volume looked at.
     if gate == Gate::Open {
@@ -669,7 +672,12 @@ fn setup_locked(
             .and_then(|s| s.volume_uuid.as_deref());
         match volume::probe(ctx.fs, ctx.sys, &ctx.paths, expected) {
             Volume::Unmarked { mount } => match ctx.sys.volume_uuid(&mount) {
-                Ok(uuid) => takes.mark = Some((mount, uuid)),
+                Ok(uuid) => {
+                    takes.mark = Some((mount, uuid));
+                    // It may be the disk recorded, reformatted, or another
+                    // one while that is away: the question says which.
+                    takes.replaces = expected.map(str::to_owned);
+                }
                 Err(e) => return failed(&e),
             },
             // Foreign only for the UUID recorded: the answers name it.
@@ -679,6 +687,7 @@ fn setup_locked(
                 {
                     takes.mark = Some((mount, uuid));
                     takes.replaces = expected.map(str::to_owned);
+                    takes.marked = true;
                 }
             }
             _ => {}
@@ -797,8 +806,21 @@ fn finished_text(ctx: &Ctx<'_>, answers: &Answers, gate: &Gate, found: &Volume) 
                 "Set up: {caches} on the {name} disk, kept on this Mac until access to the disk is allowed"
             )
         }
+        Volume::Ready { .. } if link_on_disk(ctx) => format!("Set up: {caches} on the {name} disk"),
+        // The switch waits: a build runs, or a recovery is owed.
+        Volume::Ready { .. } => {
+            let then = if agent::stopped(ctx) {
+                "Repair or Start moves it"
+            } else {
+                "the service moves it"
+            };
+            format!(
+                "Set up: {caches} for the {name} disk, kept on this Mac while the switch to it \
+                 waits; {then} once it can"
+            )
+        }
         // Not attached yet: the link follows it when it is.
-        Volume::Ready { .. } | Volume::Absent | Volume::NotMounted { .. } => {
+        Volume::Absent | Volume::NotMounted { .. } => {
             format!("Set up: {caches} on the {name} disk")
         }
         // Rejected, and the link left where it was (`denied`, `hung`).
@@ -834,9 +856,14 @@ fn ask(ctx: &Ctx<'_>, takes: &Takes, subject: Json) -> Ran {
         ));
     }
     match (&takes.mark, &takes.replaces) {
-        (Some((mount, uuid)), Some(old)) => what.push(format!(
+        (Some((mount, uuid)), Some(old)) if takes.marked => what.push(format!(
             "use the volume at {} in place of the disk set up before (UUID {old}): it already \
              carries a dev-cache marker of its own (UUID {uuid})",
+            mount.display()
+        )),
+        (Some((mount, uuid)), Some(old)) => what.push(format!(
+            "take the volume at {} (UUID {uuid}) for dev-cache in place of the disk set up \
+             before (UUID {old})",
             mount.display()
         )),
         (Some((mount, _)), None) => what.push(format!(

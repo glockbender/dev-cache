@@ -837,6 +837,11 @@ mod tests {
         assert_eq!(other_copy(&ours), None);
         assert!(stopped(&ours) && !sys.loaded.get());
         assert!(!install(&ours).unwrap(), "nothing more to do");
+        // Left loaded again with the record already this copy's.
+        sys.loaded.set(true);
+        *sys.agent_program.borrow_mut() = Some("/other/dev-cache".into());
+        assert!(install(&ours).unwrap());
+        assert!(other_copy(&ours).is_none() && !sys.loaded.get());
     }
 
     #[test]

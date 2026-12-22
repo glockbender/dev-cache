@@ -824,6 +824,35 @@ fn setup_on_a_disk_it_rejects_says_the_caches_stay_on_this_mac() {
         std::fs::read_link(w.paths().link()).unwrap(),
         w.paths().local_target()
     );
+    // Agent Watch's status line says the same.
+    let line = field(at(&w.doc(), &["status"]), "line").unwrap().to_owned();
+    assert!(line.starts_with("Caches: local"), "{line}");
+}
+
+#[test]
+fn setup_whose_switch_waits_says_the_caches_stay_on_this_mac_for_now() {
+    let w = World::new();
+    let sys = w.sys();
+    w.access("granted");
+    // Set up while the disk is away, then a build runs when it comes.
+    assert_eq!(ended(&w.setup(&["go-build"], &RealFs, &sys)), DONE);
+    let fs = w.mount(&sys, true);
+    sys.procs.borrow_mut().push(crate::sys::Proc {
+        pid: 7,
+        name: "go".to_owned(),
+    });
+    sys.procs_for_calls.set(100);
+    let out = w.setup(&["go-build"], &fs, &sys);
+    assert_eq!(ended(&out), DONE, "{:?}", out.lines);
+    assert_eq!(
+        std::fs::read_link(w.paths().link()).unwrap(),
+        w.paths().local_target()
+    );
+    assert!(
+        text(&out).contains("kept on this Mac while the switch to it waits; the service moves it"),
+        "{}",
+        text(&out)
+    );
 }
 
 #[test]
@@ -1063,6 +1092,13 @@ fn setup_records_the_uuid_of_the_disk_it_marks_and_forgets_another_volume_s() {
     std::fs::remove_file(fs.0.join(paths::MARKER_NAME)).unwrap();
     sys.uuids.borrow_mut().insert(fs.0.clone(), "V".to_owned());
     let file = w.answers(&["go-build"], None);
+    // It may as well be another disk while the one recorded is away.
+    let out = w.run(&["setup", "--answers", &file], &fs, &sys);
+    assert!(
+        text(&out).contains("(UUID V) for dev-cache in place of the disk set up before (UUID U)"),
+        "{}",
+        text(&out)
+    );
     let out = setup_confirmed(&w, &file, &fs, &sys);
     assert_eq!(ended(&out), DONE, "{:?}", out.lines);
     assert_eq!(uuid().as_deref(), Some("V"));

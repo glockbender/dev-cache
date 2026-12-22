@@ -782,9 +782,17 @@ fn init_yes_takes_no_disk_in_place_of_the_one_recorded() {
     // is attached. `--yes` leaves it alone.
     std::fs::remove_file(&marker).unwrap();
     w.sys.uuids.borrow_mut().insert(mount, "V".to_owned());
-    execute(&ctx, &parsed("init --yes"), &Script::new(false, &[])).unwrap();
+    let r = execute(&ctx, &parsed("init --yes"), &Script::new(false, &[])).unwrap();
     assert!(!marker.exists());
     assert_eq!(uuid().as_deref(), Some("U"));
+    assert!(
+        r.lines
+            .iter()
+            .any(|l| l
+                .contains("was left unmarked: a disk was set up under this name before (UUID U)")),
+        "{:?}",
+        r.lines
+    );
     // A person answering the question that names both takes it.
     let script = Script::new(true, &["", "y", "y"]);
     execute(&ctx, &parsed("init"), &script).unwrap();

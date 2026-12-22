@@ -764,6 +764,10 @@ pub(crate) fn stop_holders(
             .followed
             .extend(stopped.followed.iter().map(|p| p.pid));
         forced.stopped.extend(found.targets().iter().cloned());
+        // Recorded now: what follows (a recovery of minutes, the waits, the
+        // unmount) may be cut short by a cancel and its kill, and the
+        // stopped builds must not go unrecorded.
+        note_stopped(ctx, &forced.stopped);
     }
     stopped.error.map_or(Ok(Stop::Done), Err)
 }

@@ -731,3 +731,102 @@ fn a_cancel_once_the_link_moved_records_the_switch_in_full() {
     assert_eq!(action.get("outcome").and_then(Json::as_str), Some("done"));
     assert_eq!(doc.get("held_by"), Some(&Json::Null));
 }
+
+/// At the first removal under `under` (a recovery deleting what was
+/// written lately), notes whether the event file names what was stopped
+/// yet, and with `cancel` cancels every look from then on.
+struct AtRecovery<'a> {
+    sys: &'a FakeSys,
+    paths: &'a Paths,
+    under: PathBuf,
+    cancel: bool,
+    stopped_then: Cell<Option<bool>>,
+}
+
+impl crate::fs::Fs for AtRecovery<'_> {
+    fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+        RealFs.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+        RealFs.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        if path.starts_with(&self.under) && self.stopped_then.get().is_none() {
+            let ev = Events::load(&RealFs, self.paths);
+            self.stopped_then.set(Some(ev.stopped.is_some()));
+            if self.cancel {
+                self.sys.cancel_from.set(Some(0));
+            }
+        }
+        RealFs.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.remove_dir_all(path)
+    }
+    // The test's clock dates the files: the kernel's change time is real.
+    fn changed(&self, _meta: &std::fs::Metadata) -> Option<SystemTime> {
+        None
+    }
+}
+
+/// [`owing`], with a file written lately on the volume, by the test's
+/// clock, which the recovery deletes.
+fn owing_with_a_recent_file(w: &World) -> PathBuf {
+    owing(w);
+    let recent = w.external().join("go-build/recent");
+    std::fs::create_dir_all(recent.parent().unwrap()).unwrap();
+    std::fs::write(&recent, "x").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&recent)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(w.sys.now.get()))
+        .unwrap();
+    recent
+}
+
+#[test]
+fn what_it_stopped_is_recorded_before_the_recovery_starts() {
+    let w = World::new();
+    let recent = owing_with_a_recent_file(&w);
+    w.cargo_building();
+    let fs = AtRecovery {
+        sys: &w.sys,
+        paths: &w.paths,
+        under: w.external(),
+        cancel: false,
+        stopped_then: Cell::new(None),
+    };
+    let ctx = Ctx { fs: &fs, ..w.ctx() };
+    let asked = Cell::new(0);
+    let s = force(&ctx, &w.state, w.ready(), &answering(true, &asked)).unwrap();
+    assert_eq!(s.outcome, Outcome::Flipped);
+    assert!(!recent.exists(), "recovered");
+    // A process killed during the recovery, minutes long, would leave the
+    // record of the stopped build unwritten otherwise.
+    assert_eq!(fs.stopped_then.get(), Some(true));
+}
+
+#[test]
+fn a_cancel_after_the_recovery_records_what_it_deleted() {
+    let w = World::new();
+    let recent = owing_with_a_recent_file(&w);
+    let fs = AtRecovery {
+        sys: &w.sys,
+        paths: &w.paths,
+        under: w.external(),
+        cancel: true,
+        stopped_then: Cell::new(None),
+    };
+    let ctx = Ctx { fs: &fs, ..w.ctx() };
+    let e = force(&ctx, &w.state, w.ready(), &never).unwrap_err();
+    assert!(e.message().contains("not switched: cancelled"), "{e}");
+    assert!(!recent.exists(), "recovered");
+    assert_eq!(w.link(), Some(w.paths.local_target()));
+    let ev = w.events();
+    let text = &ev.last(Kind::Recovered).unwrap().text;
+    assert!(text.contains("recently written files deleted"), "{text}");
+}

@@ -893,7 +893,8 @@ zcargo_held >/dev/null 2>&1 &
 cargo_job=$!
 set +m
 # Held at the compile of crate a, as in 5c: both runs must find the build.
-wait_for 120 test -e "$rs_gate/reached" >/dev/null
+reached=no
+wait_for 120 test -e "$rs_gate/reached" >/dev/null && reached=yes
 aw_run switch-force >"$work/switch-ask.jsonl" 2>&1
 code=$?
 token=$(grep -o '"token":"[0-9a-f]*"' "$work/switch-ask.jsonl" | cut -d'"' -f4)
@@ -902,7 +903,7 @@ if ((code == 0)) && grep -q '"outcome":"needs_confirmation"' "$work/switch-ask.j
     link_is "$local_target" && pgrep -f 'rustc.*--crate-name a ' >/dev/null; then
     pass "adapter run switch-force asks first, naming the Cargo build, and changes nothing"
 else
-    fail "adapter run switch-force, asking" "code $code, link $(link): $(cat "$work/switch-ask.jsonl")"
+    fail "adapter run switch-force, asking" "code $code, compile held $reached, link $(link): $(cat "$work/switch-ask.jsonl")"
 fi
 aw_run switch-force --confirm "${token:-none}" >"$work/switch-forced.jsonl" 2>&1
 code=$?
@@ -914,7 +915,7 @@ if ((code == 0)) && grep '"type":"result"' "$work/switch-forced.jsonl" | grep -q
     [[ $(aw last_action.id) == switch-force && $(aw last_action.outcome) == "done" ]]; then
     pass "adapter run switch-force with its token stops the build and moves the link (build exit $cargo_exit)"
 else
-    fail "adapter run switch-force, confirmed" "code $code, build exit $cargo_exit, link $(link), go $(kill -0 "$go_job" 2>&1 && echo alive), last action $(aw last_action.id) $(aw last_action.outcome): $(cat "$work/switch-forced.jsonl")"
+    fail "adapter run switch-force, confirmed" "code $code, build exit $cargo_exit, compile held $reached, link $(link), go $(kill -0 "$go_job" 2>&1 && echo alive), last action $(aw last_action.id) $(aw last_action.outcome): $(cat "$work/switch-forced.jsonl")"
 fi
 wait "$go_job"
 

@@ -629,6 +629,65 @@ fn each_unit_goes_in_a_guarded_step_of_its_own() {
 }
 
 #[test]
+fn swiftpm_folders_go_a_module_at_a_time_and_a_recorded_one_comes_back_empty() {
+    let mut w = World::new();
+    w.state.tools.insert(
+        crate::swiftpm::TOOL.into(),
+        ToolRecord {
+            status: Status::Enabled,
+            var: crate::swiftpm::LINKED.into(),
+            previous: Previous::Links,
+            enabled_at: None,
+        },
+    );
+    let package = w.dir.path().join("pkg");
+    crate::swiftpm::Registry {
+        repos: Vec::new(),
+        packages: vec![package.clone()],
+        ..Default::default()
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    let local = w.paths.local_target();
+    let recorded = format!("swiftpm/{}", crate::swiftpm::folder_name(&package));
+    // As Swift Build 6.4.2 lays out one module's intermediates.
+    let module = format!("{recorded}/out/Intermediates.noindex/P.build/debug/T.build");
+    let other = "swiftpm/0123456789abcdef";
+    let other_module = format!("{other}/out/Intermediates.noindex/Q.build/release/U.build");
+    lay_out(
+        &local,
+        &[
+            &format!("{module}/a.o"),
+            &format!("{module}/sub/b.o"),
+            &format!("{recorded}/debug.yaml"),
+            &format!("{recorded}/out/Products/debug/T"),
+            &format!("{other_module}/c.o"),
+        ],
+    );
+    let rec = Recording::new(|_, _| {});
+    let yes = |_: &[Size]| Ok(true);
+    let done = prune(&w.ctx_with(&rec), &w.state, &|| w.ready(), false, &yes).unwrap();
+    assert!(done.failed.is_empty(), "{:?}", done.failed);
+    // A module goes whole; nothing in it goes one by one.
+    let mut modules = vec![local.join(&module), local.join(&other_module)];
+    modules.sort();
+    assert_eq!(rec.paths("tree"), modules);
+    let files = rec.paths("file");
+    for file in [
+        format!("{recorded}/debug.yaml"),
+        format!("{recorded}/out/Products/debug/T"),
+    ] {
+        assert!(files.contains(&local.join(&file)), "{file}: {files:?}");
+    }
+    assert!(!files.iter().any(|f| f.starts_with(local.join(&module))));
+    // The recorded package's folder is made again, empty, so that its link
+    // leads somewhere after a flip back; one of no package's stays gone.
+    assert!(local.join(&recorded).is_dir());
+    assert_eq!(fs::read_dir(local.join(&recorded)).unwrap().count(), 0);
+    assert!(!local.join(other).exists());
+}
+
+#[test]
 fn a_folder_swapped_for_a_link_while_emptied_leads_nowhere_outside() {
     let w = World::new();
     let local = w.paths.local_target();
@@ -727,4 +786,173 @@ fn a_local_folder_swapped_for_a_link_while_asked_is_not_followed() {
     let err = w.prune(false, &ask).unwrap_err();
     assert!(err.message().contains("is not a folder"), "{err}");
     assert!(elsewhere.join("go-build/00/z").exists());
+}
+
+/// Keeps each version of Agent Watch's state file as it is written, and,
+/// with `sys`, cancels once it removed its first file.
+struct Watched<'a> {
+    file: PathBuf,
+    seen: &'a RefCell<Vec<Json>>,
+    sys: Option<&'a FakeSys>,
+}
+
+impl Watched<'_> {
+    fn removed(&self) {
+        if let Some(sys) = self.sys
+            && sys.cancel_from.get().is_none()
+        {
+            sys.cancel_from.set(Some(sys.cancel_looks.get() + 1));
+        }
+    }
+}
+
+impl Fs for Watched<'_> {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        RealFs.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        if path == self.file {
+            let text = String::from_utf8_lossy(data);
+            self.seen.borrow_mut().push(Json::parse(&text).unwrap());
+        }
+        RealFs.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        RealFs.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        RealFs.remove_file(path)?;
+        self.removed();
+        Ok(())
+    }
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        RealFs.remove_dir_all(path)?;
+        self.removed();
+        Ok(())
+    }
+}
+
+/// The `last_action` of each version written.
+fn actions(seen: &RefCell<Vec<Json>>) -> Vec<Json> {
+    seen.borrow()
+        .iter()
+        .map(|doc| doc.get("last_action").unwrap().clone())
+        .collect()
+}
+
+#[test]
+fn agent_watch_records_a_prune_whoever_runs_it_at_its_start_and_end() {
+    let w = World::new();
+    w.state.save(&RealFs, &w.paths).unwrap();
+    let seen = RefCell::new(Vec::new());
+    let fs = Watched {
+        file: w.paths.adapter_state_file(),
+        seen: &seen,
+        sys: None,
+    };
+    let ctx = w.ctx_with(&fs);
+    // Neither a dry run nor a no is an action.
+    for (dry_run, answer) in [(true, true), (false, false)] {
+        let asked = Cell::new(0);
+        prune(
+            &ctx,
+            &w.state,
+            &|| w.ready(),
+            dry_run,
+            &answering(answer, &asked),
+        )
+        .unwrap();
+    }
+    assert!(seen.borrow().is_empty(), "{:?}", seen.borrow());
+    let asked = Cell::new(0);
+    let l = prune(
+        &ctx,
+        &w.state,
+        &|| w.ready(),
+        false,
+        &answering(true, &asked),
+    )
+    .unwrap();
+    assert!(l.complete(), "{l:?}");
+    let written = actions(&seen);
+    assert_eq!(written.len(), 2, "{written:?}");
+    assert_eq!(written[0].get("id").and_then(Json::as_str), Some(ACTION));
+    assert_eq!(written[0].get("ended_at"), None);
+    let end = &written[1];
+    assert_eq!(end.get("outcome").and_then(Json::as_str), Some("done"));
+    assert_eq!(end.get("started_at"), written[0].get("started_at"));
+    let text = end.get("text").and_then(Json::as_str).unwrap();
+    assert!(text.ends_with("the tool folders stay"), "{text}");
+    // What starts while the person reads the list ends it refused.
+    let starting = |_: &[Size]| -> Result<bool> {
+        w.go_started_at(9, w.flipped() - 1);
+        Ok(true)
+    };
+    prune(&ctx, &w.state, &|| w.ready(), false, &starting).unwrap();
+    let written = actions(&seen);
+    let end = written.last().unwrap();
+    assert_eq!(end.get("outcome").and_then(Json::as_str), Some("refused"));
+}
+
+#[test]
+fn a_cancel_keeps_what_was_deleted_and_removes_nothing_after_it() {
+    let w = World::new();
+    w.state.save(&RealFs, &w.paths).unwrap();
+    let local = w.paths.local_target();
+    // A second file beside each tool's first: one unit is left in each.
+    fs::write(local.join("cargo-build/ab/cdef/lib2.rlib"), "x").unwrap();
+    fs::write(local.join("go-build/00/b"), "x").unwrap();
+    let seen = RefCell::new(Vec::new());
+    let fs = Watched {
+        file: w.paths.adapter_state_file(),
+        seen: &seen,
+        sys: Some(&w.sys),
+    };
+    let ctx = w.ctx_with(&fs);
+    let l = locked(&ctx, &w.state, &["go-build", "cargo-build"]).unwrap();
+    assert!(l.cancelled, "{l:?}");
+    assert!(!l.complete());
+    assert_eq!(outcome(&l), "cancelled");
+    // Cargo's folder comes first: its first file went, and only that.
+    assert!(!local.join("cargo-build/ab/cdef/lib.rlib").exists());
+    assert!(local.join("cargo-build/ab/cdef/lib2.rlib").exists());
+    assert!(local.join("go-build/00/a").exists());
+    assert!(local.join("go-build/00/b").exists());
+    // Folders it stopped in are not removed, and are no failure.
+    assert!(l.failed.is_empty(), "{:?}", l.failed);
+    // What was freed is not measured once cancelled.
+    assert!(l.sizes.iter().all(|s| s.freed.is_none()), "{:?}", l.sizes);
+    let lines = l.lines();
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some(
+            format!(
+                "cancelled: 0 B freed in {}; what was not deleted stays",
+                local.display()
+            )
+            .as_str()
+        ),
+        "{lines:?}"
+    );
+    let end = actions(&seen).pop().unwrap();
+    assert_eq!(end.get("outcome").and_then(Json::as_str), Some("cancelled"));
+}
+
+#[test]
+fn a_cancel_during_the_size_walk_reads_no_more_folders_and_deletes_nothing() {
+    let w = World::new();
+    w.sys.cancel_from.set(Some(1));
+    let l = locked(&w.ctx(), &w.state, &["go-build", "cargo-build"]).unwrap();
+    assert!(l.cancelled, "{l:?}");
+    assert!(w.untouched());
+    // Only the tool folders themselves were looked at.
+    let cargo = l.sizes.iter().find(|s| s.tool == "cargo-build").unwrap();
+    assert!(cargo.bytes < 50_000, "{cargo:?}");
+    // No `lsof` to wait for.
+    assert_eq!(w.sys.lsof_runs.get(), 0);
+    assert!(
+        !l.lines().iter().any(|x| x.starts_with("cargo-build")),
+        "{:?}",
+        l.lines()
+    );
 }

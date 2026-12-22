@@ -302,12 +302,7 @@ pub fn start(paths: Paths, sys: RealSys, exe: PathBuf, told: Told) {
             let end = End {
                 code: i32::from(!agent),
             };
-            let by = if agent {
-                switch::By::Agent
-            } else {
-                switch::By::Terminal
-            };
-            hand_over(&ctx, hung, by);
+            hand_over(&ctx, hung, asked_by(agent));
             WATCH.unlock_early();
             match told {
                 Told::Agent => {}
@@ -337,6 +332,16 @@ impl Drop for End {
 fn link_mount(ctx: &Ctx<'_>) -> Option<PathBuf> {
     let target = ctx.fs.read_link(&ctx.paths.link()).ok()?;
     ctx.paths.mount_of(&target)
+}
+
+/// In whose name macOS asks about the volume: the LaunchAgent's own for
+/// its run (`agent`), else the terminal's.
+const fn asked_by(agent: bool) -> switch::By {
+    if agent {
+        switch::By::Agent
+    } else {
+        switch::By::Terminal
+    }
 }
 
 /// What the watcher does once it has taken the process over: the switch a
@@ -601,6 +606,50 @@ mod tests {
         assert_eq!(sys.notifications.borrow().len(), 1);
         let log = std::fs::read_to_string(paths.log_file()).unwrap();
         assert!(log.contains("while a command held the lock"), "{log}");
+    }
+
+    #[test]
+    fn only_the_launchagent_s_takeover_reads_its_grant() {
+        use crate::events::Events;
+        use crate::testutil::{FakeSys, REQUIREMENT, Steps, TempDir, test_paths};
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/a/dev-cache"),
+        };
+        let mount = paths.volumes_dir().join("devcache");
+        State::new("devcache".into()).save(&RealFs, &paths).unwrap();
+        std::fs::create_dir_all(Paths::external_target(&mount)).unwrap();
+        let record = crate::json::Json::obj([
+            ("version", crate::json::Json::Int(1)),
+            ("state", crate::json::Json::str("granted")),
+            ("requirement", crate::json::Json::str(REQUIREMENT)),
+            ("changed_at", crate::json::Json::Int(1)),
+        ]);
+        std::fs::write(paths.access_file(), record.to_line()).unwrap();
+        let told = |agent: bool| {
+            let _ = std::fs::remove_file(paths.link());
+            std::os::unix::fs::symlink(Paths::external_target(&mount), paths.link()).unwrap();
+            Events::remove(&RealFs, &paths).unwrap();
+            let hung = Volume::Hung {
+                mount: mount.clone(),
+                probe: sys.hung_probe(),
+            };
+            hand_over(&ctx, hung, asked_by(agent));
+            sys.notifications.borrow().last().unwrap().1.clone()
+        };
+        let agent = told(true);
+        assert!(
+            agent.starts_with("devcache does not answer: the disk or macOS is not answering"),
+            "{agent}"
+        );
+        // A terminal is asked in its own name: the grant tells nothing.
+        let terminal = told(false);
+        assert!(terminal.contains("behind other windows"), "{terminal}");
     }
 
     #[test]

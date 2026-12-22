@@ -48,6 +48,9 @@ pub struct Update {
     pub held_by: Option<Held>,
     /// Why the switch just made failed.
     pub switch_error: Option<String>,
+    /// The last action to put back, in place of one that started and asked
+    /// again having changed nothing; `null` for none.
+    pub restored: Option<Json>,
 }
 
 /// A LaunchAgent run.
@@ -66,8 +69,8 @@ pub enum Run {
     },
 }
 
-/// An action of the contract's (`eject`, `eject-force`), run by hand or by
-/// Agent Watch.
+/// An action of the contract's (`eject`, `eject-force`, `switch-force`,
+/// `prune-local`), run by hand or by Agent Watch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Action {
     /// Its id.
@@ -154,10 +157,12 @@ fn read(ctx: &Ctx<'_>) -> Option<Json> {
 
 fn save(ctx: &Ctx<'_>, doc: &Json) -> bool {
     let file = ctx.paths.adapter_state_file();
+    // Agent Watch reads no more than 64 KB of it.
+    let text = super::cap::state_file(doc.clone()).to_pretty();
     let written = ctx
         .fs
         .create_dir_all(&ctx.paths.state_dir())
-        .and_then(|()| ctx.fs.write_atomic(&file, doc.to_pretty().as_bytes()));
+        .and_then(|()| ctx.fs.write_atomic(&file, text.as_bytes()));
     if let Err(e) = written {
         ctx.log(&format!("could not write {}: {e}", file.display()));
         return false;
@@ -285,7 +290,12 @@ fn in_use(ctx: &Ctx<'_>, names: &[&str]) -> Held {
 /// `running`, any other as `lsof` finds it under one of `looked`. One no
 /// longer running, or whose hold is not found, is left out. Nothing is
 /// stopped for these: none is `stoppable`.
-fn holdings(ctx: &Ctx<'_>, names: &[&str], procs: &[Proc], looked: &[PathBuf]) -> Vec<Holding> {
+pub(crate) fn holdings(
+    ctx: &Ctx<'_>,
+    names: &[&str],
+    procs: &[Proc],
+    looked: &[PathBuf],
+) -> Vec<Holding> {
     if procs.is_empty() {
         return Vec::new();
     }
@@ -388,14 +398,14 @@ fn document(ctx: &Ctx<'_>, state: &State, last: Option<&Json>, update: &Update) 
     // A loaded LaunchAgent rewrites the line every minute, failing or
     // not. One not loaded does not, and the line goes stale too.
     status.push(("valid_for".to_owned(), Json::Int(VALID_FOR)));
-    let last_action = update.action.as_ref().map_or_else(
-        || closed(last.and_then(|l| l.get("last_action")), now),
-        action_json,
-    );
+    let last_action = last_action(last, update, now);
     let partial = state
         .tools
         .values()
-        .any(|t| matches!(t.status, Status::Applying | Status::Restoring));
+        .any(|t| matches!(t.status, Status::Applying | Status::Restoring))
+        // A setup stopped before its last step installed no service.
+        || (ctx.fs.symlink_metadata(&ctx.paths.agent_plist()).is_err()
+            && !crate::agent::stopped(ctx));
     with_access(
         ctx,
         &ev,
@@ -421,7 +431,7 @@ fn document(ctx: &Ctx<'_>, state: &State, last: Option<&Json>, update: &Update) 
             ),
             ("status", Json::Obj(status)),
             ("advice", advice),
-            ("repair_reason", Json::Null),
+            ("repair_reason", repair_reason(ctx, service)),
             ("actions", actions(ctx, target.as_deref(), &ev)),
             ("last_action", last_action),
             ("held_by", held_by.clone()),
@@ -448,18 +458,28 @@ fn actions(ctx: &Ctx<'_>, link: Option<&Path>, ev: &Events) -> Json {
     } else {
         None
     };
-    let eject_off = if access_off.is_some() {
+    // Off for what keeps an action from the volume, a missing disk aside.
+    let reached_off = if access_off.is_some() {
         access_off
     } else if ev.hang.is_some() {
         Some("The disk does not answer")
     } else if situation == Some("denied") {
         Some("macOS denies disk access")
-    } else if link.is_some_and(|l| ctx.paths.mount_of(l).is_some()) {
-        None
-    } else if situation == Some("absent") {
-        Some("The disk is not attached")
     } else {
         None
+    };
+    let on_volume = link.is_some_and(|l| ctx.paths.mount_of(l).is_some());
+    let eject_off = match reached_off {
+        None if !on_volume && situation == Some("absent") => Some("The disk is not attached"),
+        off => off,
+    };
+    let switch_off = match eject_off {
+        None if on_volume => Some("The caches are on the disk"),
+        off => off,
+    };
+    let prune_off = match reached_off {
+        None if !on_volume => Some("The caches are not on the disk"),
+        off => off,
     };
     let entry = |id: &str, off: Option<&str>| {
         let mut pairs = vec![
@@ -475,6 +495,8 @@ fn actions(ctx: &Ctx<'_>, link: Option<&Path>, ev: &Events) -> Json {
         entry("eject", eject_off),
         entry("eject-force", eject_off),
         entry("doctor", access_off),
+        entry("switch-force", switch_off),
+        entry("prune-local", prune_off),
     ])
 }
 
@@ -551,22 +573,60 @@ fn status_line(
     (level, format!("Caches: local — {what}"))
 }
 
+/// `last_action`: the update's, or the one it puts back, or the last
+/// file's; one that never wrote its end ended now (see [`closed`]).
+fn last_action(last: Option<&Json>, update: &Update, now: i64) -> Json {
+    update.action.as_ref().map_or_else(
+        || {
+            closed(
+                update
+                    .restored
+                    .as_ref()
+                    .or_else(|| last?.get("last_action")),
+                now,
+            )
+        },
+        action_json,
+    )
+}
+
 /// `service.state`, its `last_error` and `advice`.
 fn service(ctx: &Ctx<'_>, run_error: Option<Json>) -> (&'static str, Json, Json) {
     let loaded = ctx.sys.agent_loaded().unwrap_or_else(|e| {
         ctx.log(&format!("Agent Watch's state file: {e}"));
         true
     });
-    // Not loaded, it does not run: `stopped`, though not by a `stop`.
     let (state, advice) = match (loaded, &run_error) {
+        // Stopped as asked: nothing to repair, until a stop left it loaded.
+        _ if crate::agent::stopped(ctx) => (
+            "stopped",
+            if loaded {
+                Json::str("The LaunchAgent stays loaded until logout: Stop again.")
+            } else {
+                Json::Null
+            },
+        ),
+        // Not loaded, it does not run: `stopped`, though not by a `stop`.
         (false, _) => (
             "stopped",
-            Json::str("The LaunchAgent is not loaded: run `dev-cache doctor --fix`."),
+            Json::str(
+                "The LaunchAgent is not loaded: Repair loads it, as `dev-cache doctor --fix` does.",
+            ),
         ),
         (true, None) => ("enabled", Json::Null),
         (true, Some(_)) => ("failed", Json::Null),
     };
     (state, run_error.unwrap_or(Json::Null), advice)
+}
+
+/// `repair_reason`: only for a service `stopped` though not by a `stop`,
+/// which Repair loads.
+fn repair_reason(ctx: &Ctx<'_>, service: &str) -> Json {
+    if service == "stopped" && !crate::agent::stopped(ctx) {
+        Json::str("The LaunchAgent is not loaded")
+    } else {
+        Json::Null
+    }
 }
 
 /// The last action, ended now as `failed` if it never wrote its end: with

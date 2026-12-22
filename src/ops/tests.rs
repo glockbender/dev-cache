@@ -493,6 +493,7 @@ fn swiftpm_records_no_setting_and_uninstall_takes_every_link_away() {
         Registry {
             repos: Vec::new(),
             packages: vec![pkg.clone()],
+            ..Default::default()
         }
         .save(&RealFs, &w.paths)
         .unwrap();
@@ -533,4 +534,73 @@ fn swiftpm_records_no_setting_and_uninstall_takes_every_link_away() {
         failures += 1;
     }
     assert!(failures >= 2, "only {failures} failure points exercised");
+}
+
+#[test]
+fn init_records_the_uuid_of_the_disk_it_marks_and_forgets_another_volume_s() {
+    use crate::testutil::Mounted;
+    let w = World::new();
+    let mount = w.paths.volumes_dir().join("devcache");
+    fs::create_dir_all(&mount).unwrap();
+    w.sys
+        .uuids
+        .borrow_mut()
+        .insert(mount.clone(), "U".to_owned());
+    let on = Mounted(mount.clone());
+    let yes_to = |uuid: &str| InitOptions {
+        adopt: Adopt::Asked(uuid.to_owned()),
+        ..InitOptions::default()
+    };
+    let uuid = || State::load(&RealFs, &w.paths).unwrap().unwrap().volume_uuid;
+    init(&w.ctx(&on), &yes_to("U")).unwrap();
+    assert_eq!(uuid().as_deref(), Some("U"));
+    // Reformatted under the same name: no marker, another UUID. The disk
+    // marked now is the volume; the old UUID would make it foreign.
+    fs::remove_file(mount.join(MARKER_NAME)).unwrap();
+    w.sys
+        .uuids
+        .borrow_mut()
+        .insert(mount.clone(), "V".to_owned());
+    // A yes to the disk it was before the swap marks nothing.
+    let report = init(&w.ctx(&on), &yes_to("U")).unwrap();
+    assert!(!report.marked && !mount.join(MARKER_NAME).exists());
+    assert_eq!(
+        report.left_unmarked,
+        Some(LeftUnmarked::Changed {
+            asked: "U".to_owned(),
+            now: "V".to_owned()
+        })
+    );
+    assert_eq!(uuid().as_deref(), Some("U"));
+    let report = init(&w.ctx(&on), &yes_to("V")).unwrap();
+    assert!(report.marked && matches!(report.volume, Volume::Ready { .. }));
+    assert_eq!(report.left_unmarked, None);
+    assert_eq!(uuid().as_deref(), Some("V"));
+    assert_eq!(
+        fs::read_link(w.paths.link()).unwrap(),
+        Paths::external_target(&mount)
+    );
+    // Another volume: the UUID recorded was the old one's.
+    let other = w.paths.volumes_dir().join("other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join(MARKER_NAME), marker_text("W")).unwrap();
+    w.sys
+        .uuids
+        .borrow_mut()
+        .insert(other.clone(), "W".to_owned());
+    let on = Mounted(other.clone());
+    let ctx = Ctx {
+        paths: w.paths.clone().with_volume_name("other"),
+        ..w.ctx(&on)
+    };
+    init(&ctx, &InitOptions::default()).unwrap();
+    let state = State::load(&RealFs, &w.paths).unwrap().unwrap();
+    assert_eq!(
+        (state.volume_name.as_str(), state.volume_uuid.as_deref()),
+        ("other", Some("W"))
+    );
+    assert_eq!(
+        fs::read_link(w.paths.link()).unwrap(),
+        Paths::external_target(&other)
+    );
 }

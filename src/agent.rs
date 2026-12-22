@@ -8,6 +8,7 @@ use std::time::Duration;
 use crate::app::Ctx;
 use crate::error::{Error, Result};
 use crate::events::Events;
+use crate::json::Json;
 use crate::paths::{AGENT_LABEL, Paths, VOLUMES_DIR_ENV};
 use crate::state::{State, Status};
 use crate::tools::{self, Mechanism};
@@ -111,24 +112,125 @@ pub fn xml(text: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// `text` read back from a property list: [`xml`] undone.
-fn unxml(text: &str) -> String {
-    text.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
-}
-
 /// The program the installed LaunchAgent runs, when its property list can
-/// be read and names one.
+/// be read and names one; while it is [`stopped`], the program its stop
+/// recorded.
 #[must_use]
 pub fn program(ctx: &Ctx<'_>) -> Option<PathBuf> {
-    let text = ctx.fs.read_to_string(&ctx.paths.agent_plist()).ok()?;
+    let Ok(text) = ctx.fs.read_to_string(&ctx.paths.agent_plist()) else {
+        return stopped(ctx).then(|| stopped_program(ctx)).flatten();
+    };
     let (_, rest) = text.split_once("<key>ProgramArguments</key>")?;
     let (_, rest) = rest.split_once("<string>")?;
     let (exe, _) = rest.split_once("</string>")?;
     Some(PathBuf::from(unxml(exe)))
+}
+
+/// Whether `adapter stop` stopped the LaunchAgent.
+///
+/// Its record is there and no property list is, so launchd loads nothing
+/// at login. A property list
+/// beside the record (a stop ended before it removed it, or an older
+/// dev-cache that put it back) makes the record stale.
+#[must_use]
+pub fn stopped(ctx: &Ctx<'_>) -> bool {
+    is_stopped(ctx.fs, &ctx.paths)
+}
+
+/// [`stopped`], from the files alone, as `describe` may read them.
+#[must_use]
+pub fn is_stopped(fs: &dyn crate::fs::Fs, paths: &Paths) -> bool {
+    fs.symlink_metadata(&paths.service_stopped()).is_ok()
+        && fs.symlink_metadata(&paths.agent_plist()).is_err()
+}
+
+/// The program the stop record names; none when it cannot be read.
+fn stopped_program(ctx: &Ctx<'_>) -> Option<PathBuf> {
+    let text = ctx.fs.read_to_string(&ctx.paths.service_stopped()).ok()?;
+    Json::parse(&text)
+        .ok()?
+        .get("program")
+        .and_then(Json::as_str)
+        .map(PathBuf::from)
+}
+
+/// Records that the service of this copy is stopped.
+fn record_stop(ctx: &Ctx<'_>) -> Result<()> {
+    let file = ctx.paths.service_stopped();
+    let text = Json::obj([
+        ("version", Json::Int(1)),
+        ("program", Json::str(ctx.exe.display().to_string())),
+    ])
+    .to_pretty();
+    ctx.mkdir(&ctx.paths.state_dir())?;
+    ctx.fs
+        .write_atomic(&file, text.as_bytes())
+        .map_err(|e| Error::io("write", &file, &e))
+}
+
+/// Removes the stop record, if there is one, and returns whether there was.
+///
+/// A person's `init` and `doctor --fix` call it before [`install`]: they
+/// load a stopped LaunchAgent, as they load one that is not loaded, where
+/// Agent Watch's `setup` and `repair` keep it stopped.
+///
+/// # Errors
+/// When the record cannot be removed.
+pub fn forget_stop(ctx: &Ctx<'_>) -> Result<bool> {
+    let file = ctx.paths.service_stopped();
+    match ctx.fs.remove_file(&file) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::io("remove", &file, &e)),
+        Ok(()) => {
+            ctx.log(&format!("removed {}", file.display()));
+            Ok(true)
+        }
+        Err(_) => Ok(false),
+    }
+}
+
+/// Stops the LaunchAgent until [`start`].
+///
+/// It records the stop, removes the property list, then unloads the job.
+/// In that order, so that a stop cut
+/// short never comes back at login: once the property list is gone, a job
+/// still loaded lasts only until logout, and stopping again finishes.
+/// Returns whether anything changed.
+///
+/// # Errors
+/// When a file cannot be written or removed, or `launchctl` fails.
+pub fn stop(ctx: &Ctx<'_>) -> Result<bool> {
+    let loaded = ctx.sys.agent_loaded()?;
+    if !loaded && stopped(ctx) && stopped_program(ctx).as_deref() == Some(ctx.exe.as_path()) {
+        return Ok(false);
+    }
+    record_stop(ctx)?;
+    let plist = ctx.paths.agent_plist();
+    match ctx.fs.remove_file(&plist) {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            return Err(Error::io("remove", &plist, &e));
+        }
+        _ => {}
+    }
+    ctx.sys.agent_unload()?;
+    ctx.log("stopped the LaunchAgent");
+    Ok(true)
+}
+
+/// Starts the LaunchAgent.
+///
+/// It forgets a stop and installs the agent, so that its property list is
+/// current; a job already loaded with it gets a run now
+/// (`launchctl kickstart`). Returns whether it was written or loaded now.
+///
+/// # Errors
+/// As [`install`].
+pub fn start(ctx: &Ctx<'_>) -> Result<bool> {
+    forget_stop(ctx)?;
+    let changed = install(ctx)?;
+    if !changed {
+        ctx.sys.agent_kickstart()?;
+    }
+    Ok(changed)
 }
 
 /// Another copy of dev-cache than this one, which the LaunchAgent runs:
@@ -139,11 +241,16 @@ pub fn program(ctx: &Ctx<'_>) -> Option<PathBuf> {
 #[must_use]
 pub fn other_copy(ctx: &Ctx<'_>) -> Option<PathBuf> {
     let installed = program(ctx)?;
-    let different = |p: &PathBuf| std::fs::canonicalize(p).as_ref().unwrap_or(p) != &ctx.exe;
+    let different = |p: &PathBuf| is_other(ctx, p);
     // A failed reload can leave the old copy loaded after the plist changed.
     Some(installed)
         .filter(different)
         .or_else(|| ctx.sys.agent_program().filter(different))
+}
+
+/// Whether `program` is another copy than this one.
+fn is_other(ctx: &Ctx<'_>, program: &PathBuf) -> bool {
+    std::fs::canonicalize(program).as_ref().unwrap_or(program) != &ctx.exe
 }
 
 /// The property list for `exe`, watching the volumes folder and `watch`.
@@ -202,11 +309,32 @@ pub fn plist_text(exe: &Path, paths: &Paths, watch: &[PathBuf]) -> String {
 }
 
 /// Writes the property list if it changed and (re)loads the agent.
-/// Returns whether anything changed.
+///
+/// Returns whether anything changed. A [`stopped`] agent stays stopped:
+/// only its record moves to this copy, as a running one's property list
+/// would.
 ///
 /// # Errors
 /// When writing or `launchctl` fails.
 pub fn install(ctx: &Ctx<'_>) -> Result<bool> {
+    if stopped(ctx) {
+        // Another copy's `stop` whose bootout did not end left its job
+        // loaded until logout: every other command would refuse it.
+        let theirs =
+            ctx.sys.agent_loaded()? && ctx.sys.agent_program().is_some_and(|p| is_other(ctx, &p));
+        if theirs {
+            ctx.sys.agent_unload()?;
+            ctx.log("unloaded the job another copy's stop left loaded");
+        }
+        if stopped_program(ctx).as_deref() == Some(ctx.exe.as_path()) {
+            return Ok(theirs);
+        }
+        record_stop(ctx)?;
+        ctx.log("the stopped LaunchAgent is now this copy's");
+        return Ok(true);
+    }
+    // A stop record beside a property list is stale.
+    forget_stop(ctx)?;
     let plist = ctx.paths.agent_plist();
     let text = plist_text(&ctx.exe, &ctx.paths, &watched(ctx));
     let current = ctx.fs.read_to_string(&plist).ok();
@@ -220,6 +348,12 @@ pub fn install(ctx: &Ctx<'_>) -> Result<bool> {
         if ctx.sys.agent_loaded()? {
             ctx.sys.agent_unload()?;
         }
+    } else if ctx.sys.agent_loaded()? && ctx.sys.agent_program().is_some_and(|p| is_other(ctx, &p))
+    {
+        // A list of this copy's that a failed reload left behind another
+        // copy's loaded job: every other command would refuse `other_copy`.
+        ctx.sys.agent_unload()?;
+        ctx.log("unloaded the job of another copy");
     }
     let loaded = ctx.sys.agent_loaded()?;
     if !loaded {
@@ -227,6 +361,212 @@ pub fn install(ctx: &Ctx<'_>) -> Result<bool> {
         ctx.log("loaded the LaunchAgent");
     }
     Ok(rewritten || !loaded)
+}
+
+/// What [`rewatch`] found and did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rewatch {
+    /// The property list watches what it should; nothing changed.
+    Unchanged,
+    /// Rewritten; `loaded` says whether the agent runs with it now.
+    Rewritten {
+        /// The agent was loaded, or loading was asked for.
+        loaded: bool,
+    },
+    /// Rewritten, but `launchctl` failed to reload the agent: launchd
+    /// keeps the old list until it next loads it, or the agent stopped.
+    Unreloaded {
+        /// What failed.
+        error: String,
+    },
+    /// Not rewritten, but loaded, as asked.
+    Loaded,
+    /// No property list: `init` or `doctor --fix` installs one.
+    Missing,
+    /// A property list whose program or watch list cannot be read: left
+    /// alone, as it is not dev-cache's to guess at.
+    Foreign,
+}
+
+impl Rewatch {
+    /// What people are told, if anything.
+    #[must_use]
+    pub fn note(&self, ctx: &Ctx<'_>) -> Option<String> {
+        let plist = ctx.paths.agent_plist();
+        match self {
+            Self::Unchanged => None,
+            Self::Rewritten { loaded: true } => Some(
+                "the LaunchAgent now watches the worktrees of the added repositories".to_owned(),
+            ),
+            Self::Rewritten { loaded: false } => Some(format!(
+                "{} now watches the worktrees of the added repositories; the LaunchAgent is \
+                 not loaded (`dev-cache doctor --fix` loads it)",
+                plist.display()
+            )),
+            Self::Unreloaded { error } => Some(format!(
+                "{} now watches the worktrees of the added repositories, but `launchctl` \
+                 failed: {error}; `dev-cache doctor --fix` loads the LaunchAgent if it is not \
+                 loaded, else launchd reads the new list at the next login",
+                plist.display()
+            )),
+            Self::Loaded => Some("the LaunchAgent is loaded again".to_owned()),
+            // No list to rewrite: the start writes it with the repositories.
+            Self::Missing if stopped(ctx) => Some(
+                "the LaunchAgent is stopped (`dev-cache adapter stop`); it watches the worktrees \
+                 of the added repositories once it starts (`dev-cache doctor --fix` starts it)"
+                    .to_owned(),
+            ),
+            Self::Missing => Some(
+                "the LaunchAgent is not installed; `dev-cache doctor --fix` installs it".to_owned(),
+            ),
+            Self::Foreign => Some(format!(
+                "{} is not as dev-cache writes it and was left alone; `dev-cache doctor --fix` \
+                 rewrites it",
+                plist.display()
+            )),
+        }
+    }
+}
+
+/// [`rewatch`], told as a line for people, a failure included: the commands
+/// that call it have changed their record by then, and must say so rather
+/// than fail.
+#[must_use]
+pub fn rewatch_note(ctx: &Ctx<'_>, load: bool) -> Option<String> {
+    match rewatch(ctx, load) {
+        Ok(r) => r.note(ctx),
+        Err(e) => {
+            ctx.log(&format!("LaunchAgent not updated: {}", e.message()));
+            Some(format!(
+                "the LaunchAgent was not updated: {}; `dev-cache doctor --fix` rewrites it",
+                e.message()
+            ))
+        }
+    }
+}
+
+/// Brings the installed property list's `WatchPaths` up to date, as `swiftpm
+/// add` and `remove` and `enable` and `disable swiftpm` change them.
+///
+/// Unlike [`install`], which `init` and `doctor --fix` run to point the
+/// agent at the running program and its environment, it changes only the
+/// repositories' entries, so that a test build running `swiftpm add` does
+/// not take the agent over, and writes nothing while they are as they
+/// should be. It reloads the agent only when it is loaded, and loads it
+/// only when `load` asks for that.
+///
+/// # Errors
+/// When the list cannot be read or written, or `launchctl` fails.
+pub fn rewatch(ctx: &Ctx<'_>, load: bool) -> Result<Rewatch> {
+    let plist = ctx.paths.agent_plist();
+    let current = match ctx.fs.read_to_string(&plist) {
+        Ok(t) => t,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Rewatch::Missing),
+        Err(e) => return Err(Error::io("read", &plist, &e)),
+    };
+    let watch = watched(ctx);
+    let Some((text, changed)) = with_watched(&current, &watch) else {
+        return Ok(Rewatch::Foreign);
+    };
+    let loaded = ctx.sys.agent_loaded()?;
+    if !changed {
+        if load && !loaded {
+            ctx.sys.agent_load(&plist)?;
+            ctx.log("loaded the LaunchAgent");
+            return Ok(Rewatch::Loaded);
+        }
+        return Ok(Rewatch::Unchanged);
+    }
+    ctx.fs
+        .write_atomic(&plist, text.as_bytes())
+        .map_err(|e| Error::io("write", &plist, &e))?;
+    ctx.log(&format!("wrote {} (its watch list)", plist.display()));
+    let reload = || -> Result<()> {
+        if loaded {
+            ctx.sys.agent_unload()?;
+        }
+        if loaded || load {
+            ctx.sys.agent_load(&plist)?;
+            ctx.log("loaded the LaunchAgent");
+        }
+        Ok(())
+    };
+    // Written by now: an error here must not say that nothing changed.
+    if let Err(e) = reload() {
+        ctx.log(&format!("LaunchAgent not reloaded: {}", e.message()));
+        return Ok(Rewatch::Unreloaded {
+            error: e.message().to_owned(),
+        });
+    }
+    Ok(Rewatch::Rewritten {
+        loaded: loaded || load,
+    })
+}
+
+/// The property list `installed`, as [`plist_text`] wrote it, watching
+/// `watch` besides the volumes folder, and whether that changed it; `None`
+/// when it has no `WatchPaths` array led by the volumes folder its
+/// environment names (else `/Volumes`).
+///
+/// Only the entries after the first change: the program, the volumes
+/// folder, the environment and the log stay as the installed list has them,
+/// whatever the environment of the program that asks.
+fn with_watched(installed: &str, watch: &[PathBuf]) -> Option<(String, bool)> {
+    let key = "<key>WatchPaths</key>";
+    let (head, after) = installed.split_once(key)?;
+    let gap = &after[..after.len() - after.trim_start().len()];
+    let (array, tail) = after
+        .trim_start()
+        .strip_prefix("<array>")?
+        .split_once("</array>")?;
+    let mut values = Vec::new();
+    let mut rest = array;
+    while let Some((_, more)) = rest.split_once("<string>") {
+        let (value, more) = more.split_once("</string>")?;
+        values.push(value);
+        rest = more;
+    }
+    let (volumes, watching) = values.split_first()?;
+    let installed_volumes = installed
+        .split_once(&format!("<key>{VOLUMES_DIR_ENV}</key>"))
+        .and_then(|(_, a)| {
+            a.trim_start()
+                .strip_prefix("<string>")?
+                .split_once("</string>")
+        })
+        .map_or_else(|| "/Volumes".to_owned(), |(v, _)| unxml(v));
+    if unxml(volumes) != installed_volumes {
+        return None;
+    }
+    let wanted: Vec<String> = watch
+        .iter()
+        .map(|p| xml(&p.display().to_string()))
+        .collect();
+    if watching
+        .iter()
+        .map(|w| unxml(w))
+        .eq(wanted.iter().map(|w| unxml(w)))
+    {
+        return Some((installed.to_owned(), false));
+    }
+    let mut out = format!("{head}{key}{gap}<array>\n        <string>{volumes}</string>\n");
+    for w in &wanted {
+        out.push_str("        <string>");
+        out.push_str(w);
+        out.push_str("</string>\n");
+    }
+    out.push_str("    </array>");
+    out.push_str(tail);
+    Some((out, true))
+}
+
+/// Undoes [`xml`]; `&amp;` last, so that `&amp;lt;` reads as `&lt;`.
+fn unxml(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 /// What the agent watches besides the volumes folder: see
@@ -242,16 +582,16 @@ pub fn plist_current(ctx: &Ctx<'_>) -> bool {
         == Some(plist_text(&ctx.exe, &ctx.paths, &watched(ctx)))
 }
 
-/// Unloads the agent and removes its property list.
+/// Unloads the agent and removes its property list and a stop record.
 ///
 /// # Errors
-/// When `launchctl` fails or the file cannot be removed.
+/// When `launchctl` fails or a file cannot be removed.
 pub fn remove(ctx: &Ctx<'_>) -> Result<()> {
     ctx.sys.agent_unload()?;
     let plist = ctx.paths.agent_plist();
     match ctx.fs.remove_file(&plist) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::io("remove", &plist, &e)),
-        _ => Ok(()),
+        _ => forget_stop(ctx).map(drop),
     }
 }
 
@@ -461,6 +801,275 @@ mod tests {
         remove(&moved).unwrap();
         assert!(!sys.loaded.get());
         assert!(!paths.agent_plist().exists());
+    }
+
+    #[test]
+    fn install_reloads_the_job_of_another_copy_behind_this_copy_s_list() {
+        let dir = TempDir::new();
+        let (paths, sys) = setup(&dir);
+        let ctx = ctx(&paths, &sys);
+        assert!(install(&ctx).unwrap());
+        // A reload that failed after the list was written.
+        *sys.agent_program.borrow_mut() = Some("/other/dev-cache".into());
+        assert_eq!(other_copy(&ctx), Some(PathBuf::from("/other/dev-cache")));
+        assert!(install(&ctx).unwrap(), "loaded again");
+        assert_eq!(other_copy(&ctx), None);
+        assert!(sys.loaded.get());
+        assert!(!install(&ctx).unwrap(), "nothing more to do");
+    }
+
+    #[test]
+    fn install_unloads_the_job_another_copy_s_stop_left_loaded() {
+        let dir = TempDir::new();
+        let (paths, sys) = setup(&dir);
+        let ours = ctx(&paths, &sys);
+        let theirs = Ctx {
+            exe: PathBuf::from("/other/dev-cache"),
+            ..ctx(&paths, &sys)
+        };
+        install(&theirs).unwrap();
+        assert!(stop(&theirs).unwrap());
+        // Its bootout did not end: the job stays loaded until logout.
+        sys.loaded.set(true);
+        *sys.agent_program.borrow_mut() = Some("/other/dev-cache".into());
+        assert_eq!(other_copy(&ours), Some(PathBuf::from("/other/dev-cache")));
+        assert!(install(&ours).unwrap());
+        assert_eq!(other_copy(&ours), None);
+        assert!(stopped(&ours) && !sys.loaded.get());
+        assert!(!install(&ours).unwrap(), "nothing more to do");
+        // Left loaded again with the record already this copy's.
+        sys.loaded.set(true);
+        *sys.agent_program.borrow_mut() = Some("/other/dev-cache".into());
+        assert!(install(&ours).unwrap());
+        assert!(other_copy(&ours).is_none() && !sys.loaded.get());
+    }
+
+    #[test]
+    fn a_stopped_agent_stays_stopped_until_started() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let steps = Steps::none();
+        let sys = FakeSys::new(paths.home(), steps.clone());
+        let ctx = ctx(&paths, &sys);
+        install(&ctx).unwrap();
+        assert!(!stopped(&ctx));
+        // Stopped: no property list for launchd to load at login, and the
+        // job unloaded.
+        assert!(stop(&ctx).unwrap());
+        assert!(stopped(&ctx));
+        assert!(!sys.loaded.get());
+        assert!(!paths.agent_plist().exists());
+        assert_eq!(program(&ctx), Some(PathBuf::from("/a/dev-cache")));
+        assert!(!stop(&ctx).unwrap(), "stopping again changes nothing");
+        // Every install keeps it stopped: the same copy changes nothing,
+        // another copy only takes the record over.
+        assert!(!install(&ctx).unwrap());
+        let other = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/b/dev-cache"),
+        };
+        assert_eq!(other_copy(&other), Some(PathBuf::from("/a/dev-cache")));
+        assert!(install(&other).unwrap());
+        assert!(stopped(&ctx) && !sys.loaded.get());
+        assert!(!paths.agent_plist().exists());
+        assert_eq!(other_copy(&other), None);
+        assert_eq!(other_copy(&ctx), Some(PathBuf::from("/b/dev-cache")));
+        // Started: the property list written for this copy, loaded.
+        assert!(start(&ctx).unwrap());
+        assert!(!stopped(&ctx) && sys.loaded.get());
+        assert!(plist_current(&ctx));
+        assert!(!paths.service_stopped().exists());
+        // Already running: a run now, the page's Retry.
+        assert!(!start(&ctx).unwrap());
+        assert_eq!(sys.kickstarts.get(), 1);
+        // A stop cut short after its record: the record beside a property
+        // list is stale, and the next install drops it.
+        record_stop(&ctx).unwrap();
+        assert!(!stopped(&ctx));
+        assert!(!install(&ctx).unwrap());
+        assert!(!paths.service_stopped().exists());
+        // A stop whose bootout failed: stopped, its job loaded until
+        // logout; stopping again finishes it.
+        steps.reset(Some(0));
+        let e = stop(&ctx).unwrap_err();
+        assert!(e.message().contains("agent unload"), "{e}");
+        assert!(stopped(&ctx) && sys.loaded.get());
+        steps.reset(None);
+        assert!(stop(&ctx).unwrap());
+        assert!(!sys.loaded.get());
+        // An unreadable record still stops it; it names no copy.
+        std::fs::write(paths.service_stopped(), "not json").unwrap();
+        assert!(stopped(&ctx));
+        assert_eq!(program(&ctx), None);
+        // `swiftpm add` loads no stopped agent and writes it no list; its
+        // start writes the watch list.
+        steps.reset(None);
+        assert!(stop(&ctx).unwrap() || stopped(&ctx));
+        assert_eq!(rewatch(&ctx, true).unwrap(), Rewatch::Missing);
+        assert!(!sys.loaded.get() && !paths.agent_plist().exists());
+        assert!(Rewatch::Missing.note(&ctx).unwrap().contains("stopped"));
+        // Removed with the service.
+        remove(&ctx).unwrap();
+        assert!(!paths.service_stopped().exists() && !stopped(&ctx));
+        assert!(!Rewatch::Missing.note(&ctx).unwrap().contains("stopped"));
+    }
+
+    #[test]
+    fn rewatch_keeps_the_installed_program_and_whether_the_agent_runs() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let steps = Steps::none();
+        let sys = FakeSys::new(paths.home(), steps.clone());
+        let with = |exe: &str| Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from(exe),
+        };
+        let installed = with("/opt/bin/dev-cache & co");
+        let test_build = with("/src/target/debug/dev-cache");
+        let plist = || std::fs::read_to_string(paths.agent_plist()).unwrap();
+        let repos = |repos: &[&str]| {
+            crate::swiftpm::Registry {
+                repos: repos.iter().map(PathBuf::from).collect(),
+                packages: Vec::new(),
+                ..Default::default()
+            }
+            .save(&RealFs, &paths)
+            .unwrap();
+        };
+        // Nothing installed: nothing written or loaded.
+        assert_eq!(rewatch(&test_build, true).unwrap(), Rewatch::Missing);
+        assert!(!paths.agent_plist().exists() && !sys.loaded.get());
+        install(&installed).unwrap();
+        // Watching what it should: untouched, though another program asks.
+        let before = steps.count();
+        assert_eq!(rewatch(&test_build, false).unwrap(), Rewatch::Unchanged);
+        assert_eq!(steps.count(), before, "launchctl not run");
+        // A repository added: rewritten for the installed program, reloaded.
+        repos(&["/r"]);
+        assert_eq!(
+            rewatch(&test_build, false).unwrap(),
+            Rewatch::Rewritten { loaded: true }
+        );
+        assert_eq!(steps.count(), before + 2, "unloaded and loaded");
+        assert!(plist().contains("<string>/opt/bin/dev-cache &amp; co</string>"));
+        assert!(plist().contains("<string>/r/.git/worktrees</string>"));
+        assert!(!plist().contains("target/debug"));
+        assert!(plist_current(&installed));
+        // A test build with volumes of its own (a sandbox) leaves the
+        // installed volumes folder and environment as they are.
+        let sandboxed = Ctx {
+            paths: Paths::new(
+                paths.home().to_path_buf(),
+                "/sandbox/Volumes".into(),
+                "devcache".into(),
+            ),
+            ..with("/src/target/debug/dev-cache")
+        };
+        repos(&["/r", "/s"]);
+        assert_eq!(
+            rewatch(&sandboxed, false).unwrap(),
+            Rewatch::Rewritten { loaded: true }
+        );
+        assert!(!plist().contains("/sandbox"));
+        assert!(plist().contains("<string>/s/.git/worktrees</string>"));
+        assert!(plist_current(&installed));
+        // Not loaded: rewritten and left unloaded.
+        sys.loaded.set(false);
+        repos(&[]);
+        assert_eq!(
+            rewatch(&test_build, false).unwrap(),
+            Rewatch::Rewritten { loaded: false }
+        );
+        assert!(!sys.loaded.get());
+        assert!(plist_current(&installed));
+        // Loading asked for: loaded, though nothing changed.
+        assert_eq!(rewatch(&test_build, true).unwrap(), Rewatch::Loaded);
+        assert!(sys.loaded.get());
+        // A list it cannot read is left alone.
+        std::fs::write(paths.agent_plist(), "<plist/>").unwrap();
+        assert_eq!(rewatch(&test_build, true).unwrap(), Rewatch::Foreign);
+        assert_eq!(plist(), "<plist/>");
+        assert_eq!(Rewatch::Unchanged.note(&installed), None);
+        for r in [
+            Rewatch::Rewritten { loaded: true },
+            Rewatch::Rewritten { loaded: false },
+            Rewatch::Unreloaded {
+                error: "x".to_owned(),
+            },
+            Rewatch::Loaded,
+            Rewatch::Missing,
+            Rewatch::Foreign,
+        ] {
+            assert!(r.note(&installed).is_some(), "{r:?}");
+        }
+        assert_eq!(unxml("&amp;lt;&lt;&apos;&quot;&gt;"), "&lt;<'\">");
+    }
+
+    #[test]
+    fn rewatch_says_when_launchctl_fails_and_leaves_a_list_led_by_another_path() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let steps = Steps::none();
+        let sys = FakeSys::new(paths.home(), steps.clone());
+        let installed = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/opt/bin/dev-cache"),
+        };
+        let test_build = Ctx {
+            paths: paths.clone(),
+            exe: PathBuf::from("/src/target/debug/dev-cache"),
+            ..installed
+        };
+        let plist = || std::fs::read_to_string(paths.agent_plist()).unwrap();
+        let repos = |repos: &[&str]| {
+            crate::swiftpm::Registry {
+                repos: repos.iter().map(PathBuf::from).collect(),
+                ..Default::default()
+            }
+            .save(&RealFs, &paths)
+            .unwrap();
+        };
+        install(&installed).unwrap();
+        // `launchctl` failing once the list is written says so.
+        repos(&["/r"]);
+        steps.reset(Some(0));
+        let r = rewatch(&test_build, false).unwrap();
+        assert!(matches!(r, Rewatch::Unreloaded { .. }), "{r:?}");
+        assert!(plist().contains("<string>/r/.git/worktrees</string>"));
+        assert!(r.note(&installed).unwrap().contains("`launchctl` failed"));
+        steps.reset(None);
+        // A list not led by the volumes folder is left alone.
+        let volumes = format!("<string>{}</string>", paths.volumes_dir().display());
+        let led_by_repo = plist().replacen(
+            &format!("<array>\n        {volumes}"),
+            &format!("<array>\n        <string>/r/.git/worktrees</string>\n        {volumes}"),
+            1,
+        );
+        assert_ne!(led_by_repo, plist());
+        std::fs::write(paths.agent_plist(), &led_by_repo).unwrap();
+        repos(&["/s"]);
+        assert_eq!(rewatch(&test_build, false).unwrap(), Rewatch::Foreign);
+        assert_eq!(plist(), led_by_repo);
+    }
+
+    #[test]
+    fn a_list_for_the_real_volumes_folder_is_rewritten_as_install_writes_it() {
+        // No environment entry then: the first entry must be `/Volumes`.
+        let paths = Paths::new("/Users/u".into(), "/Volumes".into(), "devcache".into());
+        let program = Path::new("/opt/bin/dev-cache");
+        let installed = plist_text(program, &paths, &[]);
+        assert!(!installed.contains(VOLUMES_DIR_ENV));
+        let watch = [PathBuf::from("/r/.git/worktrees")];
+        let (text, changed) = with_watched(&installed, &watch).unwrap();
+        assert!(changed);
+        assert_eq!(text, plist_text(program, &paths, &watch));
+        assert_eq!(with_watched(&text, &watch), Some((text.clone(), false)));
     }
 
     #[test]

@@ -77,9 +77,9 @@ pub struct Tool {
     /// local target. Go's do not hold it, for the reason [`Self::crosses_flip`]
     /// gives: agent sessions run Go almost without pause, and a `go run`
     /// program, mapped from the build cache, lives as long as it serves, so
-    /// the wait could last all day. Cargo and tart write in place, and a
-    /// Hugging Face or uv download renames into place: a flip under one
-    /// fails a large download.
+    /// the wait could last all day. Cargo, tart and SwiftPM write in place,
+    /// and a Hugging Face or uv download renames into place: a flip under
+    /// one fails a large download.
     pub switch_waits: bool,
     /// Cleanup after an unclean disconnect.
     pub recovery: Recovery,

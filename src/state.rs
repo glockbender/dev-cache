@@ -63,6 +63,9 @@ pub enum Previous {
         /// The exact line added to the marked block in `~/.zshenv`.
         zshenv_line: String,
     },
+    /// Links made per package; nothing global was changed. Disabling
+    /// removes the links (see `swiftpm::unlink_all`).
+    Links,
 }
 
 /// One managed tool.
@@ -126,6 +129,7 @@ impl State {
                         ("launchctl", Json::opt_str(launchctl.clone())),
                         ("zshenv_line", Json::str(zshenv_line.clone())),
                     ]),
+                    Previous::Links => Json::obj([("kind", Json::str("links"))]),
                 };
                 let record = Json::obj([
                     ("status", Json::str(r.status.as_str())),
@@ -191,6 +195,7 @@ impl State {
                     launchctl: opt_text(p, "launchctl")?,
                     zshenv_line: text(p, "zshenv_line")?,
                 },
+                "links" => Previous::Links,
                 other => return Err(format!("unknown previous kind {other}")),
             };
             // Only doctor reads it, so a bad value counts as missing rather

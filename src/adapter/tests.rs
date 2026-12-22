@@ -331,6 +331,7 @@ fn describe_names_the_programs_it_found_by_their_files() {
     assert_eq!(ids(by("go")), ["go-build", "go-mod"]);
     assert_eq!(ids(by("cargo")), ["cargo-build"]);
     assert!(by("rustup").get("needed_for").is_none());
+    assert_eq!(ids(by("git")), ["swiftpm"]);
     // CARGO_HOME moves Cargo's folder.
     let moved = program(&w.dir.path().join("cargo-home/bin"), "rustup");
     w.set(
@@ -929,7 +930,7 @@ fn queued_rereads(args: &[&str]) {
                     std::fs::create_dir_all(paths.launch_agents_dir()).unwrap();
                     std::fs::write(
                         paths.agent_plist(),
-                        crate::agent::plist_text(Path::new("/a/dev-cache"), &paths),
+                        crate::agent::plist_text(Path::new("/a/dev-cache"), &paths, &[]),
                     )
                     .unwrap();
                     *sys.agent_program.borrow_mut() = Some("/other/dev-cache".into());
@@ -1000,7 +1001,7 @@ fn install_other_copy(paths: &Paths) {
     std::fs::create_dir_all(paths.launch_agents_dir()).unwrap();
     std::fs::write(
         paths.agent_plist(),
-        crate::agent::plist_text(Path::new("/other/dev-cache"), paths),
+        crate::agent::plist_text(Path::new("/other/dev-cache"), paths, &[]),
     )
     .unwrap();
 }
@@ -1112,7 +1113,7 @@ fn a_copy_the_service_does_not_run_changes_nothing_but_checks() {
     let theirs = Path::new("/opt/homebrew/bin/dev-cache");
     std::fs::write(
         paths.agent_plist(),
-        crate::agent::plist_text(theirs, &paths),
+        crate::agent::plist_text(theirs, &paths, &[]),
     )
     .unwrap();
     for args in [&EJECT[..], &["grant-access", "--json", "--contract", "1"]] {
@@ -1137,7 +1138,7 @@ fn a_copy_the_service_does_not_run_changes_nothing_but_checks() {
     // The service's own copy goes on: no disk.
     std::fs::write(
         paths.agent_plist(),
-        crate::agent::plist_text(Path::new("/a/dev-cache"), &paths),
+        crate::agent::plist_text(Path::new("/a/dev-cache"), &paths, &[]),
     )
     .unwrap();
     let out = w.run_in(&EJECT, &RealFs, &sys, &|_| ());

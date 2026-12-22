@@ -162,8 +162,25 @@ fn tool_dir_value(ctx: &Ctx<'_>, tool: &Tool) -> String {
 /// # Errors
 /// When the setting cannot be read or the state file written.
 pub fn record_previous(ctx: &Ctx<'_>, state: &mut State, tool: &'static Tool) -> Result<()> {
+    if add_previous(ctx, state, tool)? {
+        ctx.save(state)?;
+        ctx.log(&format!(
+            "{}: recorded previous setting of {}",
+            tool.id,
+            tool.mechanism.var()
+        ));
+    }
+    Ok(())
+}
+
+/// [`record_previous`] without the save, for a caller that saves several
+/// records at once; `true` when it added one.
+///
+/// # Errors
+/// When the setting cannot be read.
+pub fn add_previous(ctx: &Ctx<'_>, state: &mut State, tool: &'static Tool) -> Result<bool> {
     if state.tools.contains_key(tool.id) {
-        return Ok(());
+        return Ok(false);
     }
     let var = tool.mechanism.var();
     let value = tool_dir_value(ctx, tool);
@@ -192,9 +209,7 @@ pub fn record_previous(ctx: &Ctx<'_>, state: &mut State, tool: &'static Tool) ->
             enabled_at: None,
         },
     );
-    ctx.save(state)?;
-    ctx.log(&format!("{}: recorded previous setting of {var}", tool.id));
-    Ok(())
+    Ok(true)
 }
 
 /// Points `tool` at `~/dev-cache/<tool>`.
@@ -473,7 +488,11 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
     let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
     let mut state = State::load(ctx.fs, &ctx.paths)?
         .unwrap_or_else(|| State::new(ctx.paths.volume_name().to_owned()));
-    ctx.paths.volume_name().clone_into(&mut state.volume_name);
+    if state.volume_name != ctx.paths.volume_name() {
+        // The UUID was the old volume's.
+        ctx.paths.volume_name().clone_into(&mut state.volume_name);
+        state.volume_uuid = None;
+    }
     ctx.save(&state)?;
     ctx.mkdir(&ctx.paths.local_target())?;
 
@@ -482,8 +501,12 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
     if let Volume::Unmarked { mount } = &volume
         && options.adopt_volume
     {
+        // The disk just marked is the volume, whatever was recorded: a
+        // replaced or reformatted one would otherwise read as foreign.
         let uuid = mark_volume(ctx, mount)?;
         marked = true;
+        state.volume_uuid = Some(uuid.clone());
+        ctx.save(&state)?;
         volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, Some(&uuid));
     }
     if let Volume::Ready { uuid, .. } = &volume

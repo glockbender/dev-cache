@@ -176,14 +176,6 @@ fn context<'a>(env: &Env<'a>, paths: &Paths, volume_name: &str) -> Ctx<'a> {
     }
 }
 
-/// Whether the settings record any cache.
-fn recorded(ctx: &Ctx<'_>) -> bool {
-    State::load(ctx.fs, &ctx.paths)
-        .ok()
-        .flatten()
-        .is_some_and(|s| !s.tools.is_empty())
-}
-
 fn failed(e: &Error) -> Ran {
     (End::Failed, e.message().to_owned(), Vec::new())
 }
@@ -616,7 +608,11 @@ fn setup_locked(
     };
     // Only with access is the volume looked at.
     if gate == Gate::Open {
-        let expected = state.as_ref().and_then(|s| s.volume_uuid.as_deref());
+        // A UUID recorded for a volume of another name is not this one's.
+        let expected = state
+            .as_ref()
+            .filter(|s| s.volume_name == ctx.paths.volume_name())
+            .and_then(|s| s.volume_uuid.as_deref());
         if let Volume::Unmarked { mount } = volume::probe(ctx.fs, ctx.sys, &ctx.paths, expected) {
             match ctx.sys.volume_uuid(&mount) {
                 Ok(uuid) => takes.unmarked = Some((mount, uuid)),
@@ -667,44 +663,53 @@ fn setup_locked(
         return failed(&e);
     }
     let started_at = begin(ctx, "setup");
-    let ran = match steps(ctx, state, answers, takes.unmarked.as_ref()) {
-        Ok((lines, true)) => {
-            let caches = if answers.tools.is_empty() {
-                "no caches".to_owned()
-            } else {
-                answers
-                    .tools
-                    .iter()
-                    .map(|t| t.id)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            let mut text = format!("Set up: {caches} on the {} disk", ctx.paths.volume_name());
-            if gate != Gate::Open {
-                text.push_str(", kept on this Mac until access to the disk is allowed");
-            }
-            if agent::stopped(ctx) {
-                text.push_str("; the service stays stopped until Start");
-            }
-            (End::Done, text, logs(&lines))
-        }
+    let mut saved = false;
+    let ran = match steps(ctx, state, answers, takes.unmarked.as_ref(), &mut saved) {
+        Ok((lines, true)) => (End::Done, finished_text(ctx, answers, &gate), logs(&lines)),
         Ok((lines, false)) => {
             let mut ran = cancelled("the setup is not finished; Repair finishes it");
             ran.2 = logs(&lines);
             ran
         }
-        Err(e) if ctx.sys.cancelled() => cancelled(&format!("{}; set up again", e.message())),
-        // Failed before the caches were recorded: Repair would finish a
-        // setup of none.
-        Err(e) if !answers.tools.is_empty() && !recorded(ctx) => (
+        // Stopped before its first save: nothing for Repair to finish.
+        Err(e) if !saved && ctx.sys.cancelled() => {
+            cancelled(&format!("{}; set up again", e.message()))
+        }
+        Err(e) if !saved => (
             End::Failed,
             format!("{}; set up again", e.message()),
             Vec::new(),
         ),
+        Err(e) if ctx.sys.cancelled() => cancelled(&format!(
+            "{}; the setup is not finished; Repair finishes it",
+            e.message()
+        )),
         Err(e) => failed(&e),
     };
     finish(ctx, "setup", started_at, &ran);
     ran
+}
+
+/// What a finished `setup` says.
+fn finished_text(ctx: &Ctx<'_>, answers: &Answers, gate: &Gate) -> String {
+    let caches = if answers.tools.is_empty() {
+        "no caches".to_owned()
+    } else {
+        answers
+            .tools
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut text = format!("Set up: {caches} on the {} disk", ctx.paths.volume_name());
+    if *gate != Gate::Open {
+        text.push_str(", kept on this Mac until access to the disk is allowed");
+    }
+    if agent::stopped(ctx) {
+        text.push_str("; the service stays stopped until Start");
+    }
+    text
 }
 
 /// `needs_confirmation` for what `setup` would take over.
@@ -739,59 +744,83 @@ fn ask(ctx: &Ctx<'_>, takes: &Takes, subject: Json) -> Ran {
     )
 }
 
-/// `init`'s steps under the lock: the state, the local folder, the mark,
-/// the switch, the tools and the service. Every tool's record is written
-/// before any is changed, so that an interruption leaves `partial`, which
-/// `repair` finishes. Returns the lines for people and whether it got to
-/// its end; otherwise a cancel stopped it between two steps.
+/// `init`'s steps under the lock: the mark, the state, the local folder,
+/// the switch, the tools and the service. The first save holds the volume,
+/// its UUID and every tool's record, so that an interruption after it
+/// leaves `partial`, which `repair` finishes; `saved` says whether it was
+/// made. Returns the lines for people and whether it got to its end;
+/// otherwise a cancel stopped it between two steps.
 fn steps(
     ctx: &Ctx<'_>,
     state: Option<State>,
     answers: &Answers,
     unmarked: Option<&(PathBuf, String)>,
+    saved: &mut bool,
 ) -> Result<(Vec<String>, bool)> {
     let mut lines = Vec::new();
     switch::current_link(ctx)?;
-    // No cancel is answered from the first save until every cache is
-    // recorded: a state without them would read `partial`, and Repair would
-    // finish a setup of no caches.
-    if ctx.sys.cancelled() {
-        return Ok((lines, false));
-    }
     let mut state = state.unwrap_or_else(|| State::new(ctx.paths.volume_name().to_owned()));
-    ctx.paths.volume_name().clone_into(&mut state.volume_name);
-    ctx.save(&state)?;
-    ctx.mkdir(&ctx.paths.local_target())?;
-    if let Some((mount, _)) = unmarked {
-        let uuid = ops::mark_volume(ctx, mount)?;
-        lines.push(format!("marked {} (UUID {uuid})", mount.display()));
+    if state.volume_name != ctx.paths.volume_name() {
+        // The UUID was the old volume's.
+        ctx.paths.volume_name().clone_into(&mut state.volume_name);
+        state.volume_uuid = None;
     }
-    if access::gate(ctx) == Gate::Open
-        && state.volume_uuid.is_none()
-        && let Volume::Ready { uuid, .. } = volume::probe(ctx.fs, ctx.sys, &ctx.paths, None)
-    {
-        state.volume_uuid = Some(uuid);
-        ctx.save(&state)?;
-    }
-    // Without access, as the LaunchAgent: nothing of the volume touched,
-    // the link local.
-    lines.extend(switch::run_for_agent(ctx, &state)?.lines());
+    // What the switch waits for: the processes of tools whose settings are
+    // applied, not of those this setup has yet to apply (as in `init`).
+    let applied: Vec<String> = state.tools.keys().cloned().collect();
+    // Every answer goes into the first save: from then on an interruption
+    // anywhere, a cancel, the contract's SIGTERM or the hang watcher,
+    // leaves `partial`, which Repair finishes. Before it, nothing but the
+    // marker changes.
     let wanted = &answers.tools;
-    let unwanted: Vec<String> = state
-        .tools
-        .keys()
+    let unwanted: Vec<String> = applied
+        .iter()
         .filter(|id| !wanted.iter().any(|t| t.id == id.as_str()))
         .cloned()
         .collect();
+    let mut added = Vec::new();
     for tool in wanted {
-        ops::record_previous(ctx, &mut state, tool)?;
+        if ops::add_previous(ctx, &mut state, tool)? {
+            added.push(tool);
+        }
     }
     for id in &unwanted {
         if let Some(record) = state.tools.get_mut(id) {
             record.status = Status::Restoring;
         }
     }
+    // Marked before the save, so that its UUID is in it: only `setup`
+    // marks a disk, and Repair could not finish that. The disk just marked
+    // is the volume, whatever was recorded: a replaced or reformatted one
+    // would otherwise read as foreign.
+    if let Some((mount, _)) = unmarked {
+        let uuid = ops::mark_volume(ctx, mount)?;
+        lines.push(format!("marked {} (UUID {uuid})", mount.display()));
+        state.volume_uuid = Some(uuid);
+    } else if access::gate(ctx) == Gate::Open
+        && state.volume_uuid.is_none()
+        && let Volume::Ready { uuid, .. } = volume::probe(ctx.fs, ctx.sys, &ctx.paths, None)
+    {
+        state.volume_uuid = Some(uuid);
+    }
     ctx.save(&state)?;
+    *saved = true;
+    for tool in added {
+        ctx.log(&format!(
+            "{}: recorded previous setting of {}",
+            tool.id,
+            tool.mechanism.var()
+        ));
+    }
+    ctx.mkdir(&ctx.paths.local_target())?;
+    if ctx.sys.cancelled() {
+        return Ok((lines, false));
+    }
+    // Without access, as the LaunchAgent: nothing of the volume touched,
+    // the link local.
+    let mut switching = state.clone();
+    switching.tools.retain(|id, _| applied.contains(id));
+    lines.extend(switch::run_for_agent(ctx, &switching)?.lines());
     let mut changes: Vec<(&'static str, Change)> = Vec::new();
     for tool in wanted {
         if ctx.sys.cancelled() {

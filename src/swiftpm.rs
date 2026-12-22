@@ -19,6 +19,7 @@
 //! state file, so that an older dev-cache, which reads only the state file,
 //! is not handed fields it does not know.
 
+use std::fs::Metadata;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -309,7 +310,9 @@ type Guard<'a> = dyn Fn() -> Result<Option<String>> + 'a;
 /// [`link_one`], asking `guard` before making anything and again right
 /// after making the link. When the second answer is no, or the guard fails,
 /// the link goes if it is still the one made: something removing the
-/// package meanwhile then finds the folder as it left it.
+/// package meanwhile then finds the folder as it left it. A guard that
+/// fails before anything is made leaves `.build` alone: it may fail at
+/// every run, and leaving one alone is not logged.
 fn link_with(ctx: &Ctx<'_>, package: &Path, guard: &Guard<'_>) -> Result<Outcome> {
     let build = package.join(LINKED);
     let found = look(ctx, package)?;
@@ -321,8 +324,10 @@ fn link_with(ctx: &Ctx<'_>, package: &Path, guard: &Guard<'_>) -> Result<Outcome
         }
         Found::Free => {}
     }
-    if let Some(why) = guard()? {
-        return Ok(Outcome::Left(why));
+    match guard() {
+        Ok(None) => {}
+        Ok(Some(why)) => return Ok(Outcome::Left(why)),
+        Err(e) => return Ok(Outcome::Left(unchecked(&e))),
     }
     make_folders(ctx, package)?;
     match ctx.fs.remove_dir(&build) {
@@ -356,15 +361,24 @@ fn link_with(ctx: &Ctx<'_>, package: &Path, guard: &Guard<'_>) -> Result<Outcome
     }
     match guard() {
         Ok(None) => Ok(Outcome::Linked),
-        Ok(Some(why)) => {
-            take_back(ctx, &build, &value, &why)?;
-            Ok(Outcome::Left(why))
-        }
-        Err(e) => {
-            take_back(ctx, &build, &value, e.message())?;
-            Err(e)
-        }
+        Ok(Some(why)) => match take_back(ctx, &build, &value, &why) {
+            Ok(()) => Ok(Outcome::Left(why)),
+            Err(r) => Err(r.with_note(&format!("the link just made stays, though: {why}"))),
+        },
+        Err(e) => match take_back(ctx, &build, &value, e.message()) {
+            Ok(()) => Err(e),
+            Err(r) => Err(e.with_note(&format!("the link just made stays: {}", r.message()))),
+        },
     }
+}
+
+/// The reason a package is left alone when the checks for a removal
+/// cannot run.
+fn unchecked(e: &Error) -> String {
+    format!(
+        "could not check whether git is removing it ({}); not linked",
+        e.message()
+    )
 }
 
 /// Removes the link just made at `build` if it is still `value`, and only
@@ -577,11 +591,16 @@ fn refusal(ctx: &Ctx<'_>, package: &Path, worktrees: &[PathBuf]) -> Result<Optio
             "no Package.swift, as while git removes a worktree; not linked".to_owned(),
         ));
     }
-    if unregistered(ctx, package, worktrees)? {
-        return Ok(Some(UNREGISTERED.to_owned()));
-    }
+    // A linked worktree is deleted whole, what comes before a subfolder
+    // package's folder first; a main checkout never is, and it may hold
+    // unrelated work beside the package.
+    let scope = match enclosing(ctx, package, worktrees)? {
+        Place::Removing => return Ok(Some(UNREGISTERED.to_owned())),
+        Place::Linked(top) => top,
+        Place::Other => package.to_path_buf(),
+    };
     // git runs with `LC_ALL=C` (see `Sys::git`), so its words are English.
-    let deleted = match ctx.sys.git(package, &["ls-files", "--deleted"]) {
+    let deleted = match ctx.sys.git(&scope, &["ls-files", "--deleted"]) {
         Ok(t) => t.lines().count(),
         Err(e) if e.message().contains("not a git repository") => 0,
         Err(e) => return Err(e),
@@ -594,36 +613,77 @@ fn refusal(ctx: &Ctx<'_>, package: &Path, worktrees: &[PathBuf]) -> Result<Optio
     }))
 }
 
-/// Whether `package`'s `.git` fails to lead to its record in the repository
-/// and back, or is gone although git lists `package` as a worktree. A `.git`
-/// folder is the main checkout's, which git never removes; a package
-/// without `.git` that git does not list is not a worktree's top folder.
+/// Where a package sits, as far as a removal goes.
+#[derive(Debug, PartialEq, Eq)]
+enum Place {
+    /// In a linked worktree, whose top folder this is.
+    Linked(PathBuf),
+    /// In a main checkout, which `git worktree remove` never deletes, or in
+    /// no repository.
+    Other,
+    /// In a worktree whose `.git` or record is gone, as while git removes
+    /// it.
+    Removing,
+}
+
+/// Finds the worktree `package` is in: the first folder up from it, itself
+/// included, that holds `.git`. A folder on the way that git lists as a
+/// worktree, for an added repository (`worktrees`) or for the repository
+/// git finds from `package` (a worktree inside its main checkout), lost its
+/// `.git` to a removal.
 ///
 /// # Errors
-/// When `.git` or the record cannot be read for another reason than being
-/// gone.
-fn unregistered(ctx: &Ctx<'_>, package: &Path, worktrees: &[PathBuf]) -> Result<bool> {
-    let dotgit = package.join(".git");
-    let meta = match ctx.fs.symlink_metadata(&dotgit) {
-        Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Ok(worktrees.iter().any(|w| w == package));
+/// When a `.git` or a record cannot be read for another reason than being
+/// gone, or git fails.
+fn enclosing(ctx: &Ctx<'_>, package: &Path, worktrees: &[PathBuf]) -> Result<Place> {
+    let mut found: Option<Vec<PathBuf>> = None;
+    for dir in package.ancestors() {
+        let dotgit = dir.join(".git");
+        match ctx.fs.symlink_metadata(&dotgit) {
+            Ok(meta) => return top_place(ctx, dir, &dotgit, &meta),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::io("inspect", &dotgit, &e)),
         }
-        Err(e) => return Err(Error::io("inspect", &dotgit, &e)),
-    };
-    if !meta.is_file() {
-        return Ok(false);
+        if worktrees.iter().any(|w| w == dir) {
+            return Ok(Place::Removing);
+        }
+        if found.is_none() {
+            found = Some(listed_from(ctx, package)?);
+        }
+        if found.iter().flatten().any(|w| w == dir) {
+            return Ok(Place::Removing);
+        }
     }
-    let Some(text) = read_if_there(ctx, &dotgit)? else {
-        return Ok(true);
+    Ok(Place::Other)
+}
+
+/// Every worktree git lists for the repository it finds from `dir`,
+/// prunable ones included; none outside a repository.
+fn listed_from(ctx: &Ctx<'_>, dir: &Path) -> Result<Vec<PathBuf>> {
+    match ctx.sys.git(dir, &["worktree", "list", "--porcelain"]) {
+        Ok(t) => Ok(parse_listing(&t).into_iter().map(|(p, _)| p).collect()),
+        Err(e) if e.message().contains("not a git repository") => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// What the `.git` at `top` makes of it: a linked worktree when a `.git`
+/// file leads to its record in the repository and the record leads back,
+/// a removal when either is gone.
+fn top_place(ctx: &Ctx<'_>, top: &Path, dotgit: &Path, meta: &Metadata) -> Result<Place> {
+    if !meta.is_file() {
+        return Ok(Place::Other);
+    }
+    let Some(text) = read_if_there(ctx, dotgit)? else {
+        return Ok(Place::Removing);
     };
     let Some(record) = text.trim_end().strip_prefix("gitdir: ") else {
-        return Ok(true);
+        return Ok(Place::Removing);
     };
     // Either may be relative (`worktree.useRelativePaths`): `.git`'s to the
     // worktree, the record's `gitdir` to the record. An absolute one
     // replaces the folder it is joined to.
-    let record = package.join(record);
+    let record = top.join(record);
     // git keeps a linked worktree's record at `<common>/worktrees/<id>`;
     // a `.git` file that leads elsewhere (a separate git folder, a
     // submodule's) is a main checkout's, with no record to lead back.
@@ -632,16 +692,25 @@ fn unregistered(ctx: &Ctx<'_>, package: &Path, worktrees: &[PathBuf]) -> Result<
         .and_then(Path::file_name)
         .is_none_or(|n| n != "worktrees")
     {
-        return Ok(false);
+        return Ok(Place::Other);
     }
     let Some(back) = read_if_there(ctx, &record.join("gitdir"))? else {
-        return Ok(true);
+        // A separate git folder may sit in a folder named `worktrees`; it
+        // has no `gitdir`. git deletes a record only after the worktree's
+        // `.git`, so a record still there is not one being removed.
+        let there = ctx.fs.symlink_metadata(&record).is_ok_and(|m| m.is_dir());
+        return Ok(if there { Place::Other } else { Place::Removing });
     };
     let back = record.join(back.trim_end());
-    Ok(!ctx
+    let leads_back = ctx
         .fs
         .symlink_metadata(&back)
-        .is_ok_and(|b| b.dev() == meta.dev() && b.ino() == meta.ino()))
+        .is_ok_and(|b| b.dev() == meta.dev() && b.ino() == meta.ino());
+    Ok(if leads_back {
+        Place::Linked(top.to_path_buf())
+    } else {
+        Place::Removing
+    })
 }
 
 /// The text of `path`; `None` when it or a folder above it is gone.
@@ -782,7 +851,7 @@ pub fn survey(ctx: &Ctx<'_>) -> Result<Survey> {
             Ok(Found::Free) => match refusal(ctx, &package, &worktrees) {
                 Ok(None) => s.free.push(package),
                 Ok(Some(why)) => s.left.push((package, why)),
-                Err(e) => s.failed.push((package, e.message().to_owned())),
+                Err(e) => s.left.push((package, unchecked(&e))),
             },
             Ok(Found::Left(why)) => s.left.push((package, why)),
             Err(e) => s.failed.push((package, e.message().to_owned())),
@@ -1102,7 +1171,8 @@ fn add(ctx: &Ctx<'_>, state: &State, registry: &mut Registry, path: &Path) -> Re
     let swept = sweep(ctx, state);
     lines.extend(swept.lines());
     lines.push(format!(
-        "{}: every worktree's free .build is linked, now and as worktrees are made",
+        "{}: every worktree's free .build is linked, now and as worktrees are made, except in \
+         one that looks half deleted (`dev-cache doctor` names it)",
         repo.display()
     ));
     Ok((lines, vec![("sweep".to_owned(), swept.to_json())]))
@@ -1159,7 +1229,7 @@ fn unlink(ctx: &Ctx<'_>, registry: &mut Registry, package: &Path) -> Result<Ran>
     } else if registry.repos.iter().any(|r| worktree_of(ctx, r, package)) {
         format!(
             "removed the link {}; as a worktree of an added repository it is linked again \
-             within a minute (`swiftpm remove` the repository first)",
+             within a minute unless it looks half deleted (`swiftpm remove` the repository first)",
             build.display()
         )
     } else {

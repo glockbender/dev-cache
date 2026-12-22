@@ -547,10 +547,13 @@ fn paragraph(f: &Found, disk: &str, clock: &Clock<'_>, cwd: Option<&Path>) -> St
              command of yours failed around then, with errors such as {ERRORS}, that is the \
              cause: rerun it, fix nothing."
         ),
+        // The record has the time of the move: the volume was silent for some
+        // 20 s before it, or two minutes on a Mac that is slow as a whole.
         What::Hung => format!(
-            "dev-cache: {disk} did not answer in time {when}, so dev-cache moved ~/dev-cache to \
-             a local folder under the commands then running. If one of yours hung or failed \
-             then, with errors such as {ERRORS}, that is the cause: rerun it, fix nothing."
+            "dev-cache: {disk} did not answer in time, so {when} dev-cache moved ~/dev-cache to \
+             a local folder under the commands then running. If one of yours hung before that or \
+             failed around then, with errors such as {ERRORS}, that is the cause: rerun it, fix \
+             nothing."
         ),
         What::Stopped(procs) => {
             // Another project's folder is none of this session's business.

@@ -571,6 +571,30 @@ fn the_line_an_earlier_version_wrote_unescaped_goes_too() {
 }
 
 #[test]
+fn remove_fails_when_git_cannot_tell_which_repository_a_worktree_is_of() {
+    let w = World::new();
+    let repo = repo(&w, "repo");
+    let linked = w.dir.path().join("linked");
+    git(&repo, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+    let linked = fs::canonicalize(&linked).unwrap();
+    w.ctx().save(&state(true)).unwrap();
+    Registry {
+        repos: vec![repo.clone()],
+        ..Default::default()
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    w.sys.git_stalls.set(true);
+    let e = run(&w.ctx(), Command::Remove, &linked).unwrap_err();
+    assert!(e.message().contains("git did not end"), "{e:?}");
+    assert_eq!(w.registry().repos, std::slice::from_ref(&repo));
+    // The recorded path itself needs no answer from git.
+    w.sys.git_stalls.set(true);
+    run(&w.ctx(), Command::Remove, &repo).unwrap();
+    assert!(w.registry().repos.is_empty());
+}
+
+#[test]
 fn unlink_keeps_the_exclude_line_when_git_cannot_tell_whose_it_is() {
     let w = World::new();
     let repo = repo(&w, "repo");
@@ -589,7 +613,7 @@ fn unlink_keeps_the_exclude_line_when_git_cannot_tell_whose_it_is() {
 }
 
 #[test]
-fn git_gets_longer_in_a_command_someone_typed_than_in_the_sweep() {
+fn git_gets_longer_only_where_add_and_link_fail_without_it() {
     assert!(GIT_COMMAND_TIMEOUT > GIT_TIMEOUT);
     let w = World::new();
     let repo = repo(&w, "repo");

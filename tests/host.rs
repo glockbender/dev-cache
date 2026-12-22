@@ -445,16 +445,16 @@ fn rolled_back(w: &World, mount: &Path, before_zshenv: bool) {
 }
 
 #[test]
-fn busy_processes_defer_the_switch_back() {
+fn cargo_defers_the_switch_back_and_go_does_not() {
     let mut w = World::new();
     let img = w.image("devcache");
     let mount = w.attach(img);
-    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    w.ok(&["init", "--enable", "go-build,cargo-build", "--yes"]);
     w.images[img].detach(true);
     w.ok(&["switch"]);
     assert_eq!(w.link(), w.local());
 
-    w.set_busy("4242 /usr/local/go/bin/go\n");
+    w.set_busy("4242 /usr/local/go/bin/go\n4243 /Users/me/.cargo/bin/cargo\n");
     let mount = {
         let m = w.attach(img);
         assert_eq!(m, mount);
@@ -462,21 +462,35 @@ fn busy_processes_defer_the_switch_back() {
     };
     let deferred = w.ok(&["switch"]);
     assert_eq!(s(&deferred, &["outcome"]), "deferred");
-    assert_eq!(
-        s(
-            &deferred.get("busy").unwrap().as_array().unwrap()[0],
-            &["name"]
-        ),
-        "go"
-    );
+    let busy = deferred.get("busy").unwrap().as_array().unwrap();
+    assert_eq!(busy.len(), 1, "{}", deferred.to_pretty());
+    assert_eq!(s(&busy[0], &["name"]), "cargo");
     assert_eq!(w.link(), w.local());
     let status = w.ok(&["status"]);
     assert_eq!(status.get("switch_pending").unwrap().as_bool(), Some(true));
+    assert_eq!(status.get("crossed"), Some(&Json::Null));
 
-    w.set_busy("");
+    // The build ends; go runs on, and the link moves under it. Which Go
+    // commands ran across the move comes from the real `ps`: only its form
+    // is checked here.
+    w.set_busy("4242 /usr/local/go/bin/go\n");
     let flipped = w.ok(&["agent"]);
     assert_eq!(s(&flipped, &["switch", "outcome"]), "flipped");
     assert_eq!(w.link(), mount.join("dev-cache"));
+    let crossed = flipped.get("switch").unwrap().get("crossed").unwrap();
+    let at = crossed.get("at").unwrap().as_i64().unwrap();
+    let procs = crossed.get("processes").unwrap();
+    assert!(
+        procs.as_array().is_some() || *procs == Json::Null,
+        "{}",
+        flipped.to_pretty()
+    );
+    let status = w.ok(&["status"]);
+    assert_eq!(
+        status.get("crossed").unwrap().get("at").unwrap().as_i64(),
+        Some(at),
+        "status names the flip that put the link where it is"
+    );
 }
 
 #[test]

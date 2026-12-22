@@ -48,6 +48,9 @@ pub struct Update {
     pub held_by: Option<Held>,
     /// Why the switch just made failed.
     pub switch_error: Option<String>,
+    /// The last action to put back, in place of one that started and asked
+    /// again having changed nothing; `null` for none.
+    pub restored: Option<Json>,
 }
 
 /// A LaunchAgent run.
@@ -66,8 +69,8 @@ pub enum Run {
     },
 }
 
-/// An action of the contract's (`eject`, `eject-force`), run by hand or by
-/// Agent Watch.
+/// An action of the contract's (`eject`, `eject-force`, `switch-force`,
+/// `prune-local`), run by hand or by Agent Watch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Action {
     /// Its id.
@@ -356,10 +359,7 @@ fn document(ctx: &Ctx<'_>, state: &State, last: Option<&Json>, update: &Update) 
     // A loaded LaunchAgent rewrites the line every minute, failing or
     // not. One not loaded does not, and the line goes stale too.
     status.push(("valid_for".to_owned(), Json::Int(VALID_FOR)));
-    let last_action = update.action.as_ref().map_or_else(
-        || closed(last.and_then(|l| l.get("last_action")), now),
-        action_json,
-    );
+    let last_action = last_action(last, update, now);
     let partial = state
         .tools
         .values()
@@ -429,6 +429,11 @@ fn actions(ctx: &Ctx<'_>, link: Option<&Path>, ev: &Events) -> Json {
     } else {
         None
     };
+    let on_volume = link.is_some_and(|l| ctx.paths.mount_of(l).is_some());
+    let switch_off = match eject_off {
+        None if on_volume => Some("The caches are on the disk"),
+        off => off,
+    };
     let entry = |id: &str, off: Option<&str>| {
         let mut pairs = vec![
             ("id".to_owned(), Json::str(id)),
@@ -443,6 +448,7 @@ fn actions(ctx: &Ctx<'_>, link: Option<&Path>, ev: &Events) -> Json {
         entry("eject", eject_off),
         entry("eject-force", eject_off),
         entry("doctor", access_off),
+        entry("switch-force", switch_off),
     ])
 }
 
@@ -517,6 +523,23 @@ fn status_line(
         ("ok", "disk not attached")
     };
     (level, format!("Caches: local — {what}"))
+}
+
+/// `last_action`: the update's, or the one it puts back, or the last
+/// file's; one that never wrote its end ended now (see [`closed`]).
+fn last_action(last: Option<&Json>, update: &Update, now: i64) -> Json {
+    update.action.as_ref().map_or_else(
+        || {
+            closed(
+                update
+                    .restored
+                    .as_ref()
+                    .or_else(|| last?.get("last_action")),
+                now,
+            )
+        },
+        action_json,
+    )
 }
 
 /// `service.state`, its `last_error` and `advice`.

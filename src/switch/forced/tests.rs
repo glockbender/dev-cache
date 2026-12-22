@@ -69,7 +69,7 @@ impl World {
         Paths::external_target(&self.mount())
     }
     fn link(&self) -> Option<PathBuf> {
-        switch::current_link(&self.ctx()).unwrap()
+        current_link(&self.ctx()).unwrap()
     }
     fn force(&self, confirm: Confirm<'_>) -> Result<Switch> {
         force(&self.ctx(), &self.state, self.ready(), confirm)
@@ -543,4 +543,138 @@ fn it_refuses_a_volume_that_is_not_ready_and_changes_nothing() {
     }
     assert_eq!(w.link(), Some(w.paths.local_target()));
     assert!(w.events().events.is_empty());
+}
+
+/// Keeps each version of Agent Watch's state file as it is written.
+struct Writes<'a> {
+    file: PathBuf,
+    seen: &'a std::cell::RefCell<Vec<Json>>,
+}
+
+impl crate::fs::Fs for Writes<'_> {
+    fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+        if path == self.file {
+            let text = String::from_utf8_lossy(data);
+            self.seen.borrow_mut().push(Json::parse(&text).unwrap());
+        }
+        RealFs.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+        RealFs.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.remove_dir_all(path)
+    }
+}
+
+#[test]
+fn the_state_file_records_it_as_an_action_ended_in_the_write_of_the_switch() {
+    let w = World::new();
+    w.state.save(&RealFs, &w.paths).unwrap();
+    w.cargo_building();
+    let seen = std::cell::RefCell::new(Vec::new());
+    let fs = Writes {
+        file: w.paths.adapter_state_file(),
+        seen: &seen,
+    };
+    let ctx = Ctx { fs: &fs, ..w.ctx() };
+    let asked = Cell::new(0);
+    let s = force(&ctx, &w.state, w.ready(), &answering(true, &asked)).unwrap();
+    assert_eq!(s.outcome, Outcome::Flipped);
+    let seen = seen.borrow();
+    let field = |doc: &Json, key: &str| {
+        doc.get("last_action")
+            .and_then(|a| a.get(key))
+            .and_then(Json::as_str)
+            .map(str::to_owned)
+    };
+    // Its start, then its end with the switch: no write between them
+    // finds it ended `failed`.
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(field(&seen[0], "id").as_deref(), Some("switch-force"));
+    assert_eq!(field(&seen[0], "outcome"), None);
+    assert_eq!(field(&seen[1], "id").as_deref(), Some("switch-force"));
+    assert_eq!(field(&seen[1], "outcome").as_deref(), Some("done"));
+    assert!(
+        field(&seen[1], "text")
+            .unwrap()
+            .contains("switch --force stopped cargo (7)"),
+        "{seen:?}"
+    );
+    assert_eq!(seen[1].get("held_by"), Some(&Json::Null));
+}
+
+#[test]
+fn with_the_link_on_the_volume_only_the_switch_is_recorded() {
+    let w = World::new();
+    w.state.save(&RealFs, &w.paths).unwrap();
+    w.force(&never).unwrap();
+    assert_eq!(w.link(), Some(w.external()));
+    let doc = |w: &World| {
+        let text = std::fs::read_to_string(w.paths.adapter_state_file()).unwrap();
+        Json::parse(&text).unwrap()
+    };
+    let first = doc(&w);
+    // Forced again with the link already there: nothing to move.
+    w.force(&never).unwrap();
+    assert_eq!(doc(&w).get("last_action"), first.get("last_action"));
+    assert_eq!(
+        first
+            .get("last_action")
+            .and_then(|a| a.get("id"))
+            .and_then(Json::as_str),
+        Some("switch-force")
+    );
+}
+
+#[test]
+fn a_refusal_ends_the_action_refused() {
+    let w = World::new();
+    w.state.save(&RealFs, &w.paths).unwrap();
+    w.cargo_building();
+    let asked = Cell::new(0);
+    let s = w.force(&answering(false, &asked)).unwrap();
+    assert!(matches!(s.outcome, Outcome::Deferred(_)));
+    let text = std::fs::read_to_string(w.paths.adapter_state_file()).unwrap();
+    let doc = Json::parse(&text).unwrap();
+    let action = doc.get("last_action").unwrap();
+    assert_eq!(
+        action.get("id").and_then(Json::as_str),
+        Some("switch-force")
+    );
+    assert_eq!(
+        action.get("outcome").and_then(Json::as_str),
+        Some("refused")
+    );
+}
+
+#[test]
+fn a_cancel_starts_no_look_and_no_recovery() {
+    // Cancelled before its first look: not even a `ps`.
+    let w = World::new();
+    std::fs::write(dirty_flag(&w.mount()), "dirty\n").unwrap();
+    let reads = w.sys.table_reads.get();
+    w.sys.cancel_from.set(Some(w.sys.cancel_looks.get() + 1));
+    let e = w.force(&never).unwrap_err();
+    assert!(e.message().contains("not switched: cancelled"), "{e}");
+    assert_eq!(w.sys.table_reads.get(), reads, "no ps after the cancel");
+    assert_eq!(w.link(), Some(w.paths.local_target()));
+    assert!(dirty_flag(&w.mount()).exists());
+    // Cancelled while the look that found nothing ran: the recovery it
+    // would start next does not.
+    let w = World::new();
+    std::fs::write(dirty_flag(&w.mount()), "dirty\n").unwrap();
+    let reads = w.sys.table_reads.get();
+    w.sys.cancel_from.set(Some(w.sys.cancel_looks.get() + 2));
+    let e = w.force(&never).unwrap_err();
+    assert!(e.message().contains("not switched: cancelled"), "{e}");
+    assert!(w.sys.table_reads.get() > reads, "it looked");
+    assert_eq!(w.link(), Some(w.paths.local_target()));
+    assert!(dirty_flag(&w.mount()).exists(), "not recovered");
 }

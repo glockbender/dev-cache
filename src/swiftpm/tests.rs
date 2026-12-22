@@ -501,6 +501,16 @@ fn the_line_an_earlier_version_wrote_unescaped_goes_too() {
         fs::read_to_string(&info).unwrap(),
         format!("{before}{escaped}")
     );
+    // The folder `a\*b` once wrote, unescaped, what `a*b` writes now: that
+    // line stays, whichever package it is.
+    let slash = repo.join(r"a\*b");
+    fs::create_dir_all(&slash).unwrap();
+    assert!(exclude(&w.ctx(), &slash).unwrap().is_some());
+    unexclude(&w.ctx(), &slash).unwrap();
+    assert_eq!(
+        fs::read_to_string(&info).unwrap(),
+        format!("{before}{escaped}")
+    );
 }
 
 #[test]
@@ -997,6 +1007,63 @@ fn a_package_missing_longer_than_the_age_limit_counts_as_deleted() {
     assert!(p.removed[0].package_gone);
     assert!(!w.folder(&away).exists());
     assert!(w.registry().packages.is_empty());
+}
+
+#[test]
+fn a_missing_package_with_folders_in_two_roots_goes_once_both_are_idle() {
+    let w = World::new();
+    let away = w.dir.path().join("Volumes/away/p");
+    let volume = w.dir.path().join("ext");
+    let roots = [w.paths.local_target().join(TOOL), volume.join(TOOL)];
+    let folders: Vec<PathBuf> = roots.iter().map(|r| r.join(folder_name(&away))).collect();
+    for f in &folders {
+        fs::create_dir_all(f).unwrap();
+        fs::write(f.join("build.db"), "x").unwrap();
+    }
+    Registry {
+        packages: vec![away.clone()],
+        ..Default::default()
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    let days = |n: u64| Duration::from_secs(n * 86_400);
+    // The test's clock runs 100 days behind the file system's, so that a
+    // folder can be dated on the test's days.
+    let real = w.sys.now.get();
+    let start = real - days(100);
+    let at = |n: u64| w.sys.now.set(start + days(n));
+    let dated = |f: &Path, n: u64| age(f, days(100 - n), real);
+    let prune = || {
+        let mut p = Prune::new(30, false);
+        prune_swiftpm(&w.ctx(), &roots, &mut p);
+        assert!(p.failed.is_empty(), "{p:?}");
+        // Then the agent's run, which makes each recorded package's folder.
+        for target in [w.paths.local_target(), volume.clone()] {
+            ensure_folders(&w.ctx(), &target, &state(true)).unwrap();
+        }
+        p
+    };
+    for f in &folders {
+        dated(f, 0);
+    }
+    at(0);
+    assert!(prune().removed.is_empty());
+    // The volume's folder was written later than the local one.
+    dated(&folders[1], 20);
+    // Missing longer than the limit, the local folder idle as long, the
+    // volume's not: neither goes, or the agent would make the local one
+    // again, young, and the two would take turns keeping the record.
+    at(40);
+    assert!(prune().removed.is_empty());
+    assert!(folders.iter().all(|f| f.join("build.db").is_file()));
+    assert_eq!(w.registry().packages, std::slice::from_ref(&away));
+    // Both idle: both go, and the record with them.
+    at(50);
+    let p = prune();
+    assert_eq!(p.removed.len(), 2);
+    assert!(p.removed.iter().all(|f| f.package_gone));
+    assert!(w.registry().packages.is_empty());
+    assert!(folders.iter().all(|f| !f.exists()));
 }
 
 #[test]

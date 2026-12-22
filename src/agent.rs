@@ -195,7 +195,7 @@ pub fn install(ctx: &Ctx<'_>) -> Result<bool> {
 }
 
 /// What [`rewatch`] found and did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rewatch {
     /// The property list watches what it should; nothing changed.
     Unchanged,
@@ -203,6 +203,12 @@ pub enum Rewatch {
     Rewritten {
         /// The agent was loaded, or loading was asked for.
         loaded: bool,
+    },
+    /// Rewritten, but `launchctl` failed to reload the agent: launchd
+    /// keeps the old list until it next loads it, or the agent stopped.
+    Unreloaded {
+        /// What failed.
+        error: String,
     },
     /// Not rewritten, but loaded, as asked.
     Loaded,
@@ -216,7 +222,7 @@ pub enum Rewatch {
 impl Rewatch {
     /// What people are told, if anything.
     #[must_use]
-    pub fn note(self, ctx: &Ctx<'_>) -> Option<String> {
+    pub fn note(&self, ctx: &Ctx<'_>) -> Option<String> {
         let plist = ctx.paths.agent_plist();
         match self {
             Self::Unchanged => None,
@@ -226,6 +232,12 @@ impl Rewatch {
             Self::Rewritten { loaded: false } => Some(format!(
                 "{} now watches the worktrees of the added repositories; the LaunchAgent is \
                  not loaded (`dev-cache doctor --fix` loads it)",
+                plist.display()
+            )),
+            Self::Unreloaded { error } => Some(format!(
+                "{} now watches the worktrees of the added repositories, but reloading the \
+                 LaunchAgent failed: {error}; `dev-cache doctor --fix` loads it if it stopped, \
+                 else launchd reads the new list at the next login",
                 plist.display()
             )),
             Self::Loaded => Some("the LaunchAgent is loaded again".to_owned()),
@@ -294,12 +306,22 @@ pub fn rewatch(ctx: &Ctx<'_>, load: bool) -> Result<Rewatch> {
         .write_atomic(&plist, text.as_bytes())
         .map_err(|e| Error::io("write", &plist, &e))?;
     ctx.log(&format!("wrote {} (its watch list)", plist.display()));
-    if loaded {
-        ctx.sys.agent_unload()?;
-    }
-    if loaded || load {
-        ctx.sys.agent_load(&plist)?;
-        ctx.log("loaded the LaunchAgent");
+    let reload = || -> Result<()> {
+        if loaded {
+            ctx.sys.agent_unload()?;
+        }
+        if loaded || load {
+            ctx.sys.agent_load(&plist)?;
+            ctx.log("loaded the LaunchAgent");
+        }
+        Ok(())
+    };
+    // Written by now: an error here must not say that nothing changed.
+    if let Err(e) = reload() {
+        ctx.log(&format!("LaunchAgent not reloaded: {}", e.message()));
+        return Ok(Rewatch::Unreloaded {
+            error: e.message().to_owned(),
+        });
     }
     Ok(Rewatch::Rewritten {
         loaded: loaded || load,
@@ -308,7 +330,8 @@ pub fn rewatch(ctx: &Ctx<'_>, load: bool) -> Result<Rewatch> {
 
 /// The property list `installed`, as [`plist_text`] wrote it, watching
 /// `watch` besides the volumes folder, and whether that changed it; `None`
-/// when it has no `WatchPaths` array with the volumes folder first.
+/// when it has no `WatchPaths` array led by the volumes folder its
+/// environment names (else `/Volumes`).
 ///
 /// Only the entries after the first change: the program, the volumes
 /// folder, the environment and the log stay as the installed list has them,
@@ -329,6 +352,17 @@ fn with_watched(installed: &str, watch: &[PathBuf]) -> Option<(String, bool)> {
         rest = more;
     }
     let (volumes, watching) = values.split_first()?;
+    let installed_volumes = installed
+        .split_once(&format!("<key>{VOLUMES_DIR_ENV}</key>"))
+        .and_then(|(_, a)| {
+            a.trim_start()
+                .strip_prefix("<string>")?
+                .split_once("</string>")
+        })
+        .map_or_else(|| "/Volumes".to_owned(), |(v, _)| unxml(v));
+    if unxml(volumes) != installed_volumes {
+        return None;
+    }
     let wanted: Vec<String> = watch
         .iter()
         .map(|p| xml(&p.display().to_string()))
@@ -649,6 +683,9 @@ mod tests {
         for r in [
             Rewatch::Rewritten { loaded: true },
             Rewatch::Rewritten { loaded: false },
+            Rewatch::Unreloaded {
+                error: "x".to_owned(),
+            },
             Rewatch::Loaded,
             Rewatch::Missing,
             Rewatch::Foreign,
@@ -656,6 +693,59 @@ mod tests {
             assert!(r.note(&installed).is_some(), "{r:?}");
         }
         assert_eq!(unxml("&amp;lt;&lt;&apos;&quot;&gt;"), "&lt;<'\">");
+    }
+
+    #[test]
+    fn rewatch_says_when_launchctl_fails_and_leaves_a_list_led_by_another_path() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let steps = Steps::none();
+        let sys = FakeSys::new(paths.home(), steps.clone());
+        let installed = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/opt/bin/dev-cache"),
+        };
+        let test_build = Ctx {
+            paths: paths.clone(),
+            exe: PathBuf::from("/src/target/debug/dev-cache"),
+            ..installed
+        };
+        let plist = || std::fs::read_to_string(paths.agent_plist()).unwrap();
+        let repos = |repos: &[&str]| {
+            crate::swiftpm::Registry {
+                repos: repos.iter().map(PathBuf::from).collect(),
+                ..Default::default()
+            }
+            .save(&RealFs, &paths)
+            .unwrap();
+        };
+        install(&installed).unwrap();
+        // `launchctl` failing once the list is written says so.
+        repos(&["/r"]);
+        steps.reset(Some(0));
+        let r = rewatch(&test_build, false).unwrap();
+        assert!(matches!(r, Rewatch::Unreloaded { .. }), "{r:?}");
+        assert!(plist().contains("<string>/r/.git/worktrees</string>"));
+        assert!(
+            r.note(&installed)
+                .unwrap()
+                .contains("reloading the LaunchAgent failed")
+        );
+        steps.reset(None);
+        // A list not led by the volumes folder is left alone.
+        let volumes = format!("<string>{}</string>", paths.volumes_dir().display());
+        let led_by_repo = plist().replacen(
+            &format!("<array>\n        {volumes}"),
+            &format!("<array>\n        <string>/r/.git/worktrees</string>\n        {volumes}"),
+            1,
+        );
+        assert_ne!(led_by_repo, plist());
+        std::fs::write(paths.agent_plist(), &led_by_repo).unwrap();
+        repos(&["/s"]);
+        assert_eq!(rewatch(&test_build, false).unwrap(), Rewatch::Foreign);
+        assert_eq!(plist(), led_by_repo);
     }
 
     #[test]

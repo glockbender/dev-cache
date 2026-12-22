@@ -715,9 +715,12 @@ impl ExcludeEntry {
         format!("/{}{LINKED}", glob_literal(&self.prefix))
     }
 
-    /// The line an earlier dev-cache wrote, unescaped.
-    fn unescaped(&self) -> String {
-        format!("/{}{LINKED}", self.prefix)
+    /// The line an earlier dev-cache wrote, unescaped; `None` when the
+    /// folder's path holds a `\\`: that line may then be another package's
+    /// escaped one (the folder `a\\*b` wrote what `a*b` now writes), so it
+    /// stays. Without a `\\` it is no other package's line.
+    fn unescaped(&self) -> Option<String> {
+        (!self.prefix.contains('\\')).then(|| format!("/{}{LINKED}", self.prefix))
     }
 }
 
@@ -850,10 +853,8 @@ pub fn exclude(ctx: &Ctx<'_>, package: &Path) -> Result<Option<PathBuf>> {
         Err(e) => return Err(Error::io("read", &file, &e)),
     };
     // The line an earlier dev-cache wrote unescaped is a pattern: it goes.
-    let unescaped = entry.unescaped();
-    let legacy = (unescaped != line)
-        .then(|| without(&text, &[&unescaped]))
-        .flatten();
+    let unescaped = entry.unescaped().filter(|u| *u != line);
+    let legacy = unescaped.as_deref().and_then(|u| without(&text, &[u]));
     let present = text.lines().any(|l| l.trim() == line);
     if present && legacy.is_none() {
         return Ok(None);
@@ -865,7 +866,8 @@ pub fn exclude(ctx: &Ctx<'_>, package: &Path) -> Result<Option<PathBuf>> {
             .write_atomic(&file, updated.as_bytes())
             .map_err(|e| Error::io("write", &file, &e))?;
         ctx.log(&format!(
-            "swiftpm: removed {unescaped} from {}",
+            "swiftpm: removed {} from {}",
+            unescaped.unwrap_or_default(),
             file.display()
         ));
         return Ok(None);
@@ -902,13 +904,15 @@ pub fn unexclude(ctx: &Ctx<'_>, package: &Path) -> Result<()> {
         return Ok(());
     };
     let (line, unescaped) = (entry.line(), entry.unescaped());
+    let mut lines = vec![line.as_str()];
+    lines.extend(unescaped.as_deref());
     let file = through_links(ctx.fs, &entry.file)?;
     let text = match ctx.fs.read_to_string(&file) {
         Ok(t) => t,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(Error::io("read", &file, &e)),
     };
-    let Some(updated) = without(&text, &[&line, &unescaped]) else {
+    let Some(updated) = without(&text, &lines) else {
         return Ok(());
     };
     ctx.fs

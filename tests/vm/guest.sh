@@ -70,6 +70,11 @@ event_kinds() {
     echo "${out[*]}"
 }
 event_field() { plutil -extract "$1" raw -o - "$events_file" 2>/dev/null; }
+last_event() { # last_event <field>: that field of the latest event
+    local n
+    n=$(event_kinds | wc -w)
+    event_field "events.$((n - 1)).$1"
+}
 
 image() { # image <file> : a fresh 4 GB APFS image named devcache
     rm -f "$1.sparseimage"
@@ -128,7 +133,34 @@ zcargo() { (cd "$work/rs" && zsh -c 'cargo build -q'); }
 printf 'module example.com/hello\n\ngo 1.21\n' >"$work/hello/go.mod"
 printf 'package main\n\nfunc main() {}\n' >"$work/hello/main.go"
 printf 'module example.com/sleeper\n\ngo 1.21\n' >"$work/sleeper/go.mod"
-printf 'package main\n\nimport "time"\n\nfunc main() { time.Sleep(40 * time.Second) }\n' >"$work/sleeper/main.go"
+# Sleeps for the seconds its argument gives, 40 by default, or until the stop
+# file appears.
+cat >"$work/sleeper/main.go" <<EOF
+package main
+
+import (
+	"os"
+	"strconv"
+	"time"
+)
+
+func main() {
+	n := 40
+	if len(os.Args) > 1 {
+		n, _ = strconv.Atoi(os.Args[1])
+	}
+	for i := 0; i < n*10; i++ {
+		if _, err := os.Stat("$work/stop-sleeper"); err == nil {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+EOF
+# Linking a real binary needs a C linker the VM lacks, so a copy of sleep
+# named cargo stands in for a long Cargo build.
+mkdir -p "$work/fake"
+cp /bin/sleep "$work/fake/cargo"
 
 before=$(snapshot)
 
@@ -251,20 +283,57 @@ else
     fail "agent flips on mount" "link still $(link)"
 fi
 
-# 3. Volume appears while a build runs: the switch waits for go to finish.
+# 3. Volume appears while a build runs: the switch does not wait for Go, and
+#    names the go command that ran across the move; it waits for Cargo. The
+#    first `go run` caches the program in the local build cache, so the
+#    second runs it from there, as on 2026-12-21: neither go nor that
+#    program holds the switch. The detach was not an eject, so the recovery
+#    runs first; it does not wait for Go either.
 detach
 wait_for 90 link_is "$local_target" >/dev/null
-(cd "$work/sleeper" && go run . >/dev/null 2>&1) &
+rm -f "$work/stop-sleeper"
+(cd "$work/sleeper" && go run . 0 >/dev/null 2>&1)
+(cd "$work/sleeper" && exec go run . 150) >/dev/null 2>&1 &
 sleeper=$!
-sleep 3
+wait_for 30 pgrep -x sleeper >/dev/null
+mapped=$(lsof -n -P -w -c sleeper -a -d txt -F n 2>/dev/null | grep -c "^n$local_target/go-build/")
+seen=$(recoveries)
+attach "$work/main"
+name="the switch does not wait for a Go build and names it"
+crossed_go() { [[ $(event_field crossed.processes.0.name) == go ]]; }
+if t=$(wait_for 120 link_is "$external") && kill -0 "$sleeper" 2>/dev/null; then
+    # The agent writes its events just after the link moves.
+    wait_for 30 crossed_go >/dev/null
+    status=$(dc status 2>&1)
+    if (($(recoveries) > seen)) && ((mapped > 0)) &&
+        crossed_go && [[ $(last_event text) == *"rerun them: go ("* ]] &&
+        [[ $status == *"moved onto the volume at "*"while these Go commands ran: go ("* ]]; then
+        pass "$name (${t}s)"
+    else
+        fail "$name" "recoveries $(recoveries) (was $seen); mapped from the local cache: $mapped; crossed: $(event_field crossed.processes.0.name); events: $(event_kinds); last: $(last_event text); status: $status"
+    fi
+else
+    fail "$name" "link $(link) after the attach, go $(kill -0 "$sleeper" 2>&1 && echo alive || echo ended)"
+fi
+touch "$work/stop-sleeper"
+wait "$sleeper"
+rm -f "$work/stop-sleeper"
+# 3b. A Cargo build holds the switch until it ends.
+detach
+wait_for 90 link_is "$local_target" >/dev/null
+"$work/fake/cargo" 300 &
+fake_cargo=$!
+sleep 1
 attach "$work/main"
 sleep 20
 if link_is "$local_target"; then
-    wait "$sleeper"
-    if t=$(wait_for 150 link_is "$external"); then pass "switch waits for a running build (${t}s after it ended)"; else fail "switch after build" "link still $(link)"; fi
+    kill "$fake_cargo"
+    wait "$fake_cargo" 2>/dev/null
+    if t=$(wait_for 150 link_is "$external"); then pass "the switch waits for a Cargo build (${t}s after it ended)"; else fail "switch after a Cargo build" "link still $(link)"; fi
 else
-    fail "switch waits for a running build" "flipped while go ran: $(link)"
-    wait "$sleeper"
+    fail "the switch waits for a Cargo build" "flipped while cargo ran: $(link)"
+    kill "$fake_cargo"
+    wait "$fake_cargo" 2>/dev/null
 fi
 
 # 4. Forced detach during a Go build, then recovery on reattach. The detach
@@ -383,22 +452,46 @@ fi
 
 # 5c. Eject waits for a running Cargo build and refuses when it outlasts the
 #     timeout, leaving the link on the volume; after the build it ejects.
-rs_value 3
-zcargo >/dev/null 2>&1 &
-cargo_job=$!
-for _ in $(seq 1 600); do
-    pgrep -f 'rustc.*--crate-name a ' >/dev/null && break
-    sleep 0.1
+#     The rebuild takes about two seconds, and eject may first wait for the
+#     lock while a LaunchAgent run holds it (one follows the recovery of 5b
+#     by about ten seconds): the build could end before eject looks. A
+#     RUSTC_WRAPPER therefore holds the compile of crate a until the
+#     refusal is in. Released after cargo was stopped, it compiles nothing.
+rs_gate="$work/rs-gate"
+rm -rf "$rs_gate" && mkdir -p "$rs_gate"
+cat >"$work/rs-hold" <<EOF
+#!/bin/bash
+# Holds the compile of crate a for up to two minutes, until released.
+prev=
+for a; do
+    if [[ \$prev == --crate-name && \$a == a ]]; then
+        touch "$rs_gate/reached"
+        for _ in \$(seq 1 1200); do [[ -e "$rs_gate/release" ]] && break; sleep 0.1; done
+        kill -0 "\$PPID" 2>/dev/null || exit 130
+    fi
+    prev=\$a
 done
+exec "\$@"
+EOF
+chmod +x "$work/rs-hold"
+# The Cargo build, held at crate a. Clear the gate before starting it, in
+# the foreground, so that no wait finds the last build's files.
+zcargo_held() { (cd "$work/rs" && RUSTC_WRAPPER="$work/rs-hold" zsh -c 'cargo build -q'); }
+rs_value 3
+zcargo_held >/dev/null 2>&1 &
+cargo_job=$!
+reached=no
+wait_for 120 test -e "$rs_gate/reached" >/dev/null && reached=yes
 out=$(dc --json eject --timeout 0 2>&1)
 code=$?
+touch "$rs_gate/release"
 wait "$cargo_job"
 cargo_exit=$?
 if ((code == 1)) && [[ $out == *'"outcome": "busy"'* ]] && link_is "$external" &&
     [[ -e /Volumes/devcache ]] && ((cargo_exit == 0)); then
     pass "eject refused while a Cargo build runs"
 else
-    fail "eject refused while a Cargo build runs" "code $code, build exit $cargo_exit, link $(link): $out"
+    fail "eject refused while a Cargo build runs" "code $code, build exit $cargo_exit, compile held $reached, link $(link): $out"
 fi
 if dc eject >/dev/null && ! [[ -e /Volumes/devcache ]] && link_is "$local_target"; then
     pass "eject after the Cargo build"
@@ -412,10 +505,8 @@ wait_for 150 link_is "$external" >/dev/null
 # 5d. A Cargo build that starts in the local folder while eject waits for an
 #     open file keeps the link there: eject is refused, the flag stays (the
 #     volume was in use), and the LaunchAgent recovers the volume and moves
-#     the link back after the build. Linking a real binary needs a C linker the VM lacks, so a
-#     copy of sleep named cargo stands in for a long build.
-mkdir -p "$work/fake"
-cp /bin/sleep "$work/fake/cargo"
+#     the link back after the build. The fake cargo stands in for a long
+#     build.
 (exec 3>"$external/go-build/held"; exec sleep 60) &
 holder=$!
 sleep 1
@@ -660,15 +751,21 @@ else
 fi
 rm -f "$external/go-build/read-held"
 
-# 7d. switch --force moves the link onto the volume over a Cargo build
-#     that the LaunchAgent's switch waits for, stops the build, and leaves
-#     a Go command running. The Go command starts in the local folder
-#     before the volume is attached again, and holds that switch for 40 s;
-#     the build starts once the switch waits, so it still runs at the force.
+# 7d. switch --force moves the link onto the volume over Cargo builds that
+#     the LaunchAgent's switch waits for, stops them, and leaves a Go
+#     command running, naming it. The fake cargo and the Go command start in
+#     the local folder before the volume is attached again; the fake cargo
+#     holds that switch. The real build starts once the switch waits, so it
+#     still runs at the force. Job control lets the fake cargo take SIGINT.
 dc eject >/dev/null 2>&1
 detach
-(cd "$work/sleeper" && exec go run .) >/dev/null 2>&1 &
+rm -f "$work/stop-sleeper"
+(cd "$work/sleeper" && exec go run . 150) >/dev/null 2>&1 &
 go_job=$!
+set -m
+"$work/fake/cargo" 300 &
+fake_cargo=$!
+set +m
 sleep 1
 attach "$work/main"
 deferred() { [[ $(event_field situation) == deferred* ]]; }
@@ -695,14 +792,17 @@ wait "$cargo_job"
 cargo_exit=$?
 if kinds=$(event_kinds) && ((code == 0)) &&
     [[ $out == *'"outcome": "flipped"'* && $out == *'"name": "cargo"'* ]] &&
-    link_is "$external" && ((cargo_exit != 0)) &&
+    link_is "$external" && ((cargo_exit != 0)) && ! kill -0 "$fake_cargo" 2>/dev/null &&
     ! pgrep -f 'rustc.*--crate-name a ' >/dev/null && kill -0 "$go_job" 2>/dev/null &&
     [[ $(event_field stopped.processes.0.name) == cargo ]] &&
+    [[ $(event_field crossed.processes.0.name) == go && $(last_event text) == *"rerun them: go ("* ]] &&
     [[ $kinds == *"deferred attached" ]]; then
-    pass "switch --force stops a Cargo build the switch waits for, and leaves go running (build exit $cargo_exit)"
+    pass "switch --force stops the Cargo builds the switch waits for, and leaves go running and names it (build exit $cargo_exit)"
 else
-    fail "switch --force over a Cargo build" "code $code, build exit $cargo_exit, link $(link), go $(kill -0 "$go_job" 2>&1 && echo alive), events $(event_kinds): $out"
+    fail "switch --force over a Cargo build" "code $code, build exit $cargo_exit, link $(link), fake cargo $(kill -0 "$fake_cargo" 2>&1 && echo alive), go $(kill -0 "$go_job" 2>&1 && echo alive), events $(event_kinds), last: $(last_event text): $out"
 fi
+kill "$fake_cargo" 2>/dev/null
+wait "$fake_cargo" 2>/dev/null
 
 # 7e. prune --local refuses while the Go command started before the flip
 #     runs, then deletes what the local folder holds and keeps its tool
@@ -716,7 +816,9 @@ if ((code == 1)) && [[ $(prune_field outcome) == refused && $(prune_field before
 else
     fail "prune --local with a Go command from before the flip" "code $code: $(cat "$work/prune.json")"
 fi
+touch "$work/stop-sleeper"
 wait "$go_job"
+rm -f "$work/stop-sleeper"
 dc --json prune --local --yes >"$work/prune.json" 2>&1
 code=$?
 if ((code == 0)) && [[ $(prune_field outcome) == pruned ]] && link_is "$external" &&
@@ -852,7 +954,102 @@ else
     fi
 fi
 
-# 7h. Agent Watch's lifecycle commands. `adapter stop` unloads the job and
+# 7h. Agent Watch's switch-force over a Cargo build, set up as 7d: the
+#     question names the build and changes nothing; with the token the build
+#     is stopped and the link moves, the Go command left running and named.
+dc eject >/dev/null 2>&1
+detach
+rm -f "$work/stop-sleeper"
+(cd "$work/sleeper" && exec go run . 300) >/dev/null 2>&1 &
+go_job=$!
+set -m
+"$work/fake/cargo" 300 &
+fake_cargo=$!
+set +m
+sleep 1
+attach "$work/main"
+wait_for 30 deferred >/dev/null
+rs_value 7
+rm -f "$rs_gate/reached" "$rs_gate/release"
+set -m
+zcargo_held >/dev/null 2>&1 &
+cargo_job=$!
+set +m
+# Held at the compile of crate a, as in 5c: both runs must find the build.
+reached=no
+wait_for 120 test -e "$rs_gate/reached" >/dev/null && reached=yes
+aw_run switch-force >"$work/switch-ask.jsonl" 2>&1
+code=$?
+token=$(grep -o '"token":"[0-9a-f]*"' "$work/switch-ask.jsonl" | cut -d'"' -f4)
+if ((code == 0)) && grep -q '"outcome":"needs_confirmation"' "$work/switch-ask.jsonl" &&
+    grep -q '"name":"cargo"' "$work/switch-ask.jsonl" && [[ -n $token ]] &&
+    link_is "$local_target" && pgrep -f 'rustc.*--crate-name a ' >/dev/null; then
+    pass "adapter run switch-force asks first, naming the Cargo build, and changes nothing"
+else
+    fail "adapter run switch-force, asking" "code $code, compile held $reached, link $(link): $(cat "$work/switch-ask.jsonl")"
+fi
+aw_run switch-force --confirm "${token:-none}" >"$work/switch-forced.jsonl" 2>&1
+code=$?
+touch "$rs_gate/release"
+wait "$cargo_job"
+cargo_exit=$?
+if ((code == 0)) && grep '"type":"result"' "$work/switch-forced.jsonl" | grep -q '"outcome":"done"' &&
+    link_is "$external" && ((cargo_exit != 0)) && ! kill -0 "$fake_cargo" 2>/dev/null &&
+    kill -0 "$go_job" 2>/dev/null && [[ $(event_field crossed.processes.0.name) == go ]] &&
+    [[ $(aw last_action.id) == switch-force && $(aw last_action.outcome) == "done" ]]; then
+    pass "adapter run switch-force with its token stops the build and moves the link (build exit $cargo_exit)"
+else
+    fail "adapter run switch-force, confirmed" "code $code, build exit $cargo_exit, compile held $reached, link $(link), fake cargo $(kill -0 "$fake_cargo" 2>&1 && echo alive), go $(kill -0 "$go_job" 2>&1 && echo alive), last event: $(last_event text), last action $(aw last_action.id) $(aw last_action.outcome): $(cat "$work/switch-forced.jsonl")"
+fi
+kill "$fake_cargo" 2>/dev/null
+wait "$fake_cargo" 2>/dev/null
+touch "$work/stop-sleeper"
+wait "$go_job"
+rm -f "$work/stop-sleeper"
+
+# 7i. Agent Watch's prune-local, the link on the volume: a file open in the
+#     local folder refuses it, naming its holder and stopping none; then it
+#     asks with each tool's size, changing nothing, and with the token
+#     empties the local tool folders and keeps them.
+mkdir -p "$local_target/go-build/zz"
+echo x >"$local_target/go-build/zz/f"
+(exec 3>"$local_target/go-build/held"; exec sleep 300) &
+holder=$!
+sleep 1
+aw_run prune-local >"$work/prune-held.jsonl" 2>&1
+code=$?
+if ((code == 1)) && tail -1 "$work/prune-held.jsonl" | grep -q '"code":"held"' &&
+    grep -q "\"pid\":$holder," "$work/prune-held.jsonl" &&
+    ! grep -q '"stoppable":true' "$work/prune-held.jsonl" &&
+    kill -0 "$holder" 2>/dev/null && [[ -e $local_target/go-build/zz/f ]]; then
+    pass "adapter run prune-local names what has a file open in the local folder and stops none"
+else
+    fail "adapter run prune-local with an open file" "code $code: $(cat "$work/prune-held.jsonl")"
+fi
+kill "$holder" 2>/dev/null
+wait "$holder" 2>/dev/null
+aw_run prune-local >"$work/prune-ask.jsonl" 2>&1
+code=$?
+token=$(grep -o '"token":"[0-9a-f]*"' "$work/prune-ask.jsonl" | cut -d'"' -f4)
+if ((code == 0)) && grep -q '"outcome":"needs_confirmation"' "$work/prune-ask.jsonl" &&
+    grep -q '"text":"go-build: ' "$work/prune-ask.jsonl" && [[ -n $token ]] &&
+    [[ -e $local_target/go-build/zz/f ]]; then
+    pass "adapter run prune-local asks with each tool's size and deletes nothing"
+else
+    fail "adapter run prune-local, asking" "code $code: $(cat "$work/prune-ask.jsonl")"
+fi
+aw_run prune-local --confirm "${token:-none}" >"$work/prune-done.jsonl" 2>&1
+code=$?
+if ((code == 0)) && grep '"type":"result"' "$work/prune-done.jsonl" | grep -q '"outcome":"done"' &&
+    [[ -d $local_target/go-build && -z $(ls -A "$local_target/go-build") ]] &&
+    link_is "$external" && [[ -n $(ls -A "$external/go-build") ]] &&
+    [[ $(aw last_action.id) == prune-local && $(aw last_action.outcome) == "done" ]]; then
+    pass "adapter run prune-local with its token empties the local tool folders and keeps them"
+else
+    fail "adapter run prune-local, confirmed" "code $code, link $(link), last action $(aw last_action.id) $(aw last_action.outcome): $(cat "$work/prune-done.jsonl"); $(ls -A "$local_target"/*)"
+fi
+
+# 7j. Agent Watch's lifecycle commands. `adapter stop` unloads the job and
 #     removes its property list: after an eject the link stays local when
 #     the disk comes back (a loaded job moves it within seconds), doctor
 #     only warns, and repair and setup keep it stopped; with the link on

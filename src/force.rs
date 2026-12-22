@@ -523,25 +523,34 @@ pub struct Stopped {
 /// [`GRACE`] to work, while any of them runs. Only these processes are
 /// signalled, and only while they are the same ones (pid and start time).
 /// When `ps` fails, it ends there, and says what it signalled before.
-/// `by`, the command that stops them, names it in the log.
+/// `by`, the command that stops them, names it in the log. `signalled` is
+/// called once, as soon as the first round's signals went out, before the
+/// [`GRACE`] that follows: what is stopped can be recorded then, not after
+/// a ladder up to three graces long that a kill may cut short.
 #[must_use]
-pub fn stop(ctx: &Ctx<'_>, targets: &[Target], by: &str) -> Stopped {
+pub fn stop(ctx: &Ctx<'_>, targets: &[Target], by: &str, signalled: &dyn Fn()) -> Stopped {
     let mut tracked = Tracked(
         targets
             .iter()
             .flat_map(|t| std::iter::once((t.proc.clone(), t.started_at)).chain(t.holders.clone()))
             .collect(),
     );
-    let mut signalled = false;
-    let error = ladder(ctx, &mut tracked, &mut signalled, by).err();
+    let mut sent = false;
+    let error = ladder(ctx, &mut tracked, &mut sent, by, signalled).err();
     Stopped {
         followed: tracked.0.into_iter().map(|(p, _)| p).collect(),
-        signalled,
+        signalled: sent,
         error,
     }
 }
 
-fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool, by: &str) -> Result<()> {
+fn ladder(
+    ctx: &Ctx<'_>,
+    tracked: &mut Tracked,
+    signalled: &mut bool,
+    by: &str,
+    first: &dyn Fn(),
+) -> Result<()> {
     for signal in [Signal::Int, Signal::Term, Signal::Kill] {
         let table = ctx.sys.process_table()?;
         let guard = Guard::new(ctx, &table_by_pid(&table));
@@ -557,6 +566,7 @@ fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool, by: &str) 
         }
         let mut told = Vec::new();
         let mut failed = None;
+        let before = *signalled;
         for (p, start) in sent {
             // The snapshot is older than this signal by the survey and the
             // signals before it: a pid freed and taken since is another
@@ -596,6 +606,9 @@ fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool, by: &str) 
                 signal.as_str(),
                 describe_procs(&told)
             ));
+        }
+        if !before && *signalled {
+            first();
         }
         if let Some(e) = failed {
             return Err(e);

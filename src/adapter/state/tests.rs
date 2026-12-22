@@ -78,7 +78,7 @@ impl World {
         self.at(at);
         let ctx = self.ctx(&MtimeOnly);
         let s = switch::apply(&ctx, &self.state, volume, Duration::ZERO).unwrap();
-        switch::note(&ctx, &s);
+        switch::note(&ctx, &s, switch::By::Agent);
         let held_by = Some(held_after(&ctx, &self.state, &s));
         let run = Some(Run::Ended {
             started_at: at,
@@ -121,7 +121,31 @@ impl World {
         (s("level"), s("line"))
     }
 
-    /// `go` running as `pid`.
+    /// Also set up with cargo-build, whose builds hold the switch.
+    fn with_cargo(mut self) -> Self {
+        self.state.tools.insert(
+            "cargo-build".into(),
+            ToolRecord {
+                status: Status::Enabled,
+                var: "CARGO_BUILD_BUILD_DIR".into(),
+                previous: Previous::GoEnv { value: None },
+                enabled_at: None,
+            },
+        );
+        self.state.save(&RealFs, &self.paths).unwrap();
+        self
+    }
+
+    /// `cargo` running as `pid`: a build the switch waits for.
+    fn cargo(&self, pid: u32) {
+        self.sys.procs.borrow_mut().push(Proc {
+            pid,
+            name: "cargo".into(),
+        });
+        self.sys.run_proc(pid, 1, "/Users/me/.cargo/bin/cargo");
+    }
+
+    /// `go` running as `pid`: in use on the volume, holding no switch.
     fn go(&self, pid: u32) {
         self.sys.procs.borrow_mut().push(Proc {
             pid,
@@ -176,6 +200,15 @@ fn nothing_is_written_until_set_up_and_removing_it_twice_is_fine() {
                 ("enabled", Json::Bool(true))
             ]),
             Json::obj([("id", Json::str("doctor")), ("enabled", Json::Bool(true))]),
+            Json::obj([
+                ("id", Json::str("switch-force")),
+                ("enabled", Json::Bool(true))
+            ]),
+            Json::obj([
+                ("id", Json::str("prune-local")),
+                ("enabled", Json::Bool(false)),
+                ("reason", Json::str("The caches are not on the disk")),
+            ]),
         ])
     );
     remove(&w.ctx(&RealFs));
@@ -453,7 +486,7 @@ fn without_a_switch_the_tools_running_hold_a_link_on_the_volume() {
 
 #[test]
 fn the_line_says_where_the_link_points_and_what_the_agent_waits_for() {
-    let w = World::new();
+    let w = World::new().with_cargo();
     w.write(&Update::default());
     assert_eq!(
         w.line(),
@@ -475,7 +508,7 @@ fn the_line_says_where_the_link_points_and_what_the_agent_waits_for() {
             )
         ])
     );
-    w.go(7);
+    w.cargo(7);
     w.run(T0 + MIN, w.ready());
     assert_eq!(
         w.line(),
@@ -512,10 +545,10 @@ fn the_line_says_where_the_link_points_and_what_the_agent_waits_for() {
 
 #[test]
 fn a_recovery_held_by_a_writer_says_so_and_since_when() {
-    let w = World::new();
+    let w = World::new().with_cargo();
     w.run(T0, w.ready());
     w.run(T0 + MIN, Volume::Absent);
-    w.go(7);
+    w.cargo(7);
     let s = w.run(T0 + 2 * MIN, w.ready());
     assert!(s.recovery_waits);
     assert_eq!(
@@ -535,7 +568,7 @@ fn a_recovery_held_by_a_writer_says_so_and_since_when() {
                 Json::Arr(vec![Json::obj([
                     ("pid", Json::Int(7)),
                     ("started_at", Json::Int(1_000_007)),
-                    ("name", Json::str("go")),
+                    ("name", Json::str("cargo")),
                     ("mode", Json::str("running")),
                     ("path", Json::Null),
                     ("stoppable", Json::Bool(false)),
@@ -565,6 +598,35 @@ fn a_recovery_held_by_a_writer_says_so_and_since_when() {
 }
 
 #[test]
+fn a_go_command_holding_a_recovery_is_named_by_the_file_it_writes() {
+    // Go holds no switch by running: only through a file it writes on the
+    // volume before its recovery, the file Agent Watch shows.
+    let w = World::new();
+    w.run(T0, w.ready());
+    w.run(T0 + MIN, Volume::Absent);
+    w.go(8);
+    let file = Paths::external_target(&w.mount()).join("go-build/x");
+    w.sys.open.borrow_mut().push((
+        file.clone(),
+        Proc {
+            pid: 8,
+            name: "go".into(),
+        },
+    ));
+    let s = w.run(T0 + 2 * MIN, w.ready());
+    assert!(s.recovery_waits);
+    let list = w.at_path(&["held_by", "list"]);
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0].get("name").unwrap().as_str(), Some("go"));
+    assert_eq!(list[0].get("mode").unwrap().as_str(), Some("write"));
+    assert_eq!(
+        list[0].get("path").unwrap().as_str(),
+        Some(file.to_str().unwrap())
+    );
+}
+
+#[test]
 fn a_holder_that_is_no_set_up_tool_is_named_by_the_file_it_holds() {
     let w = World::new();
     w.run(T0, Volume::Absent);
@@ -573,7 +635,7 @@ fn a_holder_that_is_no_set_up_tool_is_named_by_the_file_it_holds() {
         name: "vim".into(),
     };
     w.sys.run_proc(9, 1, "/usr/bin/vim");
-    let file = w.paths.local_target().join("go-build/x");
+    let file = w.paths.local_target().join("huggingface/x");
     w.sys.open.borrow_mut().push((file.clone(), vim));
     // Gone from `ps` by the time the list is made: left out.
     w.sys.open.borrow_mut().push((
@@ -596,10 +658,10 @@ fn a_holder_that_is_no_set_up_tool_is_named_by_the_file_it_holds() {
 
 #[test]
 fn a_failed_lsof_holds_the_switch_without_asking_lsof_again() {
-    let w = World::new();
+    let w = World::new().with_cargo();
     w.run(T0, Volume::Absent);
     *w.sys.open_error.borrow_mut() = Some("lsof: status 1".into());
-    w.go(7);
+    w.cargo(7);
     w.run(T0 + MIN, w.ready());
     assert_eq!(w.at_path(&["held_by", "reason"]).as_str(), Some("switch"));
     assert_eq!(
@@ -1036,4 +1098,91 @@ fn eject_is_offered_as_the_last_switch_found_the_volume() {
         actions.as_array().unwrap()[2],
         Json::obj([("id", Json::str("doctor")), ("enabled", Json::Bool(true))])
     );
+}
+
+#[test]
+fn the_file_stays_within_the_64_kb_agent_watch_reads() {
+    let w = World::new();
+    // 50 holders, each holding a file by a path of 1,800 bytes: about
+    // 100 KB as the file is written.
+    let holder = |pid: u32| Holding {
+        proc: Proc {
+            pid,
+            name: "vim".into(),
+        },
+        started_at: T0,
+        mode: Mode::Write,
+        path: Some(PathBuf::from("/x/".repeat(600))),
+        stoppable: false,
+        folder: None,
+        started_by: None,
+        started: Vec::new(),
+    };
+    w.write(&Update {
+        held_by: Some(Held::By {
+            reason: "switch",
+            list: (1..=50).map(holder).collect(),
+            lsof_failed: None,
+        }),
+        ..Update::default()
+    });
+    let text = std::fs::read_to_string(w.paths.adapter_state_file()).unwrap();
+    assert!(text.len() <= 64 * 1024, "{}", text.len());
+    let list = w.at_path(&["held_by", "list"]);
+    let list = list.as_array().unwrap();
+    // Whole holders went from the end; those kept are as they were.
+    assert!((10..50).contains(&list.len()), "{}", list.len());
+    assert_eq!(list.first(), Some(&holder(1).to_json()));
+    assert_eq!(
+        list.last(),
+        Some(&holder(u32::try_from(list.len()).unwrap()).to_json())
+    );
+    // The rest of the file is whole.
+    assert_eq!(w.at_path(&["held_by", "reason"]).as_str(), Some("switch"));
+}
+
+#[test]
+fn moving_the_caches_is_offered_off_the_disk_and_clearing_the_local_folder_on_it() {
+    let w = World::new();
+    w.state.save(&RealFs, &w.paths).unwrap();
+    let reason = |w: &World, id: &str| {
+        let actions = w.at_path(&["actions"]);
+        let entry = actions
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a.get("id").and_then(Json::as_str) == Some(id))
+            .unwrap_or_else(|| panic!("{id}: {actions:?}"))
+            .clone();
+        let reason = entry
+            .get("reason")
+            .and_then(Json::as_str)
+            .map(str::to_owned);
+        assert_eq!(entry.get("enabled"), Some(&Json::Bool(reason.is_none())));
+        reason
+    };
+    w.run(T0, w.ready());
+    assert_eq!(
+        reason(&w, "switch-force").as_deref(),
+        Some("The caches are on the disk")
+    );
+    assert_eq!(reason(&w, "prune-local"), None);
+    w.run(T0, Volume::Absent);
+    assert_eq!(
+        reason(&w, "switch-force").as_deref(),
+        Some("The disk is not attached")
+    );
+    assert_eq!(
+        reason(&w, "prune-local").as_deref(),
+        Some("The caches are not on the disk")
+    );
+    w.run(T0, Volume::NoAccess { mount: w.mount() });
+    for id in ["switch-force", "prune-local"] {
+        assert_eq!(reason(&w, id).as_deref(), Some("Disk access is needed"));
+    }
+    w.run(T0, w.ready());
+    w.run(T0, Volume::Denied { mount: w.mount() });
+    for id in ["switch-force", "prune-local"] {
+        assert_eq!(reason(&w, id).as_deref(), Some("macOS denies disk access"));
+    }
 }

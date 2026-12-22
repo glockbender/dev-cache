@@ -962,7 +962,9 @@ pub fn execute(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<
         Command::Disable(list) => toggle_cmd(ctx, list, false),
         Command::Switch(wait) => {
             let s = switch::run(ctx, *wait)?;
-            Ok(Report::ok(s.lines(), s.to_json()))
+            let mut lines = s.lines();
+            lines.extend(agent::eject_note(ctx));
+            Ok(Report::ok(lines, s.to_json()))
         }
         Command::SwitchForce(confirmed) => switch_force_cmd(ctx, *confirmed, prompt),
         Command::Eject {

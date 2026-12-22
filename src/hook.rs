@@ -29,7 +29,9 @@ use crate::json::Json;
 use crate::paths::Paths;
 use crate::state::State;
 use crate::switch::Crossed;
-use crate::sys::RealSys;
+use crate::sys::{RealSys, Sys};
+
+mod input;
 
 /// The command's word.
 pub const ARG: &str = "hook";
@@ -61,11 +63,28 @@ const LOCK_WAIT: Duration = Duration::from_secs(1);
 /// The record's format.
 const VERSION: i64 = 1;
 
-/// How many told events a record keeps.
+/// A record not written for this long is written again though nothing is
+/// new, so that a session in use never looks abandoned (see [`KEEP`]).
+const REFRESH: Duration = Duration::from_hours(24);
+
+/// How long all the looks at the clock for one note may take: each starts
+/// `date`, which takes most of a second on some Macs.
+const CLOCKS: Duration = Duration::from_secs(1);
+
+/// What must be left of [`DEADLINE`] for a record to be written: one
+/// written as the hook gives up would say told of a note never printed.
+const TO_WRITE: Duration = Duration::from_secs(1);
+
+/// How many told events a record keeps, besides those the event file still
+/// has.
 const TOLD: usize = 50;
 
 /// How many processes a note names.
 const NAMED: usize = 5;
+
+/// The longest process name and folder a note gives, in bytes.
+const MAX_NAME: usize = 64;
+const MAX_FOLDER: usize = 200;
 
 /// The longest note, in bytes: Claude Code keeps 10,000 characters of
 /// context from a hook, Codex about 2,500 tokens.
@@ -75,9 +94,8 @@ const MAX_NOTE: usize = 4000;
 /// on stdout, exit 0 whatever happens.
 #[must_use]
 pub fn main() -> ExitCode {
-    // A panic is no error for the agent: silent, like every other.
-    std::panic::set_hook(Box::new(|_| {}));
-    let line = within(DEADLINE, || {
+    let until = Instant::now() + DEADLINE;
+    answer(move || {
         let input = read_input(&mut std::io::stdin().lock())?;
         // The agent's environment: only HOME matters, and no volume is
         // looked for.
@@ -92,8 +110,15 @@ pub fn main() -> ExitCode {
             sys: &sys,
             exe: PathBuf::new(),
         };
-        respond(&ctx, &input)
-    });
+        respond(&ctx, &input, until)
+    })
+}
+
+/// Prints the line `work` gives, if any, and exits 0 whatever happens.
+fn answer(work: impl FnOnce() -> Option<String> + Send + 'static) -> ExitCode {
+    // A panic is no error for the agent: silent, like every other.
+    std::panic::set_hook(Box::new(|_| {}));
+    let line = within(DEADLINE, work);
     if let Some(line) = line {
         let mut out = std::io::stdout().lock();
         // A closed output is the agent's business.
@@ -136,47 +161,60 @@ pub fn read_input(input: &mut dyn Read) -> Option<Vec<u8>> {
 
 /// The line the hook prints for `input`, the hook's JSON, or `None` for
 /// silence: for a malformed input, an event it does not answer, nothing new
-/// to tell, or a record it cannot write.
+/// to tell, or a record it cannot write well before `until`.
 #[must_use]
-pub fn respond(ctx: &Ctx<'_>, input: &[u8]) -> Option<String> {
+pub fn respond(ctx: &Ctx<'_>, input: &[u8], until: Instant) -> Option<String> {
     let call = Call::parse(input)?;
-    // Not set up (or removed): nothing to tell, and nothing is made.
-    let dir = ctx.paths.state_dir();
-    if !ctx.fs.symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+    // Not set up (or uninstalled): nothing to tell, and nothing is made.
+    if ctx.fs.symlink_metadata(&ctx.paths.state_file()).is_err() {
         return None;
     }
     let found = found(&Events::load(ctx.fs, &ctx.paths));
-    let records = dir.join("hook");
+    let records = ctx.paths.state_dir().join("hook");
     let file = records.join(record_name(&call.session, call.agent.as_deref()));
+    let now = events::secs(ctx.sys.now());
     // Most calls end here: a record, and nothing new for it. No lock, no
     // write, no program.
     if let Some(r) = Record::read(ctx.fs, &file)
         && r.due(&found).is_empty()
+        && r.since <= now
+        && age(ctx, &file).is_none_or(|age| age < REFRESH)
     {
         return None;
     }
     ctx.fs.create_dir_all(&records).ok()?;
     let _lock = Lock::take(&records.join(".lock"), LOCK_WAIT)?;
-    let now = events::secs(ctx.sys.now());
     let old = Record::read(ctx.fs, &file);
     let made = old.is_none();
     let mut record = old.unwrap_or_else(|| Record {
         since: now - GRACE,
         told: Vec::new(),
     });
+    // The clock was ahead at the first call, and was set back since.
+    if record.since > now {
+        record.since = now - GRACE;
+    }
     let due: Vec<Found> = record.due(&found).into_iter().cloned().collect();
     // The text first: once the events are recorded as told, a kill before
     // the print would lose the note.
     let note = (!due.is_empty()).then(|| note(ctx, &due, now, call.cwd.as_deref()));
     record.told.extend(due.iter().map(|f| f.key.clone()));
-    let extra = record.told.len().saturating_sub(TOLD);
-    record.told.drain(..extra);
+    // One still in the event file would be told again without its key.
+    let mut extra = record.told.len().saturating_sub(TOLD);
+    record.told.retain(|key| {
+        let drop = extra > 0 && !found.iter().any(|f| f.key == *key);
+        extra -= usize::from(drop);
+        !drop
+    });
+    if until.saturating_duration_since(Instant::now()) < TO_WRITE {
+        return None;
+    }
     // Unrecorded, a note would come again at each call: better none.
     ctx.fs
         .write_atomic(&file, record.to_json(&call).to_line().as_bytes())
         .ok()?;
     if made {
-        prune(ctx.fs, &records, ctx.sys.now());
+        prune(ctx, &records);
     }
     let note = note?;
     Some(
@@ -207,19 +245,15 @@ struct Call {
 
 impl Call {
     fn parse(input: &[u8]) -> Option<Self> {
-        let json = Json::parse(std::str::from_utf8(input).ok()?).ok()?;
-        let text = |key: &str| {
-            json.get(key)
-                .and_then(Json::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        };
-        let event = text("hook_event_name").filter(|e| EVENTS.contains(&e.as_str()))?;
+        let keys = ["hook_event_name", "session_id", "agent_id", "cwd"];
+        let [event, session, agent, cwd] =
+            input::strings(input, keys)?.map(|text| text.filter(|s| !s.is_empty()));
+        let event = event.filter(|e| EVENTS.contains(&e.as_str()))?;
         Some(Self {
             event,
-            session: text("session_id")?,
-            agent: text("agent_id"),
-            cwd: text("cwd").map(PathBuf::from).filter(|p| p.is_absolute()),
+            session: session?,
+            agent,
+            cwd: cwd.map(PathBuf::from).filter(|p| p.is_absolute()),
         })
     }
 }
@@ -227,19 +261,20 @@ impl Call {
 /// The record's file name for a context: a hash, since the ids are the
 /// agents' and may hold anything.
 fn record_name(session: &str, agent: Option<&str>) -> String {
-    // FNV-1a, 64 bits: stable across releases, unlike the standard
-    // library's hasher.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let bytes = session.bytes().chain(
         agent
             .into_iter()
             .flat_map(|a| std::iter::once(0).chain(a.bytes())),
     );
-    for b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("{hash:016x}.json")
+    format!("{:016x}.json", fnv(bytes))
+}
+
+/// FNV-1a, 64 bits: stable across releases, unlike the standard library's
+/// hasher.
+fn fnv(bytes: impl Iterator<Item = u8>) -> u64 {
+    bytes.fold(0xcbf2_9ce4_8422_2325, |hash, b| {
+        (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// What one agent context has been told.
@@ -296,7 +331,7 @@ impl Record {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Found {
     /// What tells it apart from every other: its kind and time; for what
-    /// was stopped, its first process and how many there are.
+    /// was stopped, every process in the list.
     key: String,
     /// When, in seconds since 1970.
     at: i64,
@@ -327,29 +362,52 @@ fn found(ev: &Events) -> Vec<Found> {
             found.push(Found { key, at, what });
         }
     };
-    // Every detach recorded is one the link was on the volume for. The
-    // latest is kept apart from the events, which roll over.
-    if let Some(u) = &ev.unclean {
+    // A volume that hung and was unplugged later is recorded as a detach
+    // too, though the link had left it and no command used it: the hang is
+    // told instead. Seen in use after the hang, the link was back on it.
+    let hung_first = |hung: i64, seen: Option<i64>| seen.is_none_or(|seen| seen <= hung);
+    let mut hung = None;
+    for e in &ev.events {
+        match e.kind {
+            Kind::Attached => hung = None,
+            Kind::Detached => {
+                let seen = ev
+                    .unclean
+                    .filter(|u| u.noticed_at == e.at)
+                    .and_then(|u| u.seen_at);
+                if !hung.take().is_some_and(|hung| hung_first(hung, seen)) {
+                    add(e.at, format!("detached:{}", e.at), What::Detached(seen));
+                }
+            }
+            Kind::Hung => {
+                hung = Some(e.at);
+                // Told only when the link left the volume for it, which
+                // only the latest hang keeps.
+                if ev
+                    .last_hang
+                    .is_some_and(|h| h.since == e.at && h.left_volume)
+                {
+                    add(e.at, format!("hung:{}", e.at), What::Hung);
+                }
+            }
+            _ => {}
+        }
+    }
+    // The latest detach is kept apart from the events, which roll over.
+    if let Some(u) = &ev.unclean
+        && !ev
+            .events
+            .iter()
+            .any(|e| e.kind == Kind::Detached && e.at == u.noticed_at)
+        && !ev.last_hang.is_some_and(|h| {
+            h.left_volume && h.since <= u.noticed_at && hung_first(h.since, u.seen_at)
+        })
+    {
         add(
             u.noticed_at,
             format!("detached:{}", u.noticed_at),
             What::Detached(u.seen_at),
         );
-    }
-    for e in &ev.events {
-        match e.kind {
-            Kind::Detached => add(e.at, format!("detached:{}", e.at), What::Detached(None)),
-            // A hang tells only when the link left the volume for it, which
-            // only the latest hang keeps.
-            Kind::Hung
-                if ev
-                    .last_hang
-                    .is_some_and(|h| h.since == e.at && h.left_volume) =>
-            {
-                add(e.at, format!("hung:{}", e.at), What::Hung);
-            }
-            _ => {}
-        }
     }
     if let Some(s) = &ev.stopped
         && let Some(at) = s.get("at").and_then(Json::as_i64)
@@ -371,13 +429,13 @@ fn found(ev: &Events) -> Vec<Found> {
         // The same stop is recorded once its first signals went out and
         // again at the end, with another time, and its list only grows: it
         // is told again only when it names more.
-        if let Some((_, pid, _)) = procs.first() {
-            let started = listed
-                .first()
-                .and_then(|p| p.get("started_at"))
-                .and_then(Json::as_i64)
-                .unwrap_or(at);
-            let key = format!("stopped:{pid}:{started}:{}", procs.len());
+        if !procs.is_empty() {
+            let number = |p: &Json, key| p.get(key).and_then(Json::as_i64).unwrap_or_default();
+            let all: Vec<String> = listed
+                .iter()
+                .map(|p| format!("{}:{}", number(p, "pid"), number(p, "started_at")))
+                .collect();
+            let key = format!("stopped:{:016x}", fnv(all.join(";").bytes()));
             add(at, key, What::Stopped(procs));
         }
     }
@@ -390,57 +448,76 @@ fn found(ev: &Events) -> Vec<Found> {
     found
 }
 
-/// The note for `due`, one paragraph per event, cut at [`MAX_NOTE`].
+/// The note for `due`, one paragraph per event, oldest first; the oldest
+/// are left out when all would take more than [`MAX_NOTE`].
 fn note(ctx: &Ctx<'_>, due: &[Found], now: i64, cwd: Option<&Path>) -> String {
     let disk = State::load(ctx.fs, &ctx.paths).ok().flatten().map_or_else(
         || "the cache disk".to_owned(),
-        |s| format!("the cache disk {}", s.volume_name),
+        |s| format!("the cache disk {}", quoted(&s.volume_name, MAX_NAME)),
     );
-    let home = ctx.paths.home();
-    let mut text = due
-        .iter()
-        .map(|f| {
-            let when = when(ctx, f.at, now);
-            // Runs come a minute apart; with the service stopped, or the
-            // Mac asleep, the disk may have gone hours before one noticed.
-            if let What::Detached(Some(seen)) = f.what
-                && f.at - seen > SEEN_LONG_AGO
-            {
-                let seen = self::when(ctx, seen, now);
-                return format!(
-                    "dev-cache: {disk} was detached without eject: dev-cache last found it in use \
-                     {seen} and noticed the detach {when}. If a command of yours failed in between, \
-                     with errors such as {ERRORS}, that is the likely cause: rerun it, fix \
-                     nothing."
-                );
-            }
-            paragraph(&f.what, &disk, &when, home, cwd)
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    if text.len() > MAX_NOTE {
-        let mut cut = MAX_NOTE;
-        while !text.is_char_boundary(cut) {
-            cut -= 1;
+    let clock = Clock {
+        sys: ctx.sys,
+        until: Instant::now() + CLOCKS,
+        now,
+    };
+    let mut paragraphs = Vec::new();
+    let mut size = 0;
+    for f in due.iter().rev() {
+        let text = paragraph(f, &disk, &clock, cwd);
+        size += text.len() + 1;
+        if size > MAX_NOTE && !paragraphs.is_empty() {
+            break;
         }
-        text.truncate(cut);
-        text.push('…');
+        paragraphs.push(text);
     }
-    text
+    paragraphs.reverse();
+    paragraphs.join("\n")
 }
 
-/// "at 14:02:11 (8 min ago)", or only how long ago without a clock.
-fn when(ctx: &Ctx<'_>, at: i64, now: i64) -> String {
-    let secs = (now - at).max(0);
-    let ago = match secs {
-        0..60 => "just now".to_owned(),
-        60..7200 => format!("{} min ago", secs / 60),
-        7200..172_800 => format!("{} h ago", secs / 3600),
-        _ => format!("{} days ago", secs / 86_400),
-    };
-    ctx.sys
-        .local_clock(at)
-        .map_or_else(|| ago.clone(), |clock| format!("at {clock} ({ago})"))
+/// The Mac's clock, asked for at most [`CLOCKS`] in all.
+struct Clock<'a> {
+    sys: &'a dyn Sys,
+    until: Instant,
+    now: i64,
+}
+
+impl Clock<'_> {
+    /// "at 14:02:11 (8 min ago)", or only how long ago once the clock has
+    /// taken too long.
+    fn when(&self, at: i64) -> String {
+        let secs = (self.now - at).max(0);
+        let ago = match secs {
+            0..60 => "just now".to_owned(),
+            60..7200 => format!("{} min ago", secs / 60),
+            7200..172_800 => format!("{} h ago", secs / 3600),
+            _ => format!("{} days ago", secs / 86_400),
+        };
+        let left = self.until.saturating_duration_since(Instant::now());
+        (!left.is_zero())
+            .then(|| self.sys.local_clock_within(at, left))
+            .flatten()
+            .map_or_else(|| ago.clone(), |clock| format!("at {clock} ({ago})"))
+    }
+}
+
+/// `text` in quotes, for a name or a folder, which may say anything: on one
+/// line, without quotes of its own, and cut at `max` bytes.
+fn quoted(text: &str, max: usize) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        if out.len() + c.len_utf8() > max {
+            out.push('…');
+            break;
+        }
+        match c {
+            '"' => out.push('\''),
+            '\u{2028}' | '\u{2029}' => {}
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// How long after the last look at the volume in use a detach is told with
@@ -451,8 +528,17 @@ const SEEN_LONG_AGO: i64 = 180;
 const ERRORS: &str = "SIGBUS, `package … is not in std`, build-cache errors or files missing \
                       under ~/dev-cache";
 
-fn paragraph(what: &What, disk: &str, when: &str, home: &Path, cwd: Option<&Path>) -> String {
-    match what {
+fn paragraph(f: &Found, disk: &str, clock: &Clock<'_>, cwd: Option<&Path>) -> String {
+    let when = clock.when(f.at);
+    match &f.what {
+        // Runs come a minute apart; with the service stopped, or the Mac
+        // asleep, the disk may have gone hours before one noticed.
+        What::Detached(Some(seen)) if f.at - seen > SEEN_LONG_AGO => format!(
+            "dev-cache: {disk} was detached without eject: dev-cache last found it in use {} and \
+             noticed the detach {when}. If a command of yours failed in between, with errors \
+             such as {ERRORS}, that is the likely cause: rerun it, fix nothing.",
+            clock.when(*seen)
+        ),
         // Noticed, not detached: a disk attached again between two runs is
         // told by the next one, and then the link never left it.
         What::Detached(_) => format!(
@@ -466,16 +552,18 @@ fn paragraph(what: &What, disk: &str, when: &str, home: &Path, cwd: Option<&Path
              then, with errors such as {ERRORS}, that is the cause: rerun it, fix nothing."
         ),
         What::Stopped(procs) => {
-            let ours = cwd.is_some_and(|cwd| {
-                procs
-                    .iter()
-                    .any(|(_, _, f)| f.as_deref().is_some_and(|f| f.starts_with(cwd)))
-            });
+            // Another project's folder is none of this session's business.
+            let mut ours = false;
             let list = named(procs.iter().map(|(name, pid, folder)| {
-                folder.as_deref().map_or_else(
-                    || format!("{name} ({pid})"),
-                    |f| format!("{name} ({pid}) in {}", tilde(f, home)),
-                )
+                let name = quoted(name, MAX_NAME);
+                match (folder, cwd) {
+                    (Some(folder), Some(cwd)) if folder.starts_with(cwd) => {
+                        ours = true;
+                        let folder = quoted(&folder.display().to_string(), MAX_FOLDER);
+                        format!("{name} ({pid}) in {folder}")
+                    }
+                    _ => format!("{name} ({pid})"),
+                }
             }));
             let yours = if ours {
                 "One ran in this session's folder: if it was yours, that is why it ended; rerun \
@@ -510,7 +598,11 @@ fn paragraph(what: &What, disk: &str, when: &str, home: &Path, cwd: Option<&Path
                      nothing."
                 )
             } else {
-                let list = named(c.ran.iter().map(|p| format!("{} ({})", p.name(), p.pid)));
+                let list = named(
+                    c.ran
+                        .iter()
+                        .map(|p| format!("{} ({})", quoted(p.name(), MAX_NAME), p.pid)),
+                );
                 format!(
                     "{lead} while these Go commands ran: {list}. If one of yours failed {ran}, \
                      with errors such as {ERRORS}, rerun it, fix nothing."
@@ -530,36 +622,29 @@ fn named(items: impl ExactSizeIterator<Item = String>) -> String {
     list.join(", ")
 }
 
-/// `path` with the home folder written `~`.
-fn tilde(path: &Path, home: &Path) -> String {
-    path.strip_prefix(home).map_or_else(
-        |_| path.display().to_string(),
-        |rest| {
-            if rest.as_os_str().is_empty() {
-                "~".to_owned()
-            } else {
-                format!("~/{}", rest.display())
-            }
-        },
-    )
+/// How long ago `path` was written; `None` when that cannot be told.
+fn age(ctx: &Ctx<'_>, path: &Path) -> Option<Duration> {
+    let written = ctx.fs.symlink_metadata(path).ok()?.modified().ok()?;
+    ctx.sys.now().duration_since(written).ok()
 }
 
-/// Removes the records of contexts not written for [`KEEP`]. A record
-/// removed for a context that comes back starts again from that call.
-fn prune(fs: &dyn Fs, records: &Path, now: std::time::SystemTime) {
-    let Ok(entries) = fs.read_dir(records) else {
+/// Removes the records of contexts not written for [`KEEP`], and what a
+/// write cut short at the deadline left. A record removed for a context
+/// that comes back starts again from that call.
+fn prune(ctx: &Ctx<'_>, records: &Path) {
+    let Ok(entries) = ctx.fs.read_dir(records) else {
         return;
     };
     for path in entries {
-        if path.extension().is_none_or(|e| e != "json") {
+        let keep = if crate::fs::staging_writer(&path).is_some() {
+            REFRESH
+        } else if path.extension().is_some_and(|e| e == "json") {
+            KEEP
+        } else {
             continue;
-        }
-        let old = fs
-            .symlink_metadata(&path)
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > KEEP));
-        if old {
-            let _ = fs.remove_file(&path);
+        };
+        if age(ctx, &path).is_some_and(|age| age > keep) {
+            let _ = ctx.fs.remove_file(&path);
         }
     }
 }

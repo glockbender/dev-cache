@@ -782,6 +782,29 @@ else
 fi
 rm -f "$external/go-build/read-held"
 
+# 7c'. A plain eject does not wait for a Go command that holds no file on
+#      the volume, and the agent hook then names it. A copy of sleep named go
+#      stands in: a real build would hold files there now and then.
+cp /bin/sleep "$work/fake/go"
+"$work/fake/go" 300 &
+fake_go=$!
+sleep 1
+out=$(dc eject 2>&1)
+code=$?
+said=$(printf '%s' "$hook_in" | dc hook 2>&1)
+if ((code == 0)) && ! [[ -e /Volumes/devcache ]] && link_is "$local_target" &&
+    [[ $(event_field crossed_off.processes.0.name) == go ]] &&
+    [[ $said == *'~/dev-cache left the cache disk \"devcache\" for an eject at '*' while these Go commands ran: \"go\" ('"$fake_go"'). If one of yours failed then or later'* ]]; then
+    pass "agent hook names the Go command a plain eject moved the link under"
+else
+    fail "agent hook after a plain eject under a Go command" "code $code, link $(link), crossed_off $(event_field crossed_off.processes.0.name): $out; hook: $said"
+fi
+kill "$fake_go" 2>/dev/null
+wait "$fake_go" 2>/dev/null
+detach
+attach "$work/main"
+wait_for 150 link_is "$external" >/dev/null || fail "link back after the eject under a Go command" "link $(link)"
+
 # 7d. switch --force moves the link onto the volume over Cargo builds that
 #     the LaunchAgent's switch waits for, stops them, and leaves a Go
 #     command running, naming it. The fake cargo and the Go command start in

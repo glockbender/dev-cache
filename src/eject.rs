@@ -715,10 +715,15 @@ fn move_off(
         return Err(cancelled_in_use(mount));
     }
     switch::flip(ctx, &ctx.paths.local_target())?;
-    Ok(Ok(on_volume.then(|| switch::Departure {
+    if !on_volume {
+        return Ok(Ok(None));
+    }
+    let departure = switch::Departure {
         at: switch::flip_time(ctx),
         ran,
-    })))
+    };
+    switch::note_departure(ctx, &departure);
+    Ok(Ok(Some(departure)))
 }
 
 /// Refuses the eject for Cargo builds that still run, with the link on
@@ -2024,6 +2029,132 @@ mod tests {
         // Kept for `status`, as a switch keeps its record.
         let ev = Events::load(&RealFs, &w.paths);
         assert_eq!(ev.crossed, Some(c.to_json()));
+        // It tells of both moves: nothing is kept of the first alone.
+        assert_eq!(ev.crossed_off, None);
+        let notes = told(&w, "s1");
+        assert_eq!(notes.matches("dev-cache: ").count(), 1, "{notes}");
+        assert!(notes.contains("and moved back onto it"), "{notes}");
+    }
+
+    /// What the agent hook tells the session `name`, or nothing.
+    fn told(w: &World, name: &str) -> String {
+        w.state.save(&RealFs, &w.paths).unwrap();
+        // The moves have the link's own time, not this clock's.
+        let moved = u64::try_from(switch::flip_time(&w.ctx())).unwrap();
+        w.sys
+            .now
+            .set(std::time::UNIX_EPOCH + Duration::from_secs(moved + 1));
+        let input = format!(r#"{{"session_id": "{name}", "hook_event_name": "PostToolUse"}}"#);
+        let until = std::time::Instant::now() + crate::hook::DEADLINE;
+        crate::hook::respond(&w.ctx(), input.as_bytes(), until).unwrap_or_default()
+    }
+
+    #[test]
+    fn an_eject_under_a_go_command_is_told_to_the_agents_once() {
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+        w.sys.run_proc(4, 1, "/bin/zsh");
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(e.succeeded());
+        // No second look: it would hold up the eject.
+        assert_eq!(w.sys.table_reads.get(), 1);
+        let note = told(&w, "s1");
+        assert!(
+            note.contains("left the cache disk \\\"devcache\\\" for an eject at "),
+            "{note}"
+        );
+        assert!(
+            note.contains(
+                "while these Go commands ran: \\\"go\\\" (3). If one of yours failed then or later"
+            ),
+            "{note}"
+        );
+        assert_eq!(told(&w, "s1"), "");
+        // A switch back onto the volume, whose own record says nothing ran,
+        // leaves it for a session that was idle.
+        w.sys.table.borrow_mut().clear();
+        let ready = Volume::Ready {
+            mount: w.mount(),
+            uuid: "U".into(),
+        };
+        let s = switch::apply(&w.ctx(), &w.state, ready, Duration::ZERO).unwrap();
+        switch::note(&w.ctx(), &s, switch::By::Agent);
+        assert!(!s.crossed.unwrap().tells());
+        assert!(told(&w, "s2").contains("for an eject"));
+    }
+
+    #[test]
+    fn an_eject_that_no_go_command_ran_across_is_not_told() {
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        w.sys.run_proc(4, 1, "/bin/zsh");
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(e.succeeded());
+        assert_eq!(told(&w, "s1"), "");
+        // Not kept either: it would write over what an earlier eject caught.
+        assert_eq!(Events::load(&RealFs, &w.paths).crossed_off, None);
+        // Nor one that found the link on the local folder.
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        switch::flip(&w.ctx(), &w.paths.local_target()).unwrap();
+        w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(e.succeeded());
+        assert_eq!(told(&w, "s1"), "");
+    }
+
+    #[test]
+    fn a_refused_eject_that_found_no_link_does_not_point_it_at_the_volume() {
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        std::fs::remove_file(w.paths.link()).unwrap();
+        hold_a_file(&w);
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(matches!(e, Eject::Refused(_, _, Left::Local, _)), "{e:?}");
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+    }
+
+    #[test]
+    fn a_forced_eject_tells_of_the_go_command_it_stopped_and_of_the_move() {
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        go_writing(&w);
+        let asked = std::cell::Cell::new(0);
+        assert!(forced_eject(&w, &yes_to_all(&asked)).succeeded());
+        let note = told(&w, "s1");
+        assert!(note.contains("signalled"), "{note}");
+        assert!(note.contains("for an eject"), "{note}");
+    }
+
+    #[test]
+    fn an_eject_that_could_not_list_the_go_commands_says_so() {
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        *w.sys.table_error.borrow_mut() = Some("ps failed".into());
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(e.succeeded());
+        let note = told(&w, "s1");
+        assert!(note.contains("could not list the Go commands"), "{note}");
+        assert!(note.contains("yours failed then, with"), "{note}");
+    }
+
+    #[test]
+    fn go_commands_are_told_also_when_the_link_stays_local() {
+        // A Cargo build started there meanwhile.
+        let w = World::with_tools(&["go-build", "cargo-build"]);
+        w.attach();
+        hold_a_file(&w);
+        w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+        w.sys.procs.borrow_mut().push(proc(7, "cargo"));
+        w.sys.procs_start_after.set(2);
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(
+            matches!(e, Eject::Refused(_, _, Left::Building(_), _)),
+            "{e:?}"
+        );
+        let note = told(&w, "s1");
+        assert!(note.contains("for an eject"), "{note}");
     }
 
     #[test]

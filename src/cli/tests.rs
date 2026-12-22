@@ -1172,3 +1172,39 @@ fn a_plain_switch_with_the_service_stopped_says_to_eject_before_unplugging() {
     agent::stop(&ctx).unwrap();
     assert!(says());
 }
+
+#[test]
+fn init_marks_no_disk_once_the_recorded_one_is_forgotten() {
+    use crate::testutil::Mounted;
+    let w = World::new();
+    let mount = w.paths.volumes_dir().join("devcache");
+    std::fs::create_dir_all(&mount).unwrap();
+    let on = Mounted(mount.clone());
+    let ctx = Ctx { fs: &on, ..w.ctx() };
+    let readable = |uuid: &str| {
+        w.sys
+            .uuids
+            .borrow_mut()
+            .insert(mount.clone(), uuid.to_owned());
+    };
+    let marker = mount.join(crate::paths::MARKER_NAME);
+    readable("U");
+    execute(&ctx, &parsed("init --yes"), &Script::new(false, &[])).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    // The UUID cannot be read at the question about the disk; while the plan
+    // waits for an answer it can, and the settings forget the disk.
+    let hook = |n| {
+        if n == 0 {
+            w.sys.uuids.borrow_mut().remove(&mount);
+        } else {
+            readable("V");
+            let mut state = State::load(&RealFs, &w.paths).unwrap().unwrap();
+            state.volume_uuid = None;
+            state.save(&RealFs, &w.paths).unwrap();
+        }
+    };
+    let prompt = Hooked(Script::new(true, &["", "y"]), &hook);
+    let err = execute(&ctx, &parsed("init"), &prompt).unwrap_err();
+    assert!(err.message().contains("Nothing was changed"), "{err}");
+    assert!(!marker.exists());
+}

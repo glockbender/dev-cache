@@ -1128,8 +1128,9 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool) {
 }
 
 /// Records in the event file, alone, the recovery the switch `s` ran, if
-/// any: for a forced switch that ends in an error after it (a cancel, a
-/// failed `ps`), which records nothing else of the switch, though recently
+/// any: for a switch that ends in an error after it (a cancel, a failed
+/// `ps`, a flag or link that cannot be written), or a forced one cancelled
+/// after it, which record nothing else of the switch, though recently
 /// written files were deleted.
 pub(crate) fn note_recovery(ctx: &Ctx<'_>, s: &Switch) {
     let Some(r) = &s.recovery else {
@@ -1369,21 +1370,36 @@ fn apply_with(
         // it was written in, and the next run would recover again.
         match ctx.fs.remove_file(&flag) {
             Err(e) if e.kind() != ErrorKind::NotFound => {
-                return Err(Error::io("remove", &flag, &e));
+                return Err(unrecorded(ctx, &result, Error::io("remove", &flag, &e)));
             }
             _ => {}
         }
         // A build that started during the recovery, which can take minutes,
         // resolved the link to the local folder.
-        if waits && !idle(&mut result, None)? {
-            return Ok(result);
+        if waits {
+            match idle(&mut result, None) {
+                Ok(true) => {}
+                Ok(false) => return Ok(result),
+                Err(e) => return Err(unrecorded(ctx, &result, e)),
+            }
         }
     }
-    ensure_target(ctx, &desired, state)?;
-    mark_dirty(ctx, &mount, &uuid)?;
-    flip(ctx, &desired)?;
+    let moved = ensure_target(ctx, &desired, state)
+        .and_then(|()| mark_dirty(ctx, &mount, &uuid))
+        .and_then(|()| flip(ctx, &desired));
+    if let Err(e) = moved {
+        return Err(unrecorded(ctx, &result, e));
+    }
     result.outcome = Outcome::Flipped;
     Ok(result)
+}
+
+/// `e`, ending the switch `s`, once its recovery, if it ran one, is
+/// recorded: the flag is gone by then, so no later run recovers again and
+/// records what this one deleted.
+fn unrecorded(ctx: &Ctx<'_>, s: &Switch, e: Error) -> Error {
+    note_recovery(ctx, s);
+    e
 }
 
 /// Waits until `deadline` for [`busy`] to find nothing. Returns whether it
@@ -2440,8 +2456,11 @@ mod tests {
             w.log()
         );
         // Recovered, and the flag removed before the fresh one failed: the
-        // link stays local and no recovery repeats.
+        // link stays local and no recovery repeats, so this one is recorded.
         assert!(!dirty_flag(&w.mount()).exists(), "{before}");
+        let ev = Events::load(&RealFs, &w.paths);
+        let text = &ev.last(Kind::Recovered).expect("recovery recorded").text;
+        assert!(text.contains("recently written files deleted"), "{text}");
         assert_eq!(w.link(), Some(w.paths.local_target()));
         let s = w.switch_at(t0 + 2 * HOUR + MIN, w.ready()).unwrap();
         assert_eq!(s.outcome, Outcome::Flipped);

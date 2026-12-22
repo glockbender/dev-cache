@@ -582,6 +582,18 @@ fn marks_unasked(ctx: &Ctx<'_>, state: Option<&State>) -> bool {
     )
 }
 
+/// Puts `new` wherever `json` says `old`.
+fn replace_text(json: &mut Json, old: &str, new: &str) {
+    match json {
+        Json::Str(s) if s == old => new.clone_into(s),
+        Json::Arr(items) => items.iter_mut().for_each(|j| replace_text(j, old, new)),
+        Json::Obj(pairs) => pairs
+            .iter_mut()
+            .for_each(|(_, j)| replace_text(j, old, new)),
+        _ => {}
+    }
+}
+
 fn nothing_changed() -> Report {
     Report::ok(
         vec!["nothing changed".to_owned()],
@@ -628,14 +640,17 @@ fn init_cmd(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<Rep
              to use this one in its place, run `dev-cache init` without --yes, which asks",
             mount.display()
         );
-        // In place of the volume's detail, which says to run `init`.
-        if let Json::Obj(pairs) = &mut json
-            && let Some((_, Json::Obj(volume))) = pairs.iter_mut().find(|(k, _)| k == "volume")
-            && let Some((_, detail)) = volume.iter_mut().find(|(k, _)| k == "detail")
-        {
-            *detail = Json::str(note.clone());
+        // In place of the volume's description, which says to run `init`.
+        let described = report.volume.describe();
+        replace_text(&mut json, &described, &note);
+        let mut placed = false;
+        for line in lines.iter_mut().filter(|l| l.contains(&described)) {
+            *line = line.replace(&described, &note);
+            placed = true;
         }
-        lines.push(note);
+        if !placed {
+            lines.push(note);
+        }
     }
     if let Volume::Ready { mount, .. } = &report.volume {
         let access = agent::first_access(ctx, mount, &|t| prompt.say(t));

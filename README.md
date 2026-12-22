@@ -243,10 +243,10 @@ DESIGN.md).
 
 `dev-cache hook` tells a coding agent, once per event in each session, that
 the errors of its commands came from the cache disk: detached without
-`dev-cache eject`, not answering, a forced eject that stopped commands, or a
-switch onto the volume while Go commands ran. The agent then reruns the
-command instead of fixing an error that is not there. Otherwise it prints
-nothing, and it always exits 0 within 5 s. Agent Watch installs it for
+`dev-cache eject`, not answering, a forced eject or switch that stopped
+commands, or a switch onto the volume while Go commands ran. The agent then
+reruns the command instead of fixing an error that is not there. Otherwise it
+prints nothing, and it always exits 0 within 5 s. Agent Watch installs it for
 Claude Code and Codex. Without Agent Watch, add it by hand; for Claude Code,
 in `~/.claude/settings.json` (the path is where `make install` put the
 program):

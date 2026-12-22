@@ -1447,8 +1447,9 @@ mod tests {
 
     #[test]
     fn an_eject_cut_off_before_its_unmount_leaves_a_record_of_the_flag() {
-        let w = World::new();
+        let w = World::with_tools(&["go-build"]);
         w.attach();
+        w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
         let flag = switch::dirty_flag(&w.mount());
         let text = std::fs::read_to_string(&flag).unwrap();
         *w.sys.panic_at.borrow_mut() = Some("before-unmount");
@@ -1461,6 +1462,9 @@ mod tests {
         assert_eq!(w.link(), Some(w.paths.local_target()));
         let saved = std::fs::read_to_string(w.paths.cleared_flag()).unwrap();
         assert_eq!(saved, format!("U\n{text}"));
+        // The Go command the move caught is recorded by then too.
+        let off = Events::load(&RealFs, &w.paths).crossed_off.unwrap();
+        assert_eq!(switch::Crossed::from_json(&off).unwrap().ran[0].pid, 3);
         // Ejected again, with the disk never gone: the record goes with the
         // unmount, and no flag is left for a recovery.
         *w.sys.panic_at.borrow_mut() = None;
@@ -2082,6 +2086,47 @@ mod tests {
         switch::note(&w.ctx(), &s, switch::By::Agent);
         assert!(!s.crossed.unwrap().tells());
         assert!(told(&w, "s2").contains("for an eject"));
+    }
+
+    #[test]
+    fn a_move_back_keeps_what_an_earlier_eject_caught() {
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(e.succeeded());
+        let first = Events::load(&RealFs, &w.paths).crossed_off;
+        assert!(first.is_some());
+        w.sys.table.borrow_mut().clear();
+        // The link's times have whole seconds: the next move gets another.
+        std::thread::sleep(Duration::from_millis(1100));
+        w.attach();
+        hold_a_file(&w);
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(
+            matches!(e, Eject::Refused(_, _, Left::Volume(Some(_)), _)),
+            "{e:?}"
+        );
+        assert_eq!(Events::load(&RealFs, &w.paths).crossed_off, first);
+    }
+
+    #[test]
+    fn an_eject_whose_go_commands_cannot_be_recorded_goes_on() {
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+        // From a newer dev-cache: never written over.
+        let file = w.paths.events_file();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "{\"version\": 99}").unwrap();
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap();
+        assert!(e.succeeded(), "{e:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"version\": 99}");
+        let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
+        assert!(
+            log.contains("could not record the Go commands the eject's move caught"),
+            "{log}"
+        );
     }
 
     #[test]

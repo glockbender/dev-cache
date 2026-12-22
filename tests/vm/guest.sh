@@ -220,6 +220,19 @@ if [[ $kinds == "attached detached recovered attached" ]] &&
 else
     fail "events and notifications" "kinds: $kinds; notified $(event_field notified) of next $(event_field next_id); status detach: $detach_kind; shown: $shown; $(grep 'notification' "$log_file" | tail -2)"
 fi
+# 2c'. The agent hook tells a session of that detach without eject once, as
+#      one JSON line, within its 5 s, and says nothing the next time.
+hook_in='{"session_id": "vm-hook", "hook_event_name": "PostToolUseFailure", "cwd": "/tmp"}'
+t0=$(date +%s)
+said=$(printf '%s' "$hook_in" | dc hook 2>&1; echo "exit $?")
+again=$(printf '%s' "$hook_in" | dc hook 2>&1; echo "exit $?")
+took=$(($(date +%s) - t0))
+if [[ $said == '{"hookSpecificOutput":{"hookEventName":"PostToolUseFailure","additionalContext":"dev-cache: the cache disk devcache was detached without eject at '*'fix nothing."}}'$'\n''exit 0' ]] &&
+    [[ $again == "exit 0" ]] && ((took <= 5)); then
+    pass "agent hook tells the detach once (${took}s)"
+else
+    fail "agent hook" "first: $said; again: $again; took ${took}s"
+fi
 # 2d. The LaunchAgent's runs leave Agent Watch's state file, which tells the
 #     detach and its recovery; `adapter describe` answers at once and finds
 #     Go by its file. A run may be writing its start: wait for its end.

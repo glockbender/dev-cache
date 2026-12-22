@@ -363,19 +363,26 @@ fn found(ev: &Events) -> Vec<Found> {
         }
     };
     // A volume that hung and was unplugged later is recorded as a detach
-    // too, though the link had left it and no command used it: the hang is
-    // told instead. Seen in use after the hang, the link was back on it.
+    // too, though the link had left it and only commands from before the
+    // hang still used it: the hang is told instead, and speaks of those.
+    // Seen in use after the hang, the link was back on it.
     let hung_first = |hung: i64, seen: Option<i64>| seen.is_none_or(|seen| seen <= hung);
+    // The hang's event may have rolled over: for the latest detach, the
+    // record of the latest hang tells as well.
+    let after_last_hang = |at: i64, seen: Option<i64>| {
+        ev.last_hang
+            .is_some_and(|h| h.left_volume && h.since <= at && hung_first(h.since, seen))
+    };
     let mut hung = None;
     for e in &ev.events {
         match e.kind {
             Kind::Attached => hung = None,
             Kind::Detached => {
-                let seen = ev
-                    .unclean
-                    .filter(|u| u.noticed_at == e.at)
-                    .and_then(|u| u.seen_at);
-                if !hung.take().is_some_and(|hung| hung_first(hung, seen)) {
+                let latest = ev.unclean.filter(|u| u.noticed_at == e.at);
+                let seen = latest.and_then(|u| u.seen_at);
+                let excused = hung.take().is_some_and(|hung| hung_first(hung, seen))
+                    || latest.is_some() && after_last_hang(e.at, seen);
+                if !excused {
                     add(e.at, format!("detached:{}", e.at), What::Detached(seen));
                 }
             }
@@ -400,9 +407,7 @@ fn found(ev: &Events) -> Vec<Found> {
             .events
             .iter()
             .any(|e| e.kind == Kind::Detached && e.at == u.noticed_at)
-        && !ev.last_hang.is_some_and(|h| {
-            h.left_volume && h.since <= u.noticed_at && hung_first(h.since, u.seen_at)
-        })
+        && !after_last_hang(u.noticed_at, u.seen_at)
     {
         add(
             u.noticed_at,
@@ -512,13 +517,36 @@ fn quoted(text: &str, max: usize) -> String {
         }
         match c {
             '"' => out.push('\''),
-            '\u{2028}' | '\u{2029}' => {}
-            c if c.is_control() => {}
+            c if c.is_control() || invisible(c) => {}
             c => out.push(c),
         }
     }
     out.push('"');
     out
+}
+
+/// Whether `c` shows nothing itself: marks that turn the direction of the
+/// text, of no width, or that spell a hidden text (tags, variation
+/// selectors). The standard library has no table of them.
+const fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
 }
 
 /// How long after the last look at the volume in use a detach is told with
@@ -551,20 +579,28 @@ fn paragraph(f: &Found, disk: &str, clock: &Clock<'_>, cwd: Option<&Path>) -> St
         // 20 s before it, or two minutes on a Mac that is slow as a whole.
         What::Hung => format!(
             "dev-cache: {disk} did not answer in time, so {when} dev-cache moved ~/dev-cache to \
-             a local folder under the commands then running. If one of yours hung before that or \
-             failed around then, with errors such as {ERRORS}, that is the cause: rerun it, fix \
-             nothing."
+             a local folder under the commands then running. If a command of yours was started \
+             before that and hung, or failed then or later, with errors such as {ERRORS}, that \
+             is the cause: rerun it, fix nothing."
         ),
         What::Stopped(procs) => {
             // Another project's folder is none of this session's business.
-            let mut ours = false;
-            let list = named(procs.iter().map(|(name, pid, folder)| {
+            // The session's own come first, so that none is only counted.
+            let own = |folder: &Option<PathBuf>| {
+                folder
+                    .as_ref()
+                    .zip(cwd)
+                    .is_some_and(|(folder, cwd)| folder.starts_with(cwd))
+            };
+            let ours = procs.iter().any(|(_, _, folder)| own(folder));
+            let mut procs: Vec<_> = procs.iter().collect();
+            procs.sort_by_key(|(_, _, folder)| !own(folder));
+            let list = named(procs.into_iter().map(|(name, pid, folder)| {
                 let name = quoted(name, MAX_NAME);
-                match (folder, cwd) {
-                    (Some(folder), Some(cwd)) if folder.starts_with(cwd) => {
-                        ours = true;
-                        let folder = quoted(&folder.display().to_string(), MAX_FOLDER);
-                        format!("{name} ({pid}) in {folder}")
+                match folder {
+                    Some(path) if own(folder) => {
+                        let path = quoted(&path.display().to_string(), MAX_FOLDER);
+                        format!("{name} ({pid}) in {path}")
                     }
                     _ => format!("{name} ({pid})"),
                 }

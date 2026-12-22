@@ -458,6 +458,11 @@ fn agent_checks(ctx: &Ctx<'_>) -> Vec<Check> {
     out
 }
 
+/// Why apps lack a variable while the service is stopped.
+pub const ENV_STOPPED: &str = "the service is stopped (`dev-cache adapter stop`), and only it \
+     sets the variable at login, so they use their own folders on this Mac until it starts \
+     (`dev-cache doctor --fix` starts it)";
+
 /// What `doctor` says of a LaunchAgent `adapter stop` stopped.
 pub const STOPPED: &str = "stopped by `dev-cache adapter stop`: the link does not follow the disk \
      until it starts again (`dev-cache doctor --fix` starts it); before unplugging the disk, run \
@@ -988,6 +993,12 @@ fn env_checks(ctx: &Ctx<'_>, id: &str, var: &str, expected: &str) -> Vec<Check> 
     }
     out.push(match ctx.sys.launchctl_getenv(var) {
         Ok(Some(v)) if v == expected => check(id, Level::Ok, format!("apps get {var} = {v}")),
+        // As `stop` said: at login only the service sets it.
+        Ok(None) if agent::stopped(ctx) => check(
+            id,
+            Level::Warn,
+            format!("apps opened from the Dock or Finder do not get {var}: {ENV_STOPPED}"),
+        ),
         Ok(v) => check(
             id,
             Level::Fail,
@@ -1363,6 +1374,25 @@ mod tests {
         let agent = d.checks.iter().find(|c| c.name == "LaunchAgent").unwrap();
         assert_eq!((agent.level, agent.detail.as_str()), (Level::Warn, STOPPED));
         assert!(!d.checks.iter().any(|c| c.name == "LaunchAgent file"));
+        // After a login nothing sets the variables apps get: a warning
+        // while it is stopped, not a failure.
+        let uv = tools::find("uv").unwrap();
+        ops::enable(
+            &ctx,
+            &mut State::load(&RealFs, &ctx.paths).unwrap().unwrap(),
+            uv,
+        )
+        .unwrap();
+        sys.launchctl.borrow_mut().remove("UV_CACHE_DIR");
+        let d = run(&ctx, false).unwrap();
+        assert!(d.healthy(), "{:#?}", d.checks);
+        assert!(
+            d.checks
+                .iter()
+                .any(|c| c.level == Level::Warn && c.detail.ends_with(ENV_STOPPED)),
+            "{:#?}",
+            d.checks
+        );
         // Agent Watch's repair fixes the rest and keeps it stopped, taking
         // it over for another copy.
         sys.go_file.borrow_mut().remove("GOCACHE");

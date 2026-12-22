@@ -30,7 +30,7 @@ use crate::ops::{self, Change};
 use crate::paths::{self, Paths};
 use crate::state::{State, Status};
 use crate::switch;
-use crate::tools::{self, TOOLS, Tool};
+use crate::tools::{self, Mechanism, TOOLS, Tool};
 use crate::volume::{self, Volume};
 
 /// The commands, as the contract names them.
@@ -341,6 +341,16 @@ fn stop(ctx: &Ctx<'_>) -> Ran {
                     ctx.paths.volume_name()
                 );
             }
+            // Only the service sets them at login (`launchctl setenv`).
+            let vars = env_vars(ctx);
+            if !vars.is_empty() {
+                let _ = write!(
+                    text,
+                    "; from the next login until Start, apps opened from the Dock or Finder do \
+                     not get {}",
+                    vars.join(", ")
+                );
+            }
             (End::Done, text, Vec::new())
         }
         Err(e) => failed(&e),
@@ -369,6 +379,22 @@ fn start(ctx: &Ctx<'_>) -> Ran {
     };
     finish(ctx, "start", started_at, &ran);
     ran
+}
+
+/// The variables the service gives apps for the tools set up.
+fn env_vars(ctx: &Ctx<'_>) -> Vec<&'static str> {
+    let Ok(Some(state)) = State::load(ctx.fs, &ctx.paths) else {
+        return Vec::new();
+    };
+    state
+        .tools
+        .iter()
+        .filter(|(_, r)| r.status != Status::Restoring)
+        .filter_map(|(id, _)| match tools::find(id)?.mechanism {
+            Mechanism::EnvVar(var) => Some(var),
+            _ => None,
+        })
+        .collect()
 }
 
 /// `repair`: `doctor --fix`'s repairs. It never asks.

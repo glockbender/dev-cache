@@ -576,6 +576,13 @@ fn a_stopped_service_stays_stopped_across_doctor_repair_and_setup_until_start() 
     assert_eq!(ended(&out), DONE, "{:?}", out.lines);
     assert!(text(&out).contains("stays stopped"), "{}", text(&out));
     assert!(crate::agent::stopped(&ctx(&paths, &sys)) && !sys.loaded.get());
+    // A stop says which variables apps lose at the next login.
+    let out = w.run(&["stop"], &fs, &sys);
+    assert!(
+        text(&out).contains("do not get UV_CACHE_DIR"),
+        "{}",
+        text(&out)
+    );
     let out = w.run(&["describe"], &RealFs, &sys);
     let setup = out.lines[0].get("setup").unwrap();
     assert_eq!(setup.get("starts_service"), Some(&Json::Bool(false)));

@@ -1,5 +1,5 @@
-//! Programs dev-cache runs but does not ship (`go`, `cargo`, `rustup`),
-//! found by looking at files, never by running anything.
+//! Programs dev-cache runs but does not ship (`go`, `cargo`, `rustup`,
+//! `git`), found by looking at files, never by running anything.
 //!
 //! Agent Watch starts dev-cache with a `PATH` of its own, without
 //! `~/.cargo/bin`, so a lookup by name alone would miss `cargo` and

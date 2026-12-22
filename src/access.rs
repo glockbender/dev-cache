@@ -111,7 +111,7 @@ pub struct Record {
     /// compares; `None` for a program not signed at all.
     pub requirement: Option<String>,
     /// The SHA-1 of the certificate that requirement names, for Agent
-    /// Watch's contract; `None` when it names none.
+    /// Watch to show; `None` when it names none.
     pub certificate: Option<String>,
     /// When `state` last changed, in seconds since 1970; `None` when the
     /// file cannot be read.
@@ -189,10 +189,13 @@ impl Record {
     }
 
     /// The contract's `access`, with since when the volume does not answer.
+    /// Agent Watch compares `requirement` with the one it verified the
+    /// program by, as the gate compares it with the one running.
     #[must_use]
     pub fn to_json(&self, not_answering_since: Option<i64>) -> Json {
         Json::obj([
             ("state", Json::str(self.state.as_str())),
+            ("requirement", Json::opt_str(self.requirement.clone())),
             ("certificate_sha1", Json::opt_str(self.certificate.clone())),
             ("changed_at", self.changed_at.map_or(Json::Null, Json::Int)),
             (
@@ -255,7 +258,7 @@ pub fn gate(ctx: &Ctx<'_>) -> Gate {
 }
 
 /// What `grant-access` came to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// The job reached the volume; recorded as `granted`.
     Granted,
@@ -268,6 +271,14 @@ pub enum Outcome {
     /// Another `grant-access` runs, or the job an earlier one started still
     /// waits for an answer; nothing done.
     Busy,
+    /// macOS answered, but another dev-cache run held the lock for
+    /// [`WAIT`], and the answer is not recorded.
+    Unrecorded,
+    /// Another copy became the service while this command was waiting.
+    OtherCopy(PathBuf),
+    /// `adapter cancel` asked while it waited: the job is removed, and
+    /// nothing recorded.
+    Cancelled,
 }
 
 /// Asks macOS for access through the probe job and records the answer.
@@ -287,8 +298,7 @@ pub enum Outcome {
 pub fn grant(ctx: &Ctx<'_>, sandboxed: bool, waiting: &dyn Fn()) -> Result<Outcome> {
     let signed = ctx.sys.designated(&ctx.exe)?;
     if sandboxed {
-        record(ctx, State::Granted, signed)?;
-        return Ok(Outcome::Granted);
+        return record(ctx, State::Granted, signed);
     }
     // Held to the end: a second grant-access finds it taken, and touches
     // neither this one's job nor its files.
@@ -299,20 +309,25 @@ pub fn grant(ctx: &Ctx<'_>, sandboxed: bool, waiting: &dyn Fn()) -> Result<Outco
         return Ok(Outcome::Busy);
     }
     let outcome = match ask(ctx, waiting)? {
+        None if ctx.sys.cancelled() => Outcome::Cancelled,
         None => Outcome::Unanswered,
         Some((found, text)) => match found.as_str() {
-            "granted" => {
-                record(ctx, State::Granted, signed)?;
-                Outcome::Granted
-            }
-            "denied" => {
-                record(ctx, State::Denied, signed)?;
-                Outcome::Denied
-            }
+            "granted" => record(ctx, State::Granted, signed)?,
+            "denied" => record(ctx, State::Denied, signed)?,
             "no_volume" => return Ok(Outcome::NoVolume),
             _ => return Err(Error::new(text)),
         },
     };
+    // A cancel starts a run, as no answer does, unless another copy now
+    // runs the service: its runs are not this copy's to start.
+    let start = match &outcome {
+        Outcome::Unrecorded | Outcome::OtherCopy(_) => false,
+        Outcome::Cancelled => agent::other_copy(ctx).is_none(),
+        _ => true,
+    };
+    if !start {
+        return Ok(outcome);
+    }
     if let Err(e) = ctx.sys.agent_kickstart() {
         ctx.log(&format!("grant-access: {e}"));
     }
@@ -378,7 +393,9 @@ fn wait_for(
             return Ok(Some(found));
         }
         let waited = ctx.sys.now().duration_since(start).unwrap_or_default();
-        if waited >= WAIT {
+        // Cancelled, it waits no longer: the job is removed as after
+        // the wait.
+        if waited >= WAIT || ctx.sys.cancelled() {
             return Ok(None);
         }
         if looks.is_multiple_of(LOOKS_PER_CHECK) {
@@ -624,8 +641,23 @@ fn read_result(fs: &dyn Fs, file: &Path, token: &str) -> Option<(String, String)
 /// Watch's state file with it. Under the lock, which it waits for up to
 /// [`WAIT`], not the usual limit: a LaunchAgent run that waits for the same
 /// answer holds it until then.
-fn record(ctx: &Ctx<'_>, state: State, signed: Designated) -> Result<()> {
-    let _lock = lock::acquire(&ctx.paths, ctx.sys, WAIT)?;
+fn record(ctx: &Ctx<'_>, state: State, signed: Designated) -> Result<Outcome> {
+    let Ok(_lock) = lock::acquire_while(&ctx.paths, ctx.sys, &mut |waited, _| {
+        (waited >= WAIT || ctx.sys.cancelled()).then_some(())
+    })?
+    else {
+        return Ok(if ctx.sys.cancelled() {
+            Outcome::Cancelled
+        } else {
+            Outcome::Unrecorded
+        });
+    };
+    if ctx.sys.cancelled() {
+        return Ok(Outcome::Cancelled);
+    }
+    if let Some(theirs) = agent::other_copy(ctx) {
+        return Ok(Outcome::OtherCopy(theirs));
+    }
     let now = events::secs(ctx.sys.now());
     let changed_at = match Record::load(ctx.fs, &ctx.paths) {
         Ok(Some(last)) if last.state == state => last.changed_at.or(Some(now)),
@@ -640,7 +672,11 @@ fn record(ctx: &Ctx<'_>, state: State, signed: Designated) -> Result<()> {
     .save(ctx.fs, &ctx.paths)?;
     ctx.log(&format!("access to removable volumes: {}", state.as_str()));
     adapter::write(ctx, &adapter::Update::default());
-    Ok(())
+    Ok(if state == State::Granted {
+        Outcome::Granted
+    } else {
+        Outcome::Denied
+    })
 }
 
 fn write(fs: &dyn Fs, paths: &Paths, file: &Path, text: &str) -> Result<()> {

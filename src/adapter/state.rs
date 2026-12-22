@@ -98,34 +98,71 @@ pub enum Held {
 
 /// Writes the file. Call it with the lock held.
 pub fn write(ctx: &Ctx<'_>, update: &Update) {
-    // Never after the watcher took the process over and gave the lock up:
-    // another run may hold it by then.
-    watch::guarded(|| write_now(ctx, update));
+    let _ = write_guarded(ctx, update);
 }
 
-fn write_now(ctx: &Ctx<'_>, update: &Update) {
+/// Records an eject's start under the command lock and returns the previous
+/// action so it can be restored if the eject asks for confirmation again.
+pub(crate) fn start_action(ctx: &Ctx<'_>, update: &Update) -> Option<Json> {
+    write_guarded(ctx, update)
+}
+
+fn write_guarded(ctx: &Ctx<'_>, update: &Update) -> Option<Json> {
+    // Never after the watcher took the process over and gave the lock up:
+    // another run may hold it by then.
+    watch::guarded(|| write_now(ctx, update))
+}
+
+fn write_now(ctx: &Ctx<'_>, update: &Update) -> Option<Json> {
     let state = match State::load(ctx.fs, &ctx.paths) {
         Ok(Some(state)) => state,
-        Ok(None) => return,
+        Ok(None) => return None,
         Err(e) => {
             ctx.log(&format!("Agent Watch's state file is not written: {e}"));
-            return;
+            return None;
         }
     };
-    let file = ctx.paths.adapter_state_file();
-    let last = ctx
-        .fs
-        .read_to_string(&file)
-        .ok()
-        .and_then(|text| Json::parse(&text).ok());
+    let last = read(ctx);
     let doc = document(ctx, &state, last.as_ref(), update);
+    save(ctx, &doc).then(|| {
+        last.and_then(|last| last.get("last_action").cloned())
+            .unwrap_or(Json::Null)
+    })
+}
+
+/// Restores the previous action under the same command lock as the start.
+pub(crate) fn restore_action(ctx: &Ctx<'_>, previous: Option<Json>) {
+    let Some(previous) = previous else {
+        return;
+    };
+    watch::guarded(|| {
+        if let Some(Json::Obj(mut fields)) = read(ctx)
+            && let Some((_, action)) = fields.iter_mut().find(|(key, _)| key == "last_action")
+        {
+            *action = closed(Some(&previous), events::secs(ctx.sys.now()));
+            save(ctx, &Json::Obj(fields));
+        }
+    });
+}
+
+fn read(ctx: &Ctx<'_>) -> Option<Json> {
+    ctx.fs
+        .read_to_string(&ctx.paths.adapter_state_file())
+        .ok()
+        .and_then(|text| Json::parse(&text).ok())
+}
+
+fn save(ctx: &Ctx<'_>, doc: &Json) -> bool {
+    let file = ctx.paths.adapter_state_file();
     let written = ctx
         .fs
         .create_dir_all(&ctx.paths.state_dir())
         .and_then(|()| ctx.fs.write_atomic(&file, doc.to_pretty().as_bytes()));
     if let Err(e) = written {
         ctx.log(&format!("could not write {}: {e}", file.display()));
+        return false;
     }
+    true
 }
 
 /// Removes the file, for `uninstall`. One that cannot be removed is
@@ -351,8 +388,7 @@ fn document(ctx: &Ctx<'_>, state: &State, last: Option<&Json>, update: &Update) 
             ("status", Json::Obj(status)),
             ("advice", advice),
             ("repair_reason", Json::Null),
-            // None until `adapter run` exists.
-            ("actions", Json::Arr(Vec::new())),
+            ("actions", actions(ctx, target.as_deref(), &ev)),
             ("last_action", last_action),
             ("held_by", held_by.clone()),
             (
@@ -361,9 +397,51 @@ fn document(ctx: &Ctx<'_>, state: &State, last: Option<&Json>, update: &Update) 
                     .as_ref()
                     .map_or(Json::Null, events::Unclean::to_json),
             ),
-            ("facts", facts(state, target.as_deref(), &held_by)),
+            ("facts", facts(state, target.as_deref(), &held_by, &ev)),
         ]),
     )
+}
+
+/// Whether each action of `adapter run` can run now, and why not, as the
+/// last switch found the volume: nothing of it is read here. Each is
+/// refused without access, as `adapter run` refuses it.
+fn actions(ctx: &Ctx<'_>, link: Option<&Path>, ev: &Events) -> Json {
+    let situation = ev.situation.as_deref();
+    let access_off = if ev.access_unknown.is_some() {
+        Some("Cannot check disk access")
+    } else if situation == Some("no-access") {
+        Some("Disk access is needed")
+    } else {
+        None
+    };
+    let eject_off = if access_off.is_some() {
+        access_off
+    } else if ev.hang.is_some() {
+        Some("The disk does not answer")
+    } else if situation == Some("denied") {
+        Some("macOS denies disk access")
+    } else if link.is_some_and(|l| ctx.paths.mount_of(l).is_some()) {
+        None
+    } else if situation == Some("absent") {
+        Some("The disk is not attached")
+    } else {
+        None
+    };
+    let entry = |id: &str, off: Option<&str>| {
+        let mut pairs = vec![
+            ("id".to_owned(), Json::str(id)),
+            ("enabled".to_owned(), Json::Bool(off.is_none())),
+        ];
+        if let Some(why) = off {
+            pairs.push(("reason".to_owned(), Json::str(why)));
+        }
+        Json::Obj(pairs)
+    };
+    Json::Arr(vec![
+        entry("eject", eject_off),
+        entry("eject-force", eject_off),
+        entry("doctor", access_off),
+    ])
 }
 
 /// `doc` with `access` before `advice`, as the contract orders them, once
@@ -402,6 +480,11 @@ fn status_line(
     } else {
         failed
     };
+    // macOS refused the last switch a look at the volume, which it left
+    // as it was: nothing is recorded, and the next run looks again.
+    let failed = failed.or_else(|| {
+        (ev.situation.as_deref() == Some("denied")).then_some("macOS denies disk access")
+    });
     if ctx.paths.mount_of(link).is_some() {
         if let Some(failed) = failed {
             return ("problem", format!("Caches: {name} — {failed}"));
@@ -522,7 +605,7 @@ fn action_json(action: &Action) -> Json {
 }
 
 /// Pairs for the page, which Agent Watch shows as they are.
-fn facts(state: &State, link: Option<&Path>, held_by: &Json) -> Json {
+fn facts(state: &State, link: Option<&Path>, held_by: &Json, ev: &Events) -> Json {
     let fact = |label: &str, value: String| {
         Json::obj([
             ("label", Json::str(label)),
@@ -547,6 +630,15 @@ fn facts(state: &State, link: Option<&Path>, held_by: &Json) -> Json {
     ];
     if let Some(e) = held_by.get("lsof_failed").and_then(Json::as_str) {
         list.push(fact("Waiting for", format!("a list of open files ({e})")));
+    }
+    if ev.situation.as_deref() == Some("denied") {
+        list.push(fact(
+            "Disk access",
+            "macOS refused dev-cache a look at the disk (EPERM); the link is left as it is. If \
+             access was turned off, allow it in System Settings > Privacy & Security > Files & \
+             Folders."
+                .to_owned(),
+        ));
     }
     Json::Arr(list)
 }

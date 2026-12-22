@@ -13,8 +13,8 @@ use crate::error::{Error, Result};
 use crate::fs::{Fs, RealFs};
 use crate::paths::Paths;
 use crate::sys::{
-    AgentRun, Attachment, Designated, Hold, Holder, Holders, JobInfo, Probe, Proc, ProcInfo,
-    Signal, Signature, Sys, Toolchain,
+    AgentRun, Attachment, CancelMark, Designated, Hold, Holder, Holders, JobInfo, Probe, Proc,
+    ProcInfo, Signal, Signature, Sys, Toolchain,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -165,6 +165,34 @@ impl Fs for MtimeOnly {
     }
 }
 
+/// A temporary folder that looks like a mount point to volume discovery.
+pub struct Mounted(pub PathBuf);
+
+impl Fs for Mounted {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        RealFs.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        RealFs.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        RealFs.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        RealFs.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        RealFs.remove_dir_all(path)
+    }
+    fn symlink_metadata(&self, path: &Path) -> io::Result<std::fs::Metadata> {
+        RealFs.symlink_metadata(if path == self.0 {
+            Path::new("/dev")
+        } else {
+            path
+        })
+    }
+}
+
 /// A change to [`FakeSys::table`] at one of its reads.
 #[derive(Debug, Clone)]
 pub enum TableChange {
@@ -207,6 +235,8 @@ pub struct FakeSys {
     pub launchctl: RefCell<BTreeMap<String, String>>,
     /// Whether the agent is loaded.
     pub loaded: Cell<bool>,
+    /// What launchd says the loaded LaunchAgent runs.
+    pub agent_program: RefCell<Option<PathBuf>>,
     /// Processes reported as running.
     pub procs: RefCell<Vec<Proc>>,
     /// How many more `processes_named` calls still see the processes.
@@ -260,8 +290,24 @@ pub struct FakeSys {
     pub signals: RefCell<Vec<(u32, Signal)>>,
     /// Makes `signal` fail.
     pub signal_error: RefCell<Option<String>>,
+    /// Open files that appear once a signal goes out: a holder that comes
+    /// during a stop.
+    pub open_after_signal: RefCell<Vec<(PathBuf, Proc)>>,
+    /// A cancel comes with the first signal: from then on every look sees
+    /// it, looking for builds fails, and `lsof_at_cancel` notes `lsof_runs`.
+    pub cancel_at_signal: Cell<bool>,
+    /// `lsof_runs` when [`FakeSys::cancel_at_signal`] cancelled.
+    pub lsof_at_cancel: Cell<Option<usize>>,
     /// This process's id.
     pub own_pid: Cell<u32>,
+    /// This process's arguments.
+    pub own_args: RefCell<Vec<String>>,
+    /// The mark that cancels this process, once named.
+    cancel: RefCell<Option<CancelMark>>,
+    /// Cancelled from this look on, counted from 1, mark or not.
+    pub cancel_from: Cell<Option<usize>>,
+    /// How often it was asked whether it was cancelled.
+    pub cancel_looks: Cell<usize>,
     /// A `test_pause` point that panics: the process ends there.
     pub panic_at: RefCell<Option<&'static str>>,
     /// The clock; `sleep` advances it.
@@ -350,6 +396,7 @@ impl FakeSys {
             go_defaults,
             launchctl: RefCell::default(),
             loaded: Cell::new(false),
+            agent_program: RefCell::default(),
             procs: RefCell::default(),
             open: RefCell::default(),
             open_reading: RefCell::default(),
@@ -381,6 +428,10 @@ impl FakeSys {
             signals: RefCell::default(),
             signal_error: RefCell::default(),
             own_pid: Cell::new(10),
+            own_args: RefCell::new(vec!["switch".to_owned()]),
+            cancel: RefCell::default(),
+            cancel_from: Cell::default(),
+            cancel_looks: Cell::default(),
             panic_at: RefCell::default(),
             now: Cell::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007)),
             versions: RefCell::default(),
@@ -413,6 +464,9 @@ impl FakeSys {
             notifications: RefCell::default(),
             kickstart: Cell::new(false),
             kickstarts: Cell::new(0),
+            open_after_signal: RefCell::default(),
+            cancel_at_signal: Cell::new(false),
+            lsof_at_cancel: Cell::new(None),
         }
     }
 
@@ -529,6 +583,9 @@ impl Sys for FakeSys {
     }
     fn agent_loaded(&self) -> Result<bool> {
         Ok(self.loaded.get())
+    }
+    fn agent_program(&self) -> Option<PathBuf> {
+        self.agent_program.borrow().clone()
     }
     fn agent_run(&self) -> Result<Option<AgentRun>> {
         self.agent_run.borrow().clone().map_err(Error::new)
@@ -735,6 +792,14 @@ impl Sys for FakeSys {
     }
     fn signal(&self, pid: u32, signal: Signal) -> Result<()> {
         self.signals.borrow_mut().push((pid, signal));
+        if self.cancel_at_signal.get() && self.lsof_at_cancel.get().is_none() {
+            self.cancel_from.set(Some(self.cancel_looks.get() + 1));
+            self.lsof_at_cancel.set(Some(self.lsof_runs.get()));
+            *self.procs_error.borrow_mut() = Some((0, "looked for builds after a cancel".into()));
+        }
+        self.open
+            .borrow_mut()
+            .append(&mut self.open_after_signal.borrow_mut());
         if let Some(e) = self.signal_error.borrow().clone() {
             return Err(Error::new(e));
         }
@@ -776,6 +841,30 @@ impl Sys for FakeSys {
     }
     fn process_age(&self, _pid: u32) -> Option<Duration> {
         self.age.get()
+    }
+    fn started_at(&self, pid: u32) -> Option<i64> {
+        self.table
+            .borrow()
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.started_at)
+    }
+    fn own_args(&self) -> Vec<String> {
+        self.own_args.borrow().clone()
+    }
+    fn cancel_on(&self, mark: PathBuf) {
+        self.cancel.replace(Some(CancelMark::new(mark)));
+    }
+    fn cancelled(&self) -> bool {
+        self.cancel_looks.set(self.cancel_looks.get() + 1);
+        if self
+            .cancel_from
+            .get()
+            .is_some_and(|n| self.cancel_looks.get() >= n)
+        {
+            return true;
+        }
+        self.cancel.borrow().as_ref().is_some_and(CancelMark::seen)
     }
     fn notify(&self, title: &str, text: &str) -> Result<()> {
         self.notifications

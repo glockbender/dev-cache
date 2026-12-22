@@ -503,6 +503,11 @@ fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool, by: &str) 
         if sent.is_empty() {
             break;
         }
+        // The confirmation and process survey can both take time.
+        if ctx.sys.cancelled() {
+            ctx.log(&format!("{by} was cancelled; it signals no further"));
+            break;
+        }
         *signalled = true;
         for p in &sent {
             if let Err(e) = ctx.sys.signal(p.pid, signal) {
@@ -525,7 +530,8 @@ fn ladder(ctx: &Ctx<'_>, tracked: &mut Tracked, signalled: &mut bool, by: &str) 
             // A process started just before its parent ended is caught
             // here, while the parent can still be told.
             tracked.grow(&table, &guard);
-            if tracked.alive(&table).is_empty() || ctx.sys.now() >= deadline {
+            if tracked.alive(&table).is_empty() || ctx.sys.now() >= deadline || ctx.sys.cancelled()
+            {
                 break;
             }
             ctx.sys.sleep(POLL);

@@ -450,6 +450,9 @@ pub trait Sys {
     /// When `launchctl` cannot be run.
     fn agent_loaded(&self) -> Result<bool>;
 
+    /// The program named by the loaded LaunchAgent, when launchd can tell.
+    fn agent_program(&self) -> Option<PathBuf>;
+
     /// The LaunchAgent's process and how long it has run; `None` when it is
     /// not running or not loaded.
     ///
@@ -578,6 +581,29 @@ pub trait Sys {
         std::process::id()
     }
 
+    /// When process `pid` started, in whole seconds since 1970, as `ps`
+    /// gives it (`lstart`), the same as [`ProcInfo::started_at`]; `None`
+    /// when it is gone or `ps` cannot tell.
+    fn started_at(&self, pid: u32) -> Option<i64>;
+
+    /// This process's arguments after the program's name: `agent` for the
+    /// LaunchAgent, `adapter run eject …` for Agent Watch.
+    fn own_args(&self) -> Vec<String> {
+        std::env::args().skip(1).collect()
+    }
+
+    /// Makes [`Sys::cancelled`] look for `mark`, which `adapter cancel`
+    /// leaves for this process. Only a command Agent Watch may cancel calls
+    /// it: for any other, nothing is ever cancelled.
+    fn cancel_on(&self, _mark: PathBuf) {}
+
+    /// Whether `adapter cancel` asked this process to stop. A wait that may
+    /// take long ends then, as at its deadline, and nothing more is
+    /// stopped or started.
+    fn cancelled(&self) -> bool {
+        false
+    }
+
     /// Which attachment of its disk the volume mounted at `mount` is.
     ///
     /// # Errors
@@ -638,6 +664,34 @@ pub struct RealSys {
     /// [`CODESIGN_TIMEOUT`], [`LAUNCHCTL_TIMEOUT`] and [`PS_TIMEOUT`], for
     /// tests.
     timeout: Option<Duration>,
+    /// The mark that cancels this process, once named.
+    cancel: std::sync::OnceLock<std::sync::Arc<CancelMark>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct CancelMark {
+    path: PathBuf,
+    seen: std::sync::atomic::AtomicBool,
+}
+
+impl CancelMark {
+    pub(crate) const fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            seen: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn seen(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.seen.load(Relaxed) {
+            return true;
+        }
+        if self.path.symlink_metadata().is_ok() {
+            self.seen.store(true, Relaxed);
+        }
+        self.seen.load(Relaxed)
+    }
 }
 
 impl RealSys {
@@ -651,6 +705,7 @@ impl RealSys {
             launchctl: None,
             ps: None,
             timeout: None,
+            cancel: std::sync::OnceLock::new(),
         }
     }
 
@@ -1401,6 +1456,23 @@ impl Sys for RealSys {
         Ok(out.status.success())
     }
 
+    fn agent_program(&self) -> Option<PathBuf> {
+        if self.sandbox.is_some() {
+            return None;
+        }
+        let out = self
+            .launchctl(&["print", &format!("gui/{}/{AGENT_LABEL}", uid().ok()?)])
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| line.strip_prefix("\tprogram = "))
+            .find(|path| !path.is_empty())
+            .map(PathBuf::from)
+    }
+
     fn agent_run(&self) -> Result<Option<AgentRun>> {
         if self.sandbox.is_some() {
             return Ok(None);
@@ -1484,6 +1556,25 @@ impl Sys for RealSys {
 
     fn process_age(&self, pid: u32) -> Option<Duration> {
         self.process_elapsed(pid).ok().flatten()
+    }
+
+    fn cancel_on(&self, mark: PathBuf) {
+        // Named once, by the command at its start.
+        let _ = self.cancel.set(std::sync::Arc::new(CancelMark::new(mark)));
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.get().is_some_and(|mark| mark.seen())
+    }
+
+    fn started_at(&self, pid: u32) -> Option<i64> {
+        let out = self.ps(&["-o", "lstart=", "-p", &pid.to_string()]).ok()?;
+        // ps exits 1 and prints nothing when no such process runs.
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        lstart_secs(&text.split_whitespace().collect::<Vec<_>>())
     }
 
     fn notify(&self, title: &str, text: &str) -> Result<()> {
@@ -2180,6 +2271,7 @@ mod tests {
             launchctl: None,
             ps: None,
             timeout: None,
+            cancel: std::sync::OnceLock::new(),
         };
         let err = sys.open_files_under(&[&held], &[]).unwrap_err();
         assert!(err.message().contains("lsof failed"), "{err}");
@@ -2201,6 +2293,7 @@ mod tests {
             launchctl: None,
             ps: None,
             timeout: Some(Duration::from_millis(300)),
+            cancel: std::sync::OnceLock::new(),
         };
         let start = Instant::now();
         let held = dir.path();
@@ -2225,6 +2318,7 @@ mod tests {
             launchctl: None,
             ps: None,
             timeout: Some(Duration::from_millis(300)),
+            cancel: std::sync::OnceLock::new(),
         };
         let start = Instant::now();
         let err = sys.designated(Path::new("/bin/ls")).unwrap_err();
@@ -2264,6 +2358,7 @@ mod tests {
             launchctl: Some(launchctl),
             ps: None,
             timeout: Some(Duration::from_millis(300)),
+            cancel: std::sync::OnceLock::new(),
         };
         let start = Instant::now();
         let err = sys.job_info("x").unwrap_err();
@@ -2290,6 +2385,7 @@ mod tests {
             launchctl: None,
             ps: Some(ps),
             timeout: Some(Duration::from_millis(300)),
+            cancel: std::sync::OnceLock::new(),
         };
         let start = Instant::now();
         let err = sys.process_table().unwrap_err();

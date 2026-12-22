@@ -111,6 +111,32 @@ pub fn xml(text: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+/// The program the installed LaunchAgent runs, when its property list can
+/// be read and names one.
+#[must_use]
+pub fn program(ctx: &Ctx<'_>) -> Option<PathBuf> {
+    let text = ctx.fs.read_to_string(&ctx.paths.agent_plist()).ok()?;
+    let (_, rest) = text.split_once("<key>ProgramArguments</key>")?;
+    let (_, rest) = rest.split_once("<string>")?;
+    let (exe, _) = rest.split_once("</string>")?;
+    Some(PathBuf::from(unxml(exe)))
+}
+
+/// Another copy of dev-cache than this one, which the LaunchAgent runs:
+/// this one then changes nothing the service relies on.
+///
+/// Told by the canonical path, as [`crate::cli::own_exe`] gives this
+/// one's: a link to this program is no other copy.
+#[must_use]
+pub fn other_copy(ctx: &Ctx<'_>) -> Option<PathBuf> {
+    let installed = program(ctx)?;
+    let different = |p: &PathBuf| std::fs::canonicalize(p).as_ref().unwrap_or(p) != &ctx.exe;
+    // A failed reload can leave the old copy loaded after the plist changed.
+    Some(installed)
+        .filter(different)
+        .or_else(|| ctx.sys.agent_program().filter(different))
+}
+
 /// The property list for `exe`, watching the volumes folder and `watch`.
 #[must_use]
 pub fn plist_text(exe: &Path, paths: &Paths, watch: &[PathBuf]) -> String {
@@ -547,6 +573,32 @@ mod tests {
         sys.kickstart.set(false);
         let r = first_access(&ctx, mount, &say);
         assert_eq!(r, "the LaunchAgent reached /V/devcache");
+    }
+
+    #[test]
+    fn another_copy_is_the_program_the_installed_plist_names() {
+        let dir = TempDir::new();
+        let (paths, sys) = setup(&dir);
+        let mut ctx = ctx(&paths, &sys);
+        // None installed: no copy is the service's.
+        assert_eq!(other_copy(&ctx), None);
+        let theirs = PathBuf::from("/opt/b <&> 'c' \"d\"/dev-cache");
+        std::fs::create_dir_all(paths.launch_agents_dir()).unwrap();
+        std::fs::write(paths.agent_plist(), plist_text(&theirs, &paths, &[])).unwrap();
+        assert_eq!(program(&ctx), Some(theirs.clone()));
+        assert_eq!(other_copy(&ctx), Some(theirs.clone()));
+        ctx.exe = theirs;
+        assert_eq!(other_copy(&ctx), None);
+        std::fs::write(paths.agent_plist(), "<plist/>").unwrap();
+        assert_eq!(other_copy(&ctx), None);
+        // A link to this program is this copy.
+        let real = dir.path().join("real-dev-cache");
+        std::fs::write(&real, "").unwrap();
+        let link = dir.path().join("dev-cache-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        std::fs::write(paths.agent_plist(), plist_text(&link, &paths, &[])).unwrap();
+        ctx.exe = std::fs::canonicalize(&real).unwrap();
+        assert_eq!(other_copy(&ctx), None);
     }
 
     #[test]

@@ -352,6 +352,22 @@ fn the_ladder_waits_before_each_stronger_signal() {
 }
 
 #[test]
+fn a_cancelled_stop_sends_no_stronger_signal_nor_waits_its_grace() {
+    let w = World::new();
+    build(&w);
+    w.ends_at(300, Some(Signal::Kill));
+    w.ends_at(301, Some(Signal::Kill));
+    let t = w.targets(&[(301, true)]);
+    // Cancel during the first grace period, after SIGINT went out.
+    w.sys.cancel_from.set(Some(2));
+    let before = w.sys.now.get();
+    let stopped = stop(&w.ctx(), &t, "eject --force");
+    assert!(stopped.signalled);
+    assert_eq!(w.signals(), vec![(300, Signal::Int), (301, Signal::Int)]);
+    assert!(w.sys.now.get().duration_since(before).unwrap() < GRACE);
+}
+
+#[test]
 fn what_a_build_started_is_stopped_after_it() {
     let w = World::new();
     build(&w);

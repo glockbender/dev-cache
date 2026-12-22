@@ -1435,3 +1435,42 @@ fn the_hang_watcher_looks_for_the_volume_of_the_commands_that_reach_it() {
     }
     assert_eq!(watched(&[]), None);
 }
+
+#[test]
+fn repair_after_a_setup_that_saved_no_caches_says_so() {
+    let missing = "no caches are set up: set up again to choose them";
+    let mut seen = 0;
+    for at in 0..12 {
+        // An `init` that stopped after its first save left settings with no
+        // caches; then the setup fails before its own.
+        let w = World::new();
+        let steps = Steps::none();
+        let sys = FakeSys::new(w.paths().home(), steps.clone());
+        let mount = w.mount(&sys, false).0;
+        w.access("granted");
+        State::new("devcache".to_owned())
+            .save(&RealFs, &w.paths())
+            .unwrap();
+        let fs = FailMounted(steps.clone(), mount);
+        let file = w.answers(&["go-build"], None);
+        let asked = w.run(&["setup", "--answers", &file], &fs, &sys);
+        let token = field(result(&asked), "token").unwrap().to_owned();
+        steps.reset(Some(at));
+        let args = ["setup", "--answers", &file, "--confirm", &token];
+        let out = w.run(&args, &fs, &sys);
+        steps.reset(None);
+        if !text(&out).ends_with("set up again") {
+            continue;
+        }
+        seen += 1;
+        assert_eq!(field(&w.doc(), "setup"), Some("partial"), "{at}");
+        let out = w.run(&["repair"], &fs, &sys);
+        assert_eq!(ended(&out), DONE, "{at}");
+        assert!(text(&out).contains(missing), "{at}: {}", text(&out));
+        // As it says: then nothing is missing.
+        assert_eq!(ended(&setup_confirmed(&w, &file, &fs, &sys)), DONE, "{at}");
+        let out = w.run(&["repair"], &fs, &sys);
+        assert!(!text(&out).contains(missing), "{at}: {}", text(&out));
+    }
+    assert!(seen >= 2, "{seen}");
+}

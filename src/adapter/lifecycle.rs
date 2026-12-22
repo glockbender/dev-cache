@@ -382,6 +382,19 @@ fn with_eject_note(ctx: &Ctx<'_>, mut ran: Ran) -> Ran {
     ran
 }
 
+/// A finished `repair`, then what it cannot bring back: with no cache in
+/// the settings (an `init` or `setup` that stopped before it saved them, or
+/// one asked for none), it has none to set up.
+fn with_no_caches_note(ctx: &Ctx<'_>, mut ran: Ran) -> Ran {
+    if ran.0 == End::Done
+        && State::load(ctx.fs, &ctx.paths).is_ok_and(|s| s.is_some_and(|s| s.tools.is_empty()))
+    {
+        ran.1
+            .push_str("; no caches are set up: set up again to choose them");
+    }
+    ran
+}
+
 /// The variables the service gives apps for the tools set up.
 fn env_vars(ctx: &Ctx<'_>) -> Vec<&'static str> {
     let Ok(Some(state)) = State::load(ctx.fs, &ctx.paths) else {
@@ -426,6 +439,7 @@ fn repair(ctx: &Ctx<'_>) -> Ran {
         Err(e) if ctx.sys.cancelled() => cancelled(&format!("{}; repair again", e.message())),
         Err(e) => failed(&e),
     };
+    let ran = with_no_caches_note(ctx, ran);
     // A stopped service leaves the link where the repair put it.
     let ran = with_eject_note(ctx, ran);
     finish(ctx, "repair", started_at, &ran);

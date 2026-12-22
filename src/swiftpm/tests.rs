@@ -1567,7 +1567,7 @@ fn a_package_in_a_main_checkout_ignores_deletions_beside_it() {
 }
 
 #[test]
-fn a_check_that_cannot_run_leaves_the_build_alone() {
+fn a_check_that_cannot_run_fails_and_makes_nothing() {
     let w = World::new();
     let (repo, wt) = added(&w);
     let dotgit = wt.join(".git");
@@ -1577,16 +1577,23 @@ fn a_check_that_cannot_run_leaves_the_build_alone() {
     mode(0o000);
     let done = sweep(&w.ctx(), &state(true));
     let s = survey(&w.ctx()).unwrap();
+    // The LaunchAgent logs it once, not at every run.
+    let first = log_lines(&w.ctx(), &done);
+    let again = log_lines(&w.ctx(), &sweep(&w.ctx(), &state(true)));
     mode(0o644);
     assert_eq!(done.linked, vec![repo]);
-    // Left, which the agent does not log each minute, and not failed.
-    assert!(done.failed.is_empty(), "{done:?}");
     assert!(
-        matches!(&done.left[..], [(p, why)] if *p == wt && why.starts_with("could not check")),
+        matches!(&done.failed[..], [(p, why)] if *p == wt && why.contains(".git")),
         "{done:?}"
     );
-    assert_eq!(s.left, done.left);
+    assert_eq!(s.failed, done.failed);
     assert!(!pkg_build(&wt).exists());
+    assert!(w.folder(&wt).symlink_metadata().is_err(), "no folder made");
+    assert!(
+        first.iter().any(|l| l.starts_with("swiftpm: failed for")),
+        "{first:?}"
+    );
+    assert!(again.is_empty(), "{again:?}");
 }
 
 /// The real file system, failing to remove `.build`.

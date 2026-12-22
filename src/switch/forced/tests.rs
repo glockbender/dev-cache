@@ -1045,6 +1045,41 @@ fn with_the_service_stopped_it_says_to_eject_before_unplugging() {
     assert!(!said(&w, &s).0, "{:?}", s.lines());
 }
 
+#[test]
+fn stopped_an_error_says_to_eject_only_while_the_link_is_on_the_disk() {
+    use crate::sys::Attachment;
+    // A disk attached again unnoticed: the switch fails before it leaves
+    // the disk, or once it left it and recorded the detach.
+    for left in [false, true] {
+        let w = World::in_volumes();
+        let attach = |since| {
+            *w.sys.attachment.borrow_mut() = Some(Attachment {
+                boot: "B-1".into(),
+                device: "disk9s1".into(),
+                since,
+            });
+        };
+        attach(1);
+        assert_eq!(w.force(&never).unwrap().outcome, Outcome::Flipped);
+        attach(2);
+        stop_service(&w.paths);
+        if left {
+            *w.sys.verify_error.borrow_mut() = Some("pulled".into());
+        } else {
+            *w.sys.procs_error.borrow_mut() = Some((0, "ps failed".into()));
+        }
+        let err = w.force(&never).unwrap_err();
+        assert_eq!(w.link() == Some(w.paths.local_target()), left, "{err}");
+        let advice = "run `dev-cache eject` before unplugging it";
+        assert_eq!(err.to_string().contains(advice), !left, "{err}");
+        let doc = std::fs::read_to_string(w.paths.adapter_state_file()).unwrap();
+        // With the link on the disk no action is recorded, only the switch.
+        assert!(!doc.contains(advice), "{doc}");
+        let detached = w.events().events.iter().any(|e| e.kind == Kind::Detached);
+        assert_eq!(detached, left);
+    }
+}
+
 /// The real file system, where no flag can be written on the volume.
 struct NoFlag;
 

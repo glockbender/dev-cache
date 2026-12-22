@@ -236,7 +236,20 @@ if [[ $kinds == "attached detached recovered attached" ]] &&
     ((shown > 0)); then
     pass "changes recorded and shown as notifications ($shown Notification Center log lines)"
 else
-    fail "events and notifications" "kinds: $kinds; notified $(event_field notified) of next $(event_field next_id); status detach: $detach_kind; shown: $shown; $(grep 'notification' "$log_file" | tail -2)"
+    fail "events and notifications" "kinds: $kinds; notified $(event_field notified) of next $(event_field next_id); status detach: $detach_kind; shown: $shown; $(grep -E 'notification|deferred' "$log_file" | tail -4)"
+fi
+# 2c'. The agent hook tells a session of that detach without eject once, as
+#      one JSON line, within its 5 s, and says nothing the next time.
+hook_in='{"session_id": "vm-hook", "hook_event_name": "PostToolUseFailure", "cwd": "/tmp"}'
+t0=$(date +%s)
+said=$(printf '%s' "$hook_in" | dc hook 2>&1; echo "exit $?")
+again=$(printf '%s' "$hook_in" | dc hook 2>&1; echo "exit $?")
+took=$(($(date +%s) - t0))
+if [[ $said == '{"hookSpecificOutput":{"hookEventName":"PostToolUseFailure","additionalContext":"dev-cache: the cache disk \"devcache\" was detached without eject; dev-cache noticed it at '*'fix nothing."}}'$'\n''exit 0' ]] &&
+    [[ $again == "exit 0" ]] && ((took <= 5)); then
+    pass "agent hook tells the detach once (${took}s)"
+else
+    fail "agent hook" "first: $said; again: $again; took ${took}s"
 fi
 # 2d. The LaunchAgent's runs leave Agent Watch's state file, which tells the
 #     detach and its recovery; `adapter describe` answers at once and finds
@@ -768,6 +781,29 @@ else
     fail "no recovery after stopping a reader" "link $(link), recoveries $(recoveries) (was $seen)"
 fi
 rm -f "$external/go-build/read-held"
+
+# 7c'. A plain eject does not wait for a Go command that holds no file on
+#      the volume, and the agent hook then names it. A copy of sleep named go
+#      stands in: a real build would hold files there now and then.
+cp /bin/sleep "$work/fake/go"
+"$work/fake/go" 300 &
+fake_go=$!
+sleep 1
+out=$(dc eject 2>&1)
+code=$?
+said=$(printf '%s' "$hook_in" | dc hook 2>&1)
+if ((code == 0)) && ! [[ -e /Volumes/devcache ]] && link_is "$local_target" &&
+    [[ $(event_field crossed_off.processes.0.name) == go ]] &&
+    [[ $said == *'~/dev-cache left the cache disk \"devcache\" for an eject at '*' while these Go commands ran: \"go\" ('"$fake_go"'). If one of yours failed then or later'* ]]; then
+    pass "agent hook names the Go command a plain eject moved the link under"
+else
+    fail "agent hook after a plain eject under a Go command" "code $code, link $(link), crossed_off $(event_field crossed_off.processes.0.name): $out; hook: $said"
+fi
+kill "$fake_go" 2>/dev/null
+wait "$fake_go" 2>/dev/null
+detach
+attach "$work/main"
+wait_for 150 link_is "$external" >/dev/null || fail "link back after the eject under a Go command" "link $(link)"
 
 # 7d. switch --force moves the link onto the volume over Cargo builds that
 #     the LaunchAgent's switch waits for, stops them, and leaves a Go

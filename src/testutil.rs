@@ -276,6 +276,8 @@ pub struct FakeSys {
     pub go_file: RefCell<BTreeMap<String, String>>,
     /// Values `go env` prints when the env file has none.
     pub go_defaults: BTreeMap<String, String>,
+    /// How long telling the time of day takes, really slept.
+    pub clock_takes: Cell<Duration>,
     /// `launchctl` environment.
     pub launchctl: RefCell<BTreeMap<String, String>>,
     /// Whether the agent is loaded.
@@ -442,6 +444,17 @@ pub struct FakeSys {
     pub git_stalls: Cell<bool>,
 }
 
+/// This process, as `ps` lists it.
+fn own_process() -> ProcInfo {
+    ProcInfo {
+        pid: 10,
+        ppid: 9,
+        uid: 501,
+        started_at: 1_000_010,
+        path: "/usr/local/bin/dev-cache".to_owned(),
+    }
+}
+
 impl FakeSys {
     /// The probe a hung mount leaves, started now.
     pub fn hung_probe(&self) -> Probe {
@@ -466,6 +479,7 @@ impl FakeSys {
             on_sleep: RefCell::default(),
             go_file: RefCell::default(),
             go_defaults,
+            clock_takes: Cell::new(Duration::ZERO),
             launchctl: RefCell::default(),
             loaded: Cell::new(false),
             agent_program: RefCell::default(),
@@ -482,13 +496,7 @@ impl FakeSys {
             unmount_error: RefCell::default(),
             unmounted: RefCell::default(),
             forced: RefCell::default(),
-            table: RefCell::new(vec![ProcInfo {
-                pid: 10,
-                ppid: 9,
-                uid: 501,
-                started_at: 1_000_010,
-                path: "/usr/local/bin/dev-cache".to_owned(),
-            }]),
+            table: RefCell::new(vec![own_process()]),
             table_error: RefCell::default(),
             table_changes: RefCell::default(),
             table_reads: Cell::new(0),
@@ -999,7 +1007,12 @@ impl Sys for FakeSys {
     fn process_age(&self, _pid: u32) -> Option<Duration> {
         self.age.get()
     }
-    fn local_clock(&self, secs: i64) -> Option<String> {
+    fn local_clock_within(&self, secs: i64, limit: Duration) -> Option<String> {
+        let takes = self.clock_takes.get();
+        std::thread::sleep(takes.min(limit));
+        if takes > limit {
+            return None;
+        }
         // UTC stands for the Mac's own zone.
         let day = secs.rem_euclid(86_400);
         Some(format!(

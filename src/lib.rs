@@ -16,6 +16,7 @@ pub mod events;
 pub mod force;
 pub mod fs;
 pub mod goenv;
+pub mod hook;
 pub mod json;
 pub mod lock;
 pub mod ops;
@@ -43,6 +44,9 @@ mod testutil;
 pub fn run_main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        // The agent hook: first, so that nothing else runs before it, and
+        // whatever follows the word, since it must never fail the agent.
+        [hook, ..] if hook == hook::ARG => return hook::main(),
         [probe, mount] if probe == sys::PROBE_ARG => {
             volume::answer_probe(std::path::Path::new(mount));
             return ExitCode::SUCCESS;

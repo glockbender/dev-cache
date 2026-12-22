@@ -282,6 +282,13 @@ impl Paths {
         self.state_dir().join("swiftpm-failed.json")
     }
 
+    /// Which packages' folders could not be made at the last try, by
+    /// target (see `swiftpm::ensure_folders`).
+    #[must_use]
+    pub fn swiftpm_folders_failed_file(&self) -> PathBuf {
+        self.state_dir().join("swiftpm-folders-failed.json")
+    }
+
     /// The step log.
     #[must_use]
     pub fn log_file(&self) -> PathBuf {

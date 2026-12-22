@@ -12,6 +12,7 @@
 //! [`crate::access`]).
 
 mod cancel;
+mod cap;
 mod run;
 pub mod state;
 mod token;
@@ -194,6 +195,8 @@ pub(crate) fn run_with_output(
     emit: impl FnOnce(&[Json]),
 ) -> Output {
     let (get, fs) = (env.get, env.fs);
+    // Every line within the contract's 64 KB, as it comes.
+    let progress = &|line: &Json| progress(&cap::line(line.clone()));
     // Agent Watch can send SIGTERM when cancel finds no registration.
     let ((end, text, mut lines), _watch) = match parse(args) {
         Err((end, text)) => ((end, text, Vec::new()), None),
@@ -208,6 +211,7 @@ pub(crate) fn run_with_output(
         Ok(Command::Cancel { pid }) => (cancel::cancel(env, pid), None),
     };
     lines.push(end.result(&text));
+    let lines: Vec<Json> = lines.into_iter().map(cap::line).collect();
     emit(&lines);
     Output {
         lines,

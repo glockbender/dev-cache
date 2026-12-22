@@ -2095,3 +2095,81 @@ fn a_cancelled_grant_access_before_setup_leaves_the_state_file_absent() {
     assert!(!paths.state_file().exists());
     assert!(!paths.access_file().exists());
 }
+
+/// Each line within the contract's 64 KB, its newline included.
+fn within_the_cap(lines: &[Json]) {
+    for line in lines {
+        let size = line.to_line().len() + 1;
+        assert!(
+            size <= 64 * 1024,
+            "{size}: {}",
+            field(line, "type").unwrap_or("")
+        );
+    }
+}
+
+#[test]
+fn status_prints_a_state_file_too_long_for_a_line_within_it() {
+    let (w, paths) = set_up();
+    // As an older dev-cache could leave it: 100 KB of holders.
+    let list: Vec<Json> = (0..50)
+        .map(|pid| {
+            Json::obj([
+                ("pid", Json::Int(pid)),
+                ("path", Json::str("/y/".repeat(700))),
+            ])
+        })
+        .collect();
+    let doc = Json::obj([
+        (
+            "status",
+            Json::obj([("line", Json::str("Caches: devcache"))]),
+        ),
+        (
+            "held_by",
+            Json::obj([("reason", Json::str("switch")), ("list", Json::Arr(list))]),
+        ),
+    ]);
+    std::fs::create_dir_all(paths.state_dir()).unwrap();
+    std::fs::write(paths.adapter_state_file(), doc.to_pretty()).unwrap();
+    let out = w.run(&["status", "--json", "--contract", "1"]);
+    assert_eq!(out.exit_code, 0);
+    within_the_cap(&out.lines);
+    let state = out.lines[0].get("state").unwrap();
+    assert_eq!(
+        state
+            .get("status")
+            .and_then(|s| s.get("line"))
+            .and_then(Json::as_str),
+        Some("Caches: devcache")
+    );
+}
+
+#[test]
+fn a_lock_holder_with_a_long_command_line_is_told_within_the_cap() {
+    let (w, paths) = set_up();
+    // A command whose name takes 100 KB on the line: a character JSON
+    // escapes to six bytes, 17,000 times.
+    let long = "\u{1}".repeat(17_000);
+    held_by(&paths, &[&long]);
+    let lock = flock(&paths);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(lock);
+    });
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let told = std::cell::RefCell::new(Vec::new());
+    let out = w.run_in(&EJECT, &RealFs, &sys, &|line| {
+        told.borrow_mut().push(line.clone());
+    });
+    release.join().unwrap();
+    let told = told.borrow();
+    assert_eq!(told.len(), 1, "{told:?}");
+    within_the_cap(&told);
+    within_the_cap(&out.lines);
+    assert!(
+        field(&told[0], "text")
+            .unwrap()
+            .starts_with("Waiting for another dev-cache run")
+    );
+}

@@ -1001,3 +1001,44 @@ fn eject_is_offered_as_the_last_switch_found_the_volume() {
         Json::obj([("id", Json::str("doctor")), ("enabled", Json::Bool(true))])
     );
 }
+
+#[test]
+fn the_file_stays_within_the_64_kb_agent_watch_reads() {
+    let w = World::new();
+    // 50 holders, each holding a file by a path of 1,800 bytes: about
+    // 100 KB as the file is written.
+    let holder = |pid: u32| Holding {
+        proc: Proc {
+            pid,
+            name: "vim".into(),
+        },
+        started_at: T0,
+        mode: Mode::Write,
+        path: Some(PathBuf::from("/x/".repeat(600))),
+        stoppable: false,
+        folder: None,
+        started_by: None,
+        started: Vec::new(),
+    };
+    w.write(&Update {
+        held_by: Some(Held::By {
+            reason: "switch",
+            list: (1..=50).map(holder).collect(),
+            lsof_failed: None,
+        }),
+        ..Update::default()
+    });
+    let text = std::fs::read_to_string(w.paths.adapter_state_file()).unwrap();
+    assert!(text.len() <= 64 * 1024, "{}", text.len());
+    let list = w.at_path(&["held_by", "list"]);
+    let list = list.as_array().unwrap();
+    // Whole holders went from the end; those kept are as they were.
+    assert!((10..50).contains(&list.len()), "{}", list.len());
+    assert_eq!(list.first(), Some(&holder(1).to_json()));
+    assert_eq!(
+        list.last(),
+        Some(&holder(u32::try_from(list.len()).unwrap()).to_json())
+    );
+    // The rest of the file is whole.
+    assert_eq!(w.at_path(&["held_by", "reason"]).as_str(), Some("switch"));
+}

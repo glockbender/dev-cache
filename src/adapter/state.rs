@@ -154,10 +154,12 @@ fn read(ctx: &Ctx<'_>) -> Option<Json> {
 
 fn save(ctx: &Ctx<'_>, doc: &Json) -> bool {
     let file = ctx.paths.adapter_state_file();
+    // Agent Watch reads no more than 64 KB of it.
+    let text = super::cap::state_file(doc.clone()).to_pretty();
     let written = ctx
         .fs
         .create_dir_all(&ctx.paths.state_dir())
-        .and_then(|()| ctx.fs.write_atomic(&file, doc.to_pretty().as_bytes()));
+        .and_then(|()| ctx.fs.write_atomic(&file, text.as_bytes()));
     if let Err(e) = written {
         ctx.log(&format!("could not write {}: {e}", file.display()));
         return false;

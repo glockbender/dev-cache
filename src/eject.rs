@@ -54,18 +54,14 @@ pub(crate) type Tell<'a> = &'a dyn Fn(&[Holding]);
 const FORCE: &str = "eject --force";
 
 /// The least time from the end of one listing of whom the waits wait for
-/// to the start of the next: a listing is a `ps`, and for open files an
-/// `lsof`, each up to 10 s on a loaded Mac, and must not keep a cancel
-/// waiting at each look.
+/// to the start of the next, and from the start of one to the waits'
+/// deadline. A listing is a `ps`, and for open files an `lsof`, each up to
+/// 10 s on a loaded Mac: it must not keep a cancel waiting at each look.
+/// The deadline is not kept free of their worst case (10 s, 20 s), which
+/// the refusal's own `ps` and `lsof` after it share: in a 30 s wait, that
+/// would print no change in its last 10 to 20 s, though both take well
+/// under a second on a Mac that is not loaded.
 const LIST_EVERY: Duration = Duration::from_secs(5);
-
-/// The longest a listing of the builds eject waits for takes: one `ps`.
-/// None starts closer to the waits' deadline, which it would push out.
-const LIST_BUILDS: Duration = crate::sys::PS_TIMEOUT;
-
-/// [`LIST_BUILDS`] for the open files eject waits for: a `ps`, then an
-/// `lsof`.
-const LIST_OPEN: Duration = crate::sys::PS_TIMEOUT.saturating_add(crate::sys::LSOF_TIMEOUT);
 
 /// What the waits told last, so that they tell again only once the
 /// processes they wait for change: telling costs a `ps`, and for open
@@ -88,15 +84,15 @@ impl<'a> Watch<'a> {
 
     /// Tells the holders `list` names when `procs` are not those told
     /// last; none when there are none, at once. A listing starts only
-    /// [`LIST_EVERY`] after the last one ended, and only if, taking up to
-    /// `takes`, it ends before the waits' `deadline`: a change meanwhile is
-    /// told at a later look, or by the refusal. Cancelled, it tells nothing:
-    /// no `ps` or `lsof` to wait for after a cancel.
+    /// [`LIST_EVERY`] after the last one ended and before the waits'
+    /// `deadline`: a change meanwhile is told at a later look, or by the
+    /// refusal. Cancelled, it tells nothing: no `ps` or `lsof` to wait for
+    /// after a cancel.
     fn saw(
         &mut self,
         ctx: &Ctx<'_>,
         procs: &[Proc],
-        (deadline, takes): (SystemTime, Duration),
+        deadline: SystemTime,
         list: impl FnOnce() -> Result<Vec<Holding>>,
     ) {
         let Some(tell) = self.tell else {
@@ -113,7 +109,7 @@ impl<'a> Watch<'a> {
         }
         let now = ctx.sys.now();
         let soon = |at: SystemTime| now < at + LIST_EVERY;
-        if self.listed_at.is_some_and(soon) || now + takes > deadline {
+        if self.listed_at.is_some_and(soon) || now + LIST_EVERY > deadline {
             return;
         }
         self.pids = Some(pids);
@@ -540,7 +536,7 @@ fn eject_watched(
     let mut forced = Detail::default();
     if on_volume && !names.is_empty() {
         let mut builds = switch::watch_builds(ctx, &names, &external, deadline, &mut |busy| {
-            watch.saw(ctx, busy, (deadline, LIST_BUILDS), || building(ctx, busy));
+            watch.saw(ctx, busy, deadline, || building(ctx, busy));
         })?;
         // Stopped, the builds no longer mix outputs; the link then moves.
         // What else holds the volume is stopped with them, in one list to
@@ -924,7 +920,7 @@ fn wait_for_open(
         let open = ctx.sys.open_files_under(&[mount], &[])?;
         // The holders shown are gone: told so as the eject goes on.
         if open.is_empty() {
-            watch.saw(ctx, &open, (deadline, LIST_OPEN), || Ok(Vec::new()));
+            watch.saw(ctx, &open, deadline, || Ok(Vec::new()));
         }
         // A cancelled command waits no longer, as at the deadline.
         if open.is_empty() || ctx.sys.now() >= deadline || ctx.sys.cancelled() {
@@ -932,7 +928,7 @@ fn wait_for_open(
         }
         // Named by a survey of their own: what decides the wait stays the
         // list of open files.
-        watch.saw(ctx, &open, (deadline, LIST_OPEN), || waited_for(ctx, mount));
+        watch.saw(ctx, &open, deadline, || waited_for(ctx, mount));
         ctx.sys.sleep(POLL);
     }
 }
@@ -1418,7 +1414,7 @@ mod tests {
                 .collect())
         };
         let (cargo, go, sh) = ([proc(7, "cargo")], [proc(30, "go")], [proc(40, "sh")]);
-        let far = (w.sys.now.get() + Duration::from_secs(3600), LIST_OPEN);
+        let far = w.sys.now.get() + Duration::from_secs(3600);
         let later = || w.sys.now.set(w.sys.now.get() + LIST_EVERY);
         let mut watch = Watch::new(Some(&tell));
         watch.saw(&ctx, &cargo, far, || list(&cargo));
@@ -1429,7 +1425,7 @@ mod tests {
         later();
         // A slow one: the next waits from its end, not its start.
         watch.saw(&ctx, &go, far, || {
-            w.sys.now.set(w.sys.now.get() + LIST_OPEN);
+            w.sys.now.set(w.sys.now.get() + 2 * LIST_EVERY);
             list(&go)
         });
         watch.saw(&ctx, &sh, far, || {
@@ -1442,11 +1438,9 @@ mod tests {
         // A listing that fails is logged and tells nothing.
         watch.saw(&ctx, &cargo, far, || Err(Error::new("ps: status 1")));
         later();
-        // None that could end past the deadline, taking as long as it may.
-        let near = w.sys.now.get() + LIST_OPEN - Duration::from_secs(1);
-        watch.saw(&ctx, &go, (near, LIST_OPEN), || {
-            panic!("listed near the deadline")
-        });
+        // None close to the deadline.
+        let near = w.sys.now.get() + LIST_EVERY - Duration::from_secs(1);
+        watch.saw(&ctx, &go, near, || panic!("listed near the deadline"));
         // One a cancel cut short is no failure.
         watch.saw(&ctx, &sh, far, || {
             w.sys.cancel_from.set(Some(0));

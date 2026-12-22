@@ -244,31 +244,92 @@ impl Registry {
 
 /// Creates the folder of every recorded package in `target`.
 ///
-/// So no link leads nowhere once `~/dev-cache` points there. A record that cannot
-/// be read is logged and skipped: it must not hold up a switch.
+/// So no link leads nowhere once `~/dev-cache` points there. A record that
+/// cannot be read and a folder that cannot be made are logged and skipped:
+/// neither may keep `~/dev-cache` from following the volume. The builds of
+/// a package without its folder fail until it is made, and doctor names it.
 ///
 /// # Errors
-/// When a folder cannot be created.
+/// None now; the callers' other folders have some.
 pub fn ensure_folders(ctx: &Ctx<'_>, target: &Path, state: &State) -> Result<()> {
     if !state.tools.contains_key(TOOL) {
         return Ok(());
     }
-    let registry = match Registry::load(ctx.fs, &ctx.paths) {
-        Ok(r) => r,
-        Err(e) => {
-            ctx.log(&format!("swiftpm: {}", e.message()));
-            return Ok(());
-        }
+    let failed: Vec<String> = match Registry::load(ctx.fs, &ctx.paths) {
+        Ok(r) => r
+            .packages
+            .iter()
+            .filter_map(|p| {
+                let made = ctx.mkdir(&target.join(TOOL).join(folder_name(p)));
+                made.err().map(|e| e.message().to_owned())
+            })
+            .collect(),
+        Err(e) => vec![e.message().to_owned()],
     };
-    // Logged, not returned: one folder that cannot be made must not keep
-    // `~/dev-cache` from following the volume. Its builds fail until it is
-    // made, and doctor names it.
-    for package in &registry.packages {
-        if let Err(e) = ctx.mkdir(&target.join(TOOL).join(folder_name(package))) {
-            ctx.log(&format!("swiftpm: {}", e.message()));
-        }
-    }
+    log_folders(ctx, target, failed);
     Ok(())
+}
+
+/// Logs what [`ensure_folders`] could not do in `target`, only when it
+/// differs from the last try there: the LaunchAgent tries every minute.
+fn log_folders(ctx: &Ctx<'_>, target: &Path, failed: Vec<String>) {
+    let file = ctx.paths.swiftpm_folders_failed_file();
+    // A file that cannot be read reads as none: logged once more.
+    let mut logged: Vec<(String, Json)> = match ctx
+        .fs
+        .read_to_string(&file)
+        .ok()
+        .and_then(|t| Json::parse(&t).ok())
+    {
+        Some(Json::Obj(pairs)) => pairs,
+        _ => Vec::new(),
+    };
+    let key = target.display().to_string();
+    let before = logged
+        .iter()
+        .position(|(t, _)| *t == key)
+        .and_then(|i| strings(&logged.remove(i).1))
+        .unwrap_or_default();
+    if failed == before {
+        return;
+    }
+    for line in failed.iter().filter(|l| !before.contains(l)) {
+        ctx.log(&format!("swiftpm: {line}"));
+    }
+    if failed.is_empty() {
+        ctx.log(&format!("swiftpm: every package has its folder in {key}"));
+    } else {
+        let lines = failed.into_iter().map(Json::Str).collect();
+        logged.push((key, Json::Arr(lines)));
+    }
+    let saved = if logged.is_empty() {
+        remove_if_there(ctx, &file)
+    } else {
+        ctx.fs
+            .write_atomic(&file, Json::Obj(logged).to_pretty().as_bytes())
+            .map_err(|e| Error::io("write", &file, &e))
+    };
+    if let Err(e) = saved {
+        ctx.log(&format!(
+            "swiftpm: {}; the folders that fail are logged again next time",
+            e.message()
+        ));
+    }
+}
+
+/// The strings of a JSON array of strings.
+fn strings(json: &Json) -> Option<Vec<String>> {
+    json.as_array()?
+        .iter()
+        .map(|l| l.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn remove_if_there(ctx: &Ctx<'_>, file: &Path) -> Result<()> {
+    match ctx.fs.remove_file(file) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::io("remove", file, &e)),
+        _ => Ok(()),
+    }
 }
 
 /// What became of one package's `.build`.
@@ -845,22 +906,14 @@ pub fn log_lines(ctx: &Ctx<'_>, swept: &Sweep) -> Vec<String> {
         .read_to_string(&file)
         .ok()
         .and_then(|t| Json::parse(&t).ok())
-        .and_then(|j| {
-            j.as_array()?
-                .iter()
-                .map(|l| l.as_str().map(str::to_owned))
-                .collect()
-        })
+        .and_then(|j| strings(&j))
         .unwrap_or_default();
     if failed == logged {
         return lines;
     }
     let saved = if failed.is_empty() {
         lines.push("swiftpm: nothing fails any more".to_owned());
-        match ctx.fs.remove_file(&file) {
-            Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::io("remove", &file, &e)),
-            _ => Ok(()),
-        }
+        remove_if_there(ctx, &file)
     } else {
         lines.extend(failed.iter().cloned());
         let json = Json::Arr(failed.into_iter().map(Json::Str).collect());
@@ -1223,13 +1276,8 @@ pub fn unlink_all(ctx: &Ctx<'_>) -> Result<Vec<PathBuf>> {
     }
     registry.repos.clear();
     registry.save(ctx.fs, &ctx.paths)?;
-    let failed = ctx.paths.swiftpm_failed_file();
-    match ctx.fs.remove_file(&failed) {
-        Err(e) if e.kind() != ErrorKind::NotFound => {
-            return Err(Error::io("remove", &failed, &e));
-        }
-        _ => {}
-    }
+    remove_if_there(ctx, &ctx.paths.swiftpm_failed_file())?;
+    remove_if_there(ctx, &ctx.paths.swiftpm_folders_failed_file())?;
     if !unreachable.is_empty() {
         return Err(Error::new(format!(
             "{}; run it again once they can be read",

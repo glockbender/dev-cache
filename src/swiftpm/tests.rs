@@ -267,6 +267,63 @@ fn folders_of_recorded_packages_are_made_in_any_target() {
 }
 
 #[test]
+fn a_folder_that_cannot_be_made_is_logged_once_until_that_changes() {
+    let w = World::new();
+    let a = w.package("a");
+    let reg = Registry {
+        packages: vec![a.clone()],
+        ..Default::default()
+    };
+    reg.save(&RealFs, &w.paths).unwrap();
+    let local = w.dir.path().join("one");
+    let volume = w.dir.path().join("two");
+    // An agent's run: the local folder, then the volume's.
+    let run = || {
+        let before = log_text(&w).lines().count();
+        for target in [&local, &volume] {
+            ensure_folders(&w.ctx(), target, &state(true)).unwrap();
+        }
+        let log = log_text(&w);
+        log.lines()
+            .skip(before)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert!(run().is_empty());
+    // A file where the tool's folder goes, in one target only.
+    fs::remove_dir_all(&local).unwrap();
+    fs::create_dir(&local).unwrap();
+    fs::write(local.join(TOOL), "x").unwrap();
+    let said = run();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains(&folder_name(&a)), "{said:?}");
+    assert!(run().is_empty(), "the same failure again");
+    fs::remove_file(local.join(TOOL)).unwrap();
+    let said = run();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("every package has its folder in"));
+    assert!(!w.paths.swiftpm_folders_failed_file().exists());
+    // A record that cannot be read, the same way.
+    fs::write(w.paths.swiftpm_file(), "{").unwrap();
+    assert_eq!(run().len(), 2, "once for each target");
+    assert!(run().is_empty());
+    // What was logged cannot be written: that is logged, and tried again.
+    fs::remove_file(w.paths.swiftpm_folders_failed_file()).unwrap();
+    let fail_fs = FailFs(Steps::failing_at(0));
+    ensure_folders(&w.ctx_with(&fail_fs), &local, &state(true)).unwrap();
+    assert!(log_text(&w).contains("are logged again next time"));
+    assert_eq!(run().len(), 2);
+    // `disable` forgets it with the rest.
+    reg.save(&RealFs, &w.paths).unwrap();
+    unlink_all(&w.ctx()).unwrap();
+    assert!(!w.paths.swiftpm_folders_failed_file().exists());
+}
+
+fn log_text(w: &World) -> String {
+    fs::read_to_string(w.paths.log_file()).unwrap_or_default()
+}
+
+#[test]
 fn the_record_round_trips_and_an_empty_one_is_removed() {
     let w = World::new();
     assert_eq!(w.registry(), Registry::default());

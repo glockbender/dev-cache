@@ -57,10 +57,14 @@ const FORCE: &str = "eject --force";
 /// to the start of the next, and from the start of one to the waits'
 /// deadline. A listing is a `ps`, and for open files an `lsof`, each up to
 /// 10 s on a loaded Mac: it must not keep a cancel waiting at each look.
-/// The deadline is not kept free of their worst case (10 s, 20 s), which
-/// the refusal's own `ps` and `lsof` after it share: in a 30 s wait, that
-/// would print no change in its last 10 to 20 s, though both take well
-/// under a second on a Mac that is not loaded.
+/// The deadline is not kept free of a listing's worst case (10 s for the
+/// builds, 20 s for open files): one begun 5 s before it can end 15 s
+/// after it, then the last look runs its own `lsof`, and the refusal its
+/// own full `ps` and `lsof`, up to 20 s more, all with the lock held. For
+/// open files the eject can so end about 35 s after its deadline instead
+/// of about 20 s, plus that last `lsof`. A margin of the worst case would
+/// instead print no change in the last 10 to 20 s of a 30 s wait, and both
+/// commands take well under a second on a Mac that is not loaded.
 const LIST_EVERY: Duration = Duration::from_secs(5);
 
 /// What the waits told last, so that they tell again only once the

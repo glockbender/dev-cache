@@ -191,17 +191,48 @@ pub fn remove(ctx: &Ctx<'_>) {
 pub fn held_after(ctx: &Ctx<'_>, state: &State, s: &Switch) -> Held {
     let names = switch::writers(state);
     if let Outcome::Deferred(busy) = &s.outcome {
+        // Go's commands hold the switch only through a file they write on
+        // the volume before its recovery: told by that file, not as running.
+        let awaited = switch::awaited_writers(state);
         let mut looked = vec![ctx.paths.local_target()];
         if let (true, Volume::Ready { mount, .. }) = (s.recovery_waits, &s.volume) {
             looked.push(Paths::external_target(mount));
         }
+        // A refused forced switch already surveyed its holders: no lsof
+        // for those, which it may not run without a recovery owed. Of them,
+        // only what the LaunchAgent waits for holds: a build it waits for,
+        // or a process with a file there. A `go` listed for the VM it
+        // started holds nothing of its own.
+        let surveyed: &[Holding] = s.forced.as_ref().map_or(&[], |f| &f.holders);
+        let rest: Vec<Proc> = busy
+            .iter()
+            .filter(|p| !surveyed.iter().any(|h| h.proc.pid == p.pid))
+            .cloned()
+            .collect();
+        let found = holdings(ctx, &awaited, &rest, &looked);
+        let holds = |h: &&Holding| awaited.contains(&h.proc.name.as_str()) || h.path.is_some();
+        let list = busy
+            .iter()
+            .filter_map(|p| {
+                surveyed
+                    .iter()
+                    .filter(holds)
+                    .chain(&found)
+                    .find(|h| h.proc.pid == p.pid)
+                    .map(|h| Holding {
+                        stoppable: false,
+                        ..h.clone()
+                    })
+            })
+            .take(MAX_HOLDERS)
+            .collect();
         return Held::By {
             reason: if s.recovery_waits {
                 "recovery"
             } else {
                 "switch"
             },
-            list: holdings(ctx, &names, busy, &looked),
+            list,
             lsof_failed: s.lsof_failed.clone(),
         };
     }
@@ -265,6 +296,9 @@ pub(crate) fn holdings(
     procs: &[Proc],
     looked: &[PathBuf],
 ) -> Vec<Holding> {
+    if procs.is_empty() {
+        return Vec::new();
+    }
     let tool = |p: &Proc| names.contains(&p.name.as_str());
     let table = ctx.sys.process_table().unwrap_or_else(|e| {
         ctx.log(&format!("held by: {e}"));

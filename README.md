@@ -17,10 +17,10 @@ Status: implemented and tested (unit, host and VM scenarios); in use by the auth
 make install                      # build, sign with your local certificate, put it in ~/.cargo/bin
 dev-cache init                    # checklist of tools; asks before adopting the volume
 dev-cache status                  # where ~/dev-cache points and why
-dev-cache eject                   # before unplugging: wait for Cargo builds and open files, unmount
+dev-cache eject                   # before unplugging: wait for Cargo and Swift builds and open files, unmount
 dev-cache eject --force           # then stop what still holds the volume (lists it and asks; --yes skips)
 dev-cache doctor --fix            # check and repair the whole setup
-dev-cache switch --force          # move onto the attached volume now; stops Cargo builds and tart after asking
+dev-cache switch --force          # move onto the attached volume now; stops Cargo and Swift builds and tart after asking
 dev-cache prune --dry-run         # Cargo build folders with no build for 30 days (drop --dry-run to remove)
 dev-cache prune --local           # once on the volume: delete what ~/.dev-cache-local holds (asks; --yes skips)
 dev-cache enable swiftpm          # then: link the .build of every worktree of a Swift package repository
@@ -35,7 +35,7 @@ place of the disk set up before. A disk pulled without `dev-cache eject` is chec
 return, and what the caches got in the minutes before the pull is deleted,
 so builds redo it. A restart with the disk attached counts as such a pull
 once: it also deletes what the caches got after the restart until the first
-check, usually seconds, longer while a Cargo build holds it. Roll out in the
+check, usually seconds, longer while a Cargo or Swift build holds it. Roll out in the
 order from DESIGN.md: the switcher and the LaunchAgent first, then
 `go-build`, then `go-mod`, then the rest. Enabling a Go tool runs
 `go env -w`, which changes every running shell at once.
@@ -65,9 +65,11 @@ question: on 2026-12-19, `go` and Cargo builds using the volume hung for
 almost two hours. The same holds for any script launchd runs against the
 volume. dev-cache itself no longer waits: when the volume does not answer
 within 3 s, before or during a command, `~/dev-cache` points to the local
-folder, a notification says that macOS is waiting for an answer, and the
-link moves back without a recovery once it is answered. A command that was
-running then stops with an error; run it again after answering. `dev-cache doctor` warns when the program the
+folder, a notification says that macOS may be waiting for an answer or that
+the disk or the system does not answer (a busy or restarting system service
+does this too), and the link moves back without a recovery once the volume
+answers. A command that was running then stops with an error; run it again
+once the volume answers. `dev-cache doctor` warns when the program the
 LaunchAgent runs is signed ad hoc, when an agent run has lasted over a
 minute, and when the volume does not answer.
 
@@ -75,7 +77,9 @@ The LaunchAgent shows a notification when the volume is attached (or the
 switch to it waits for running builds), recovered, ejected, detached without
 eject, or does not answer. The latest events are in
 `~/Library/Application Support/dev-cache/events.json`; `dev-cache status`
-shows the last detach without eject.
+shows the last detach without eject. The switch onto the volume does not wait
+for Go: `dev-cache status` and the notification name the `go` commands that
+ran when the link moved, since one of them may fail once; rerun it.
 
 ### Agent Watch
 

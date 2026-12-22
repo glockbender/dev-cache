@@ -586,6 +586,20 @@ fn a_disk_attached_again_unnoticed_waits_for_cargo_as_switch_does_and_names_it()
         !lines.iter().any(|l| l.starts_with("not switched")),
         "{lines:?}"
     );
+    let promised = |s: &Switch| s.lines().join("\n").contains("the LaunchAgent runs it");
+    assert!(promised(&s));
+    // Stopped, no run of it follows.
+    stop_service(&w.paths);
+    let s = w.force(&never).unwrap();
+    assert!(s.forced.as_ref().unwrap().waits);
+    assert!(!promised(&s), "{:?}", s.lines());
+    assert!(
+        s.lines()
+            .iter()
+            .any(|l| l.contains("run it again once they end")),
+        "{:?}",
+        s.lines()
+    );
 }
 
 #[test]

@@ -288,7 +288,7 @@ pub fn other_copy(ctx: &Ctx<'_>) -> Option<PathBuf> {
 }
 
 /// Whether `program` is another copy than this one.
-fn is_other(ctx: &Ctx<'_>, program: &PathBuf) -> bool {
+pub(crate) fn is_other(ctx: &Ctx<'_>, program: &PathBuf) -> bool {
     std::fs::canonicalize(program).as_ref().unwrap_or(program) != &ctx.exe
 }
 

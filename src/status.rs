@@ -27,9 +27,9 @@ pub struct Status {
     pub desired: PathBuf,
     /// The volume.
     pub volume: Volume,
-    /// Why the LaunchAgent keeps off the volume, and what to do about it;
-    /// `None` with access, or while no record tells.
-    pub access: Option<String>,
+    /// Why the LaunchAgent keeps off the volume, or why that cannot be
+    /// told; `None` with access, or while no record tells.
+    pub access: Option<access::Missing>,
     /// Dirty flag, when the volume is ready.
     pub dirty: Option<bool>,
     /// Whether the disk was detached and attached again while the link
@@ -213,7 +213,10 @@ impl Status {
                 Json::Bool(self.link.as_ref() != Some(&self.desired)),
             ),
             ("volume", self.volume.to_json()),
-            ("access", Json::opt_str(self.access.clone())),
+            (
+                "access",
+                Json::opt_str(self.access.as_ref().map(|a| a.text.clone())),
+            ),
             ("dirty", self.dirty.map_or(Json::Null, Json::Bool)),
             (
                 "reattached_unnoticed",
@@ -267,16 +270,23 @@ impl Status {
                 self.desired.display(),
                 match (&self.access, &self.lsof_failed) {
                     // Off the volume, a switch needs no access.
-                    (Some(_), _) if matches!(self.volume, Volume::Ready { .. }) =>
-                        "; it waits for disk access".to_owned(),
+                    (Some(a), _) if a.keeps_off && matches!(self.volume, Volume::Ready { .. }) =>
+                        format!(
+                            "; it waits for disk access{}",
+                            if a.stopped {
+                                "; Repair or Start then moves it"
+                            } else {
+                                ""
+                            }
+                        ),
                     (_, Some(e)) => format!("; it waits until dev-cache can list open files ({e})"),
                     (_, None) => String::new(),
                 }
             ));
         }
         lines.push(format!("volume: {}", self.volume.describe()));
-        if let Some(why) = &self.access {
-            lines.push(format!("disk access: {why}"));
+        if let Some(a) = &self.access {
+            lines.push(format!("disk access: {}", a.text));
         }
         if let Some(m) = &self.moved {
             lines.push(self.moved_line(m));

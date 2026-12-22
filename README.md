@@ -76,7 +76,9 @@ answers. A command that was running then stops with an error; run it again
 once the volume answers. When a recorded answer keeps the LaunchAgent off the
 disk (access still needed, refused, or given to a dev-cache signed otherwise),
 `dev-cache status` and `dev-cache doctor` say so, with the command that asks
-again. `dev-cache doctor` also warns when the program the
+again. While the LaunchAgent is stopped (`adapter stop`), a grant alone does not
+move `~/dev-cache`: `dev-cache doctor --fix`, or `repair` or `start` of the
+adapter, then does. `dev-cache doctor` also warns when the program the
 LaunchAgent runs is signed ad hoc, when an agent run has lasted over a
 minute, and when the volume does not answer.
 

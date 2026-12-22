@@ -352,6 +352,9 @@ enum What {
     Stopped(Vec<(String, i64, Option<PathBuf>)>),
     /// The Go commands a flip onto the volume crossed.
     Crossed(Crossed),
+    /// The Go commands that ran when an eject took the link off the volume.
+    /// Whether it then unmounted, the record does not say.
+    Left(Crossed),
 }
 
 /// What the event file has to tell, oldest first.
@@ -449,6 +452,11 @@ fn found(ev: &Events) -> Vec<Found> {
         && c.tells()
     {
         add(c.at, format!("crossed:{}", c.at), What::Crossed(c));
+    }
+    if let Some(c) = ev.crossed_off.as_ref().and_then(Crossed::from_json)
+        && c.tells()
+    {
+        add(c.at, format!("left:{}", c.at), What::Left(c));
     }
     found.sort_by_key(|f| f.at);
     found
@@ -617,10 +625,22 @@ fn paragraph(f: &Found, disk: &str, clock: &Clock<'_>, cwd: Option<&Path>) -> St
                  signalled these processes to stop: {list}. {yours}"
             )
         }
-        What::Crossed(c) => {
+        What::Crossed(c) | What::Left(c) => {
             // `left_at`: the link left the volume earlier in the same run, and
             // the commands ran across either move.
-            let (lead, ran) = if c.left_at.is_some() {
+            let (lead, ran) = if matches!(f.what, What::Left(_)) {
+                // What a command found on the volume is missing from then on:
+                // one that ran then may fail later. Not said when none is
+                // named: it would excuse any later failure.
+                (
+                    format!("dev-cache: ~/dev-cache left {disk} for an eject {when}"),
+                    if c.unknown.is_some() {
+                        "then"
+                    } else {
+                        "then or later"
+                    },
+                )
+            } else if c.left_at.is_some() {
                 (
                     format!("dev-cache: ~/dev-cache left {disk} and moved back onto it {when}"),
                     "while the link moved",

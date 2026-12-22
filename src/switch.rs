@@ -1844,10 +1844,47 @@ pub(crate) fn crossed(
 pub(crate) fn note_crossed(ctx: &Ctx<'_>, crossed: &Crossed) {
     watch::guarded(|| {
         let mut ev = Events::load(ctx.fs, &ctx.paths);
+        // The move off the volume is part of this record now.
+        let left = |c: &Json| c.get("at").and_then(Json::as_i64);
+        if crossed.left_at.is_some() && ev.crossed_off.as_ref().and_then(left) == crossed.left_at {
+            ev.crossed_off = None;
+        }
         ev.crossed = Some(crossed.to_json());
         if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
             ctx.log(&format!(
                 "could not record the Go commands across the move: {e}"
+            ));
+        }
+    });
+}
+
+/// Keeps in the event file, for the agent hook, the Go commands that ran
+/// when an eject took the link off the volume, if any did. Written right
+/// after the move: the waits and the unmount that follow can be cut short.
+/// One that started after the look before the move is missing: a look after
+/// it would hold up the eject by a `ps`, for a name only.
+pub(crate) fn note_departure(ctx: &Ctx<'_>, departure: &Departure) {
+    let (mut ran, unknown) = match &departure.ran {
+        Ok(ran) => (ran.clone(), None),
+        Err(e) => (Vec::new(), Some(e.clone())),
+    };
+    ran.sort_by_key(|p| (p.started_at, p.pid));
+    let left = Crossed {
+        at: departure.at,
+        left_at: None,
+        ran,
+        unknown,
+        clock: None,
+    };
+    if !left.tells() {
+        return;
+    }
+    watch::guarded(|| {
+        let mut ev = Events::load(ctx.fs, &ctx.paths);
+        ev.crossed_off = Some(left.to_json());
+        if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
+            ctx.log(&format!(
+                "could not record the Go commands the eject's move caught: {e}"
             ));
         }
     });

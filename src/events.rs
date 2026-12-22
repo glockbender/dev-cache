@@ -183,6 +183,10 @@ pub struct Events {
     /// [`crate::switch::Crossed`]): `status` names them while the link
     /// stays where that flip put it. Like `stopped`, a field.
     pub crossed: Option<Json>,
+    /// The Go commands that ran when the latest eject took the link off the
+    /// volume, in the same form, for the agent hook. Apart from `crossed`,
+    /// which the next switch onto the volume writes over.
+    pub crossed_off: Option<Json>,
     /// The latest events, oldest first.
     pub events: Vec<Event>,
     /// What was found on disk.
@@ -215,6 +219,7 @@ impl Default for Events {
             last_hang: None,
             access_unknown: None,
             crossed: None,
+            crossed_off: None,
             events: Vec::new(),
             found: Found::Current,
         }
@@ -415,6 +420,10 @@ impl Events {
             ),
             ("crossed", self.crossed.clone().unwrap_or(Json::Null)),
             (
+                "crossed_off",
+                self.crossed_off.clone().unwrap_or(Json::Null),
+            ),
+            (
                 "events",
                 Json::Arr(self.events.iter().map(Event::to_json).collect()),
             ),
@@ -474,6 +483,10 @@ impl Events {
                 .filter(|s| **s != Json::Null)
                 .cloned(),
             crossed: json.get("crossed").filter(|s| **s != Json::Null).cloned(),
+            crossed_off: json
+                .get("crossed_off")
+                .filter(|s| **s != Json::Null)
+                .cloned(),
             events,
             found: Found::Current,
         })

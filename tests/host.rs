@@ -161,6 +161,8 @@ impl World {
             go_dir,
             images: Vec::new(),
         };
+        // Short, so that each hang does not cost its full 20 s.
+        fs::write(world.sandbox.join("patience"), "3 8").unwrap();
         // Containment check before anything can write a Go setting.
         let goenv = world.go(&["env", "GOENV"]);
         assert!(
@@ -541,6 +543,41 @@ fn a_volume_that_does_not_answer_is_left_and_taken_back_without_recovery() {
     let shown = fs::read_to_string(w.sandbox.join("notifications")).unwrap();
     assert!(shown.contains("does not answer"), "{shown}");
     assert!(shown.contains("answers again"), "{shown}");
+}
+
+#[test]
+fn while_the_whole_mac_is_slow_the_link_stays_on_the_volume() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    let there = mount.join("dev-cache");
+
+    // Every probe hangs, the internal disk's too.
+    let slow = w.sandbox.join("mac-is-slow");
+    fs::write(&slow, "").unwrap();
+    let run = w.ok(&["agent"]);
+    assert_eq!(s(&run, &["switch", "volume", "state"]), "slow");
+    assert_eq!(s(&run, &["switch", "outcome"]), "unchanged");
+    assert_eq!(w.link(), there);
+    assert_eq!(events(&w).get("hang"), Some(&Json::Null));
+    assert!(events(&w).get("slow").unwrap().get("since").is_some());
+
+    // Over: nothing was moved, and nothing is told.
+    fs::remove_file(&slow).unwrap();
+    let run = w.ok(&["agent"]);
+    assert_eq!(s(&run, &["switch", "outcome"]), "unchanged");
+    assert_eq!(events(&w).get("slow"), Some(&Json::Null));
+
+    // Lasting past the limit, it is left all the same.
+    fs::write(&slow, "").unwrap();
+    for _ in 0..2 {
+        w.ok(&["agent"]);
+        assert_eq!(w.link(), there);
+    }
+    let run = w.ok(&["agent"]);
+    assert_eq!(s(&run, &["switch", "volume", "state"]), "hung");
+    assert_eq!(w.link(), w.local());
 }
 
 /// Pauses the next run once its probe found the volume, and makes the

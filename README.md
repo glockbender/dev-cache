@@ -65,9 +65,10 @@ for that run when the volume is attached: click Allow if macOS asks. Until
 someone answers, other programs' access to the volume waits behind the same
 question: on 2026-12-19, `go` and Cargo builds using the volume hung for
 almost two hours. The same holds for any script launchd runs against the
-volume. dev-cache itself no longer waits: when the volume does not answer
-within 3 s, before or during a command, `~/dev-cache` points to the local
-folder, a notification says that macOS may be waiting for an answer or that
+volume. dev-cache itself no longer waits: when the volume does not answer for
+20 s while the internal disk does, before or during a command, `~/dev-cache`
+points to the local folder (while the whole Mac is slow it stays on the
+volume, for up to about two minutes), a notification says that macOS may be waiting for an answer or that
 the disk or the system does not answer (a busy or restarting system service
 does this too), and the link moves back without a recovery once the volume
 answers. A command that was running then stops with an error; run it again

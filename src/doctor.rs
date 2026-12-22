@@ -188,6 +188,7 @@ pub fn repair_locked(ctx: &Ctx<'_>, by: switch::By, stop: &dyn Fn() -> bool) -> 
         switch::By::Agent => switch::run_for_agent(ctx, &state)?,
         switch::By::Terminal => switch::run_locked(ctx, &state, Duration::ZERO)?,
     };
+    s.settled()?;
     if s.outcome == switch::Outcome::Flipped {
         fixed.push(format!("~/dev-cache now points to {}", s.to.display()));
     }
@@ -335,6 +336,12 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
             Level::Warn,
             format!("~/dev-cache -> {}, left as it is", p.display()),
         ),
+        // Not left yet: the volume line says why.
+        Ok(Some(p)) if stays_on_silent(&volume, p) => check(
+            "link",
+            Level::Warn,
+            format!("~/dev-cache -> {}", p.display()),
+        ),
         Ok(Some(p)) if *p == local => check(
             "link",
             Level::Warn,
@@ -353,6 +360,19 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
     out.push(match &volume {
         Volume::Ready { .. } => check("volume", Level::Ok, volume.describe()),
         Volume::Absent => check("volume", Level::Ok, "not attached; using the local folder"),
+        Volume::Hung { .. } if matches!(&link, Ok(Some(p)) if stays_on_silent(&volume, p)) => {
+            check(
+                "volume",
+                Level::Warn,
+                format!(
+                    "{}. Answer a disk access prompt if one is on screen. ~/dev-cache still \
+                     points to it: the LaunchAgent's next run, or `dev-cache switch`, \
+                     moves it to the local folder once it is clear that the disk, not the whole \
+                     Mac, is slow",
+                    volume.describe()
+                ),
+            )
+        }
         Volume::Hung { .. } => check(
             "volume",
             Level::Warn,
@@ -371,6 +391,12 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
         out.extend(recovery_check(ctx, state, mount, link.as_deref()));
     }
     out
+}
+
+/// Whether the link, at `link`, still points into a volume that does not
+/// answer: a switch takes longer than a check to leave it.
+fn stays_on_silent(volume: &Volume, link: &Path) -> bool {
+    matches!(volume, Volume::Hung { mount, .. } if link == crate::paths::Paths::external_target(mount))
 }
 
 /// Why the link stays local with the volume attached: what the switch

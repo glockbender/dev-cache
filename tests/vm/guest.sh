@@ -1187,6 +1187,11 @@ done
 detach
 rollback "at the end"
 
+# The VM goes with its log: whether a slow host held a probe up, and what
+# dev-cache made of it.
+echo
+echo "looks at a silent volume and tools that ran out of time (none is best):"
+grep -E 'has not answered|did not answer|answered after all|stopped answering|does not answer|did not end within' "$log_file" || echo "  none"
 echo
 echo "${#passed[@]} passed, ${#failed[@]} failed"
 # macOS bash 3.2 treats an empty array as unset under set -u.

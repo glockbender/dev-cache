@@ -28,6 +28,7 @@ use crate::events::{self, Events, Hang, Kind};
 use crate::json::Json;
 use crate::lock;
 use crate::paths::{DIRTY_NAME, Paths};
+use crate::patience;
 use crate::recovery;
 use crate::state::State;
 use crate::sys::{Attachment, Proc, ProcInfo};
@@ -275,6 +276,21 @@ impl Crossed {
 }
 
 impl Switch {
+    /// For a caller that goes on to what is behind the link.
+    ///
+    /// # Errors
+    /// When the link stays on a volume that has not answered: going on would
+    /// block on it. A cancelled look is no error: the caller sees the cancel.
+    pub fn settled(&self) -> Result<()> {
+        match &self.volume {
+            Volume::Slow { probe: Some(_), .. } => Err(Error::new(format!(
+                "stopped before the rest: {}. Run this again once the Mac is less busy",
+                self.volume.describe()
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// The JSON form.
     #[must_use]
     pub fn to_json(&self) -> Json {
@@ -1268,12 +1284,7 @@ fn reach(ctx: &Ctx<'_>, state: &State, by: By) -> Result<Volume> {
             // failing, must not keep it from leaving a volume this run
             // may block on.
             watch::WATCH.may_reach();
-            Ok(volume::probe(
-                ctx.fs,
-                ctx.sys,
-                &ctx.paths,
-                state.volume_uuid.as_deref(),
-            ))
+            Ok(volume::probe_to_switch(ctx, state.volume_uuid.as_deref()))
         }
         // macOS would ask the LaunchAgent, maybe with nobody at the Mac:
         // nothing of the volume is touched, and the link goes local.
@@ -1347,6 +1358,13 @@ fn holders(ctx: &Ctx<'_>, procs: &[Proc]) -> String {
 /// a minute later, a volume still not answering) is not an event. Failures
 /// are logged: the switch itself is done.
 pub fn note(ctx: &Ctx<'_>, s: &Switch, by: By) {
+    if let Volume::Slow { mount, probe } = &s.volume {
+        // Nothing changed: no event, and the situation stays what it was.
+        if let Some(probe) = probe {
+            watch::guarded(|| patience::note(ctx, mount, *probe));
+        }
+        return;
+    }
     // Asked before the guarded section, which holds the watcher's lock.
     let left = match &s.volume {
         Volume::Hung { mount, .. } => watch::WATCH.has_left(mount),
@@ -1365,6 +1383,7 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool, by: By) {
     }
     let now = events::secs(ctx.sys.now());
     let name = ctx.paths.volume_name().to_owned();
+    ev.slow = None;
     let situation = match &s.volume {
         Volume::Hung { mount, probe } => {
             if let Some(h) = &mut ev.hang {
@@ -1667,7 +1686,8 @@ fn apply_with(
     // Refused by macOS although the gate let the switch look: the link
     // stays, as a denial recorded wrongly would cost a recovery on the way
     // back. Only grant-access records `denied`.
-    if let (Volume::Denied { .. }, Some(at)) = (&result.volume, &from) {
+    // Nor does it move while the whole Mac is slow: the disk may well work.
+    if let (Volume::Denied { .. } | Volume::Slow { .. }, Some(at)) = (&result.volume, &from) {
         result.to.clone_from(at);
         return Ok(result);
     }
@@ -4100,6 +4120,85 @@ mod tests {
             terminal_told.contains("behind other windows"),
             "{terminal_told}"
         );
+    }
+
+    /// A world whose link is on a volume that does not answer.
+    fn silent() -> (World, PathBuf) {
+        let w = World::new();
+        w.state.save(&RealFs, &w.paths).unwrap();
+        let mount = on_volume(&w);
+        access(
+            &w,
+            access::State::Granted,
+            Some(crate::testutil::REQUIREMENT),
+        );
+        w.sys.hung.borrow_mut().push(mount.clone());
+        (w, mount)
+    }
+
+    #[test]
+    fn while_the_whole_mac_is_slow_the_link_stays_until_the_bound() {
+        let (w, mount) = silent();
+        let there = Some(Paths::external_target(&mount));
+        *w.sys.waits.internal_slow.borrow_mut() = vec![true];
+        for _ in 0..2 {
+            let s = agent(&w).unwrap();
+            assert!(matches!(s.volume, Volume::Slow { probe: Some(_), .. }));
+            assert_eq!(s.outcome, Outcome::Unchanged);
+            assert_eq!(w.link(), there);
+            // Nothing happened to tell of, and nothing failed.
+            assert_eq!(w.kinds(), []);
+            assert_eq!(status(&w), ("ok".to_owned(), "Caches: devcache".to_owned()));
+            w.sys.now.set(w.sys.now.get() + MIN);
+        }
+        // Answered in between: counted afresh.
+        assert!(w.events().slow.is_some());
+        w.noted(w.sys.now.get(), w.ready());
+        assert_eq!(w.events().slow, None);
+        on_volume(&w);
+        for _ in 0..2 {
+            agent(&w).unwrap();
+            assert_eq!(w.link(), there);
+            w.sys.now.set(w.sys.now.get() + MIN);
+        }
+        let s = agent(&w).unwrap();
+        assert!(matches!(s.volume, Volume::Hung { .. }));
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert_eq!(w.kinds().last(), Some(&Kind::Hung));
+        assert_eq!(w.events().slow, None);
+    }
+
+    #[test]
+    fn a_look_cancelled_leaves_the_link_and_records_nothing() {
+        let (w, mount) = silent();
+        *w.sys.waits.on_wait.borrow_mut() =
+            Some(crate::testutil::OnWait(Box::new(|sys, waited| {
+                if waited > Duration::from_secs(4) {
+                    sys.cancel_from.set(Some(0));
+                }
+            })));
+        let s = agent(&w).unwrap();
+        assert!(matches!(s.volume, Volume::Slow { probe: None, .. }));
+        assert_eq!(w.link(), Some(Paths::external_target(&mount)));
+        assert_eq!((w.kinds(), w.events().slow), (vec![], None));
+    }
+
+    #[test]
+    fn a_volume_gone_while_it_is_silent_is_left_at_once() {
+        let (w, mount) = silent();
+        let start = w.sys.now.get();
+        *w.sys.waits.on_wait.borrow_mut() =
+            Some(crate::testutil::OnWait(Box::new(move |_, waited| {
+                if waited > Duration::from_secs(4) {
+                    let _ = fs::remove_dir_all(&mount);
+                }
+            })));
+        let s = agent(&w).unwrap();
+        assert_eq!(s.volume, Volume::Absent);
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        let took = w.sys.now.get().duration_since(start).unwrap();
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        assert_eq!(w.kinds().last(), Some(&Kind::Detached));
     }
 
     #[test]

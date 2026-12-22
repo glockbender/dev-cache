@@ -547,6 +547,19 @@ fn a_detach_after_a_hang_moved_the_link_is_not_told() {
         ev.record(t0 + 1750, Kind::Detached, "gone");
     });
     assert_eq!(say("s4").matches("was detached").count(), 2);
+    // A hang the link did not leave the volume for excuses no detach.
+    w.events(|ev| {
+        ev.events.clear();
+        ev.hang = Some(Hang {
+            left_volume: false,
+            ..hang(t0 + 1770)
+        });
+        ev.record(t0 + 1770, Kind::Hung, "devcache does not answer");
+        ev.hang = None;
+        ev.record(t0 + 1780, Kind::Detached, "gone");
+    });
+    let note = say("s5");
+    assert!(note.contains("was detached"), "{note}");
 }
 
 #[test]

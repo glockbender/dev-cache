@@ -57,8 +57,9 @@ pub const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(10);
 /// detach waits for, and tries again a minute later.
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// [`GIT_TIMEOUT`] for a `git` run without which a command someone typed
-/// fails: at a load of 50 on 14 cores one ran past 10 s.
+/// [`GIT_TIMEOUT`] for the `git` runs of `swiftpm add`, `link` and
+/// `remove` that find the repository: without them `add` and `link` fail,
+/// and at a load of 50 on 14 cores one ran past 10 s.
 pub const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long `ps` may take to list processes or tell one's age. It takes a

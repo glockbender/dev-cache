@@ -204,8 +204,8 @@ impl Fs for Mounted {
 pub struct Pulled {
     /// Where it is mounted.
     pub mount: PathBuf,
-    /// Whether to pull it once its dirty flag was written.
-    pub at_flag: Cell<bool>,
+    /// The file whose next write pulls it.
+    pub at_write: RefCell<Option<PathBuf>>,
 }
 
 impl Fs for Pulled {
@@ -217,7 +217,7 @@ impl Fs for Pulled {
     }
     fn write_atomic(&self, path: &Path, data: &[u8]) -> io::Result<()> {
         RealFs.write_atomic(path, data)?;
-        if path.ends_with(crate::paths::DIRTY_NAME) && self.at_flag.get() {
+        if self.at_write.borrow_mut().take_if(|p| p == path).is_some() {
             std::fs::remove_dir_all(&self.mount)?;
         }
         Ok(())

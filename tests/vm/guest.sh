@@ -452,22 +452,46 @@ fi
 
 # 5c. Eject waits for a running Cargo build and refuses when it outlasts the
 #     timeout, leaving the link on the volume; after the build it ejects.
-rs_value 3
-zcargo >/dev/null 2>&1 &
-cargo_job=$!
-for _ in $(seq 1 600); do
-    pgrep -f 'rustc.*--crate-name a ' >/dev/null && break
-    sleep 0.1
+#     The rebuild takes about two seconds, and eject may first wait for the
+#     lock while a LaunchAgent run holds it (one follows the recovery of 5b
+#     by about ten seconds): the build could end before eject looks. A
+#     RUSTC_WRAPPER therefore holds the compile of crate a until the
+#     refusal is in. Released after cargo was stopped, it compiles nothing.
+rs_gate="$work/rs-gate"
+rm -rf "$rs_gate" && mkdir -p "$rs_gate"
+cat >"$work/rs-hold" <<EOF
+#!/bin/bash
+# Holds the compile of crate a for up to two minutes, until released.
+prev=
+for a; do
+    if [[ \$prev == --crate-name && \$a == a ]]; then
+        touch "$rs_gate/reached"
+        for _ in \$(seq 1 1200); do [[ -e "$rs_gate/release" ]] && break; sleep 0.1; done
+        kill -0 "\$PPID" 2>/dev/null || exit 130
+    fi
+    prev=\$a
 done
+exec "\$@"
+EOF
+chmod +x "$work/rs-hold"
+# The Cargo build, held at crate a. Clear the gate before starting it, in
+# the foreground, so that no wait finds the last build's files.
+zcargo_held() { (cd "$work/rs" && RUSTC_WRAPPER="$work/rs-hold" zsh -c 'cargo build -q'); }
+rs_value 3
+zcargo_held >/dev/null 2>&1 &
+cargo_job=$!
+reached=no
+wait_for 120 test -e "$rs_gate/reached" >/dev/null && reached=yes
 out=$(dc --json eject --timeout 0 2>&1)
 code=$?
+touch "$rs_gate/release"
 wait "$cargo_job"
 cargo_exit=$?
 if ((code == 1)) && [[ $out == *'"outcome": "busy"'* ]] && link_is "$external" &&
     [[ -e /Volumes/devcache ]] && ((cargo_exit == 0)); then
     pass "eject refused while a Cargo build runs"
 else
-    fail "eject refused while a Cargo build runs" "code $code, build exit $cargo_exit, link $(link): $out"
+    fail "eject refused while a Cargo build runs" "code $code, build exit $cargo_exit, compile held $reached, link $(link): $out"
 fi
 if dc eject >/dev/null && ! [[ -e /Volumes/devcache ]] && link_is "$local_target"; then
     pass "eject after the Cargo build"
@@ -806,7 +830,73 @@ else
     fail "prune --local" "code $code, link $(link): $(cat "$work/prune.json"); $(ls -A "$local_target"/*)"
 fi
 
-# 7f. SwiftPM: `swiftpm add` links a repository's .build into the volume and
+# 7f. Agent Watch's eject actions, run as Agent Watch runs them, with the
+#     access 2e granted. `run eject` names a writer in a `holders` line and
+#     ends `refused` `held`; `adapter cancel` stops one waiting for the
+#     writer within 10 s and points the link back; `eject-force` asks
+#     first, changing nothing, then stops the writer its token covers.
+aw_run() { dc adapter run "$@" --json --contract 1; }
+(exec 3>"$external/go-build/held"; exec sleep 300) &
+holder=$!
+sleep 1
+aw_run eject >"$work/run-eject.jsonl" 2>&1
+code=$?
+# Waiting for the lock (the LaunchAgent's run) comes first, if at all.
+if ((code == 1)) && grep -v '"type":"progress"' "$work/run-eject.jsonl" | head -1 | grep -q '"type":"holders"' &&
+    tail -1 "$work/run-eject.jsonl" | grep -q '"code":"held"' &&
+    grep -q "\"pid\":$holder," "$work/run-eject.jsonl" && link_is "$external"; then
+    pass "adapter run eject names its holders and ends held"
+else
+    fail "adapter run eject with a writer" "code $code, link $(link): $(cat "$work/run-eject.jsonl")"
+fi
+# The binary itself, so that its pid is the command's.
+dev-cache adapter run eject --json --contract 1 >"$work/cancelled.jsonl" 2>&1 &
+ejecting=$!
+wait_for 20 link_is "$local_target" >/dev/null
+start=$SECONDS
+dc adapter cancel --pid "$ejecting" --json --contract 1 >"$work/cancel.jsonl" 2>&1
+wait "$ejecting"
+code=$?
+took=$((SECONDS - start))
+if ((code == 130 && took <= 10)) && grep -q '"outcome":"done"' "$work/cancel.jsonl" &&
+    tail -1 "$work/cancelled.jsonl" | grep -q '"outcome":"cancelled"' &&
+    link_is "$external" && [[ $(aw last_action.outcome) == cancelled ]]; then
+    pass "adapter cancel stops an eject waiting for an open file (${took}s)"
+else
+    fail "adapter cancel" "code $code, ${took}s, link $(link): $(cat "$work/cancel.jsonl" "$work/cancelled.jsonl")"
+fi
+aw_run eject-force >"$work/ask.jsonl" 2>&1
+code=$?
+token=$(grep -o '"token":"[0-9a-f]*"' "$work/ask.jsonl" | cut -d'"' -f4)
+if ((code == 0)) && grep -q '"outcome":"needs_confirmation"' "$work/ask.jsonl" &&
+    grep -q "\"pid\":$holder," "$work/ask.jsonl" && [[ -n $token ]] &&
+    link_is "$external" && kill -0 "$holder" 2>/dev/null; then
+    pass "adapter run eject-force asks first and changes nothing"
+else
+    fail "adapter run eject-force, asking" "code $code, link $(link): $(cat "$work/ask.jsonl")"
+fi
+seen=$(recoveries)
+aw_run eject-force --confirm "${token:-none}" >"$work/forced.jsonl" 2>&1
+code=$?
+# The result by its type: bash reaps the holder while the run goes on and
+# writes that it was terminated to the run's output, after the result.
+if ((code == 0)) && grep '"type":"result"' "$work/forced.jsonl" | grep -q '"outcome":"done"' &&
+    ! [[ -e /Volumes/devcache ]] && ! kill -0 "$holder" 2>/dev/null &&
+    link_is "$local_target" && [[ $(aw last_action.id) == eject-force ]]; then
+    pass "adapter run eject-force with its token stops the writer and ejects"
+else
+    fail "adapter run eject-force, confirmed" "code $code, link $(link), holder $(ps -o stat= -p "$holder" 2>&1), volume $(ls -d /Volumes/devcache 2>&1), last action $(aw last_action.id) $(aw last_action.outcome): $(cat "$work/forced.jsonl")"
+fi
+kill "$holder" 2>/dev/null
+wait "$holder" 2>/dev/null
+detach
+attach "$work/main"
+if wait_for 150 link_is "$external" >/dev/null && (($(recoveries) > seen)); then
+    pass "the volume eject-force stopped a writer on is recovered"
+else
+    fail "recovery after adapter eject-force" "link $(link), recoveries $(recoveries) (was $seen)"
+fi
+# 7g. SwiftPM: `swiftpm add` links a repository's .build into the volume and
 #     keeps it out of git status; a worktree made later is linked by the
 #     LaunchAgent (WatchPaths on .git/worktrees, else StartInterval); the
 #     folders follow the link to the local folder on a detach; disable takes
@@ -862,6 +952,179 @@ else
     else
         fail "disable swiftpm" "code $code: $(tail -5 "$work/sw.log"); $(ls -la "$sw" "$wt")"
     fi
+fi
+
+# 7h. Agent Watch's switch-force over a Cargo build, set up as 7d: the
+#     question names the build and changes nothing; with the token the build
+#     is stopped and the link moves, the Go command left running and named.
+dc eject >/dev/null 2>&1
+detach
+rm -f "$work/stop-sleeper"
+(cd "$work/sleeper" && exec go run . 300) >/dev/null 2>&1 &
+go_job=$!
+set -m
+"$work/fake/cargo" 300 &
+fake_cargo=$!
+set +m
+sleep 1
+attach "$work/main"
+wait_for 30 deferred >/dev/null
+rs_value 7
+rm -f "$rs_gate/reached" "$rs_gate/release"
+set -m
+zcargo_held >/dev/null 2>&1 &
+cargo_job=$!
+set +m
+# Held at the compile of crate a, as in 5c: both runs must find the build.
+reached=no
+wait_for 120 test -e "$rs_gate/reached" >/dev/null && reached=yes
+aw_run switch-force >"$work/switch-ask.jsonl" 2>&1
+code=$?
+token=$(grep -o '"token":"[0-9a-f]*"' "$work/switch-ask.jsonl" | cut -d'"' -f4)
+if ((code == 0)) && grep -q '"outcome":"needs_confirmation"' "$work/switch-ask.jsonl" &&
+    grep -q '"name":"cargo"' "$work/switch-ask.jsonl" && [[ -n $token ]] &&
+    link_is "$local_target" && pgrep -f 'rustc.*--crate-name a ' >/dev/null; then
+    pass "adapter run switch-force asks first, naming the Cargo build, and changes nothing"
+else
+    fail "adapter run switch-force, asking" "code $code, compile held $reached, link $(link): $(cat "$work/switch-ask.jsonl")"
+fi
+aw_run switch-force --confirm "${token:-none}" >"$work/switch-forced.jsonl" 2>&1
+code=$?
+touch "$rs_gate/release"
+wait "$cargo_job"
+cargo_exit=$?
+if ((code == 0)) && grep '"type":"result"' "$work/switch-forced.jsonl" | grep -q '"outcome":"done"' &&
+    link_is "$external" && ((cargo_exit != 0)) && ! kill -0 "$fake_cargo" 2>/dev/null &&
+    kill -0 "$go_job" 2>/dev/null && [[ $(event_field crossed.processes.0.name) == go ]] &&
+    [[ $(aw last_action.id) == switch-force && $(aw last_action.outcome) == "done" ]]; then
+    pass "adapter run switch-force with its token stops the build and moves the link (build exit $cargo_exit)"
+else
+    fail "adapter run switch-force, confirmed" "code $code, build exit $cargo_exit, compile held $reached, link $(link), fake cargo $(kill -0 "$fake_cargo" 2>&1 && echo alive), go $(kill -0 "$go_job" 2>&1 && echo alive), last event: $(last_event text), last action $(aw last_action.id) $(aw last_action.outcome): $(cat "$work/switch-forced.jsonl")"
+fi
+kill "$fake_cargo" 2>/dev/null
+wait "$fake_cargo" 2>/dev/null
+touch "$work/stop-sleeper"
+wait "$go_job"
+rm -f "$work/stop-sleeper"
+
+# 7i. Agent Watch's prune-local, the link on the volume: a file open in the
+#     local folder refuses it, naming its holder and stopping none; then it
+#     asks with each tool's size, changing nothing, and with the token
+#     empties the local tool folders and keeps them.
+mkdir -p "$local_target/go-build/zz"
+echo x >"$local_target/go-build/zz/f"
+(exec 3>"$local_target/go-build/held"; exec sleep 300) &
+holder=$!
+sleep 1
+aw_run prune-local >"$work/prune-held.jsonl" 2>&1
+code=$?
+if ((code == 1)) && tail -1 "$work/prune-held.jsonl" | grep -q '"code":"held"' &&
+    grep -q "\"pid\":$holder," "$work/prune-held.jsonl" &&
+    ! grep -q '"stoppable":true' "$work/prune-held.jsonl" &&
+    kill -0 "$holder" 2>/dev/null && [[ -e $local_target/go-build/zz/f ]]; then
+    pass "adapter run prune-local names what has a file open in the local folder and stops none"
+else
+    fail "adapter run prune-local with an open file" "code $code: $(cat "$work/prune-held.jsonl")"
+fi
+kill "$holder" 2>/dev/null
+wait "$holder" 2>/dev/null
+aw_run prune-local >"$work/prune-ask.jsonl" 2>&1
+code=$?
+token=$(grep -o '"token":"[0-9a-f]*"' "$work/prune-ask.jsonl" | cut -d'"' -f4)
+if ((code == 0)) && grep -q '"outcome":"needs_confirmation"' "$work/prune-ask.jsonl" &&
+    grep -q '"text":"go-build: ' "$work/prune-ask.jsonl" && [[ -n $token ]] &&
+    [[ -e $local_target/go-build/zz/f ]]; then
+    pass "adapter run prune-local asks with each tool's size and deletes nothing"
+else
+    fail "adapter run prune-local, asking" "code $code: $(cat "$work/prune-ask.jsonl")"
+fi
+aw_run prune-local --confirm "${token:-none}" >"$work/prune-done.jsonl" 2>&1
+code=$?
+if ((code == 0)) && grep '"type":"result"' "$work/prune-done.jsonl" | grep -q '"outcome":"done"' &&
+    [[ -d $local_target/go-build && -z $(ls -A "$local_target/go-build") ]] &&
+    link_is "$external" && [[ -n $(ls -A "$external/go-build") ]] &&
+    [[ $(aw last_action.id) == prune-local && $(aw last_action.outcome) == "done" ]]; then
+    pass "adapter run prune-local with its token empties the local tool folders and keeps them"
+else
+    fail "adapter run prune-local, confirmed" "code $code, link $(link), last action $(aw last_action.id) $(aw last_action.outcome): $(cat "$work/prune-done.jsonl"); $(ls -A "$local_target"/*)"
+fi
+
+# 7j. Agent Watch's lifecycle commands. `adapter stop` unloads the job and
+#     removes its property list: after an eject the link stays local when
+#     the disk comes back (a loaded job moves it within seconds), doctor
+#     only warns, and repair and setup keep it stopped; with the link on
+#     the disk they say to eject first, as stop does.
+#     `start` loads it again and the link follows the disk. `uninstall`
+#     restores what `dev-cache uninstall` restores, and `setup` sets up
+#     again from Agent Watch's answers.
+aw_cmd() { dc adapter "$@" --json --contract 1; }
+agent_plist="$HOME/Library/LaunchAgents/$label.plist"
+job_loaded() { launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; }
+printf '{"tools": ["go-build", "go-mod", "cargo-build", "tart"], "volume": "devcache"}\n' >"$work/answers.json"
+aw_cmd stop >"$work/stop.jsonl" 2>&1
+code=$?
+if ((code == 0)) && ! job_loaded && [[ ! -e $agent_plist ]] && link_is "$external" &&
+    [[ $(aw service.state) == stopped && $(aw last_action.id) == stop ]]; then
+    pass "adapter stop unloads the LaunchAgent and removes its property list"
+else
+    fail "adapter stop" "code $code, loaded $(job_loaded && echo yes), link $(link): $(cat "$work/stop.jsonl")"
+fi
+dc eject >/dev/null
+detach
+sleep 20
+attach "$work/main"
+sleep 20
+doctor_out=$(dc doctor 2>&1)
+doctor_code=$?
+if link_is "$local_target" && ! job_loaded && ((doctor_code == 0)) &&
+    grep -q 'stopped by .dev-cache adapter stop' <<<"$doctor_out"; then
+    pass "a stopped LaunchAgent leaves the link local when the disk comes back; doctor warns"
+else
+    fail "stopped across a detach" "link $(link), loaded $(job_loaded && echo yes), doctor $doctor_code: $(tail -5 <<<"$doctor_out")"
+fi
+aw_cmd repair >"$work/repair.jsonl" 2>&1
+repair_code=$?
+aw_cmd setup --answers "$work/answers.json" >"$work/setup-stopped.jsonl" 2>&1
+setup_code=$?
+if ((repair_code == 0 && setup_code == 0)) && ! job_loaded && [[ ! -e $agent_plist ]] &&
+    grep -q '"outcome":"done"' "$work/setup-stopped.jsonl" && link_is "$external" &&
+    grep -q 'run .dev-cache eject. before unplugging' "$work/setup-stopped.jsonl"; then
+    pass "adapter repair and setup keep a stopped LaunchAgent stopped and say to eject"
+else
+    fail "repair and setup while stopped" "repair $repair_code, setup $setup_code, loaded $(job_loaded && echo yes), link $(link): $(cat "$work/repair.jsonl" "$work/setup-stopped.jsonl")"
+fi
+aw_cmd start >"$work/start.jsonl" 2>&1
+code=$?
+# Its first run puts the link back on the disk, if repair had not.
+if ((code == 0)) && job_loaded && [[ -e $agent_plist ]] && wait_for 60 link_is "$external" >/dev/null; then
+    pass "adapter start loads the LaunchAgent again, and the link is on the disk"
+else
+    fail "adapter start" "code $code, loaded $(job_loaded && echo yes), link $(link): $(cat "$work/start.jsonl")"
+fi
+detach
+if wait_for 90 link_is "$local_target" >/dev/null; then
+    pass "after adapter start the link follows a detach"
+else
+    fail "link after adapter start" "link $(link)"
+fi
+attach "$work/main"
+wait_for 150 link_is "$external" >/dev/null
+aw_cmd uninstall >"$work/uninstall.jsonl" 2>&1
+code=$?
+after=$(snapshot)
+if ((code == 0)) && [[ $before == "$after" && ! -e $aw_file ]]; then
+    pass "adapter uninstall restores every setting"
+else
+    fail "adapter uninstall" "exit $code: $(cat "$work/uninstall.jsonl")
+$(diff <(echo "$before") <(echo "$after"))"
+fi
+aw_cmd setup --answers "$work/answers.json" >"$work/setup.jsonl" 2>&1
+code=$?
+if ((code == 0)) && grep -q '"outcome":"done"' "$work/setup.jsonl" && job_loaded &&
+    link_is "$external" && [[ $(go env GOCACHE) == "$HOME/dev-cache/"* ]]; then
+    pass "adapter setup sets up again from Agent Watch's answers"
+else
+    fail "adapter setup" "code $code, link $(link), GOCACHE $(go env GOCACHE): $(cat "$work/setup.jsonl")"
 fi
 
 # rollback <label>: uninstall, then compare with the state before any test.

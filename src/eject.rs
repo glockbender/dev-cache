@@ -53,6 +53,12 @@ pub(crate) type Tell<'a> = &'a dyn Fn(&[Holding]);
 /// The command that stops holders here, as the log names it.
 const FORCE: &str = "eject --force";
 
+/// The least time between two listings of whom the waits wait for, and
+/// before their deadline: a listing is a `ps`, and for open files an
+/// `lsof`, each up to 10 s on a loaded Mac, and it must neither push the
+/// deadline out nor keep a cancel waiting long.
+const LIST_EVERY: Duration = Duration::from_secs(5);
+
 /// What the waits told last, so that they tell again only once the
 /// processes they wait for change: telling costs a `ps`, and for open
 /// files an `lsof`. A side output: it never fails or holds up the eject.
@@ -60,17 +66,31 @@ const FORCE: &str = "eject --force";
 struct Watch<'a> {
     tell: Option<Tell<'a>>,
     pids: Option<BTreeSet<u32>>,
+    listed_at: Option<SystemTime>,
 }
 
 impl<'a> Watch<'a> {
     const fn new(tell: Option<Tell<'a>>) -> Self {
-        Self { tell, pids: None }
+        Self {
+            tell,
+            pids: None,
+            listed_at: None,
+        }
     }
 
     /// Tells the holders `list` names when `procs` are not those told
-    /// last; none when there are none. Cancelled, it tells nothing: no
-    /// `ps` or `lsof` to wait for after a cancel.
-    fn saw(&mut self, ctx: &Ctx<'_>, procs: &[Proc], list: impl FnOnce() -> Result<Vec<Holding>>) {
+    /// last; none when there are none, at once. A listing starts only
+    /// [`LIST_EVERY`] after the last one and before the waits' `deadline`:
+    /// a change meanwhile is told at a later look, or by the refusal.
+    /// Cancelled, it tells nothing: no `ps` or `lsof` to wait for after a
+    /// cancel.
+    fn saw(
+        &mut self,
+        ctx: &Ctx<'_>,
+        procs: &[Proc],
+        deadline: SystemTime,
+        list: impl FnOnce() -> Result<Vec<Holding>>,
+    ) {
         let Some(tell) = self.tell else {
             return;
         };
@@ -78,16 +98,39 @@ impl<'a> Watch<'a> {
         if ctx.sys.cancelled() || self.pids.as_ref() == Some(&pids) {
             return;
         }
-        self.pids = Some(pids);
         if procs.is_empty() {
+            self.pids = Some(pids);
             tell(&[]);
             return;
         }
+        let now = ctx.sys.now();
+        let soon = |at: SystemTime| now < at + LIST_EVERY;
+        if self.listed_at.is_some_and(soon) || now + LIST_EVERY > deadline {
+            return;
+        }
+        self.pids = Some(pids);
+        self.listed_at = Some(now);
         match list() {
             Ok(holders) => tell(&holders),
+            // Cut short by a cancel: nothing went wrong.
+            Err(_) if ctx.sys.cancelled() => {}
             Err(e) => ctx.log(&format!("eject could not list whom it waits for: {e}")),
         }
     }
+}
+
+/// Who holds `mount`, for the wait for open files to tell: `ps`, then,
+/// unless cancelled meanwhile, `lsof`.
+///
+/// # Errors
+/// When `ps` or `lsof` fails, or a cancel came after `ps`.
+fn waited_for(ctx: &Ctx<'_>, mount: &Path) -> Result<Vec<Holding>> {
+    let table = ctx.sys.process_table()?;
+    if ctx.sys.cancelled() {
+        return Err(Error::new("cancelled"));
+    }
+    let holders = ctx.sys.holders(mount)?;
+    Ok(force::survey(ctx, &table, &holders, &[]).holders)
 }
 
 /// `procs` as holders, from `ps` alone: the builds eject waits for. An
@@ -487,7 +530,7 @@ fn eject_watched(
     let mut forced = Detail::default();
     if on_volume && !names.is_empty() {
         let mut builds = switch::watch_builds(ctx, &names, &external, deadline, &mut |busy| {
-            watch.saw(ctx, busy, || building(ctx, busy));
+            watch.saw(ctx, busy, deadline, || building(ctx, busy));
         })?;
         // Stopped, the builds no longer mix outputs; the link then moves.
         // What else holds the volume is stopped with them, in one list to
@@ -869,7 +912,7 @@ fn wait_for_open(
         let open = ctx.sys.open_files_under(&[mount], &[])?;
         // The holders shown are gone: told so as the eject goes on.
         if open.is_empty() {
-            watch.saw(ctx, &open, || Ok(Vec::new()));
+            watch.saw(ctx, &open, deadline, || Ok(Vec::new()));
         }
         // A cancelled command waits no longer, as at the deadline.
         if open.is_empty() || ctx.sys.now() >= deadline || ctx.sys.cancelled() {
@@ -877,7 +920,7 @@ fn wait_for_open(
         }
         // Named by a survey of their own: what decides the wait stays the
         // list of open files.
-        watch.saw(ctx, &open, || survey(ctx, mount, &[]).map(|s| s.holders));
+        watch.saw(ctx, &open, deadline, || waited_for(ctx, mount));
         ctx.sys.sleep(POLL);
     }
 }
@@ -1362,20 +1405,34 @@ mod tests {
                 })
                 .collect())
         };
-        let (cargo, go) = ([proc(7, "cargo")], [proc(30, "go")]);
+        let (cargo, go, sh) = ([proc(7, "cargo")], [proc(30, "go")], [proc(40, "sh")]);
+        let far = w.sys.now.get() + Duration::from_secs(3600);
+        let later = || w.sys.now.set(w.sys.now.get() + LIST_EVERY);
         let mut watch = Watch::new(Some(&tell));
-        watch.saw(&ctx, &cargo, || list(&cargo));
+        watch.saw(&ctx, &cargo, far, || list(&cargo));
         // The same processes: neither listed nor told again.
-        watch.saw(&ctx, &cargo, || list(&cargo));
-        watch.saw(&ctx, &go, || list(&go));
-        // None left: told so, with nothing to list.
-        watch.saw(&ctx, &[], || panic!("nothing to list"));
-        watch.saw(&ctx, &[], || panic!("nothing to list"));
+        watch.saw(&ctx, &cargo, far, || list(&cargo));
+        // Soon after a listing: none, and the change is told at a later look.
+        watch.saw(&ctx, &go, far, || panic!("listed too soon"));
+        later();
+        watch.saw(&ctx, &go, far, || list(&go));
+        // None left: told so at once, with nothing to list.
+        watch.saw(&ctx, &[], far, || panic!("nothing to list"));
+        watch.saw(&ctx, &[], far, || panic!("nothing to list"));
+        later();
         // A listing that fails is logged and tells nothing.
-        watch.saw(&ctx, &cargo, || Err(Error::new("ps: status 1")));
+        watch.saw(&ctx, &cargo, far, || Err(Error::new("ps: status 1")));
+        later();
+        // None that could end past the deadline.
+        let near = w.sys.now.get() + LIST_EVERY - Duration::from_secs(1);
+        watch.saw(&ctx, &go, near, || panic!("listed near the deadline"));
+        // One a cancel cut short is no failure.
+        watch.saw(&ctx, &sh, far, || {
+            w.sys.cancel_from.set(Some(0));
+            Err(Error::new("cancelled"))
+        });
         // Cancelled: no listing to wait for.
-        w.sys.cancel_from.set(Some(1));
-        watch.saw(&ctx, &go, || panic!("no listing once cancelled"));
+        watch.saw(&ctx, &go, far, || panic!("no listing once cancelled"));
         assert_eq!(*told.borrow(), [vec![7], vec![30], vec![]]);
         assert_eq!(listed.get(), 2);
         let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
@@ -1383,8 +1440,23 @@ mod tests {
             log.contains("eject could not list whom it waits for: ps: status 1"),
             "{log}"
         );
+        assert!(!log.contains("waits for: cancelled"), "{log}");
         // A watch with no one to tell lists nothing.
-        Watch::default().saw(&ctx, &go, || panic!("no one to tell"));
+        Watch::default().saw(&ctx, &go, far, || panic!("no one to tell"));
+    }
+
+    #[test]
+    fn the_wait_for_open_files_lists_with_no_lsof_once_cancelled_after_ps() {
+        let w = World::new();
+        let ctx = w.ctx();
+        let (reads, lsof) = (w.sys.table_reads.get(), w.sys.lsof_runs.get());
+        w.sys.cancel_from.set(Some(w.sys.cancel_looks.get() + 1));
+        assert!(waited_for(&ctx, &w.mount()).is_err());
+        assert_eq!(w.sys.table_reads.get(), reads + 1);
+        assert_eq!(w.sys.lsof_runs.get(), lsof, "no lsof after the cancel");
+        w.sys.cancel_from.set(None);
+        waited_for(&ctx, &w.mount()).unwrap();
+        assert_eq!(w.sys.lsof_runs.get(), lsof + 1);
     }
 
     #[test]

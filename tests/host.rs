@@ -1165,8 +1165,27 @@ fn agent_watch_sets_up_stops_starts_and_removes_dev_cache_in_its_sandbox() {
     assert_eq!(w.link(), mount.join("dev-cache"), "stop moves nothing");
     let (code, json) = doctor();
     assert_eq!(code, 0, "a warning only: {}", json.to_pretty());
+    let agent = json
+        .get("checks")
+        .and_then(Json::as_array)
+        .unwrap()
+        .iter()
+        .find(|c| s(c, &["name"]) == "LaunchAgent")
+        .cloned()
+        .unwrap_or_else(|| panic!("{}", json.to_pretty()));
+    assert_eq!(s(&agent, &["level"]), "warn", "{}", json.to_pretty());
+    assert!(
+        s(&agent, &["detail"]).starts_with("stopped by `dev-cache adapter stop`"),
+        "{}",
+        json.to_pretty()
+    );
     let (code, r) = adapter(&["repair"]);
     assert_eq!(code, 0, "{}", r.to_line());
+    assert!(
+        s(&r, &["text"]).contains("dev-cache eject"),
+        "{}",
+        r.to_line()
+    );
     let (code, r) = adapter(&["setup", "--answers", answers]);
     assert_eq!((code, s(&r, &["outcome"])), (0, "done"), "{}", r.to_line());
     assert!(!loaded.exists() && !plist.exists());

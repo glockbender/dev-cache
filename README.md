@@ -162,7 +162,11 @@ links one package, also one in a subfolder. Only a missing or empty
 names those. Install the new dev-cache before `enable swiftpm`: an older one
 cannot read the state file afterwards. The first build after linking, and
 after each move between the volume and the local folder, starts from scratch.
-`swift package reset` removes the link; the LaunchAgent puts it back. dev-cache
+`swift package reset` removes the link; the LaunchAgent puts it back. So that
+a link does not keep git from deleting a worktree, the LaunchAgent leaves alone
+worktrees in a `.worktree-quarantine` folder, worktrees without a
+`Package.swift`, and worktrees with tracked files missing (a deletion not yet
+staged counts), which `dev-cache doctor` names. dev-cache
 adds `/.build` to the repository's `.git/info/exclude`, because `.build/` in a
 `.gitignore` does not match a link. `dev-cache prune` removes the folders of
 worktrees that are gone. An editor that runs sourcekit-lsp on a linked package

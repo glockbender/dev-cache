@@ -671,8 +671,13 @@ fn swiftpm_commands_need_the_tool_and_the_agent_sweeps() {
     // A repository needs a Package.swift.
     let add = format!("swiftpm add {}", pkg.display());
     assert_eq!(w.run(&add, &quiet).unwrap_err().exit_code(), 2);
-    // The agent puts back a link `swift package reset` removed.
+    // The agent puts back a link `swift package reset` removed, in a
+    // package: a folder without Package.swift may be one git is deleting.
     std::fs::remove_file(pkg.join(".build")).unwrap();
+    let r = w.run("agent", &quiet).unwrap();
+    let left = r.json.get("swiftpm").unwrap().get("left").unwrap();
+    assert_eq!(left.as_array().unwrap().len(), 1);
+    std::fs::write(pkg.join("Package.swift"), "// swift-tools-version:5.9\n").unwrap();
     let r = w.run("agent", &quiet).unwrap();
     let linked = r.json.get("swiftpm").unwrap().get("linked").unwrap();
     assert_eq!(linked.as_array().unwrap().len(), 1);

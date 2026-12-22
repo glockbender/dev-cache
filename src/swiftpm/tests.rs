@@ -757,3 +757,280 @@ fn status_reads_nothing_behind_a_link_to_the_volume() {
     assert_eq!(s.linked, vec![pkg]);
     assert!(s.dangling.is_empty());
 }
+
+/// A repository holding a package, with one worktree, `wt`, and the
+/// repository added.
+fn added(w: &World) -> (PathBuf, PathBuf) {
+    let repo = repo(w, "repo");
+    let wt = w.dir.path().join("wt");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
+    );
+    Registry {
+        repos: vec![repo.clone()],
+        packages: Vec::new(),
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    (repo, wt)
+}
+
+/// The real file system, running `step` on `.build`'s path while the link
+/// is made: what `git worktree remove` does meanwhile. With `before`, as
+/// `.build` is cleared for the link (after the first check), else right
+/// after `create_symlink` makes it.
+struct Meanwhile<F: Fn(&Path)> {
+    step: F,
+    before: bool,
+}
+
+impl<F: Fn(&Path)> Fs for Meanwhile<F> {
+    fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+        RealFs.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+        RealFs.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.remove_dir_all(path)
+    }
+    fn remove_dir(&self, path: &Path) -> std::io::Result<()> {
+        if self.before {
+            (self.step)(path);
+        }
+        fs::remove_dir(path)
+    }
+    fn create_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)?;
+        if !self.before {
+            (self.step)(link);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_worktree_git_is_removing_is_not_linked_again() {
+    let w = World::new();
+    let (repo, wt) = added(&w);
+    assert_eq!(sweep(&w.ctx(), &state(true)).linked, vec![repo, wt.clone()]);
+    // git deletes a worktree's files in directory order: on APFS `.build`
+    // first, then tracked files, long before Package.swift and `.git`.
+    fs::remove_file(pkg_build(&wt)).unwrap();
+    fs::remove_file(wt.join(".gitignore")).unwrap();
+    let done = sweep(&w.ctx(), &state(true));
+    assert!(done.linked.is_empty(), "{done:?}");
+    assert!(
+        matches!(&done.left[..], [(p, why)] if *p == wt && why.contains("1 tracked files")),
+        "{done:?}"
+    );
+    assert!(!pkg_build(&wt).exists());
+    let s = survey(&w.ctx()).unwrap();
+    assert!(s.free.is_empty(), "{s:?}");
+    assert_eq!(s.left.len(), 1, "{s:?}");
+    // A file deleted on purpose holds the link back until git knows.
+    git(&wt, &["rm", "-q", ".gitignore"]);
+    assert_eq!(sweep(&w.ctx(), &state(true)).linked, vec![wt]);
+}
+
+#[test]
+fn a_link_made_while_git_removes_the_worktree_is_taken_back() {
+    type Step = fn(&Path, &Path);
+    let steps: [(&str, Step); 4] = [
+        (".git", |_, wt| fs::remove_file(wt.join(".git")).unwrap()),
+        ("record", |repo, _| {
+            fs::remove_dir_all(repo.join(".git/worktrees/wt")).unwrap();
+        }),
+        ("manifest", |_, wt| {
+            fs::remove_file(wt.join("Package.swift")).unwrap();
+        }),
+        ("tracked", |_, wt| {
+            fs::remove_file(wt.join(".gitignore")).unwrap();
+        }),
+    ];
+    for ((name, step), before) in steps.into_iter().flat_map(|s| [(s, true), (s, false)]) {
+        let name = format!("{name}, before the link: {before}");
+        let w = World::new();
+        let (repo, wt) = added(&w);
+        let build = pkg_build(&wt);
+        let meanwhile = Meanwhile {
+            step: |at: &Path| {
+                if at == build {
+                    step(&repo, &wt);
+                }
+            },
+            before,
+        };
+        let done = sweep(&w.ctx_with(&meanwhile), &state(true));
+        assert_eq!(done.linked, vec![repo.clone()], "{name}");
+        assert!(done.left.iter().any(|(p, _)| *p == wt), "{name}: {done:?}");
+        assert!(
+            fs::symlink_metadata(&build).is_err(),
+            "{name}: the link went"
+        );
+        assert_eq!(w.registry().packages, vec![repo.clone()], "{name}");
+        // Its folder was made before the link; unrecorded, it goes by age.
+        let mut p = Prune::new(30, false);
+        prune_swiftpm(&w.ctx(), &[w.paths.local_target().join(TOOL)], &mut p);
+        assert!(w.folder(&wt).is_dir(), "{name}: {p:?}");
+    }
+}
+
+#[test]
+fn only_the_link_made_is_taken_back() {
+    let w = World::new();
+    let (_, wt) = added(&w);
+    let build = pkg_build(&wt);
+    // A build replaced the link before the check that fails.
+    let meanwhile = Meanwhile {
+        step: |link: &Path| {
+            if link == build {
+                fs::remove_file(link).unwrap();
+                fs::create_dir(link).unwrap();
+                fs::write(link.join("build.db"), "x").unwrap();
+                fs::remove_file(wt.join(".gitignore")).unwrap();
+            }
+        },
+        before: false,
+    };
+    let done = sweep(&w.ctx_with(&meanwhile), &state(true));
+    assert!(done.left.iter().any(|(p, _)| *p == wt), "{done:?}");
+    assert!(build.join("build.db").is_file(), "the build's folder stays");
+}
+
+#[test]
+fn a_check_that_fails_after_the_link_takes_it_back() {
+    let w = World::new();
+    let (_, wt) = added(&w);
+    let build = pkg_build(&wt);
+    let dotgit = wt.join(".git");
+    let mode = |m| {
+        fs::set_permissions(&dotgit, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
+    };
+    let meanwhile = Meanwhile {
+        step: |link: &Path| {
+            if link == build {
+                mode(0o000);
+            }
+        },
+        before: false,
+    };
+    let done = sweep(&w.ctx_with(&meanwhile), &state(true));
+    mode(0o644);
+    assert!(done.failed.iter().any(|(p, _)| *p == wt), "{done:?}");
+    assert!(fs::symlink_metadata(&build).is_err());
+}
+
+#[test]
+fn a_recorded_worktree_without_its_git_file_is_not_linked_again() {
+    let w = World::new();
+    let (_, wt) = added(&w);
+    assert_eq!(sweep(&w.ctx(), &state(true)).linked.len(), 2);
+    // Later in a removal, or where `.git` comes before Package.swift: git
+    // lists the worktree as prunable, and its record stays.
+    fs::remove_file(pkg_build(&wt)).unwrap();
+    fs::rename(wt.join(".git"), w.dir.path().join("dotgit")).unwrap();
+    let done = sweep(&w.ctx(), &state(true));
+    assert!(done.linked.is_empty(), "{done:?}");
+    assert_eq!(done.left, vec![(wt.clone(), UNREGISTERED.to_owned())]);
+    assert!(!pkg_build(&wt).exists());
+}
+
+#[test]
+fn a_worktree_in_the_quarantine_is_left_alone() {
+    let w = World::new();
+    let repo = repo(&w, "repo");
+    let held = w.dir.path().join(QUARANTINE).join("wt");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "--detach", held.to_str().unwrap()],
+    );
+    // Recorded too: linked before worktree-cleanup moved it there.
+    Registry {
+        repos: vec![repo.clone()],
+        packages: vec![held.clone()],
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    assert_eq!(sweep(&w.ctx(), &state(true)).linked, vec![repo.clone()]);
+    assert!(!pkg_build(&held).exists());
+    let s = survey(&w.ctx()).unwrap();
+    assert_eq!(s.linked, vec![repo]);
+    assert!(s.free.is_empty() && s.left.is_empty(), "{s:?}");
+}
+
+#[test]
+fn a_git_file_must_lead_to_its_record_and_back() {
+    let w = World::new();
+    let (repo, wt) = added(&w);
+    let rel = w.dir.path().join("rel");
+    git(
+        &repo,
+        &[
+            "-c",
+            "worktree.useRelativePaths=true",
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            rel.to_str().unwrap(),
+        ],
+    );
+    let ctx = w.ctx();
+    let check = |p: &Path, listed: &[PathBuf]| unregistered(&ctx, p, listed).unwrap();
+    assert!(!check(&repo, &[]), "the main checkout");
+    assert!(!check(&wt, &[]));
+    assert!(!check(&rel, &[]), "relative paths");
+    let lone = w.package("lone");
+    assert!(!check(&lone, &[]), "no worktree");
+    assert!(
+        check(&lone, std::slice::from_ref(&lone)),
+        "its .git is gone"
+    );
+    // A `.git` file that leads elsewhere than `worktrees/`: no record.
+    let sep = w.dir.path().join("sep");
+    let sep_git = w.dir.path().join("sep.git");
+    git(
+        w.dir.path(),
+        &[
+            "init",
+            "-q",
+            "--separate-git-dir",
+            sep_git.to_str().unwrap(),
+            sep.to_str().unwrap(),
+        ],
+    );
+    assert!(!check(&sep, &[]), "a separate git folder");
+    let source = self::repo(&w, "source");
+    git(
+        &repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            source.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    assert!(!check(&repo.join("sub"), &[]), "a submodule");
+    // `wt` claims `rel`'s record, which leads back to `rel`.
+    fs::write(
+        wt.join(".git"),
+        fs::read_to_string(rel.join(".git")).unwrap(),
+    )
+    .unwrap();
+    assert!(check(&wt, &[]));
+    fs::write(wt.join(".git"), "not a pointer\n").unwrap();
+    assert!(check(&wt, &[]));
+    fs::remove_dir_all(repo.join(".git/worktrees/rel")).unwrap();
+    assert!(check(&rel, &[]), "the record is gone");
+}

@@ -447,6 +447,10 @@ fn init_choices(
     else {
         return Ok(None);
     };
+    let recorded = recorded_uuid(ctx, state);
+    if recorded.is_none() {
+        ops::check_uuid(ctx)?;
+    }
     let views = ops::tool_views(ctx, state);
     let mut selected: Vec<bool> = views
         .iter()
@@ -494,23 +498,25 @@ fn init_choices(
         state.and_then(|s| s.volume_uuid.as_deref()),
     );
     if let Volume::Unmarked { mount } = &volume {
-        let uuid = ctx
-            .sys
-            .volume_uuid(mount)
-            .unwrap_or_else(|_| "unknown".to_owned());
-        let instead = recorded_uuid(ctx, state)
-            .filter(|old| *old != uuid)
-            .map_or_else(String::new, |old| {
-                format!(" in place of the disk set up before (UUID {old}),")
-            });
-        if yes(&ask(
-            prompt,
-            &format!(
-                "Use {} (UUID {uuid}) as the dev-cache volume{instead} and mark it? [y/N] ",
-                mount.display()
-            ),
-        )?) {
-            options.adopt = Adopt::Asked(uuid);
+        if let Ok(uuid) = ctx.sys.volume_uuid(mount) {
+            let instead = recorded
+                .filter(|old| *old != uuid)
+                .map_or_else(String::new, |old| {
+                    format!(" in place of the disk set up before (UUID {old}),")
+                });
+            if yes(&ask(
+                prompt,
+                &format!(
+                    "Use {} (UUID {uuid}) as the dev-cache volume{instead} and mark it? [y/N] ",
+                    mount.display()
+                ),
+            )?) {
+                options.adopt = Adopt::Asked(uuid);
+            }
+        } else {
+            // No disk a yes could name: `init` leaves it alone and says
+            // why, as with `--yes`.
+            options.adopt = Adopt::Unasked;
         }
     }
     let plan = format!(

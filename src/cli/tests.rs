@@ -977,6 +977,70 @@ fn init_yes_says_a_disk_whose_uuid_cannot_be_read_cannot_be_used() {
 }
 
 #[test]
+fn a_first_init_refuses_a_disk_whose_uuid_cannot_be_read_unasked() {
+    use crate::testutil::Mounted;
+    for (command, interactive) in [("init --yes", false), ("init", true)] {
+        let w = World::new();
+        let mount = w.paths.volumes_dir().join("devcache");
+        std::fs::create_dir_all(&mount).unwrap();
+        let on = Mounted(mount.clone());
+        let ctx = Ctx { fs: &on, ..w.ctx() };
+        let script = Script::new(interactive, &["", "y", "y"]);
+        let err = execute(&ctx, &parsed(command), &script).unwrap_err();
+        assert!(
+            script.asked.borrow().is_empty(),
+            "{command}: {:?}",
+            script.asked.borrow()
+        );
+        assert!(
+            err.message().contains("(no uuid)")
+                && err
+                    .message()
+                    .contains(&format!("`diskutil info \"{}\"`", mount.display())),
+            "{command}: {err}"
+        );
+        // Nothing half set up.
+        assert!(!w.paths.state_file().exists(), "{command}");
+        assert!(!w.paths.local_target().exists(), "{command}");
+        assert!(!mount.join(crate::paths::MARKER_NAME).exists(), "{command}");
+    }
+}
+
+#[test]
+fn init_asks_nothing_about_a_disk_whose_uuid_cannot_be_read_when_one_is_recorded() {
+    use crate::testutil::Mounted;
+    let w = World::new();
+    let mount = w.paths.volumes_dir().join("devcache");
+    std::fs::create_dir_all(&mount).unwrap();
+    w.sys
+        .uuids
+        .borrow_mut()
+        .insert(mount.clone(), "U".to_owned());
+    let on = Mounted(mount.clone());
+    let ctx = Ctx { fs: &on, ..w.ctx() };
+    let marker = mount.join(crate::paths::MARKER_NAME);
+    execute(&ctx, &parsed("init --yes"), &Script::new(false, &[])).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    w.sys.uuids.borrow_mut().remove(&mount);
+    // The checklist and the plan alone.
+    let script = Script::new(true, &["", "y"]);
+    let r = execute(&ctx, &parsed("init"), &script).unwrap();
+    let asked = script.asked.borrow();
+    assert!(
+        asked.len() == 2 && !asked.iter().any(|q| q.contains("UUID")),
+        "{asked:?}"
+    );
+    assert!(!marker.exists());
+    assert!(
+        r.lines
+            .iter()
+            .any(|l| l.contains("was left unmarked: its UUID cannot be read (no uuid)")),
+        "{:?}",
+        r.lines
+    );
+}
+
+#[test]
 fn a_yes_to_init_s_question_marks_only_the_disk_it_named() {
     use crate::testutil::{Mounted, OnSleep};
     let w = World::new();

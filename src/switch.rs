@@ -121,6 +121,24 @@ pub struct Departure {
     pub ran: Seen,
 }
 
+impl Departure {
+    /// The record of this move alone, for one no move back follows.
+    fn crossed(&self) -> Crossed {
+        let (mut ran, unknown) = match &self.ran {
+            Ok(ran) => (ran.clone(), None),
+            Err(e) => (Vec::new(), Some(e.clone())),
+        };
+        ran.sort_by_key(|p| (p.started_at, p.pid));
+        Crossed {
+            at: self.at,
+            left_at: None,
+            ran,
+            unknown,
+            clock: None,
+        }
+    }
+}
+
 /// Why a look that only names Go commands was skipped: once cancelled, no
 /// `ps` is waited for that nothing depends on.
 pub(crate) const CANCELLED_LOOK: &str = "cancelled";
@@ -326,6 +344,12 @@ impl Switch {
                      its recovery waits for {}, and deletes what they write there meanwhile too",
                     describe_procs(busy)
                 ),
+                // Pulled again while the run waited to leave it.
+                _ if self.volume == Volume::Absent => {
+                    "the disk was detached and attached again before dev-cache noticed, then \
+                     detached once more; it is recovered when attached again"
+                        .to_owned()
+                }
                 _ => "the disk was detached and attached again before dev-cache noticed; \
                       it is recovered as on any reattach"
                     .to_owned(),
@@ -1050,6 +1074,8 @@ fn leave_volume(
                 flip(ctx, local)?;
                 result.to = local.to_path_buf();
                 result.outcome = Outcome::Flipped;
+                // Found ready, and pulled since: recorded as a detach.
+                result.volume = Volume::Absent;
                 return Ok(None);
             }
         }
@@ -1455,14 +1481,25 @@ pub(crate) fn gone_text(name: &str) -> String {
 }
 
 /// Records in the event file, alone, the recovery the switch `s` ran, if
-/// any: for a switch that ends in an error after it (a cancel, a failed
-/// `ps`, a flag or link that cannot be written), or a forced one cancelled
+/// any, and the unnoticed detach it left the volume for: for a switch that
+/// ends in an error after either (a cancel, a failed `ps`, a recovery that
+/// fails, a flag or link that cannot be written), or a forced one cancelled
 /// after it, which record nothing else of the switch, though recently
-/// written files were deleted.
+/// written files were deleted, or the link moved under Go commands.
 pub(crate) fn note_recovery(ctx: &Ctx<'_>, s: &Switch) {
-    if s.recovery.is_none() {
+    note_unfinished(ctx, s, None);
+}
+
+/// [`note_recovery`], with the `departure` of the same run, whose Go
+/// commands the detach's event then names: no flip back does.
+fn note_unfinished(ctx: &Ctx<'_>, s: &Switch, departure: Option<&Departure>) {
+    // With the link still on the volume, the next run finds the disk
+    // attached again as this one did, and records it.
+    let left = || current_link(ctx).is_ok_and(|l| l == Some(ctx.paths.local_target()));
+    if s.recovery.is_none() && !(s.reattached && left()) {
         return;
     }
+    let crossed = departure.and_then(|d| d.crossed().event_text());
     watch::guarded(|| {
         let mut ev = Events::load(ctx.fs, &ctx.paths);
         if ev.from_newer_version() {
@@ -1470,7 +1507,8 @@ pub(crate) fn note_recovery(ctx: &Ctx<'_>, s: &Switch) {
             return;
         }
         let now = events::secs(ctx.sys.now());
-        record_recovered(&mut ev, s, now, ctx.paths.volume_name());
+        let name = ctx.paths.volume_name();
+        record_recovered(&mut ev, s, now, name, crossed.as_deref());
         ev.notify(ctx);
         if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
             ctx.log(&format!("could not record the recovery: {e}"));
@@ -1480,20 +1518,25 @@ pub(crate) fn note_recovery(ctx: &Ctx<'_>, s: &Switch) {
 
 /// Records the recovery the switch `s` ran, if any, after the detach it
 /// follows when no run noticed that (`s.reattached`) and no deferral since
-/// recorded it: `recovered_at` goes with the detach's record.
-fn record_recovered(ev: &mut Events, s: &Switch, now: i64, name: &str) {
+/// recorded it: `recovered_at` goes with the detach's record. `crossed`
+/// ends the detach's text.
+fn record_recovered(ev: &mut Events, s: &Switch, now: i64, name: &str, crossed: Option<&str>) {
     let was_deferred = ev
         .situation
         .as_deref()
         .is_some_and(|s| s.starts_with("deferred"));
     if s.reattached && !was_deferred {
+        let crossed = crossed.map_or_else(String::new, |t| format!(" {t}"));
+        // Without a recovery yet (deferred, or it failed), nothing is.
+        let deleted = if s.recovery.is_some() {
+            "what was written just before is deleted"
+        } else {
+            "its recovery will delete what was written just before"
+        };
         ev.record(
             now,
             Kind::Detached,
-            format!(
-                "{name} was detached and attached again without eject; what was written just \
-                 before is deleted."
-            ),
+            format!("{name} was detached and attached again without eject; {deleted}.{crossed}"),
         );
     }
     if let Some(r) = &s.recovery {
@@ -1515,7 +1558,7 @@ fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) 
         .as_deref()
         .is_some_and(|s| s.starts_with("deferred"));
     let lsof_was_failing = ev.situation.as_deref() == Some("deferred-lsof");
-    record_recovered(ev, s, now, name);
+    record_recovered(ev, s, now, name, None);
     match &s.outcome {
         Outcome::Deferred(busy) => {
             // A deferral that a failed lsof starts or stops holding is
@@ -1694,10 +1737,42 @@ fn apply_with(
         from = Some(local.clone());
     }
 
+    let waits = from.as_deref() == Some(local.as_path());
+    let left = departure.as_ref();
+    let moved = onto_volume(ctx, state, &mut result, waits, left, holders, idle);
+    // Nothing else records what a recovery deleted, and once the flag is
+    // gone no later run recovers again (one whose flag could not be removed
+    // recovers again, and records that recovery in its turn); nor an
+    // unnoticed detach, since the next run finds the link local.
+    if moved.is_err() {
+        note_unfinished(ctx, &result, left);
+    }
+    moved.map(|()| result)
+}
+
+/// The rest of [`apply_with`], once the link is off the volume: recovers it
+/// if that is owed and moves the link onto it, setting the outcome in
+/// `result`. `waits`: the link is on the local folder, where tools may be
+/// writing. `departure`: the move off the volume earlier in the same run.
+///
+/// # Errors
+/// When a step fails; the link is then where it was.
+fn onto_volume(
+    ctx: &Ctx<'_>,
+    state: &State,
+    result: &mut Switch,
+    waits: bool,
+    departure: Option<&Departure>,
+    holders: &[&str],
+    idle: &mut Idle<'_>,
+) -> Result<()> {
+    let Volume::Ready { mount, uuid } = result.volume.clone() else {
+        return Ok(());
+    };
+    let desired = result.to.clone();
     // Moving onto the volume: only wait if tools may be writing locally now,
     // or on the volume where a recovery would delete what they write.
     let flag = dirty_flag(&mount);
-    let waits = from.as_deref() == Some(local.as_path());
     let mut dirty = ctx.fs.symlink_metadata(&flag).is_ok();
     if dirty && waits && left_only_hung(ctx, &mount) {
         ctx.log(&format!(
@@ -1707,8 +1782,8 @@ fn apply_with(
         ));
         dirty = false;
     }
-    if waits && !idle(&mut result, dirty.then_some(&mount))? {
-        return Ok(result);
+    if waits && !idle(result, dirty.then_some(&mount))? {
+        return Ok(());
     }
 
     if dirty {
@@ -1725,14 +1800,14 @@ fn apply_with(
         // it was written in, and the next run would recover again.
         match ctx.fs.remove_file(&flag) {
             Err(e) if e.kind() != ErrorKind::NotFound => {
-                return Err(unrecorded(ctx, &result, Error::io("remove", &flag, &e)));
+                return Err(Error::io("remove", &flag, &e));
             }
             _ => {}
         }
         // A build that started during the recovery, which can take minutes,
         // resolved the link to the local folder.
-        if waits && !idle(&mut result, None).map_err(|e| unrecorded(ctx, &result, e))? {
-            return Ok(result);
+        if waits && !idle(result, None)? {
+            return Ok(());
         }
     }
     // Go commands run on across the flip: a look on each side of it names
@@ -1744,36 +1819,26 @@ fn apply_with(
     } else {
         Vec::new()
     };
-    let before = match look(ctx, &names, holders).map_err(|e| unrecorded(ctx, &result, e))? {
+    let before = match look(ctx, &names, holders)? {
         Looked::Held(busy) => {
             ctx.log(&format!(
                 "switch deferred: {} started just before the move",
                 describe_procs(&busy)
             ));
-            result.to = local;
+            result.to = ctx.paths.local_target();
             result.outcome = Outcome::Deferred(busy);
-            return Ok(result);
+            return Ok(());
         }
         Looked::Clear(ran) => ran,
     };
     ensure_target(ctx, &desired, state)
         .and_then(|()| mark_dirty(ctx, &mount, &uuid))
-        .and_then(|()| flip(ctx, &desired))
-        .map_err(|e| unrecorded(ctx, &result, e))?;
+        .and_then(|()| flip(ctx, &desired))?;
     result.outcome = Outcome::Flipped;
     if !names.is_empty() {
-        result.crossed = Some(crossed(ctx, &names, departure, before));
+        result.crossed = Some(crossed(ctx, &names, departure.cloned(), before));
     }
-    Ok(result)
-}
-
-/// `e`, ending the switch `s`, once its recovery, if it ran one, is
-/// recorded: nothing else records what it deleted, and once the flag is
-/// gone no later run recovers again (one whose flag could not be removed
-/// recovers again, and records that recovery in its turn).
-fn unrecorded(ctx: &Ctx<'_>, s: &Switch, e: Error) -> Error {
-    note_recovery(ctx, s);
-    e
+    Ok(())
 }
 
 /// The commands named `names` that ran across the flip just made: those
@@ -1842,10 +1907,36 @@ pub(crate) fn crossed(
 pub(crate) fn note_crossed(ctx: &Ctx<'_>, crossed: &Crossed) {
     watch::guarded(|| {
         let mut ev = Events::load(ctx.fs, &ctx.paths);
+        // The move off the volume is part of this record now.
+        let left = |c: &Json| c.get("at").and_then(Json::as_i64);
+        if crossed.left_at.is_some() && ev.crossed_off.as_ref().and_then(left) == crossed.left_at {
+            ev.crossed_off = None;
+        }
         ev.crossed = Some(crossed.to_json());
         if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
             ctx.log(&format!(
                 "could not record the Go commands across the move: {e}"
+            ));
+        }
+    });
+}
+
+/// Keeps in the event file, for the agent hook, the Go commands that ran
+/// when an eject took the link off the volume, if any did. Written right
+/// after the move: the waits and the unmount that follow can be cut short.
+/// One that started after the look before the move is missing: a look after
+/// it would hold up the eject by a `ps`, for a name only.
+pub(crate) fn note_departure(ctx: &Ctx<'_>, departure: &Departure) {
+    let left = departure.crossed();
+    if !left.tells() {
+        return;
+    }
+    watch::guarded(|| {
+        let mut ev = Events::load(ctx.fs, &ctx.paths);
+        ev.crossed_off = Some(left.to_json());
+        if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
+            ctx.log(&format!(
+                "could not record the Go commands the eject's move caught: {e}"
             ));
         }
     });
@@ -2670,6 +2761,102 @@ mod tests {
     }
 
     #[test]
+    fn a_recovery_that_fails_still_records_the_unnoticed_detach_once() {
+        let w = World::new();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        w.attach_at("B-1", t0 + MIN);
+        w.sys.table.borrow_mut().push(go_info(8, 1_000));
+        *w.sys.verify_error.borrow_mut() = Some("pulled".into());
+        let e = w.switch_at(t0 + 2 * MIN, w.ready()).unwrap_err();
+        assert!(e.message().contains("failed verification"), "{e}");
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert_eq!(w.kinds(), [Kind::Attached, Kind::Detached]);
+        // No flip back names the commands the move off the volume caught.
+        let text = w.events().last(Kind::Detached).unwrap().text.clone();
+        assert!(
+            text.ends_with("may fail once; rerun them: go (8)."),
+            "{text}"
+        );
+        assert!(text.contains("its recovery will delete"), "{text}");
+        w.switch_at(t0 + 3 * MIN, w.ready()).unwrap_err();
+        assert_eq!(w.kinds(), [Kind::Attached, Kind::Detached]);
+        *w.sys.verify_error.borrow_mut() = None;
+        w.noted(t0 + 4 * MIN, w.ready());
+        assert_eq!(w.kinds()[2..], [Kind::Recovered, Kind::Attached]);
+        assert!(w.events().unclean.unwrap().recovered_at.is_some());
+    }
+
+    #[test]
+    fn a_recovery_that_fails_after_a_deferral_records_no_second_detach() {
+        let w = World::new().with_cargo();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        w.attach_at("B-1", t0 + MIN);
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 7,
+            name: "cargo".into(),
+        });
+        w.noted(t0 + 2 * MIN, w.ready());
+        assert_eq!(w.link(), Some(w.external()), "held by the build");
+        w.sys.procs.borrow_mut().clear();
+        *w.sys.verify_error.borrow_mut() = Some("pulled".into());
+        w.switch_at(t0 + 3 * MIN, w.ready()).unwrap_err();
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert_eq!(w.kinds(), [Kind::Attached, Kind::Detached, Kind::Deferred]);
+    }
+
+    #[test]
+    fn a_failed_look_before_a_recovery_still_records_the_unnoticed_detach() {
+        let w = World::new().with_cargo();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        w.attach_at("B-1", t0 + MIN);
+        // The two looks before the move off the volume work.
+        *w.sys.procs_error.borrow_mut() = Some((2, "ps failed".into()));
+        let e = w.switch_at(t0 + 2 * MIN, w.ready()).unwrap_err();
+        assert!(e.message().contains("ps failed"), "{e}");
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert!(dirty_flag(&w.mount()).exists(), "not recovered yet");
+        assert_eq!(w.kinds(), [Kind::Attached, Kind::Detached]);
+    }
+
+    #[test]
+    fn a_cancelled_deferral_records_the_unnoticed_detach_only_once_the_link_left() {
+        // As a forced switch cancelled then: it records nothing else.
+        for held_on_volume in [true, false] {
+            let w = World::new().with_cargo();
+            let t0 = w.sys.now.get();
+            w.attach_at("B-1", t0);
+            w.noted(t0, w.ready());
+            w.attach_at("B-1", t0 + MIN);
+            let cargo = Proc {
+                pid: 7,
+                name: "cargo".into(),
+            };
+            if held_on_volume {
+                w.sys.procs.borrow_mut().push(cargo);
+            } else {
+                let file = w.external().join("go-build/x");
+                w.sys.open.borrow_mut().push((file, cargo));
+            }
+            let s = w.switch_at(t0 + 2 * MIN, w.ready()).unwrap();
+            assert!(matches!(s.outcome, Outcome::Deferred(_)), "{s:?}");
+            assert_eq!(w.link() == Some(w.external()), held_on_volume);
+            note_recovery(&w.ctx(&RealFs), &s);
+            assert_eq!(w.kinds().contains(&Kind::Detached), !held_on_volume);
+            // The next run records it when it was not, and never again.
+            w.noted(t0 + 3 * MIN, w.ready());
+            let kinds = w.kinds();
+            let detaches = kinds.iter().filter(|k| **k == Kind::Detached).count();
+            assert_eq!(detaches, 1, "{kinds:?}");
+        }
+    }
+
+    #[test]
     fn with_cargo_set_up_a_failed_look_for_go_commands_lets_the_flip_go_ahead() {
         let w = World::new().with_cargo();
         let t0 = w.sys.now.get();
@@ -2826,6 +3013,39 @@ mod tests {
         let s = w.switch_at(seen + 2 * HOUR + MIN, w.ready()).unwrap();
         assert_eq!(s.outcome, Outcome::Unchanged);
         assert!(!s.reattached && s.recovery.is_none());
+    }
+
+    #[test]
+    fn a_disk_attached_again_unnoticed_and_pulled_during_the_wait_is_detached() {
+        let w = World::new().with_cargo();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        w.attach_at("B-1", t0 + 40 * SEC);
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 7,
+            name: "cargo".into(),
+        });
+        // Pulled while the run waits for the build.
+        let mount = w.mount();
+        *w.sys.on_sleep.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(move |_| {
+            fs::remove_dir_all(&mount).unwrap();
+        })));
+        w.sys.now.set(t0 + MIN);
+        let s = apply(&w.ctx(&RealFs), &w.state, w.ready(), MIN).unwrap();
+        note(&w.ctx(&RealFs), &s, By::Agent);
+        assert_eq!(s.outcome, Outcome::Flipped);
+        let lines = s.lines();
+        assert!(
+            lines[0].ends_with("detached once more; it is recovered when attached again"),
+            "{lines:?}"
+        );
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert_eq!(w.kinds(), [Kind::Attached, Kind::Detached]);
+        assert_eq!(w.events().situation.as_deref(), Some("absent"));
+        // Once: the next run finds the link local.
+        w.noted(t0 + 2 * MIN, Volume::Absent);
+        assert_eq!(w.kinds(), [Kind::Attached, Kind::Detached]);
     }
 
     #[test]

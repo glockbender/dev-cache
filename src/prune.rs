@@ -11,9 +11,11 @@
 //!
 //! SwiftPM's folders, `swiftpm/<16 hex>`, have their package recorded (see
 //! `swiftpm`), so a folder whose package is gone, or whose `.build` is no
-//! longer dev-cache's link, goes whatever its age. One whose package still
-//! links it is emptied rather than removed: a link to a folder that does
-//! not exist fails the next build.
+//! longer dev-cache's link, goes whatever its age. A package missing along
+//! with the folder it was in may be on a disk that is not mounted: it
+//! counts as gone only once it has been missing longer than the age limit.
+//! One whose package still links it is emptied rather than removed: a link
+//! to a folder that does not exist fails the next build.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -426,31 +428,172 @@ pub fn prune_roots(ctx: &Ctx<'_>, roots: &[PathBuf], older_than_days: u64, dry_r
     prune
 }
 
-/// Whether nothing uses the folder of the recorded `package` any more: the
-/// package's folder is gone, or its `.build` is no longer dev-cache's link
-/// (a build folder or another link took its place). Anything that cannot
-/// be read counts as in use: only a clear sign removes a young folder.
-fn package_gone(ctx: &Ctx<'_>, package: &Path) -> bool {
+/// What a look at a recorded package found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// A folder that is there, and does not say it is done with dev-cache.
+    Present,
+    /// Cannot be looked at (permission denied): only a clear sign removes a
+    /// young folder.
+    Unreadable,
+    /// Gone from a folder that is still there, or its `.build` is no longer
+    /// dev-cache's link (a build folder or another link took its place).
+    Gone,
+    /// Missing along with the folder it was in, as on a disk that is not
+    /// mounted, or something other than a folder in its place.
+    Away,
+}
+
+fn standing(ctx: &Ctx<'_>, package: &Path) -> Standing {
     match ctx.fs.symlink_metadata(package) {
-        // Gone only where its parent is still there: a package on a disk
-        // that is not mounted is missing, not gone.
-        Err(e) => {
-            e.kind() == ErrorKind::NotFound
-                && package
-                    .parent()
-                    .is_some_and(|p| ctx.fs.symlink_metadata(p).is_ok_and(|m| m.is_dir()))
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let parent = package
+                .parent()
+                .is_some_and(|p| ctx.fs.symlink_metadata(p).is_ok_and(|m| m.is_dir()));
+            if parent {
+                Standing::Gone
+            } else {
+                Standing::Away
+            }
         }
-        Ok(m) if m.is_dir() => matches!(swiftpm::look(ctx, package), Ok(Found::Left(_))),
-        Ok(_) => false,
+        Err(e) if e.kind() == ErrorKind::NotADirectory => Standing::Away,
+        Err(_) => Standing::Unreadable,
+        Ok(m) if m.is_dir() => {
+            if matches!(swiftpm::look(ctx, package), Ok(Found::Left(_))) {
+                Standing::Gone
+            } else {
+                Standing::Present
+            }
+        }
+        Ok(_) => Standing::Away,
+    }
+}
+
+/// Whether a recorded package still uses its folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// It does, or may.
+    InUse,
+    /// It does not: its folders go whatever their age.
+    Gone,
+    /// Missing for longer than the age limit, with a folder that holds
+    /// files written within it: none of its folders goes yet. A build writes there only while
+    /// the package is present, so a young folder means it was seen lately.
+    /// [`settle_expired`] makes it [`Verdict::Gone`] once all are idle.
+    Expired,
+}
+
+/// What [`judge`] made of the recorded packages.
+struct Judged {
+    /// Each package's verdict, in the record's order.
+    verdicts: Vec<Verdict>,
+    /// Packages found missing that had no time recorded yet.
+    away_now: Vec<PathBuf>,
+    /// Packages with a time recorded that were found.
+    back: Vec<PathBuf>,
+}
+
+/// Looks at each recorded package once, before any folder goes: one away
+/// has expired once the record says it has been missing since `limit`
+/// before `now` or earlier, and is then settled by [`settle_expired`].
+fn judge(
+    ctx: &Ctx<'_>,
+    registry: &swiftpm::Registry,
+    (now, limit): (i64, Duration),
+    roots: &[PathBuf],
+    failed: &mut Vec<(PathBuf, String)>,
+) -> Judged {
+    let secs = i64::try_from(limit.as_secs()).unwrap_or(i64::MAX);
+    let mut judged = Judged {
+        verdicts: Vec::new(),
+        away_now: Vec::new(),
+        back: Vec::new(),
+    };
+    for p in &registry.packages {
+        let since = registry.missing_since(p);
+        let verdict = match standing(ctx, p) {
+            Standing::Gone => Verdict::Gone,
+            Standing::Unreadable => Verdict::InUse,
+            Standing::Present => {
+                if since.is_some() {
+                    judged.back.push(p.clone());
+                }
+                Verdict::InUse
+            }
+            Standing::Away => match since {
+                None => {
+                    judged.away_now.push(p.clone());
+                    Verdict::InUse
+                }
+                Some(since) if now.saturating_sub(since) >= secs => Verdict::Expired,
+                Some(_) => Verdict::InUse,
+            },
+        };
+        judged.verdicts.push(verdict);
+    }
+    settle_expired(ctx, roots, registry, &mut judged.verdicts, limit, failed);
+    judged
+}
+
+/// Settles each expired package across `roots`: gone once its folder in
+/// every root holds no bytes or has been idle `limit`, else left whole. A
+/// recent build in one root says the package was seen lately, and a folder
+/// removed while the record stays would only be made again by the next
+/// switch. An empty folder counts as idle however young: dev-cache makes
+/// it so (`prune`, a switch, `prune --local`), and a build leaves files.
+fn settle_expired(
+    ctx: &Ctx<'_>,
+    roots: &[PathBuf],
+    registry: &swiftpm::Registry,
+    verdicts: &mut [Verdict],
+    limit: Duration,
+    failed: &mut Vec<(PathBuf, String)>,
+) {
+    let now = ctx.sys.now();
+    for (package, verdict) in registry.packages.iter().zip(verdicts.iter_mut()) {
+        if *verdict != Verdict::Expired {
+            continue;
+        }
+        let name = swiftpm::folder_name(package);
+        let mut idle = true;
+        // A symlinked root is skipped by the run as well.
+        for root in roots.iter().filter(|r| {
+            !ctx.fs
+                .symlink_metadata(r)
+                .is_ok_and(|m| m.file_type().is_symlink())
+        }) {
+            let folder = root.join(&name);
+            match measure(ctx, &folder, now) {
+                Ok(None | Some((_, 0))) => {}
+                Ok(Some((newest, _))) => {
+                    idle &= now.duration_since(newest).unwrap_or(Duration::ZERO) >= limit;
+                }
+                // Named here: the run leaves an expired package's folders
+                // alone. The record stays.
+                Err(e) => {
+                    failed.push((folder, e.message().to_owned()));
+                    idle = false;
+                }
+            }
+        }
+        if idle {
+            *verdict = Verdict::Gone;
+        }
     }
 }
 
 /// The work of [`run`] on the given `swiftpm` folders, added to `prune`.
 ///
 /// `<16 hex>` folders whose recorded package is gone go whatever their
-/// age, the others once idle for `prune.older_than_days`. A removed folder
-/// whose package still links it is made again, empty. Packages whose folder
-/// went are forgotten; a dry run forgets nothing.
+/// age, the others once idle for `prune.older_than_days`. A package missing
+/// along with the folder it was in counts as gone once it has been missing
+/// that long, from the first prune that found it so, and its folders in
+/// every root are empty or have been idle that long; until then none of
+/// them goes. The
+/// record keeps that time until a prune, a sweep or `swiftpm link` finds it
+/// again. A removed folder whose package still
+/// links it is made again, empty. Packages whose folder went are forgotten;
+/// a dry run records and forgets nothing.
 pub fn prune_swiftpm(ctx: &Ctx<'_>, roots: &[PathBuf], prune: &mut Prune) {
     let registry = match swiftpm::Registry::load(ctx.fs, &ctx.paths) {
         Ok(r) => r,
@@ -462,6 +605,12 @@ pub fn prune_swiftpm(ctx: &Ctx<'_>, roots: &[PathBuf], prune: &mut Prune) {
         }
     };
     let limit = DAY.saturating_mul(u32::try_from(prune.older_than_days).unwrap_or(u32::MAX));
+    let now = crate::events::secs(ctx.sys.now());
+    let Judged {
+        verdicts,
+        away_now,
+        back,
+    } = judge(ctx, &registry, (now, limit), roots, &mut prune.failed);
     let mut forget: Vec<PathBuf> = Vec::new();
     let mut keep: Vec<PathBuf> = Vec::new();
     let found: Vec<_> = roots.iter().map(|r| ctx.fs.symlink_metadata(r)).collect();
@@ -488,21 +637,23 @@ pub fn prune_swiftpm(ctx: &Ctx<'_>, roots: &[PathBuf], prune: &mut Prune) {
             else {
                 continue;
             };
-            let package = registry
+            let found = registry
                 .packages
                 .iter()
-                .find(|p| swiftpm::folder_name(p) == name);
-            let gone = package.is_some_and(|p| package_gone(ctx, p));
+                .zip(&verdicts)
+                .find(|(p, _)| swiftpm::folder_name(p) == name);
+            let verdict = found.map(|(_, v)| *v);
             let failures = prune.failed.len();
-            if !swiftpm_folder(ctx, folder, package.is_some(), gone, limit, prune) {
+            let Some(gone) = swiftpm_folder(ctx, folder, verdict, limit, prune) else {
                 break;
-            }
-            // Forgotten only once its folder went: one left behind keeps
-            // its record, so the next prune still sees the package gone.
-            if let (Some(p), true) = (package, gone) {
-                if prune.failed.len() == failures {
+            };
+            // Forgotten only once its folder went: one left behind, or the
+            // folders of an expired package one of which is young, keep its
+            // record, so the next prune still sees the package.
+            if let Some((p, v)) = found {
+                if gone && prune.failed.len() == failures {
                     forget.push(p.clone());
-                } else {
+                } else if *v != Verdict::InUse {
                     keep.push(p.clone());
                 }
             }
@@ -520,12 +671,20 @@ pub fn prune_swiftpm(ctx: &Ctx<'_>, roots: &[PathBuf], prune: &mut Prune) {
         }
     }
     forget.retain(|p| !keep.contains(p));
-    if prune.dry_run || forget.is_empty() {
+    if prune.dry_run || (forget.is_empty() && away_now.is_empty() && back.is_empty()) {
         return;
     }
     // Read again: the record may have changed while folders were measured.
     let saved = swiftpm::Registry::load(ctx.fs, &ctx.paths).and_then(|mut r| {
         r.packages.retain(|p| !forget.contains(p));
+        for p in &back {
+            r.found(p);
+        }
+        for p in away_now {
+            if r.missing_since(&p).is_none() {
+                r.missing.push((p, now));
+            }
+        }
         r.save(ctx.fs, &ctx.paths)
     });
     if let Err(e) = saved {
@@ -535,30 +694,36 @@ pub fn prune_swiftpm(ctx: &Ctx<'_>, roots: &[PathBuf], prune: &mut Prune) {
     }
 }
 
-/// Prunes one `swiftpm` folder: `recorded` says a package is recorded for
-/// it, `gone` that the package no longer uses it. Returns false when the
-/// run must stop (builds started, or `ps` failed), with `prune.stopped` set.
+/// Prunes one `swiftpm` folder, given the verdict on its package if one is
+/// recorded. Returns whether it went as its package's, which is then gone;
+/// `None` when the run must stop (builds started, or `ps` failed), with
+/// `prune.stopped` set.
 fn swiftpm_folder(
     ctx: &Ctx<'_>,
     folder: PathBuf,
-    recorded: bool,
-    gone: bool,
+    verdict: Option<Verdict>,
     limit: Duration,
     prune: &mut Prune,
-) -> bool {
+) -> Option<bool> {
+    // Expired but written lately in some root: left whole until it is not.
+    if verdict == Some(Verdict::Expired) {
+        prune.kept += 1;
+        return Some(false);
+    }
     let now = ctx.sys.now();
     let (newest, bytes) = match measure(ctx, &folder, now) {
         Ok(Some(m)) => m,
-        Ok(None) => return true,
+        Ok(None) => return Some(verdict == Some(Verdict::Gone)),
         Err(e) => {
             prune.failed.push((folder, e.message().to_owned()));
-            return true;
+            return Some(false);
         }
     };
     let idle = now.duration_since(newest).unwrap_or(Duration::ZERO);
+    let gone = verdict == Some(Verdict::Gone);
     if !gone && idle < limit {
         prune.kept += 1;
-        return true;
+        return Some(false);
     }
     if !prune.dry_run {
         match ctx.sys.processes_named(&cargo_writers()) {
@@ -568,27 +733,27 @@ fn swiftpm_folder(
                     "stopped: Cargo or SwiftPM builds started ({}); prune again when they end",
                     switch::describe_procs(&busy)
                 ));
-                return false;
+                return None;
             }
             Err(e) => {
                 prune.stopped = Some(format!(
                     "stopped: cannot tell whether builds run ({}); prune again",
                     e.message()
                 ));
-                return false;
+                return None;
             }
         }
         match ctx.fs.remove_dir_all(&folder) {
             Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => return true,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Some(gone),
             Err(e) => {
                 let reason = Error::io("remove", &folder, &e).message().to_owned();
                 prune.failed.push((folder, reason));
-                return true;
+                return Some(false);
             }
         }
         // Still linked: the next build must find its folder.
-        if recorded
+        if verdict.is_some()
             && !gone
             && let Err(e) = ctx.fs.create_dir_all(&folder)
         {
@@ -602,7 +767,7 @@ fn swiftpm_folder(
         idle_days: idle.as_secs() / DAY.as_secs(),
         package_gone: gone,
     });
-    true
+    Some(gone)
 }
 
 /// When a compile last wrote the file behind `meta`: its modification time

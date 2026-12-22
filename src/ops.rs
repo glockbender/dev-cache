@@ -517,12 +517,14 @@ fn write_marker(ctx: &Ctx<'_>, mount: &std::path::Path, uuid: &str) -> Result<()
 
 /// The refusal of a disk with no marker at `mount`, whose UUID cannot be
 /// read, for `e`, before anything changed.
-fn no_uuid(mount: &std::path::Path, e: &Error) -> Error {
+#[must_use]
+pub fn no_uuid(mount: &std::path::Path, e: &Error) -> Error {
     let mount = mount.display();
     Error::new(format!(
         "{mount} cannot be used: its UUID cannot be read ({e}), and dev-cache takes a disk only \
          by its UUID. Nothing was changed. Check that `diskutil info \"{mount}\"` shows a Volume \
-         UUID, then run `dev-cache init` again"
+         UUID, then run `dev-cache init` again; or detach the disk to set up without it, or \
+         name another volume with `--volume`"
     ))
 }
 

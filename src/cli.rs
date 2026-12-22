@@ -498,25 +498,30 @@ fn init_choices(
         state.and_then(|s| s.volume_uuid.as_deref()),
     );
     if let Volume::Unmarked { mount } = &volume {
-        if let Ok(uuid) = ctx.sys.volume_uuid(mount) {
-            let instead = recorded
-                .filter(|old| *old != uuid)
-                .map_or_else(String::new, |old| {
-                    format!(" in place of the disk set up before (UUID {old}),")
-                });
-            if yes(&ask(
-                prompt,
-                &format!(
-                    "Use {} (UUID {uuid}) as the dev-cache volume{instead} and mark it? [y/N] ",
-                    mount.display()
-                ),
-            )?) {
-                options.adopt = Adopt::Asked(uuid);
+        match ctx.sys.volume_uuid(mount) {
+            Ok(uuid) => {
+                let instead = recorded
+                    .filter(|old| *old != uuid)
+                    .map_or_else(String::new, |old| {
+                        format!(" in place of the disk set up before (UUID {old}),")
+                    });
+                if yes(&ask(
+                    prompt,
+                    &format!(
+                        "Use {} (UUID {uuid}) as the dev-cache volume{instead} and mark it? [y/N] ",
+                        mount.display()
+                    ),
+                )?) {
+                    options.adopt = Adopt::Asked(uuid);
+                }
             }
-        } else {
-            // No disk a yes could name: `init` leaves it alone and says
-            // why, as with `--yes`.
-            options.adopt = Adopt::Unasked;
+            // No disk a yes could name. Unasked, `init` marks only the disk
+            // recorded, should its UUID be read by then, and otherwise says
+            // why it left this one alone.
+            Err(_) if recorded.is_some() => options.adopt = Adopt::Unasked,
+            // With none recorded it would mark whatever disk it finds under
+            // the lock, attached since the first look: nobody agreed to it.
+            Err(e) => return Err(ops::no_uuid(mount, &e)),
         }
     }
     let plan = format!(
@@ -628,8 +633,8 @@ fn init_cmd(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<Rep
         let note = match why {
             LeftUnmarked::Replaces(old) => format!(
                 "{mount} was left unmarked: a disk was set up under this name before (UUID \
-                 {old}); to use this one in its place, run `dev-cache init` without --yes, \
-                 which asks"
+                 {old}); to use this one in its place, run `dev-cache init` {}, which asks",
+                if *confirmed { "without --yes" } else { "again" }
             ),
             LeftUnmarked::UuidUnreadable(e) => format!(
                 "{mount} was left unmarked: its UUID cannot be read ({e}); dev-cache takes a \

@@ -17,6 +17,7 @@ use crate::ops;
 use crate::prune;
 use crate::state::{State, Status, ToolRecord};
 use crate::status;
+use crate::swiftpm;
 use crate::switch;
 use crate::sys;
 use crate::tools::{self, Mechanism, Needs, OldDefault, Tool, Under};
@@ -182,6 +183,7 @@ fn repair(ctx: &Ctx<'_>) -> Result<Vec<String>> {
     if agent::install(ctx)? {
         fixed.push("LaunchAgent rewritten and loaded".to_owned());
     }
+    fixed.extend(swiftpm::sweep(ctx, &state).lines());
     Ok(fixed)
 }
 
@@ -445,6 +447,7 @@ fn tool_checks(ctx: &Ctx<'_>, id: &str, record: &ToolRecord) -> Vec<Check> {
     let mut out = match tool.mechanism {
         Mechanism::GoEnv(_) => vec![go_check(ctx, id, var, &expected)],
         Mechanism::EnvVar(_) => env_checks(ctx, id, var, &expected),
+        Mechanism::Link(_) => swiftpm_checks(ctx, id),
     };
     if let Some(needs) = tool.needs {
         out.push(version_check(ctx, id, needs));
@@ -460,6 +463,64 @@ fn tool_checks(ctx: &Ctx<'_>, id: &str, record: &ToolRecord) -> Vec<Check> {
             record.enabled_at,
             WALK_LIMIT,
         ));
+    }
+    out
+}
+
+/// The `.build` links: each recorded package's and each added
+/// repository's worktrees'. A link whose folder is missing fails every
+/// build there (`doctor --fix` makes it); a `.build` left alone, as it
+/// holds a build, only keeps its build on the internal disk.
+fn swiftpm_checks(ctx: &Ctx<'_>, id: &str) -> Vec<Check> {
+    let s = match swiftpm::survey(ctx) {
+        Ok(s) => s,
+        Err(e) => return vec![check(id, Level::Fail, e.message())],
+    };
+    let mut out = vec![check(
+        id,
+        Level::Ok,
+        format!(
+            "{} packages linked; {} repositories added",
+            s.linked.len(),
+            s.repos.len()
+        ),
+    )];
+    for p in &s.dangling {
+        out.push(check(
+            id,
+            Level::Fail,
+            format!(
+                "{} leads to a folder that does not exist, so builds there fail; \
+                 `dev-cache doctor --fix` makes it",
+                p.join(swiftpm::LINKED).display()
+            ),
+        ));
+    }
+    for p in &s.free {
+        out.push(check(
+            id,
+            Level::Warn,
+            format!(
+                "{} is not linked yet; the LaunchAgent links it within a minute",
+                p.join(swiftpm::LINKED).display()
+            ),
+        ));
+    }
+    for (p, why) in &s.left {
+        out.push(check(id, Level::Warn, format!("{}: {why}", p.display())));
+    }
+    for p in &s.gone {
+        out.push(check(
+            id,
+            Level::Ok,
+            format!(
+                "{} is gone; `dev-cache prune` removes its build folder",
+                p.display()
+            ),
+        ));
+    }
+    for (p, why) in &s.failed {
+        out.push(check(id, Level::Warn, format!("{}: {why}", p.display())));
     }
     out
 }

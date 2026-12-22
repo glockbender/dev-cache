@@ -262,6 +262,12 @@ impl Paths {
         self.state_dir().join("cleared-flag")
     }
 
+    /// The SwiftPM packages and repositories `.build` links are kept for.
+    #[must_use]
+    pub fn swiftpm_file(&self) -> PathBuf {
+        self.state_dir().join("swiftpm.json")
+    }
+
     /// The step log.
     #[must_use]
     pub fn log_file(&self) -> PathBuf {

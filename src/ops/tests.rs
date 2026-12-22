@@ -464,3 +464,73 @@ fn views_describe_current_settings() {
     assert!(lines[1].contains("every go command"));
     assert_eq!(lines[2], "uv: not-enabled");
 }
+
+#[test]
+fn swiftpm_records_no_setting_and_uninstall_takes_every_link_away() {
+    use crate::swiftpm::{self, Registry};
+    let options = InitOptions {
+        enable: vec![tool("swiftpm")],
+        ..InitOptions::default()
+    };
+    let mut failures = 0;
+    for n in 0.. {
+        let steps = Steps::none();
+        let w = World::with_steps(steps.clone());
+        let failing = FailFs(steps.clone());
+        let before = w.snapshot();
+        init(&w.ctx(&RealFs), &options).unwrap();
+        let state = State::load(&RealFs, &w.paths).unwrap().unwrap();
+        assert_eq!(state.tools["swiftpm"].previous, Previous::Links);
+        assert_eq!(state.tools["swiftpm"].var, ".build");
+        let pkg = w.paths.home().join("pkg");
+        fs::create_dir_all(&pkg).unwrap();
+        let ctx = w.ctx(&RealFs);
+        assert_eq!(
+            swiftpm::link_one(&ctx, &pkg).unwrap(),
+            swiftpm::Outcome::Linked
+        );
+        fs::write(pkg.join(".build/build.db"), "x").unwrap();
+        Registry {
+            repos: Vec::new(),
+            packages: vec![pkg.clone()],
+        }
+        .save(&RealFs, &w.paths)
+        .unwrap();
+        // Re-applying keeps the folder, as `doctor --fix` does.
+        let mut again = state.clone();
+        assert_eq!(
+            enable(&ctx, &mut again, tool("swiftpm")).unwrap(),
+            Change::AlreadyEnabled
+        );
+
+        steps.reset(Some(n));
+        let failed = uninstall(&w.ctx(&failing)).is_err();
+        steps.reset(None);
+        if failed {
+            // Never a link that leads nowhere: the link to ~/dev-cache goes
+            // only after every package's link.
+            if fs::symlink_metadata(pkg.join(".build")).is_ok() {
+                assert!(w.paths.link().exists(), "step {n}");
+            }
+            uninstall(&w.ctx(&RealFs)).unwrap();
+        }
+        assert_eq!(w.snapshot(), before, "step {n}");
+        assert!(
+            fs::symlink_metadata(pkg.join(".build")).is_err(),
+            "step {n}"
+        );
+        assert!(!w.paths.swiftpm_file().exists(), "step {n}");
+        let kept = w
+            .paths
+            .local_target()
+            .join("swiftpm")
+            .join(swiftpm::folder_name(&pkg))
+            .join("build.db");
+        assert!(kept.is_file(), "step {n}: data stays");
+        if !failed {
+            break;
+        }
+        failures += 1;
+    }
+    assert!(failures >= 2, "only {failures} failure points exercised");
+}

@@ -439,6 +439,11 @@ fn requirements(get: &dyn Fn(&str) -> Option<String>, fs: &dyn Fs, paths: &Paths
         // Optional: with it, doctor checks every toolchain, not only the
         // default one.
         entry("rustup", None),
+        // Lists an added repository's worktrees for the `.build` links.
+        entry(
+            "git",
+            Some(ids(&|t| matches!(t.mechanism, Mechanism::Link(_)))),
+        ),
     ])
 }
 

@@ -59,6 +59,8 @@ pub fn test_paths(dir: &TempDir) -> Paths {
 /// A shared counter of changing steps that can fail one of them.
 #[derive(Debug, Default)]
 pub struct Steps {
+    /// What an injected failure starts with, to make it long.
+    pub before: RefCell<String>,
     fail_at: Cell<Option<usize>>,
     count: Cell<usize>,
 }
@@ -72,6 +74,7 @@ impl Steps {
     /// Fails the step with zero-based index `n`.
     pub fn failing_at(n: usize) -> Rc<Self> {
         Rc::new(Self {
+            before: RefCell::default(),
             fail_at: Cell::new(Some(n)),
             count: Cell::new(0),
         })
@@ -92,7 +95,10 @@ impl Steps {
         let n = self.count.get();
         self.count.set(n + 1);
         if self.fail_at.get() == Some(n) {
-            Err(format!("injected failure at step {n}: {what}"))
+            Err(format!(
+                "{}injected failure at step {n}: {what}",
+                self.before.borrow()
+            ))
         } else {
             Ok(())
         }

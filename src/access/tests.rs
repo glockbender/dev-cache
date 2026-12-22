@@ -567,6 +567,19 @@ fn a_job_left_behind_that_cannot_be_stopped_is_tried_again_after_the_wait() {
 }
 
 #[test]
+fn a_grant_replaces_a_record_that_cannot_be_read() {
+    let dir = TempDir::new();
+    let paths = test_paths(&dir);
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    let ctx = ctx(&paths, &sys);
+    set_up(&ctx);
+    std::fs::write(paths.access_file(), "not json").unwrap();
+    job_answers(&sys, "granted", "");
+    assert_eq!(grant(&ctx, false, &never).unwrap(), Outcome::Granted);
+    assert_eq!(gate(&ctx), Gate::Open);
+}
+
+#[test]
 fn a_grant_keeps_since_when_access_is_what_it_is() {
     let dir = TempDir::new();
     let paths = test_paths(&dir);
@@ -749,6 +762,16 @@ fn status_and_doctor_say_why_the_launchagent_keeps_off_the_disk() {
         "/a/dev-cache is signed otherwise than the dev-cache that was granted access to removable \
          volumes, {off}: {command}"
     ));
+    // Stopped, nothing follows a grant by itself.
+    recorded(&ctx, State::Needed, None, 5);
+    std::fs::rename(paths.agent_plist(), paths.home().join("list")).unwrap();
+    std::fs::write(paths.service_stopped(), "{\"program\":\"/a/dev-cache\"}").unwrap();
+    expect(format!(
+        "dev-cache has not been granted access to removable volumes, {off}: {command}. The \
+         service is stopped: Repair (`dev-cache doctor --fix`) or Start then moves the link"
+    ));
+    std::fs::remove_file(paths.service_stopped()).unwrap();
+    std::fs::rename(paths.home().join("list"), paths.agent_plist()).unwrap();
     std::fs::write(paths.access_file(), "not json").unwrap();
     expect(format!(
         "cannot tell whether dev-cache may access removable volumes: {} is not a record this \
@@ -796,6 +819,7 @@ fn without_access_nothing_says_the_switch_waits_for_builds() {
     RealFs
         .replace_symlink(&paths.local_target(), &paths.link())
         .unwrap();
+    let target = Paths::external_target(&mount);
     let pending = |ctx: &Ctx<'_>| {
         let lines = crate::status::run(ctx).unwrap().lines();
         lines.into_iter().find(|l| l.starts_with("switch pending"))
@@ -804,7 +828,6 @@ fn without_access_nothing_says_the_switch_waits_for_builds() {
         let checks = crate::doctor::run(ctx, false).unwrap().checks;
         checks.into_iter().find(|c| c.name == "link").unwrap()
     };
-    let target = Paths::external_target(&mount);
     assert_eq!(
         pending(&ctx),
         Some(format!(
@@ -821,13 +844,111 @@ fn without_access_nothing_says_the_switch_waits_for_builds() {
             target.display()
         ))
     );
-    let link = link(&ctx);
-    assert_eq!(link.level, crate::doctor::Level::Warn);
-    assert_eq!(
-        link.detail,
-        format!(
-            "~/dev-cache -> {}, not on the disk until dev-cache has access to it",
-            paths.local_target().display()
-        )
+    let off = format!(
+        "~/dev-cache -> {}, not on the disk until dev-cache has access to it",
+        paths.local_target().display()
     );
+    assert_eq!(link(&ctx).level, crate::doctor::Level::Warn);
+    assert_eq!(link(&ctx).detail, off);
+    // Stopped, a grant alone moves nothing.
+    std::fs::rename(paths.agent_plist(), paths.home().join("list")).unwrap();
+    std::fs::write(paths.service_stopped(), "{}").unwrap();
+    let then = "; Repair or Start then moves it";
+    assert!(
+        pending(&ctx)
+            .unwrap()
+            .ends_with(&format!("for disk access{then}"))
+    );
+    assert_eq!(link(&ctx).detail, format!("{off}{then}"));
+    std::fs::remove_file(paths.service_stopped()).unwrap();
+    // A `codesign` that failed this once keeps nothing off: what the switch
+    // waits for stays the reason.
+    recorded(&ctx, State::Granted, Some(REQUIREMENT), 5);
+    *sys.designated.borrow_mut() = Err("codesign did not end within 5s".to_owned());
+    assert!(!pending(&ctx).unwrap().contains("access"));
+    assert!(link(&ctx).detail.contains("the switch waits"));
+    // Leaving a disk that is gone needs no access.
+    recorded(&ctx, State::Needed, None, 5);
+    std::fs::remove_dir_all(&mount).unwrap();
+    RealFs.replace_symlink(&target, &paths.link()).unwrap();
+    let ctx = Ctx { fs: &RealFs, ..ctx };
+    assert_eq!(
+        pending(&ctx),
+        Some(format!(
+            "switch pending: should point to {}",
+            paths.local_target().display()
+        ))
+    );
+}
+
+#[test]
+fn a_look_at_the_signature_that_fails_advises_no_grant() {
+    let dir = TempDir::new();
+    let paths = test_paths(&dir);
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    let ctx = ctx(&paths, &sys);
+    crate::ops::init(&ctx, &crate::ops::InitOptions::default()).unwrap();
+    recorded(&ctx, State::Granted, Some(REQUIREMENT), 5);
+    *sys.designated.borrow_mut() = Err("codesign did not end within 5s".to_owned());
+    let failed = "cannot tell whether dev-cache may access removable volumes: codesign did not \
+                  end within 5s; only this look failed, and";
+    assert_eq!(
+        missing(&ctx),
+        Some(Missing {
+            text: format!("{failed} the LaunchAgent's next run looks again"),
+            keeps_off: false,
+            stopped: false,
+        })
+    );
+    std::fs::remove_file(paths.agent_plist()).unwrap();
+    std::fs::write(paths.service_stopped(), "{\"program\":\"/a/dev-cache\"}").unwrap();
+    assert_eq!(
+        missing(&ctx).unwrap().text,
+        format!("{failed} the next switch looks again")
+    );
+}
+
+#[test]
+fn the_command_advised_is_the_copy_s_the_launchagent_runs() {
+    let dir = TempDir::new();
+    let paths = test_paths(&dir);
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    let theirs = paths.home().join("theirs/dev-cache");
+    std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+    std::fs::write(&theirs, "").unwrap();
+    let installed = Ctx {
+        exe: theirs.clone(),
+        ..ctx(&paths, &sys)
+    };
+    crate::ops::init(&installed, &crate::ops::InitOptions::default()).unwrap();
+    let asked = ctx(&paths, &sys);
+    recorded(&asked, State::Needed, None, 5);
+    let text = missing(&asked).unwrap().text;
+    let command = format!(
+        "run `{} adapter grant-access --json --contract 1`",
+        theirs.display()
+    );
+    assert!(text.ends_with(&command), "{text}");
+    // Stopped, the repair is that copy's too.
+    std::fs::rename(paths.agent_plist(), paths.home().join("list")).unwrap();
+    let stop = format!("{{\"program\":\"{}\"}}", theirs.display());
+    std::fs::write(paths.service_stopped(), stop).unwrap();
+    let text = missing(&asked).unwrap().text;
+    let repair = format!("Repair (`{} doctor --fix`)", theirs.display());
+    assert!(text.contains(&command) && text.contains(&repair), "{text}");
+    std::fs::remove_file(paths.service_stopped()).unwrap();
+    std::fs::rename(paths.home().join("list"), paths.agent_plist()).unwrap();
+    // Gone, it runs no command.
+    std::fs::remove_file(&theirs).unwrap();
+    let gone = format!(
+        "The program the LaunchAgent runs, {}, is gone: install dev-cache there again",
+        theirs.display()
+    );
+    let m = missing(&asked).unwrap();
+    assert!(m.keeps_off && m.text.ends_with(&gone), "{}", m.text);
+    assert!(!m.text.contains("grant-access"), "{}", m.text);
+    recorded(&asked, State::Granted, Some(REQUIREMENT), 5);
+    *sys.designated.borrow_mut() = Err("No such file or directory".to_owned());
+    let m = missing(&asked).unwrap();
+    assert!(!m.keeps_off && m.text.ends_with(&gone), "{}", m.text);
 }

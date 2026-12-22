@@ -1530,32 +1530,43 @@ fn a_long_error_and_the_eject_advice_both_fit_in_the_text() {
         let mount = set_up_before(&w, &sys, &["go-build"]);
         let fs = FailMounted(steps.clone(), mount);
         assert_eq!(ended(&w.run(&["stop"], &fs, &sys)), DONE);
+        // Longer than its room, however short the temporary paths are.
+        *steps.before.borrow_mut() = "a long reason, ".repeat(10);
         steps.reset(Some(at));
         let out = w.setup(&["go-build", "uv"], &fs, &sys);
         steps.reset(None);
         if ended(&out).1 != "failed" || !text(&out).contains(EJECT) {
             continue;
         }
-        // The error comes first, whole when it fits. The temporary paths
-        // make most longer: one keeps its end, and a log line has it all.
+        said += 1;
+        // The error comes first and keeps its end; a log line has it all.
         assert!(text(&out).chars().count() <= 200, "{}", text(&out));
         let error = text(&out).strip_suffix(&format!("; {EJECT}")).unwrap();
-        if let Some(end) = error.strip_prefix('…') {
-            said += 1;
-            assert!(!end.is_empty());
-            assert!(
-                out.lines.iter().any(|l| field(l, "type") == Some("log")
-                    && field(l, "text").is_some_and(|t| t.ends_with(end) && t.len() > end.len())),
-                "{at}: {:?}",
-                out.lines
-            );
-        }
+        let end = error.strip_prefix('…').unwrap();
+        assert!(!end.is_empty());
+        assert!(
+            out.lines.iter().any(|l| field(l, "type") == Some("log")
+                && field(l, "text").is_some_and(|t| t.ends_with(end) && t.len() > end.len())),
+            "{at}: {:?}",
+            out.lines
+        );
         let doc = w.doc();
         if field(at_action(&doc), "outcome") == Some("failed") {
             assert_eq!(field(at_action(&doc), "text"), Some(text(&out)), "{at}");
         }
     }
     assert!(said >= 3, "{said}");
+}
+
+#[test]
+fn an_error_is_shortened_only_past_the_room_the_advice_leaves() {
+    use crate::adapter::state::with_note;
+    let room = 200 - 2 - EJECT.chars().count();
+    let fits = "é".repeat(room);
+    assert_eq!(with_note(&fits, EJECT), format!("{fits}; {EJECT}"));
+    let long = format!("a{fits}");
+    let kept = "é".repeat(room - 1);
+    assert_eq!(with_note(&long, EJECT), format!("…{kept}; {EJECT}"));
 }
 
 fn at_action(doc: &Json) -> &Json {

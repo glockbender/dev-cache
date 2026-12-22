@@ -238,28 +238,92 @@ pub fn gate(ctx: &Ctx<'_>) -> Gate {
     gate_of(ctx, &ctx.exe)
 }
 
-/// Why the LaunchAgent keeps off the volume and what to do about it, for
-/// `status` and `doctor`; `None` with access, and without a record.
+/// What `status` and `doctor` say of the LaunchAgent's access.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Missing {
+    /// What is wrong and what to do about it.
+    pub text: String,
+    /// Whether that keeps the link off the volume, rather than this one
+    /// look at the program's signature having failed.
+    pub keeps_off: bool,
+    /// Whether the service is stopped: a grant alone moves no link then.
+    pub stopped: bool,
+}
+
+/// Why the LaunchAgent keeps off the volume, or why that cannot be told,
+/// for `status` and `doctor`; `None` with access, and without a record.
 ///
 /// It goes by the program the LaunchAgent runs, not this one, which may be
 /// another build. Nothing of the volume is read.
 #[must_use]
-pub fn missing(ctx: &Ctx<'_>) -> Option<String> {
+pub fn missing(ctx: &Ctx<'_>) -> Option<Missing> {
     let program = agent::program(ctx).unwrap_or_else(|| ctx.exe.clone());
-    let ask = "with the disk attached and you at the Mac, run `dev-cache adapter grant-access \
-               --json --contract 1`";
-    let off = "so the LaunchAgent does not use the disk";
-    match gate_of(ctx, &program) {
-        Gate::Open => None,
+    let gate = gate_of(ctx, &program);
+    let unreadable = Record::load(ctx.fs, &ctx.paths).is_err();
+    let (why, keeps_off) = match gate {
+        Gate::Open => return None,
+        Gate::Closed(why) => (
+            format!("{why}, so the LaunchAgent does not use the disk"),
+            true,
+        ),
+        Gate::Unknown(why) if unreadable => (format!("{why}, so no switch changes anything"), true),
+        Gate::Unknown(why) => (why, false),
+    };
+    let stopped = agent::stopped(ctx);
+    let other = agent::is_other(ctx, &program);
+    let text = if other && is_gone(ctx.fs, &program) {
+        // Neither it nor `grant-access` can run, and `doctor --fix`, which
+        // would put this copy in its place, may be refused for the access.
+        format!(
+            "{why}. The program the LaunchAgent runs, {}, is gone: install dev-cache there again",
+            program.display()
+        )
+    } else if keeps_off {
         // Refused once, macOS likely asks no more: only its settings allow
         // it then.
-        Gate::Closed(why) if denied(ctx) => Some(format!(
-            "{why}, {off}: allow it in System Settings > Privacy & Security > Files & Folders > \
-             dev-cache > Removable Volumes, then, {ask}"
-        )),
-        Gate::Closed(why) => Some(format!("{why}, {off}: {ask}")),
-        Gate::Unknown(why) => Some(format!("{why}, so no switch changes anything: {ask}")),
-    }
+        let allow = if denied(ctx) {
+            "allow it in System Settings > Privacy & Security > Files & Folders > dev-cache > \
+             Removable Volumes, then, "
+        } else {
+            ""
+        };
+        // Any other copy would be refused `other_copy`, and its repair would
+        // put itself in the place of the one granted.
+        let name = if other {
+            program.display().to_string()
+        } else {
+            "dev-cache".to_owned()
+        };
+        let then = if stopped {
+            format!(
+                ". The service is stopped: Repair (`{name} doctor --fix`) or Start then moves the \
+                 link"
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "{why}: {allow}with the disk attached and you at the Mac, run `{name} adapter \
+             grant-access --json --contract 1`{then}"
+        )
+    } else {
+        let next = if stopped {
+            "the next switch"
+        } else {
+            "the LaunchAgent's next run"
+        };
+        format!("{why}; only this look failed, and {next} looks again")
+    };
+    Some(Missing {
+        text,
+        keeps_off,
+        stopped,
+    })
+}
+
+/// Whether nothing is at `program` any more.
+fn is_gone(fs: &dyn Fs, program: &Path) -> bool {
+    matches!(fs.metadata(program), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn denied(ctx: &Ctx<'_>) -> bool {

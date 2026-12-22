@@ -249,8 +249,12 @@ fn checks(ctx: &Ctx<'_>, agent_run: &Result<Option<sys::AgentRun>>) -> Vec<Check
         ctx.paths.state_file().display().to_string(),
     )];
     let missing = access::missing(ctx);
-    let reaches = missing.is_none();
-    out.extend(missing.map(|why| check("disk access", Level::Warn, why)));
+    out.extend(
+        missing
+            .iter()
+            .map(|m| check("disk access", Level::Warn, m.text.clone())),
+    );
+    let missing = missing.filter(|m| m.keeps_off);
     let stuck = matches!(agent_run, Ok(Some(r)) if r.elapsed > STUCK_AFTER);
     match agent_run {
         Ok(Some(r)) if r.elapsed > STUCK_AFTER => {
@@ -270,7 +274,7 @@ fn checks(ctx: &Ctx<'_>, agent_run: &Result<Option<sys::AgentRun>>) -> Vec<Check
             if let Err(e) = other {
                 out.push(check("LaunchAgent run", Level::Warn, e.message()));
             }
-            out.extend(volume_checks(ctx, &state, reaches));
+            out.extend(volume_checks(ctx, &state, missing.as_ref()));
         }
     }
     let local = ctx.paths.local_target();
@@ -313,9 +317,9 @@ fn stuck_text(run: sys::AgentRun, granted: bool) -> String {
     )
 }
 
-/// The link and the volume: both read the volume. `reaches`: nothing keeps
-/// the LaunchAgent off it for want of access.
-fn volume_checks(ctx: &Ctx<'_>, state: &State, reaches: bool) -> Vec<Check> {
+/// The link and the volume: both read the volume. `missing`: the access that
+/// keeps the link off it, if any.
+fn volume_checks(ctx: &Ctx<'_>, state: &State, missing: Option<&access::Missing>) -> Vec<Check> {
     let mut out = Vec::new();
     let volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
     let local = ctx.paths.local_target();
@@ -349,12 +353,17 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State, reaches: bool) -> Vec<Check> {
             Level::Warn,
             format!("~/dev-cache -> {}", p.display()),
         ),
-        Ok(Some(p)) if *p == local && !reaches => check(
+        Ok(Some(p)) if *p == local && missing.is_some() => check(
             "link",
             Level::Warn,
             format!(
-                "~/dev-cache -> {}, not on the disk until dev-cache has access to it",
-                p.display()
+                "~/dev-cache -> {}, not on the disk until dev-cache has access to it{}",
+                p.display(),
+                if missing.is_some_and(|m| m.stopped) {
+                    "; Repair or Start then moves it"
+                } else {
+                    ""
+                }
             ),
         ),
         Ok(Some(p)) if *p == local => check(

@@ -355,6 +355,13 @@ pub fn listed(fs: &dyn Fs, paths: &Paths, mount: &Path) -> bool {
     list(fs, paths).map_or(true, |all| all.iter().any(|m| m == mount))
 }
 
+/// Whether the volumes folder was read and has none of the volume's names:
+/// a disk mounted again under another of them is not gone.
+#[must_use]
+pub fn none_listed(fs: &dyn Fs, paths: &Paths) -> bool {
+    list(fs, paths).is_ok_and(|all| all.is_empty())
+}
+
 fn list(fs: &dyn Fs, paths: &Paths) -> std::io::Result<Vec<PathBuf>> {
     let mut all = match fs.read_dir(paths.volumes_dir()) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),

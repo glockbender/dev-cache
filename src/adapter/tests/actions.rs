@@ -337,6 +337,91 @@ fn switch_force_asks_first_then_stops_the_build_its_token_covers_and_moves_the_l
 }
 
 #[test]
+fn switch_force_whose_disk_is_pulled_while_it_stops_a_build_ends_no_volume() {
+    // Also when another build, not covered by the token, starts meanwhile:
+    // there is nothing left to ask about.
+    for another in [false, true] {
+        let (w, paths) = set_up();
+        let sys = FakeSys::new(&w.home(), Steps::none());
+        let (_, external) = local_with_cargo(&paths, &sys);
+        let mount = external.parent().unwrap().to_path_buf();
+        let fs = crate::testutil::Pulled {
+            mount: mount.clone(),
+            at_write: None.into(),
+        };
+        sys.run_proc(7, 1, "/Users/me/.cargo/bin/cargo");
+        let ask = w.run_in(&SWITCH, &fs, &sys, &|_| ());
+        let token = field(result(&ask), "token").unwrap();
+        // Ends in the grace after its SIGINT, in which the disk goes.
+        sys.ends_at
+            .borrow_mut()
+            .insert(7, Some(crate::sys::Signal::Term));
+        *sys.on_sleep.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(move |sys| {
+            std::fs::remove_dir_all(&mount).unwrap();
+            if another {
+                sys.run_proc(11, 1, "/Users/me/.cargo/bin/cargo");
+            }
+        })));
+        let out = w.run_in(&confirmed_switch(token), &fs, &sys, &|_| ());
+        let reply = result(&out);
+        assert_eq!(out.exit_code, 1);
+        assert_eq!(field(reply, "outcome"), Some("refused"), "{out:?}");
+        assert_eq!(field(reply, "code"), Some("no_volume"), "{out:?}");
+        let text = field(reply, "text").unwrap();
+        assert!(text.starts_with("not switched: the devcache disk is no longer mounted"));
+        assert!(tokens(&paths).is_empty(), "{:?}", tokens(&paths));
+        assert_eq!(
+            std::fs::read_link(paths.link()).unwrap(),
+            paths.local_target()
+        );
+        let action = last_action(&paths);
+        assert_eq!(field(&action, "outcome"), Some("refused"));
+        let kept = field(&action, "text").unwrap().trim_end_matches('…');
+        assert!(text.starts_with(kept), "{kept}");
+        let events = crate::events::Events::load(&RealFs, &paths);
+        assert!(events.events.is_empty(), "{:?}", events.events);
+        assert!(events.stopped.is_some());
+    }
+}
+
+#[test]
+fn a_missing_disk_and_the_older_one_to_eject_are_both_told_by_switch_force() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (_, external) = local_with_cargo(&paths, &sys);
+    // The link is still on a disk set up before, attached too.
+    let old = paths.volumes_dir().join("old/dev-cache");
+    std::fs::create_dir_all(&old).unwrap();
+    RealFs.replace_symlink(&old, &paths.link()).unwrap();
+    std::fs::write(paths.service_stopped(), "{\"program\":\"/a/dev-cache\"}").unwrap();
+    let _ = std::fs::remove_file(paths.agent_plist());
+    // Pulled once the action's start is recorded.
+    let fs = crate::testutil::Pulled {
+        mount: external.parent().unwrap().to_path_buf(),
+        at_write: Some(paths.adapter_state_file()).into(),
+    };
+    let (token, _) = token::issue(&ctx_of(&paths, &fs, &sys), "switch-force", &[]).unwrap();
+    let out = w.run_in(&confirmed_switch(&token), &fs, &sys, &|_| ());
+    let reply = result(&out);
+    assert_eq!(field(reply, "code"), Some("no_volume"), "{out:?}");
+    let text = field(reply, "text").unwrap();
+    // Both whole in the text, which is short; the rest in a `log` line.
+    assert_eq!(
+        text,
+        "not switched: the devcache disk is no longer mounted; ~/dev-cache stays on the old disk: \
+         run Repair (`dev-cache doctor --fix`) before unplugging it"
+    );
+    assert_eq!(field(&last_action(&paths), "text"), Some(text));
+    let logs = logs(&out);
+    assert!(
+        matches!(logs[..], [l] if l.starts_with("not switched: the devcache disk is no longer \
+                                                mounted (create ")
+            && l.ends_with("volumes/old/dev-cache")),
+        "{logs:?}"
+    );
+}
+
+#[test]
 fn switch_force_with_the_caches_on_the_disk_is_done_changing_nothing() {
     let (w, paths) = set_up();
     let sys = FakeSys::new(&w.home(), Steps::none());

@@ -8,7 +8,7 @@
 //! that resolved the link before its last flip still runs.
 //!
 //! Agent Watch's `adapter run prune-local` asks and deletes in two runs,
-//! through [`measured`] and [`locked`].
+//! through `measured` and `locked`.
 
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt as _;

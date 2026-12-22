@@ -921,20 +921,22 @@ fn record(ctx: &Ctx<'_>, state: &State, switched: &Result<Switch>) {
     if let Ok(s) = switched {
         note(ctx, s);
     }
-    // What holds the volume now, in Agent Watch's state file, whoever
-    // switched: the LaunchAgent, `switch`, `init` or `doctor --fix`.
+    adapter::write(ctx, &recorded(ctx, state, switched));
+}
+
+/// What Agent Watch's state file records of a switch: what holds the
+/// volume now, whoever switched (the LaunchAgent, `switch`, `init` or
+/// `doctor --fix`), and why it failed.
+fn recorded(ctx: &Ctx<'_>, state: &State, switched: &Result<Switch>) -> adapter::Update {
     let held = switched.as_ref().map_or_else(
         |_| adapter::held_now(ctx, state),
         |s| adapter::held_after(ctx, state, s),
     );
-    adapter::write(
-        ctx,
-        &adapter::Update {
-            held_by: Some(held),
-            switch_error: switched.as_ref().err().map(|e| e.message().to_owned()),
-            ..adapter::Update::default()
-        },
-    );
+    adapter::Update {
+        held_by: Some(held),
+        switch_error: switched.as_ref().err().map(|e| e.message().to_owned()),
+        ..adapter::Update::default()
+    }
 }
 
 /// The volume as a switch `by` may find it, as [`crate::access::gate`]
@@ -1215,6 +1217,14 @@ fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) 
         }
         Outcome::Unchanged => "attached",
     }
+}
+
+/// Whether a flip onto the volume at `mount` from the local folder would
+/// recover it first: its dirty flag is there, and it was not left only
+/// because it stopped answering. Read only: a flag an eject saved aside
+/// is not looked at.
+pub(crate) fn recovery_owed(ctx: &Ctx<'_>, mount: &Path) -> bool {
+    ctx.fs.symlink_metadata(&dirty_flag(mount)).is_ok() && !left_only_hung(ctx, mount)
 }
 
 /// Whether the volume at `mount` was left only because it stopped

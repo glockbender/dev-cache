@@ -6,6 +6,8 @@ use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
+mod actions;
+
 /// Fails on reads of the volume, and on writes outside the cancel
 /// directory: everywhere for a command that never registers for a cancel.
 struct Guard {
@@ -279,7 +281,7 @@ fn describe_names_the_programs_it_found_by_their_files() {
     // What `run` does, with the ids Agent Watch accepts.
     let actions = d.get("actions").unwrap().as_array().unwrap();
     let ids: Vec<&str> = actions.iter().filter_map(|a| field(a, "id")).collect();
-    assert_eq!(ids, ["eject", "eject-force", "doctor"]);
+    assert_eq!(ids, ["eject", "eject-force", "doctor", "switch-force"]);
     for a in actions {
         let id = field(a, "id").unwrap();
         assert!(
@@ -301,6 +303,13 @@ fn describe_names_the_programs_it_found_by_their_files() {
     );
     assert_eq!(actions[1].get("deferrable"), None);
     assert_eq!(actions[2].get("menu"), None);
+    // Forcing the move onto the disk asks first too.
+    assert_eq!(actions[3].get("menu"), Some(&Json::Bool(true)));
+    assert_eq!(
+        actions[3].get("may_stop_processes"),
+        Some(&Json::Bool(true))
+    );
+    assert_eq!(actions[3].get("deferrable"), None);
     // The access step `grant-access` takes; no setup step until dev-cache
     // backs one. The hook is optional, and left out.
     let access = d.get("access").unwrap();
@@ -2098,239 +2107,4 @@ fn a_cancelled_grant_access_before_setup_leaves_the_state_file_absent() {
     assert!(!paths.adapter_state_file().exists());
     assert!(!paths.state_file().exists());
     assert!(!paths.access_file().exists());
-}
-
-/// Each line within the contract's 64 KB, its newline included.
-fn within_the_cap(lines: &[Json]) {
-    for line in lines {
-        let size = line.to_line().len() + 1;
-        assert!(
-            size <= 64 * 1024,
-            "{size}: {}",
-            field(line, "type").unwrap_or("")
-        );
-    }
-}
-
-#[test]
-fn status_prints_a_state_file_too_long_for_a_line_within_it() {
-    let (w, paths) = set_up();
-    // As an older dev-cache could leave it: 100 KB of holders.
-    let list: Vec<Json> = (0..50)
-        .map(|pid| {
-            Json::obj([
-                ("pid", Json::Int(pid)),
-                ("path", Json::str("/y/".repeat(700))),
-            ])
-        })
-        .collect();
-    let doc = Json::obj([
-        (
-            "status",
-            Json::obj([("line", Json::str("Caches: devcache"))]),
-        ),
-        (
-            "held_by",
-            Json::obj([("reason", Json::str("switch")), ("list", Json::Arr(list))]),
-        ),
-    ]);
-    std::fs::create_dir_all(paths.state_dir()).unwrap();
-    std::fs::write(paths.adapter_state_file(), doc.to_pretty()).unwrap();
-    let out = w.run(&["status", "--json", "--contract", "1"]);
-    assert_eq!(out.exit_code, 0);
-    within_the_cap(&out.lines);
-    let state = out.lines[0].get("state").unwrap();
-    assert_eq!(
-        state
-            .get("status")
-            .and_then(|s| s.get("line"))
-            .and_then(Json::as_str),
-        Some("Caches: devcache")
-    );
-}
-
-#[test]
-fn a_lock_holder_with_a_long_command_line_is_told_within_the_cap() {
-    let (w, paths) = set_up();
-    // A command whose name takes 100 KB on the line: a character JSON
-    // escapes to six bytes, 17,000 times.
-    let long = "\u{1}".repeat(17_000);
-    held_by(&paths, &[&long]);
-    let lock = flock(&paths);
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        drop(lock);
-    });
-    let sys = FakeSys::new(&w.home(), Steps::none());
-    let told = std::cell::RefCell::new(Vec::new());
-    let out = w.run_in(&EJECT, &RealFs, &sys, &|line| {
-        told.borrow_mut().push(line.clone());
-    });
-    release.join().unwrap();
-    let told = told.borrow();
-    assert_eq!(told.len(), 1, "{told:?}");
-    within_the_cap(&told);
-    within_the_cap(&out.lines);
-    assert!(
-        field(&told[0], "text")
-            .unwrap()
-            .starts_with("Waiting for another dev-cache run")
-    );
-}
-
-/// [`mounted_volume`], with Cargo's build folder set up.
-fn with_cargo(paths: &Paths, sys: &FakeSys) -> (crate::testutil::Mounted, PathBuf) {
-    use crate::state::{Previous, Status, ToolRecord};
-    let mounted = mounted_volume(paths, sys);
-    let mut state = State::load(&RealFs, paths).unwrap().unwrap();
-    state.tools.insert(
-        "cargo-build".into(),
-        ToolRecord {
-            status: Status::Enabled,
-            var: "CARGO_TARGET_DIR".into(),
-            previous: Previous::EnvVar {
-                launchctl: None,
-                zshenv_line: String::new(),
-            },
-            enabled_at: None,
-        },
-    );
-    state.save(&RealFs, paths).unwrap();
-    mounted
-}
-
-/// Each holder of a `holders` line, by pid and mode.
-fn told_holders(line: &Json) -> Vec<(i64, String)> {
-    assert_eq!(field(line, "type"), Some("holders"), "{line:?}");
-    let pid = |h: &Json| match h.get("pid") {
-        Some(Json::Int(n)) => *n,
-        other => panic!("{other:?}"),
-    };
-    line.get("holders")
-        .and_then(Json::as_array)
-        .unwrap()
-        .iter()
-        .map(|h| (pid(h), field(h, "mode").unwrap().to_owned()))
-        .collect()
-}
-
-#[test]
-fn run_eject_tells_whom_it_waits_for_each_time_that_changes() {
-    use crate::sys::Proc;
-    let (w, paths) = set_up();
-    let sys = FakeSys::new(&w.home(), Steps::none());
-    let (fs, external) = with_cargo(&paths, &sys);
-    // A build for three looks, then a file held for two.
-    sys.run_proc(7, 1, "/Users/me/.cargo/bin/cargo");
-    sys.procs.borrow_mut().push(Proc {
-        pid: 7,
-        name: "cargo".into(),
-    });
-    sys.procs_for_calls.set(3);
-    sys.run_proc(30, 1, "/usr/local/go/bin/go");
-    let go = Proc {
-        pid: 30,
-        name: "go".into(),
-    };
-    sys.open
-        .borrow_mut()
-        .push((external.join("go-build/x"), go));
-    sys.open_for_calls.set(2);
-    let told = std::cell::RefCell::new(Vec::new());
-    let out = w.run_in(&EJECT, &fs, &sys, &|line| {
-        told.borrow_mut().push(line.clone());
-    });
-    assert_eq!(field(result(&out), "outcome"), Some("done"), "{out:?}");
-    let told: Vec<_> = told.borrow().iter().map(told_holders).collect();
-    // The build, named from `ps`; then the file's holder, named by `lsof`;
-    // then none, as the eject goes on.
-    let running = || (7, "running".to_owned());
-    let writing = || (30, "write".to_owned());
-    assert_eq!(told, [vec![running()], vec![writing()], vec![]]);
-}
-
-#[test]
-fn a_wait_tells_the_same_holders_once_and_its_refusal_does_not_repeat_them() {
-    use crate::sys::Proc;
-    let (w, paths) = set_up();
-    let sys = FakeSys::new(&w.home(), Steps::none());
-    let (fs, external) = mounted_volume(&paths, &sys);
-    sys.run_proc(30, 1, "/usr/local/go/bin/go");
-    let go = Proc {
-        pid: 30,
-        name: "go".into(),
-    };
-    sys.open
-        .borrow_mut()
-        .push((external.join("go-build/x"), go));
-    let told = std::cell::RefCell::new(Vec::new());
-    let out = w.run_in(&EJECT, &fs, &sys, &|line| {
-        told.borrow_mut().push(line.clone());
-    });
-    let reply = result(&out);
-    assert_eq!(field(reply, "code"), Some("held"), "{out:?}");
-    let told = told.borrow();
-    // Looked at each second for 30 s: told once, listed with few `ps`.
-    assert_eq!(told.len(), 1, "{told:?}");
-    assert_eq!(told_holders(&told[0]), [(30, "write".to_owned())]);
-    assert!(sys.table_reads.get() < 10, "{}", sys.table_reads.get());
-    // The result names them; no line repeats them.
-    assert_eq!(reply.get("holders"), told[0].get("holders"));
-    assert!(
-        out.lines
-            .iter()
-            .all(|l| field(l, "type") != Some("holders")),
-        "{out:?}"
-    );
-}
-
-#[test]
-fn a_refusal_names_its_holders_in_a_line_when_they_differ_from_those_told() {
-    use crate::sys::{Proc, ProcInfo};
-    use crate::testutil::TableChange;
-    let (w, paths) = set_up();
-    let sys = FakeSys::new(&w.home(), Steps::none());
-    let (fs, external) = mounted_volume(&paths, &sys);
-    sys.run_proc(30, 1, "/usr/local/go/bin/go");
-    let holds = |pid, name: &str, file| {
-        let proc = Proc {
-            pid,
-            name: name.into(),
-        };
-        sys.open.borrow_mut().push((external.join(file), proc));
-    };
-    holds(30, "go", "go-build/x");
-    // vim holds a file all along, but `ps` shows it only once the first
-    // holders were told: the wait's own `lsof` saw no change, the
-    // refusal's listing finds it.
-    holds(31, "vim", "go-build/y");
-    let told = std::cell::RefCell::new(Vec::new());
-    let out = w.run_in(&EJECT, &fs, &sys, &|line| {
-        told.borrow_mut().push(line.clone());
-        let vim = ProcInfo {
-            pid: 31,
-            ppid: 1,
-            uid: 501,
-            started_at: 1_000_031,
-            path: "/usr/bin/vim".into(),
-        };
-        let next = sys.table_reads.get() + 1;
-        sys.table_changes
-            .borrow_mut()
-            .push((next, TableChange::Start(vim)));
-    });
-    assert_eq!(field(result(&out), "code"), Some("held"), "{out:?}");
-    let told = told.borrow();
-    assert_eq!(told.len(), 1, "{told:?}");
-    assert_eq!(told_holders(&told[0]), [(30, "write".to_owned())]);
-    let lines: Vec<&Json> = out
-        .lines
-        .iter()
-        .filter(|l| field(l, "type") == Some("holders"))
-        .collect();
-    assert_eq!(lines.len(), 1, "{out:?}");
-    assert_eq!(
-        told_holders(lines[0]),
-        [(30, "write".to_owned()), (31, "write".to_owned())]
-    );
 }

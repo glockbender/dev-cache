@@ -15,6 +15,7 @@
 //! `eject --force` does, stopping only holders the token covers: those
 //! shown, each in the role shown (to stop, or to leave running), and what
 //! they started since. Anyone else means `needs_confirmation` again.
+//! `switch-force` asks the same way (see [`switch_force`]).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -34,6 +35,8 @@ use crate::paths::Paths;
 use crate::state::State;
 use crate::volume::{self, Volume};
 
+mod switch_force;
+
 /// How long eject waits for builds and open files, as in a terminal.
 const EJECT_WAIT: Duration = Duration::from_secs(30);
 
@@ -46,10 +49,10 @@ const LOOK: Duration = Duration::from_secs(1);
 const HOLDERS_BYTES: usize = 48 * 1024;
 
 /// The actions, as `describe` lists them.
-pub(super) const ACTIONS: [&str; 3] = ["eject", "eject-force", "doctor"];
+pub(super) const ACTIONS: [&str; 4] = ["eject", "eject-force", "doctor", switch_force::ID];
 
 /// The actions that take `--confirm`.
-pub(super) const CONFIRMED: [&str; 1] = ["eject-force"];
+pub(super) const CONFIRMED: [&str; 2] = ["eject-force", switch_force::ID];
 
 /// The actions for `describe`.
 pub(super) fn described() -> Json {
@@ -74,6 +77,13 @@ pub(super) fn described() -> Json {
             ("id", Json::str("doctor")),
             ("title", Json::str("Check Setup")),
             ("touches_removable_volume", Json::Bool(true)),
+        ]),
+        Json::obj([
+            ("id", Json::str(switch_force::ID)),
+            ("title", Json::str("Move Caches to Disk Now")),
+            ("menu", Json::Bool(true)),
+            ("touches_removable_volume", Json::Bool(true)),
+            ("may_stop_processes", Json::Bool(true)),
         ]),
     ])
 }
@@ -122,6 +132,10 @@ fn checked(ctx: &Ctx<'_>, action: &str, confirm: Option<&str>, progress: &dyn Fn
     match action {
         "doctor" => doctor(ctx),
         "eject" => eject(ctx, None, progress),
+        switch_force::ID => {
+            let claimed = confirm.and_then(|t| token::take(ctx, t, action));
+            switch_force::run(ctx, claimed.as_ref(), progress)
+        }
         _ => confirm
             .and_then(|t| token::take(ctx, t, action))
             .map_or_else(
@@ -203,6 +217,12 @@ fn doctor(ctx: &Ctx<'_>) -> Ran {
 
 /// How an eject that found nothing to eject ends, by the volume it found.
 fn not_ready(state: &State, found: &Volume) -> Ran {
+    unready(state, found, "nothing to eject")
+}
+
+/// How an action that found the volume not ready ends: `failed`, past a
+/// missing or refused disk, saying `what` came of it.
+fn unready(state: &State, found: &Volume, what: &str) -> Ran {
     match found {
         Volume::Absent | Volume::NotMounted { .. } => (
             End::Refused("no_volume"),
@@ -212,7 +232,7 @@ fn not_ready(state: &State, found: &Volume) -> Ran {
         Volume::Denied { .. } => (End::Refused("denied"), found.describe(), Vec::new()),
         _ => (
             End::Failed,
-            format!("nothing to eject: {}", found.describe()),
+            format!("{what}: {}", found.describe()),
             Vec::new(),
         ),
     }
@@ -381,34 +401,46 @@ fn ask_queued(ctx: &Ctx<'_>, progress: &dyn Fn(&Json)) -> Ran {
 /// `needs_confirmation` for `holders`, with a token covering those it
 /// shows.
 fn needs_confirmation(ctx: &Ctx<'_>, state: &State, holders: &[Holding]) -> Ran {
+    let name = &state.volume_name;
+    confirmation(ctx, "eject-force", holders, |stopped, left| {
+        match (stopped, left) {
+            (0, 0) => format!("Eject the {name} disk? Nothing holds it now."),
+            (n, 0) => format!("Eject the {name} disk, stopping {}?", count(n)),
+            (0, m) => format!(
+                "Eject the {name} disk, unmounting it under {} that only work in it?",
+                count(m)
+            ),
+            (n, m) => format!(
+                "Eject the {name} disk, stopping {} and unmounting it under {} that only work in \
+             it?",
+                count(n),
+                count(m)
+            ),
+        }
+    })
+}
+
+/// `needs_confirmation` for `holders`, with a token for `command` covering
+/// those it shows; `ask` words the question for how many of them would be
+/// stopped and how many left running.
+fn confirmation(
+    ctx: &Ctx<'_>,
+    command: &str,
+    holders: &[Holding],
+    ask: impl FnOnce(usize, usize) -> String,
+) -> Ran {
     let shown = fitting(holders);
-    let (token, expires_at) = match token::issue(ctx, "eject-force", shown) {
+    let (token, expires_at) = match token::issue(ctx, command, shown) {
         Ok(t) => t,
         Err(e) => return (End::Failed, e.message().to_owned(), Vec::new()),
     };
     let stopped = shown.iter().filter(|h| h.stoppable).count();
-    let left = shown.len() - stopped;
-    let name = &state.volume_name;
-    let text = match (stopped, left) {
-        (0, 0) => format!("Eject the {name} disk? Nothing holds it now."),
-        (n, 0) => format!("Eject the {name} disk, stopping {}?", count(n)),
-        (0, m) => format!(
-            "Eject the {name} disk, unmounting it under {} that only work in it?",
-            count(m)
-        ),
-        (n, m) => format!(
-            "Eject the {name} disk, stopping {} and unmounting it under {} that only work in \
-             it?",
-            count(n),
-            count(m)
-        ),
-    };
     let end = End::Confirm {
         token,
         expires_at,
         holders: holdings_json(shown),
     };
-    (end, text, Vec::new())
+    (end, ask(stopped, shown.len() - stopped), Vec::new())
 }
 
 /// "1 process", "2 processes".

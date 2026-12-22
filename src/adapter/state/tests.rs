@@ -173,6 +173,10 @@ fn nothing_is_written_until_set_up_and_removing_it_twice_is_fine() {
                 ("enabled", Json::Bool(true))
             ]),
             Json::obj([("id", Json::str("doctor")), ("enabled", Json::Bool(true))]),
+            Json::obj([
+                ("id", Json::str("switch-force")),
+                ("enabled", Json::Bool(true))
+            ]),
         ])
     );
     remove(&w.ctx(&RealFs));
@@ -1041,4 +1045,47 @@ fn the_file_stays_within_the_64_kb_agent_watch_reads() {
     );
     // The rest of the file is whole.
     assert_eq!(w.at_path(&["held_by", "reason"]).as_str(), Some("switch"));
+}
+
+#[test]
+fn moving_the_caches_is_offered_off_the_disk_and_clearing_the_local_folder_on_it() {
+    let w = World::new();
+    w.state.save(&RealFs, &w.paths).unwrap();
+    let reason = |w: &World, id: &str| {
+        let actions = w.at_path(&["actions"]);
+        let entry = actions
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a.get("id").and_then(Json::as_str) == Some(id))
+            .unwrap_or_else(|| panic!("{id}: {actions:?}"))
+            .clone();
+        let reason = entry
+            .get("reason")
+            .and_then(Json::as_str)
+            .map(str::to_owned);
+        assert_eq!(entry.get("enabled"), Some(&Json::Bool(reason.is_none())));
+        reason
+    };
+    w.run(T0, w.ready());
+    assert_eq!(
+        reason(&w, "switch-force").as_deref(),
+        Some("The caches are on the disk")
+    );
+    w.run(T0, Volume::Absent);
+    assert_eq!(
+        reason(&w, "switch-force").as_deref(),
+        Some("The disk is not attached")
+    );
+    w.run(T0, Volume::NoAccess { mount: w.mount() });
+    assert_eq!(
+        reason(&w, "switch-force").as_deref(),
+        Some("Disk access is needed")
+    );
+    w.run(T0, w.ready());
+    w.run(T0, Volume::Denied { mount: w.mount() });
+    assert_eq!(
+        reason(&w, "switch-force").as_deref(),
+        Some("macOS denies disk access")
+    );
 }

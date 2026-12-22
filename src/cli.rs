@@ -14,7 +14,7 @@ use crate::events;
 use crate::force::Holding;
 use crate::json::Json;
 use crate::lock;
-use crate::ops::{self, InitOptions};
+use crate::ops::{self, Adopt, InitOptions, LeftUnmarked};
 use crate::output::{Prompt, Report};
 use crate::prune;
 use crate::state::State;
@@ -501,13 +501,15 @@ fn init_choices(
             .map_or_else(String::new, |old| {
                 format!(" in place of the disk set up before (UUID {old}),")
             });
-        options.adopt_volume = yes(&ask(
+        if yes(&ask(
             prompt,
             &format!(
                 "Use {} (UUID {uuid}) as the dev-cache volume{instead} and mark it? [y/N] ",
                 mount.display()
             ),
-        )?);
+        )?) {
+            options.adopt = Adopt::Asked(uuid);
+        }
     }
     let plan = format!(
         "Enable: {}. Disable: {}. Go settings change for every running session at once. Apply? [y/N] ",
@@ -561,27 +563,6 @@ fn recorded_uuid<'a>(ctx: &Ctx<'_>, state: Option<&'a State>) -> Option<&'a str>
         .and_then(|s| s.volume_uuid.as_deref())
 }
 
-/// The UUID recorded for the name, when the disk at `mount` is not that
-/// disk, or its UUID cannot be read.
-fn replaced<'a>(ctx: &Ctx<'_>, state: Option<&'a State>, mount: &Path) -> Option<&'a str> {
-    recorded_uuid(ctx, state).filter(|old| ctx.sys.volume_uuid(mount).ok().as_deref() != Some(*old))
-}
-
-/// Whether `init --yes` marks a disk with no marker: where no disk is
-/// recorded for the name, or that disk lost its marker. Marking takes it in
-/// place of the one recorded otherwise, which may only be away while an
-/// unrelated disk of the name is attached: that takes a person's answer to
-/// a question naming both.
-fn marks_unasked(ctx: &Ctx<'_>, state: Option<&State>) -> bool {
-    let Some(recorded) = recorded_uuid(ctx, state) else {
-        return true;
-    };
-    matches!(
-        volume::probe(ctx.fs, ctx.sys, &ctx.paths, Some(recorded)),
-        Volume::Unmarked { mount } if replaced(ctx, state, &mount).is_none()
-    )
-}
-
 /// Puts `new` wherever `json` says `old`.
 fn replace_text(json: &mut Json, old: &str, new: &str) {
     match json {
@@ -616,7 +597,10 @@ fn init_cmd(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<Rep
         InitOptions {
             enable: enable.clone(),
             disable: disable.clone(),
-            adopt_volume: marks_unasked(ctx, state.as_ref()),
+            // Marking takes the disk in place of one recorded, which may
+            // only be away while an unrelated disk of the name is attached:
+            // that takes a person's answer to a question naming both.
+            adopt: Adopt::Unasked,
         }
     } else if prompt.interactive() {
         match init_choices(ctx, prompt, state.as_ref(), command)? {
@@ -631,15 +615,24 @@ fn init_cmd(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<Rep
     let report = ops::init(ctx, &options)?;
     let mut lines = report.lines();
     let mut json = report.to_json();
-    if let Volume::Unmarked { mount } = &report.volume
-        && let Some(old) = replaced(ctx, state.as_ref(), mount)
-        && *confirmed
-    {
-        let note = format!(
-            "{} was left unmarked: a disk was set up under this name before (UUID {old}); \
-             to use this one in its place, run `dev-cache init` without --yes, which asks",
-            mount.display()
-        );
+    if let (Volume::Unmarked { mount }, Some(why)) = (&report.volume, &report.left_unmarked) {
+        let mount = mount.display();
+        let note = match why {
+            LeftUnmarked::Replaces(old) => format!(
+                "{mount} was left unmarked: a disk was set up under this name before (UUID \
+                 {old}); to use this one in its place, run `dev-cache init` without --yes, \
+                 which asks"
+            ),
+            LeftUnmarked::UuidUnreadable(e) => format!(
+                "{mount} was left unmarked: its UUID cannot be read ({e}); dev-cache takes a \
+                 disk only by its UUID, so it cannot use this one until `diskutil info` shows \
+                 its Volume UUID"
+            ),
+            LeftUnmarked::Changed { asked, now } => format!(
+                "{mount} was left unmarked: its UUID is now {now}, not {asked} as asked about; \
+                 run `dev-cache init` again"
+            ),
+        };
         // In place of the volume's description, which says to run `init`.
         let described = report.volume.describe();
         replace_text(&mut json, &described, &note);

@@ -372,8 +372,39 @@ pub struct InitOptions {
     pub enable: Vec<&'static Tool>,
     /// Tools to disable.
     pub disable: Vec<&'static Tool>,
-    /// Write the marker on an attached, unmarked volume.
-    pub adopt_volume: bool,
+    /// Whether to write the marker on an attached, unmarked volume.
+    pub adopt: Adopt,
+}
+
+/// Whether `init` marks an attached disk with no marker. Decided under the
+/// lock, from the settings and the disk as they are then.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Adopt {
+    /// It leaves it alone.
+    #[default]
+    No,
+    /// Unasked (`--yes`): only where no UUID is recorded for the name, or
+    /// the disk is the one recorded and lost its marker.
+    Unasked,
+    /// A person's yes to the disk of this UUID.
+    Asked(String),
+}
+
+/// Why `init` left a disk with no marker alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeftUnmarked {
+    /// Unasked, and the settings record another disk for the name: its
+    /// UUID.
+    Replaces(String),
+    /// Unasked, and the disk's UUID cannot be read: why.
+    UuidUnreadable(String),
+    /// The disk is not the one a person said yes to.
+    Changed {
+        /// The UUID asked about.
+        asked: String,
+        /// The UUID it has now.
+        now: String,
+    },
 }
 
 /// What `init` did.
@@ -383,6 +414,8 @@ pub struct InitReport {
     pub volume: Volume,
     /// Whether the marker was written now.
     pub marked: bool,
+    /// Why a disk with no marker was left alone, where it was asked for.
+    pub left_unmarked: Option<LeftUnmarked>,
     /// The link.
     pub switch: Switch,
     /// Per-tool changes.
@@ -469,12 +502,45 @@ pub fn change_lines(changes: &[(&str, Change)]) -> Vec<String> {
 /// When the UUID cannot be read or the marker written.
 pub fn mark_volume(ctx: &Ctx<'_>, mount: &std::path::Path) -> Result<String> {
     let uuid = ctx.sys.volume_uuid(mount)?;
+    write_marker(ctx, mount, &uuid)?;
+    Ok(uuid)
+}
+
+fn write_marker(ctx: &Ctx<'_>, mount: &std::path::Path, uuid: &str) -> Result<()> {
     let marker_file = mount.join(MARKER_NAME);
     ctx.fs
-        .write_atomic(&marker_file, marker_text(&uuid).as_bytes())
+        .write_atomic(&marker_file, marker_text(uuid).as_bytes())
         .map_err(|e| Error::io("write", &marker_file, &e))?;
     ctx.log(&format!("marked {} (UUID {uuid})", mount.display()));
-    Ok(uuid)
+    Ok(())
+}
+
+/// The UUID to mark the disk at `mount` with, or why it is left alone.
+/// Called under the lock, with the settings read under it: a disk swapped
+/// or another UUID recorded while the lock was awaited counts.
+fn adoption(
+    ctx: &Ctx<'_>,
+    state: &State,
+    mount: &std::path::Path,
+    adopt: &Adopt,
+) -> Result<Option<std::result::Result<String, LeftUnmarked>>> {
+    Ok(Some(match (adopt, state.volume_uuid.as_deref()) {
+        (Adopt::No, _) => return Ok(None),
+        // The first one, as before: its UUID it must have.
+        (Adopt::Unasked, None) => Ok(ctx.sys.volume_uuid(mount)?),
+        (Adopt::Unasked, Some(old)) => match ctx.sys.volume_uuid(mount) {
+            Ok(uuid) if uuid == old => Ok(uuid),
+            Ok(_) => Err(LeftUnmarked::Replaces(old.to_owned())),
+            Err(e) => Err(LeftUnmarked::UuidUnreadable(e.message().to_owned())),
+        },
+        (Adopt::Asked(asked), _) => match ctx.sys.volume_uuid(mount)? {
+            uuid if uuid == *asked => Ok(uuid),
+            now => Err(LeftUnmarked::Changed {
+                asked: asked.clone(),
+                now,
+            }),
+        },
+    }))
 }
 
 /// First setup: targets, marker, link, tools, LaunchAgent. Safe to re-run.
@@ -498,16 +564,22 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
 
     let mut volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
     let mut marked = false;
-    if let Volume::Unmarked { mount } = &volume
-        && options.adopt_volume
-    {
-        // The disk just marked is the volume, whatever was recorded: a
-        // replaced or reformatted one would otherwise read as foreign.
-        let uuid = mark_volume(ctx, mount)?;
-        marked = true;
-        state.volume_uuid = Some(uuid.clone());
-        ctx.save(&state)?;
-        volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, Some(&uuid));
+    let mut left_unmarked = None;
+    if let Volume::Unmarked { mount } = &volume {
+        match adoption(ctx, &state, mount, &options.adopt)? {
+            // The disk just marked is the volume, whatever was recorded: a
+            // replaced or reformatted one a person said yes to would
+            // otherwise read as foreign.
+            Some(Ok(uuid)) => {
+                write_marker(ctx, mount, &uuid)?;
+                marked = true;
+                state.volume_uuid = Some(uuid.clone());
+                ctx.save(&state)?;
+                volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, Some(&uuid));
+            }
+            Some(Err(why)) => left_unmarked = Some(why),
+            None => {}
+        }
     }
     if let Volume::Ready { uuid, .. } = &volume
         && state.volume_uuid.is_none()
@@ -541,6 +613,7 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
     Ok(InitReport {
         volume,
         marked,
+        left_unmarked,
         switch: switched,
         changes,
         agent_changed,

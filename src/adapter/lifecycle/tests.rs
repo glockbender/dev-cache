@@ -800,6 +800,78 @@ fn a_cache_asked_for_again_while_restoring_is_set_up_by_repair() {
     assert!(cancelled >= 1);
 }
 
+#[test]
+fn setup_on_a_disk_it_rejects_says_the_caches_stay_on_this_mac() {
+    let w = World::new();
+    let sys = w.sys();
+    let fs = w.mount(&sys, false);
+    // Marked by dev-cache for another disk, as a clone of one would be.
+    std::fs::write(
+        fs.0.join(paths::MARKER_NAME),
+        crate::volume::marker_text("X"),
+    )
+    .unwrap();
+    w.access("granted");
+    let out = w.setup(&["go-build"], &fs, &sys);
+    assert_eq!(ended(&out), DONE, "{:?}", out.lines);
+    assert!(
+        text(&out).starts_with("Set up: go-build, kept on this Mac: ")
+            && text(&out).contains("is ignored: the marker names UUID X"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(
+        std::fs::read_link(w.paths().link()).unwrap(),
+        w.paths().local_target()
+    );
+}
+
+#[test]
+fn setup_and_repair_say_to_eject_when_cut_off_with_a_stopped_service_on_the_disk() {
+    let mut said = 0;
+    for at in 0..60 {
+        let w = World::new();
+        let steps = Steps::none();
+        let sys = FakeSys::new(w.paths().home(), steps.clone());
+        let mount = set_up_before(&w, &sys, &["go-build"]);
+        let fs = FailMounted(steps.clone(), mount);
+        assert_eq!(ended(&w.run(&["stop"], &fs, &sys)), DONE);
+        steps.reset(Some(at));
+        let out = w.setup(&["go-build", "uv"], &fs, &sys);
+        steps.reset(None);
+        let (_, outcome, _) = ended(&out);
+        if outcome == "failed" && std::fs::read_link(w.paths().link()).is_ok() {
+            said += 1;
+            assert!(
+                text(&out).contains("dev-cache eject"),
+                "{at}: {}",
+                text(&out)
+            );
+        }
+    }
+    for looks in 1..8 {
+        let w = World::new();
+        let sys = w.sys();
+        let mount = set_up_before(&w, &sys, &["go-build", "uv"]);
+        assert_eq!(
+            ended(&w.run(&["stop"], &Mounted(mount.clone()), &sys)),
+            DONE
+        );
+        sys.cancel_from.set(Some(looks));
+        let out = w.run(&["repair"], &Mounted(mount), &sys);
+        // Not before it begins: then it moved nothing.
+        if ended(&out).1 == "cancelled" && !text(&out).contains("nothing was changed") {
+            said += 1;
+            assert!(
+                text(&out).contains("dev-cache eject"),
+                "{looks}: {}",
+                text(&out)
+            );
+        }
+    }
+    assert!(said >= 3, "{said}");
+}
+
 /// A setup to interrupt: what it starts from and what it ends with.
 struct Sweep {
     /// Sets up what comes before, and gives the volume the setup takes

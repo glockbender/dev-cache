@@ -371,27 +371,33 @@ fn start(ctx: &Ctx<'_>) -> Ran {
     ran
 }
 
-/// For a stopped service with the link on the disk: nothing moves it off.
-fn eject_note(ctx: &Ctx<'_>) -> Option<String> {
+/// Whether the link points at a volume.
+fn link_on_disk(ctx: &Ctx<'_>) -> bool {
     ctx.fs
         .read_link(&ctx.paths.link())
         .is_ok_and(|t| t.starts_with(ctx.paths.volumes_dir()))
-        .then(|| {
-            format!(
-                "~/dev-cache stays on the {} disk: run `dev-cache eject` before unplugging it",
-                ctx.paths.volume_name()
-            )
-        })
 }
 
-/// `text`, then the eject note of a stopped service.
-fn with_eject_note(ctx: &Ctx<'_>, mut text: String) -> String {
-    if agent::stopped(ctx)
+/// For a stopped service with the link on the disk: nothing moves it off.
+fn eject_note(ctx: &Ctx<'_>) -> Option<String> {
+    link_on_disk(ctx).then(|| {
+        format!(
+            "~/dev-cache stays on the {} disk: run `dev-cache eject` before unplugging it",
+            ctx.paths.volume_name()
+        )
+    })
+}
+
+/// `ran` of a `setup` or `repair` that may have moved the link, then the
+/// eject note of a stopped service: done, cancelled or failed alike.
+fn with_eject_note(ctx: &Ctx<'_>, mut ran: Ran) -> Ran {
+    if matches!(ran.0, End::Done | End::Cancelled | End::Failed)
+        && agent::stopped(ctx)
         && let Some(note) = eject_note(ctx)
     {
-        let _ = write!(text, "; {note}");
+        let _ = write!(ran.1, "; {note}");
     }
-    text
+    ran
 }
 
 /// The variables the service gives apps for the tools set up.
@@ -429,20 +435,17 @@ fn repair(ctx: &Ctx<'_>) -> Ran {
             ran.2 = logs(&r.fixed);
             ran
         }
-        // A stopped service leaves the link where the repair put it.
-        Ok(r) if r.fixed.is_empty() => (
-            End::Done,
-            with_eject_note(ctx, "Nothing needed repair".to_owned()),
-            Vec::new(),
-        ),
+        Ok(r) if r.fixed.is_empty() => (End::Done, "Nothing needed repair".to_owned(), Vec::new()),
         Ok(r) => (
             End::Done,
-            with_eject_note(ctx, format!("Repaired: {}", r.fixed.join("; "))),
+            format!("Repaired: {}", r.fixed.join("; ")),
             logs(&r.fixed),
         ),
         Err(e) if ctx.sys.cancelled() => cancelled(&format!("{}; repair again", e.message())),
         Err(e) => failed(&e),
     };
+    // A stopped service leaves the link where the repair put it.
+    let ran = with_eject_note(ctx, ran);
     finish(ctx, "repair", started_at, &ran);
     ran
 }
@@ -726,9 +729,29 @@ fn setup_locked(
     }
     let started_at = begin(ctx, "setup");
     let mut saved = false;
-    let ran = match steps(ctx, state, answers, takes.mark.as_ref(), &mut saved) {
-        Ok((lines, true)) => (End::Done, finished_text(ctx, answers, &gate), logs(&lines)),
-        Ok((lines, false)) => {
+    let steps = steps(ctx, state, answers, takes.mark.as_ref(), &mut saved);
+    let ran = ended_setup(ctx, answers, &gate, steps, saved);
+    let ran = with_eject_note(ctx, ran);
+    finish(ctx, "setup", started_at, &ran);
+    ran
+}
+
+/// What a `setup` that ran its steps ends with; `saved` says whether
+/// they made their first save.
+fn ended_setup(
+    ctx: &Ctx<'_>,
+    answers: &Answers,
+    gate: &Gate,
+    steps: Result<(Vec<String>, Option<Volume>)>,
+    saved: bool,
+) -> Ran {
+    match steps {
+        Ok((lines, Some(found))) => (
+            End::Done,
+            finished_text(ctx, answers, gate, &found),
+            logs(&lines),
+        ),
+        Ok((lines, None)) => {
             let mut ran = cancelled("the setup is not finished; Repair finishes it");
             ran.2 = logs(&lines);
             ran
@@ -747,13 +770,11 @@ fn setup_locked(
             e.message()
         )),
         Err(e) => failed(&e),
-    };
-    finish(ctx, "setup", started_at, &ran);
-    ran
+    }
 }
 
 /// What a finished `setup` says.
-fn finished_text(ctx: &Ctx<'_>, answers: &Answers, gate: &Gate) -> String {
+fn finished_text(ctx: &Ctx<'_>, answers: &Answers, gate: &Gate, found: &Volume) -> String {
     let caches = if answers.tools.is_empty() {
         "no caches".to_owned()
     } else {
@@ -764,14 +785,33 @@ fn finished_text(ctx: &Ctx<'_>, answers: &Answers, gate: &Gate) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let mut text = format!("Set up: {caches} on the {} disk", ctx.paths.volume_name());
-    if *gate != Gate::Open {
-        text.push_str(", kept on this Mac until access to the disk is allowed");
-    }
+    let name = ctx.paths.volume_name();
+    let mut text = match found {
+        _ if *gate != Gate::Open => {
+            format!(
+                "Set up: {caches} on the {name} disk, kept on this Mac until access to the disk is allowed"
+            )
+        }
+        // Not attached yet: the link follows it when it is.
+        Volume::Ready { .. } | Volume::Absent | Volume::NotMounted { .. } => {
+            format!("Set up: {caches} on the {name} disk")
+        }
+        // Rejected, and the link left where it was (`denied`, `hung`).
+        rejected if link_on_disk(ctx) => {
+            format!(
+                "Set up: {caches} on the {name} disk; {}",
+                rejected.describe()
+            )
+        }
+        rejected => format!(
+            "Set up: {caches}, kept on this Mac: {}",
+            rejected.describe()
+        ),
+    };
     if agent::stopped(ctx) {
         text.push_str("; the service stays stopped until Start");
     }
-    with_eject_note(ctx, text)
+    text
 }
 
 /// `needs_confirmation` for what `setup` would take over.
@@ -810,15 +850,16 @@ fn ask(ctx: &Ctx<'_>, takes: &Takes, subject: Json) -> Ran {
 /// the switch, the tools and the service. The first save holds the volume,
 /// its UUID and every tool's record, so that an interruption after it
 /// leaves `partial`, which `repair` finishes; `saved` says whether it was
-/// made. Returns the lines for people and whether it got to its end;
-/// otherwise a cancel stopped it between two steps.
+/// made. Returns the lines for people and, when it got to its end, what
+/// its switch found where the volume should be; `None` when a cancel
+/// stopped it between two steps.
 fn steps(
     ctx: &Ctx<'_>,
     state: Option<State>,
     answers: &Answers,
     mark: Option<&(PathBuf, String)>,
     saved: &mut bool,
-) -> Result<(Vec<String>, bool)> {
+) -> Result<(Vec<String>, Option<Volume>)> {
     let mut lines = Vec::new();
     switch::current_link(ctx)?;
     let mut state = state.unwrap_or_else(|| State::new(ctx.paths.volume_name().to_owned()));
@@ -882,32 +923,33 @@ fn steps(
     }
     ctx.mkdir(&ctx.paths.local_target())?;
     if ctx.sys.cancelled() {
-        return Ok((lines, false));
+        return Ok((lines, None));
     }
     // Without access, as the LaunchAgent: nothing of the volume touched,
     // the link local.
     let mut switching = state.clone();
     switching.tools.retain(|id, _| applied.contains(id));
-    lines.extend(switch::run_for_agent(ctx, &switching)?.lines());
+    let switched = switch::run_for_agent(ctx, &switching)?;
+    lines.extend(switched.lines());
     let mut changes: Vec<(&'static str, Change)> = Vec::new();
     for tool in wanted {
         if ctx.sys.cancelled() {
             lines.extend(ops::change_lines(&changes));
-            return Ok((lines, false));
+            return Ok((lines, None));
         }
         changes.push((tool.id, ops::enable(ctx, &mut state, tool)?));
     }
     for id in &unwanted {
         if ctx.sys.cancelled() {
             lines.extend(ops::change_lines(&changes));
-            return Ok((lines, false));
+            return Ok((lines, None));
         }
         let change = ops::disable(ctx, &mut state, id)?;
         changes.push((tools::find(id).map_or("unknown", |t| t.id), change));
     }
     lines.extend(ops::change_lines(&changes));
     if ctx.sys.cancelled() {
-        return Ok((lines, false));
+        return Ok((lines, None));
     }
     let installed = agent::install(ctx)?;
     lines.push(
@@ -918,7 +960,7 @@ fn steps(
         }
         .to_owned(),
     );
-    Ok((lines, true))
+    Ok((lines, Some(switched.volume)))
 }
 
 #[cfg(test)]

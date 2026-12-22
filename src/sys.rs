@@ -584,7 +584,16 @@ pub trait Sys {
     /// When process `pid` started, in whole seconds since 1970, as `ps`
     /// gives it (`lstart`), the same as [`ProcInfo::started_at`]; `None`
     /// when it is gone or `ps` cannot tell.
-    fn started_at(&self, pid: u32) -> Option<i64>;
+    fn started_at(&self, pid: u32) -> Option<i64> {
+        self.start_of(pid).ok().flatten()
+    }
+
+    /// [`Sys::started_at`], telling a process that is gone (`None`) from
+    /// a `ps` that failed.
+    ///
+    /// # Errors
+    /// When `ps` cannot run, does not end in time or prints no start.
+    fn start_of(&self, pid: u32) -> Result<Option<i64>>;
 
     /// This process's arguments after the program's name: `agent` for the
     /// LaunchAgent, `adapter run eject …` for Agent Watch.
@@ -747,15 +756,34 @@ impl RealSys {
     /// # Errors
     /// When `ps` cannot be run, does not end or prints what cannot be read.
     pub fn process_elapsed(&self, pid: u32) -> Result<Option<Duration>> {
-        let out = self.ps(&["-o", "etime=", "-p", &pid.to_string()])?;
-        // ps exits 1 and prints nothing when no such process runs.
-        if !out.status.success() {
+        let Some(text) = self.ps_field("etime", pid)? else {
             return Ok(None);
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
+        };
         parse_etime(&text)
             .map(Some)
             .ok_or_else(|| Error::new(format!("cannot read how long pid {pid} has run: {text}")))
+    }
+
+    /// What `ps -o <field>= -p <pid>` prints; `None` when no such process
+    /// runs, which `ps` tells by exiting 1 with nothing on either stream.
+    /// Its own errors exit 1 too, with a message.
+    fn ps_field(&self, field: &str, pid: u32) -> Result<Option<String>> {
+        let out = self.ps(&["-o", &format!("{field}="), "-p", &pid.to_string()])?;
+        if out.status.success() {
+            return Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()));
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() == Some(1)
+            && out.stdout.trim_ascii().is_empty()
+            && err.trim().is_empty()
+        {
+            return Ok(None);
+        }
+        Err(Error::new(format!(
+            "ps failed for pid {pid} ({}): {}",
+            out.status,
+            err.trim()
+        )))
     }
 
     fn launchctl_path(&self) -> &Path {
@@ -1567,14 +1595,13 @@ impl Sys for RealSys {
         self.cancel.get().is_some_and(|mark| mark.seen())
     }
 
-    fn started_at(&self, pid: u32) -> Option<i64> {
-        let out = self.ps(&["-o", "lstart=", "-p", &pid.to_string()]).ok()?;
-        // ps exits 1 and prints nothing when no such process runs.
-        if !out.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
+    fn start_of(&self, pid: u32) -> Result<Option<i64>> {
+        let Some(text) = self.ps_field("lstart", pid)? else {
+            return Ok(None);
+        };
         lstart_secs(&text.split_whitespace().collect::<Vec<_>>())
+            .map(Some)
+            .ok_or_else(|| Error::new(format!("ps gave no start for pid {pid}: {}", text.trim())))
     }
 
     fn notify(&self, title: &str, text: &str) -> Result<()> {
@@ -1891,6 +1918,8 @@ mod tests {
         let gone = child.id();
         child.wait().unwrap();
         assert_eq!(sys.process_elapsed(gone).unwrap(), None);
+        assert!(sys.start_of(std::process::id()).unwrap().is_some());
+        assert_eq!(sys.start_of(gone).unwrap(), None);
         // The sandbox never asks launchd about the real agent.
         let dir = TempDir::new();
         let sandboxed = RealSys::new(Some(dir.path().to_path_buf()));
@@ -2369,6 +2398,30 @@ mod tests {
         assert!(sys.launchctl_getenv("X").is_err());
         assert!(sys.agent_loaded().is_err());
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_ps_that_fails_is_not_read_as_a_process_gone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new();
+        let ps = dir.path().join("ps");
+        // As macOS `ps` fails: exit 1, as for no such process, but with a
+        // message.
+        fs::write(&ps, "#!/bin/sh\necho 'ps: sysctl failed' >&2\nexit 1\n").unwrap();
+        fs::set_permissions(&ps, fs::Permissions::from_mode(0o755)).unwrap();
+        let sys = RealSys {
+            sandbox: None,
+            lsof: None,
+            codesign: None,
+            launchctl: None,
+            ps: Some(ps),
+            timeout: None,
+            cancel: std::sync::OnceLock::new(),
+        };
+        let err = sys.start_of(1).unwrap_err();
+        assert!(err.message().contains("sysctl failed"), "{err}");
+        assert!(sys.process_elapsed(1).is_err());
+        assert_eq!(sys.started_at(1), None);
     }
 
     #[test]

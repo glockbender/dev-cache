@@ -13,7 +13,8 @@
 //! `swiftpm`), so a folder whose package is gone, or whose `.build` is no
 //! longer dev-cache's link, goes whatever its age. A package missing along
 //! with the folder it was in may be on a disk that is not mounted: it
-//! counts as gone only once it has been missing longer than the age limit.
+//! counts as gone only once it has been missing longer than the age limit,
+//! and for at least 30 days.
 //! One whose package still links it is emptied rather than removed: a link
 //! to a folder that does not exist fails the next build.
 
@@ -476,9 +477,10 @@ enum Verdict {
     InUse,
     /// It does not: its folders go whatever their age.
     Gone,
-    /// Missing for longer than the age limit, with a folder that holds
-    /// files written within it: none of its folders goes yet. A build writes there only while
-    /// the package is present, so a young folder means it was seen lately.
+    /// Missing for longer than the age limit and than [`MISSING_AT_LEAST`],
+    /// with a folder that holds files written within the age limit: none of
+    /// its folders goes yet. A build writes there only while the package is
+    /// present, so a young folder means it was seen lately.
     /// [`settle_expired`] makes it [`Verdict::Gone`] once all are idle.
     Expired,
 }
@@ -493,9 +495,16 @@ struct Judged {
     back: Vec<PathBuf>,
 }
 
+/// How long a package must have been missing, at the least, to count as
+/// deleted, however few days `prune` is given: `--older-than 0` twice in a
+/// row would otherwise forget every package on a disk that is not mounted.
+/// Forgetting frees no space: idle folders are emptied by age anyway.
+const MISSING_AT_LEAST: Duration = DAY.saturating_mul(30);
+
 /// Looks at each recorded package once, before any folder goes: one away
 /// has expired once the record says it has been missing since `limit`
-/// before `now` or earlier, and is then settled by [`settle_expired`].
+/// before `now` or earlier ([`MISSING_AT_LEAST`] when that is longer), and
+/// is then settled by [`settle_expired`].
 fn judge(
     ctx: &Ctx<'_>,
     registry: &swiftpm::Registry,
@@ -503,7 +512,8 @@ fn judge(
     roots: &[PathBuf],
     failed: &mut Vec<(PathBuf, String)>,
 ) -> Judged {
-    let secs = i64::try_from(limit.as_secs()).unwrap_or(i64::MAX);
+    let missing = limit.max(MISSING_AT_LEAST);
+    let secs = i64::try_from(missing.as_secs()).unwrap_or(i64::MAX);
     let mut judged = Judged {
         verdicts: Vec::new(),
         away_now: Vec::new(),
@@ -587,12 +597,11 @@ fn settle_expired(
 /// `<16 hex>` folders whose recorded package is gone go whatever their
 /// age, the others once idle for `prune.older_than_days`. A package missing
 /// along with the folder it was in counts as gone once it has been missing
-/// that long, from the first prune that found it so, and its folders in
-/// every root are empty or have been idle that long; until then none of
-/// them goes. The
-/// record keeps that time until a prune, a sweep or `swiftpm link` finds it
-/// again. A removed folder whose package still
-/// links it is made again, empty. Packages whose folder went are forgotten;
+/// that long and at least 30 days, from the first prune that found it so,
+/// and its folders in every root are empty or have been idle for
+/// `prune.older_than_days`. The record keeps that time until a prune, a
+/// sweep or `swiftpm link` finds it again. A removed folder whose package
+/// still links it is made again, empty. Packages whose folder went are forgotten;
 /// a dry run records and forgets nothing.
 pub fn prune_swiftpm(ctx: &Ctx<'_>, roots: &[PathBuf], prune: &mut Prune) {
     let registry = match swiftpm::Registry::load(ctx.fs, &ctx.paths) {

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Checks scripts/install.sh without a certificate: an ad-hoc install into a
-# temporary folder gets the fixed identifier and leaves no temporary file,
+# temporary folder gets the fixed identifier, a signature that binds the
+# embedded Info.plist, and leaves no temporary file,
 # and an identity that is not in the keychains stops the script before it
 # creates anything. Signing with a real certificate needs one in the
 # keychain, so it is checked by hand (see README).
@@ -30,6 +31,9 @@ signature=$(codesign -dv "$tmp/bin/dev-cache" 2>&1) || fail "codesign cannot rea
 grep -qx 'Identifier=io.github.glockbender.dev-cache' <<<"$signature" ||
     fail "the installed program does not carry the fixed identifier"
 codesign --verify --strict "$tmp/bin/dev-cache" || fail "the installed program does not verify"
+# Agent Watch reads the embedded Info.plist; the signature must cover it.
+grep -qx 'Info.plist entries=3' <<<"$signature" ||
+    fail "the signature does not bind the embedded Info.plist"
 "$tmp/bin/dev-cache" --version >/dev/null || fail "the installed program does not run"
 left=$(find "$tmp/bin" -mindepth 1 ! -name dev-cache)
 [[ -z $left ]] || fail "left behind: $left"

@@ -1100,6 +1100,111 @@ fn agent_watchs_sandbox_takes_the_session_and_the_volumes_away_from_any_other() 
 }
 
 #[test]
+fn agent_watch_sets_up_stops_starts_and_removes_dev_cache_in_its_sandbox() {
+    let mut w = World::new();
+    let aw = w.root.join("aw");
+    fs::create_dir_all(aw.join("Volumes")).unwrap();
+    let img = w.image("devcache");
+    let mount = w.images[img].attach(&aw.join("Volumes"));
+    let answers = w.root.join("answers.json");
+    fs::write(&answers, r#"{"tools": ["go-build"], "volume": "devcache"}"#).unwrap();
+    let answers = answers.to_str().unwrap();
+    let adapter = |args: &[&str]| {
+        let mut all = args.to_vec();
+        all.extend(["--json", "--contract", "1"]);
+        let (code, lines) = w.adapter(&all, Some(&aw));
+        let last = lines.last().unwrap().clone();
+        (code, last)
+    };
+    let loaded = aw.join("launchctl/loaded");
+    let plist = w
+        .home
+        .join("Library/LaunchAgents/io.github.glockbender.dev-cache.plist");
+    let doctor = || {
+        let mut cmd = w.command(env!("CARGO_BIN_EXE_dev-cache"));
+        let out = cmd
+            .env("AGENT_WATCH_ADAPTER_SANDBOX", &aw)
+            .args(["--json", "doctor"])
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap(),
+            Json::parse(&String::from_utf8_lossy(&out.stdout)).unwrap(),
+        )
+    };
+
+    // The disk is attached and nothing allows it yet.
+    let (code, r) = adapter(&["setup", "--answers", answers]);
+    assert_eq!(
+        (code, s(&r, &["code"])),
+        (1, "no_access"),
+        "{}",
+        r.to_line()
+    );
+    let (code, r) = adapter(&["grant-access", "--answers", answers]);
+    assert_eq!(code, 0, "{}", r.to_line());
+    // The volume is not dev-cache's yet: asked first.
+    let (code, r) = adapter(&["setup", "--answers", answers]);
+    assert_eq!(
+        (code, s(&r, &["outcome"])),
+        (0, "needs_confirmation"),
+        "{}",
+        r.to_line()
+    );
+    let token = s(&r, &["token"]).to_owned();
+    let (code, r) = adapter(&["setup", "--answers", answers, "--confirm", &token]);
+    assert_eq!((code, s(&r, &["outcome"])), (0, "done"), "{}", r.to_line());
+    assert_eq!(w.link(), mount.join("dev-cache"));
+    assert!(loaded.exists() && plist.exists());
+    assert!(!w.sandbox.join("launchctl/loaded").exists());
+
+    // Stopped: no job and no property list, and it stays so.
+    let (code, r) = adapter(&["stop"]);
+    assert_eq!(code, 0, "{}", r.to_line());
+    assert!(!loaded.exists() && !plist.exists());
+    assert_eq!(w.link(), mount.join("dev-cache"), "stop moves nothing");
+    let (code, json) = doctor();
+    assert_eq!(code, 0, "a warning only: {}", json.to_pretty());
+    let agent = json
+        .get("checks")
+        .and_then(Json::as_array)
+        .unwrap()
+        .iter()
+        .find(|c| s(c, &["name"]) == "LaunchAgent")
+        .cloned()
+        .unwrap_or_else(|| panic!("{}", json.to_pretty()));
+    assert_eq!(s(&agent, &["level"]), "warn", "{}", json.to_pretty());
+    assert!(
+        s(&agent, &["detail"]).starts_with("stopped by `dev-cache adapter stop`"),
+        "{}",
+        json.to_pretty()
+    );
+    let (code, r) = adapter(&["repair"]);
+    assert_eq!(code, 0, "{}", r.to_line());
+    assert!(
+        s(&r, &["text"]).contains("dev-cache eject"),
+        "{}",
+        r.to_line()
+    );
+    let (code, r) = adapter(&["setup", "--answers", answers]);
+    assert_eq!((code, s(&r, &["outcome"])), (0, "done"), "{}", r.to_line());
+    assert!(!loaded.exists() && !plist.exists());
+
+    let (code, r) = adapter(&["start"]);
+    assert_eq!(code, 0, "{}", r.to_line());
+    assert!(loaded.exists() && plist.exists());
+
+    let (code, r) = adapter(&["uninstall"]);
+    assert_eq!(code, 0, "{}", r.to_line());
+    assert!(!loaded.exists() && !plist.exists());
+    assert!(fs::symlink_metadata(w.home.join("dev-cache")).is_err());
+    assert!(
+        mount.join("dev-cache").exists(),
+        "the data stays on the disk"
+    );
+}
+
+#[test]
 fn agent_watchs_state_file_follows_runs_ejects_and_uninstall() {
     let mut w = World::new();
     let img = w.image("devcache");

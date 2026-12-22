@@ -5,16 +5,19 @@
 //! standard output, the last one the `result`, and exit codes paired with
 //! its `outcome` and `code`.
 //!
-//! So far `describe`, `grant-access`, and `status`, which is dev-cache's
-//! own: Agent Watch reads the state file ([`state`]) itself, and `status`
-//! only prints it. `describe` and `status` take no lock, run no program and
-//! never touch the volume; `grant-access` leaves that to its probe job (see
-//! [`crate::access`]).
+//! `describe`, `grant-access`, `run`, `cancel`, the lifecycle commands
+//! (`setup`, `repair`, `uninstall`, `start` and `stop`, in `adapter/lifecycle.rs`)
+//! and `status`, which is dev-cache's own: Agent Watch reads the state file
+//! ([`state`]) itself, and `status` only prints it. `describe` and `status`
+//! take no lock, run no program and never touch the volume;
+//! `grant-access` leaves that to its probe job (see [`crate::access`]).
 
 mod cancel;
 mod run;
 pub mod state;
 mod token;
+
+mod lifecycle;
 
 use std::path::{Path, PathBuf};
 
@@ -133,7 +136,7 @@ fn other_copy(ctx: &Ctx<'_>) -> Option<Ran> {
 fn other_copy_refusal(ctx: &Ctx<'_>, theirs: &Path) -> Ran {
     let text = format!(
         "The service runs another copy of dev-cache, {}; this one, {}, changes nothing until \
-         `dev-cache init` run with it moves the service to it",
+         its setup moves the service to it",
         theirs.display(),
         ctx.exe.display()
     );
@@ -166,8 +169,35 @@ pub fn stopped() -> Json {
     End::Failed.result(crate::watch::STOPPED)
 }
 
-/// The commands of the contract that this dev-cache does not have yet.
-const NOT_YET: [&str; 5] = ["setup", "repair", "uninstall", "start", "stop"];
+/// The paths the hang watcher looks with for `adapter <args>`.
+///
+/// Only for the commands that take the lock and may reach the volume:
+/// `run`, `setup`, `repair` and `uninstall`. The volume is the one the settings name; for
+/// `setup`, the one its answers name, else that, else `init`'s.
+#[must_use]
+pub fn watched(args: &[String], fs: &dyn Fs, paths: Paths) -> Option<Paths> {
+    let command = args.first()?.as_str();
+    if !["run", "setup", "repair", "uninstall"].contains(&command) {
+        return None;
+    }
+    let set_up = State::load(fs, &paths)
+        .ok()
+        .flatten()
+        .map(|s| s.volume_name);
+    let name = if command == "setup" {
+        let answered = args
+            .iter()
+            .position(|a| a == "--answers")
+            .and_then(|at| args.get(at + 1))
+            .and_then(|file| answered_volume(fs, Path::new(file)).ok().flatten());
+        answered
+            .or(set_up)
+            .unwrap_or_else(|| paths::DEFAULT_VOLUME_NAME.to_owned())
+    } else {
+        set_up?
+    };
+    Some(paths.with_volume_name(&name))
+}
 
 /// What a command runs with.
 pub struct Env<'a> {
@@ -204,6 +234,20 @@ pub(crate) fn run_with_output(
         }),
         Ok(Command::Run { action, confirm }) => cancellable(env, |paths| {
             run::run(env, paths, &action, confirm.as_deref(), progress)
+        }),
+        Ok(Command::Lifecycle {
+            name,
+            answers,
+            confirm,
+        }) => cancellable(env, |paths| {
+            lifecycle::run(
+                env,
+                &paths,
+                name,
+                answers.as_deref(),
+                confirm.as_deref(),
+                progress,
+            )
         }),
         Ok(Command::Cancel { pid }) => (cancel::cancel(env, pid), None),
     };
@@ -246,6 +290,14 @@ enum Command {
         /// The process of the command to cancel.
         pid: u32,
     },
+    /// One of [`lifecycle::COMMANDS`].
+    Lifecycle {
+        name: &'static str,
+        /// Agent Watch's answers file, for `setup`.
+        answers: Option<PathBuf>,
+        /// The token of a confirmation.
+        confirm: Option<String>,
+    },
 }
 
 /// `<command> --json --contract N`, in any order after the command.
@@ -267,13 +319,13 @@ fn parse(args: &[String]) -> Result<Command, (End, String)> {
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--json" => json = true,
-            "--answers" if name == "grant-access" => {
+            "--answers" if name == "grant-access" || name == "setup" => {
                 let file = rest
                     .next()
                     .ok_or_else(|| usage("--answers needs a file".to_owned()))?;
                 answers = Some(PathBuf::from(file));
             }
-            "--confirm" if name == "run" => {
+            "--confirm" if name == "run" || lifecycle::CONFIRMED.contains(&name.as_str()) => {
                 let token = rest
                     .next()
                     .ok_or_else(|| usage("--confirm needs a token".to_owned()))?;
@@ -332,10 +384,17 @@ fn parse(args: &[String]) -> Result<Command, (End, String)> {
             Some(pid) => Command::Cancel { pid },
             None => return Err(usage("cancel needs --pid".to_owned())),
         },
-        n if NOT_YET.contains(&n) => {
-            return Err(usage(format!("this dev-cache has no `adapter {n}` yet")));
-        }
-        n => return Err(usage(format!("unknown adapter command `{n}`"))),
+        n => match lifecycle::COMMANDS.iter().find(|c| **c == n) {
+            Some(&"setup") if answers.is_none() => {
+                return Err(usage("setup needs --answers".to_owned()));
+            }
+            Some(name) => Command::Lifecycle {
+                name,
+                answers,
+                confirm,
+            },
+            None => return Err(usage(format!("unknown adapter command `{n}`"))),
+        },
     };
     if let Some(arg) = unknown {
         return Err(usage(format!("unknown argument `{arg}`")));
@@ -388,8 +447,7 @@ fn describe(get: &dyn Fn(&str) -> Option<String>, fs: &dyn Fs) -> Ran {
                 ("title", Json::str("Access to removable volumes")),
             ]),
         ),
-        // No setup step yet.
-        ("setup", Json::Null),
+        ("setup", lifecycle::described(fs, &paths)),
         ("actions", run::described()),
         ("rollback_floor", Json::Null),
     ]);

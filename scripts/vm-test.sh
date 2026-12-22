@@ -14,15 +14,32 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 stage=$(mktemp -d "${TMPDIR:-/tmp}/dev-cache-vm.XXXXXX")
 log="$root/target/vm-test-$name.log"
 
+# The load averages over 1, 5 and 15 minutes. The scenarios wait with time
+# limits, so on a loaded Mac one can fail with nothing wrong in it.
+load() {
+    LC_ALL=C sysctl -n vm.loadavg | tr -d '{}' | xargs
+}
+
 # shellcheck disable=SC2329 # invoked by the EXIT trap
 cleanup() {
+    local status=$?
+    if ((status != 0)); then
+        echo "failed (exit $status); load average now: $(load), at the start: $load_at_start; cores: $cores"
+    fi
     if [[ "${DEV_CACHE_VM_KEEP:-0}" != 1 ]]; then
         tart stop "$name" >/dev/null 2>&1 || true
         tart delete "$name" >/dev/null 2>&1 || true
     fi
     rm -r "$stage"
 }
+cores=$(sysctl -n hw.ncpu)
+load_at_start=$(load)
 trap cleanup EXIT
+
+echo "load average: $load_at_start; cores: $cores"
+if awk -v load="${load_at_start%% *}" -v cores="$cores" 'BEGIN { exit !(load > cores) }'; then
+    echo "warning: the load is above the number of cores; a scenario may fail on timing alone"
+fi
 
 cd "$root"
 cargo build --release --locked

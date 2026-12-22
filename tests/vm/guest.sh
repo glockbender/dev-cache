@@ -852,6 +852,81 @@ else
     fi
 fi
 
+# 7h. Agent Watch's lifecycle commands. `adapter stop` unloads the job and
+#     removes its property list: after an eject the link stays local when
+#     the disk comes back (a loaded job moves it within seconds), doctor
+#     only warns, and repair and setup keep it stopped.
+#     `start` loads it again and the link follows the disk. `uninstall`
+#     restores what `dev-cache uninstall` restores, and `setup` sets up
+#     again from Agent Watch's answers.
+aw_cmd() { dc adapter "$@" --json --contract 1; }
+agent_plist="$HOME/Library/LaunchAgents/$label.plist"
+job_loaded() { launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; }
+printf '{"tools": ["go-build", "go-mod", "cargo-build", "tart"], "volume": "devcache"}\n' >"$work/answers.json"
+aw_cmd stop >"$work/stop.jsonl" 2>&1
+code=$?
+if ((code == 0)) && ! job_loaded && [[ ! -e $agent_plist ]] && link_is "$external" &&
+    [[ $(aw service.state) == stopped && $(aw last_action.id) == stop ]]; then
+    pass "adapter stop unloads the LaunchAgent and removes its property list"
+else
+    fail "adapter stop" "code $code, loaded $(job_loaded && echo yes), link $(link): $(cat "$work/stop.jsonl")"
+fi
+dc eject >/dev/null
+detach
+sleep 20
+attach "$work/main"
+sleep 20
+doctor_out=$(dc doctor 2>&1)
+doctor_code=$?
+if link_is "$local_target" && ! job_loaded && ((doctor_code == 0)) &&
+    grep -q 'stopped by .dev-cache adapter stop' <<<"$doctor_out"; then
+    pass "a stopped LaunchAgent leaves the link local when the disk comes back; doctor warns"
+else
+    fail "stopped across a detach" "link $(link), loaded $(job_loaded && echo yes), doctor $doctor_code: $(tail -5 <<<"$doctor_out")"
+fi
+aw_cmd repair >"$work/repair.jsonl" 2>&1
+repair_code=$?
+aw_cmd setup --answers "$work/answers.json" >"$work/setup-stopped.jsonl" 2>&1
+setup_code=$?
+if ((repair_code == 0 && setup_code == 0)) && ! job_loaded && [[ ! -e $agent_plist ]] &&
+    grep -q '"outcome":"done"' "$work/setup-stopped.jsonl"; then
+    pass "adapter repair and setup keep a stopped LaunchAgent stopped"
+else
+    fail "repair and setup while stopped" "repair $repair_code, setup $setup_code, loaded $(job_loaded && echo yes): $(cat "$work/repair.jsonl" "$work/setup-stopped.jsonl")"
+fi
+aw_cmd start >"$work/start.jsonl" 2>&1
+code=$?
+if ((code == 0)) && job_loaded && [[ -e $agent_plist ]]; then
+    pass "adapter start loads the LaunchAgent again"
+else
+    fail "adapter start" "code $code, loaded $(job_loaded && echo yes): $(cat "$work/start.jsonl")"
+fi
+detach
+if wait_for 90 link_is "$local_target" >/dev/null; then
+    pass "after adapter start the link follows a detach"
+else
+    fail "link after adapter start" "link $(link)"
+fi
+attach "$work/main"
+wait_for 150 link_is "$external" >/dev/null
+aw_cmd uninstall >"$work/uninstall.jsonl" 2>&1
+code=$?
+after=$(snapshot)
+if ((code == 0)) && [[ $before == "$after" && ! -e $aw_file ]]; then
+    pass "adapter uninstall restores every setting"
+else
+    fail "adapter uninstall" "exit $code: $(cat "$work/uninstall.jsonl")
+$(diff <(echo "$before") <(echo "$after"))"
+fi
+aw_cmd setup --answers "$work/answers.json" >"$work/setup.jsonl" 2>&1
+code=$?
+if ((code == 0)) && grep -q '"outcome":"done"' "$work/setup.jsonl" && job_loaded &&
+    link_is "$external" && [[ $(go env GOCACHE) == "$HOME/dev-cache/"* ]]; then
+    pass "adapter setup sets up again from Agent Watch's answers"
+else
+    fail "adapter setup" "code $code, link $(link), GOCACHE $(go env GOCACHE): $(cat "$work/setup.jsonl")"
+fi
+
 # rollback <label>: uninstall, then compare with the state before any test.
 # A leftover here is recorded as "previous" by the next init, so check every
 # uninstall, not only the last one.

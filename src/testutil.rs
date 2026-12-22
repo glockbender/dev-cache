@@ -393,6 +393,8 @@ pub struct FakeSys {
     pub kickstarts: Cell<usize>,
     /// Each `git` run's first argument and time limit.
     pub git_runs: RefCell<Vec<(String, Duration)>>,
+    /// Makes the next `git` run fail as one that ran too long.
+    pub git_stalls: Cell<bool>,
 }
 
 impl FakeSys {
@@ -493,6 +495,7 @@ impl FakeSys {
             kickstart: Cell::new(false),
             kickstarts: Cell::new(0),
             git_runs: RefCell::default(),
+            git_stalls: Cell::new(false),
             open_after_signal: RefCell::default(),
             cancel_at_signal: Cell::new(false),
             lsof_at_cancel: Cell::new(None),
@@ -607,6 +610,9 @@ impl Sys for FakeSys {
     }
     fn git_within(&self, dir: &Path, args: &[&str], limit: Duration) -> Result<String> {
         self.git_runs.borrow_mut().push((args[0].to_owned(), limit));
+        if self.git_stalls.take() {
+            return Err(Error::new("git did not end within 10s"));
+        }
         crate::sys::run_git(dir, args, limit)
     }
     fn agent_load(&self, _plist: &Path) -> Result<()> {

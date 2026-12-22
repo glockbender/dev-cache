@@ -1487,12 +1487,16 @@ fn unlink(ctx: &Ctx<'_>, registry: &mut Registry, package: &Path) -> Result<Ran>
     if registry.packages.iter().any(|p| p == package) {
         registry.packages.retain(|p| p != package);
         registry.save(ctx.fs, &ctx.paths)?;
-        if line_needed(ctx, registry, package) {
-            lines.push(
+        match line_needed(ctx, registry, package) {
+            Ok(true) => lines.push(
                 "info/exclude kept: other worktrees of the repository use its line".to_owned(),
-            );
-        } else if let Err(e) = unexclude(ctx, package) {
-            lines.push(format!("info/exclude kept: {}", e.message()));
+            ),
+            Ok(false) => {
+                if let Err(e) = unexclude(ctx, package) {
+                    lines.push(format!("info/exclude kept: {}", e.message()));
+                }
+            }
+            Err(e) => lines.push(format!("info/exclude kept: {}", e.message())),
         }
     }
     let build = package.join(LINKED);
@@ -1521,16 +1525,19 @@ fn unlink(ctx: &Ctx<'_>, registry: &mut Registry, package: &Path) -> Result<Ran>
 /// the file and the line. `package` itself counts when it is a worktree of
 /// an added repository, which the sweep links again. When git cannot tell,
 /// the line stays: a spare line only ignores a `.build` that is not there.
-fn line_needed(ctx: &Ctx<'_>, registry: &Registry, package: &Path) -> bool {
-    let Ok(Some(mine)) = exclude_entry(ctx, package) else {
-        return false;
+///
+/// # Errors
+/// When git cannot tell which line is `package`'s.
+fn line_needed(ctx: &Ctx<'_>, registry: &Registry, package: &Path) -> Result<bool> {
+    let Some(mine) = exclude_entry(ctx, package)? else {
+        return Ok(false);
     };
     let mut failed = Vec::new();
     let others = candidates(ctx, registry, &mut failed).packages;
-    !failed.is_empty()
+    Ok(!failed.is_empty()
         || others
             .iter()
-            .any(|p| exclude_entry(ctx, p).map_or(true, |e| e.as_ref() == Some(&mine)))
+            .any(|p| exclude_entry(ctx, p).map_or(true, |e| e.as_ref() == Some(&mine))))
 }
 
 fn worktree_of(ctx: &Ctx<'_>, repo: &Path, path: &Path) -> bool {

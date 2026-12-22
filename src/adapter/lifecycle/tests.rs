@@ -835,14 +835,14 @@ fn setup_whose_switch_waits_says_the_caches_stay_on_this_mac_for_now() {
     let sys = w.sys();
     w.access("granted");
     // Set up while the disk is away, then a build runs when it comes.
-    assert_eq!(ended(&w.setup(&["go-build"], &RealFs, &sys)), DONE);
+    assert_eq!(ended(&w.setup(&["cargo-build"], &RealFs, &sys)), DONE);
     let fs = w.mount(&sys, true);
     sys.procs.borrow_mut().push(crate::sys::Proc {
         pid: 7,
-        name: "go".to_owned(),
+        name: "cargo".to_owned(),
     });
     sys.procs_for_calls.set(100);
-    let out = w.setup(&["go-build"], &fs, &sys);
+    let out = w.setup(&["cargo-build"], &fs, &sys);
     assert_eq!(ended(&out), DONE, "{:?}", out.lines);
     assert_eq!(
         std::fs::read_link(w.paths().link()).unwrap(),

@@ -167,7 +167,7 @@ fn clip(text: &str, max: usize) -> String {
 /// then, with exit 1.
 #[must_use]
 pub fn stopped() -> Json {
-    End::Failed.result(crate::watch::STOPPED)
+    End::Failed.result(&crate::watch::stopped())
 }
 
 /// The paths the hang watcher looks with for `adapter <args>`.

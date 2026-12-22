@@ -50,8 +50,9 @@ pub enum Volume {
         /// Mount point.
         mount: PathBuf,
     },
-    /// Mounted but does not answer: macOS is likely waiting for an answer to
-    /// a disk access prompt, which holds up every program's access to it.
+    /// Mounted but does not answer: macOS may be waiting for an answer to a
+    /// disk access prompt, which holds up every program's access to it, or
+    /// the disk or the system does not answer (see [`not_answering`]).
     Hung {
         /// Mount point.
         mount: PathBuf,
@@ -113,11 +114,13 @@ impl Volume {
             }
             Self::Foreign { mount, reason } => format!("{} is ignored: {reason}", mount.display()),
             Self::ReadOnly { mount } => format!("{} is mounted read-only", mount.display()),
-            Self::Hung { mount, .. } => format!(
-                "{} does not answer: macOS is likely waiting for an answer to a disk access \
-                 prompt (it may be behind other windows)",
-                mount.display()
-            ),
+            Self::Hung { mount, .. } => {
+                format!(
+                    "{} does not answer: {}",
+                    mount.display(),
+                    not_answering(false)
+                )
+            }
             Self::NoAccess { mount } => format!(
                 "{} is left untouched: dev-cache has no access to removable volumes for the \
                  certificate it is signed with; run `dev-cache adapter grant-access --json \
@@ -264,6 +267,27 @@ fn check_marked(fs: &dyn Fs, sys: &dyn Sys, mount: PathBuf, expected: Option<&st
     }
 }
 
+/// Why a volume may not answer, for people.
+///
+/// The disk or the system may not answer (seen 2026-12-22: a restarted
+/// `fseventsd` held up the whole system for over a minute), or macOS may
+/// wait for an answer to a disk access prompt, which holds up every
+/// program's access to the volume. `granted`: the LaunchAgent asks with
+/// access granted, so the prompt can only be another program's, and the
+/// system comes first.
+#[must_use]
+pub const fn not_answering(granted: bool) -> &'static str {
+    if granted {
+        "the disk or macOS is not answering, as when a system service is busy or restarting, \
+         or a disk access prompt for another program is waiting (dev-cache itself was granted \
+         access)"
+    } else {
+        "macOS may be waiting for an answer to a disk access prompt, which may be behind other \
+         windows, or the disk or macOS is not answering, as when a system service is busy or \
+         restarting"
+    }
+}
+
 /// What the probe child does (see [`Sys::probe_volume`]).
 ///
 /// Reads the marker and the dev-cache folder. In a sandbox it waits while
@@ -403,7 +427,7 @@ mod tests {
         // Not even its marker is read: a plain folder would be NotMounted.
         assert_eq!(probe(&RealFs, &sys, &paths, None), hung);
         assert_eq!(sys.probes.get(), 1, "only the candidate is probed");
-        assert!(hung.describe().contains("disk access prompt"));
+        assert!(hung.describe().contains("behind other windows"));
 
         // A probe an earlier run left waiting is not joined by another.
         let ev = Events {

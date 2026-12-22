@@ -146,9 +146,21 @@ fn it_stops_cargo_and_flips_while_go_runs_without_listing_open_files() {
     );
     let ev = w.events();
     let text = &ev.last(Kind::Attached).unwrap().text;
+    // go ran across the move: named, so that a failure it had is not
+    // chased as a bug.
     assert!(
-        text.ends_with("It was moved by switch --force, which stopped cargo (7), writing."),
+        text.ends_with(
+            "It was moved by switch --force, which stopped cargo (7), writing. Go commands \
+             that ran across the move may fail once; rerun them: go (3)."
+        ),
         "{text}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("moved at ")
+                && l.contains(" while these Go commands ran: go (3);")),
+        "{lines:?}"
     );
     let stopped = ev.stopped.as_ref().unwrap();
     let first = &stopped.get("processes").unwrap().as_array().unwrap()[0];
@@ -164,7 +176,13 @@ fn with_nothing_holding_it_flips_unasked() {
     assert!(w.sys.signals.borrow().is_empty());
     let ev = w.events();
     let text = &ev.last(Kind::Attached).unwrap().text;
-    assert!(text.ends_with("It was moved by switch --force."), "{text}");
+    assert!(
+        text.ends_with(
+            "It was moved by switch --force. Go commands that ran across the move may fail once; \
+             rerun them: go (3)."
+        ),
+        "{text}"
+    );
     assert!(w.events().stopped.is_none());
 }
 
@@ -198,6 +216,42 @@ fn a_vm_that_go_test_boots_is_named_with_the_go_command_that_started_it() {
             "go (3), which started tart (4)"
         ]
     );
+}
+
+#[test]
+fn a_refusal_over_a_vm_go_started_runs_no_lsof_for_agent_watch() {
+    // Without a recovery owed, a forced switch runs no lsof: Agent Watch's
+    // record takes the holders it surveyed. The LaunchAgent waits for the
+    // VM, not for the go command that started it.
+    let w = World::with_tools(&["go-build", "tart"]);
+    // Agent Watch's file is written only for a set-up dev-cache.
+    w.state.save(&RealFs, &w.paths).unwrap();
+    w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+    w.sys.run_proc(4, 3, "/opt/homebrew/bin/tart");
+    let asked = Cell::new(0);
+    let s = w.force(&answering(false, &asked)).unwrap();
+    assert!(
+        matches!(&s.outcome, Outcome::Deferred(p) if p.len() == 2),
+        "{s:?}"
+    );
+    assert_eq!(w.sys.lsof_runs.get(), 0);
+    let text = std::fs::read_to_string(w.paths.adapter_state_file()).unwrap();
+    let doc = Json::parse(&text).unwrap();
+    let list = doc.get("held_by").unwrap().get("list").unwrap();
+    let named: Vec<(&str, &str, bool, bool)> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| {
+            (
+                h.get("name").unwrap().as_str().unwrap(),
+                h.get("mode").unwrap().as_str().unwrap(),
+                h.get("path") == Some(&Json::Null),
+                h.get("stoppable").unwrap().as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(named, [("tart", "running", true, false)]);
 }
 
 /// Seconds since 1970 now: before a flip that comes after.
@@ -280,8 +334,10 @@ fn with_no_look_before_the_flip_no_build_is_called_late() {
 #[test]
 fn a_look_after_the_flip_that_fails_is_reported_as_unknown() {
     let w = World::new();
+    // The third read: after the look that clears the way and the one before
+    // the flip.
     w.sys.table_changes.borrow_mut().push((
-        w.sys.table_reads.get() + 2,
+        w.sys.table_reads.get() + 3,
         TableChange::Fails("ps: timed out".into()),
     ));
     let s = w.force(&never).unwrap();
@@ -458,7 +514,10 @@ fn with_a_recovery_owed_a_writer_ps_does_not_show_yet_is_looked_for_again() {
     assert!(matches!(&s.outcome, Outcome::Deferred(p) if p[0].pid == 3));
     assert_eq!(code(&s), Some("held".to_owned()));
     assert!(s.recovery.is_none(), "nothing recovered under it");
-    assert_eq!(w.sys.lsof_runs.get() - before, ROUNDS + 1);
+    // One lsof for each of the forced switch's rounds; Agent Watch's record
+    // then asks lsof where go holds its file, under the local folder and
+    // the volume's, rather than calling it running.
+    assert_eq!(w.sys.lsof_runs.get() - before, ROUNDS + 3);
     // Once ps shows it, it is asked about.
     w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
     let asked = Cell::new(0);

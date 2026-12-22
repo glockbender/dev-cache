@@ -2,10 +2,11 @@
 //!
 //! Go, Hugging Face and uv run on across a flip (see
 //! [`crate::tools::Tool::crosses_flip`]), and so does whatever has files open
-//! under the local target. The others' processes (Cargo, tart) hold the
-//! flip: once a person agrees, they are stopped as `eject --force` stops
-//! builds. They are found from the process list alone: a system-wide `lsof`
-//! can take minutes under load, and runs only while a recovery is owed.
+//! under the local target. The others' processes (Cargo, tart, SwiftPM)
+//! hold the flip: once a person agrees, they are stopped as `eject --force`
+//! stops builds. They are found from the process list alone: a system-wide
+//! `lsof` can take minutes under load, and runs only while a recovery is
+//! owed.
 
 use std::path::Path;
 use std::time::Duration;
@@ -155,7 +156,7 @@ pub fn run(ctx: &Ctx<'_>, confirm: Confirm<'_>) -> Result<Switch> {
         // Recorded as a switch that waits records it.
         Err(e) => {
             let refused = Err(e);
-            record(ctx, &state, &refused);
+            record(ctx, &state, &refused, By::Terminal);
             refused
         }
     }
@@ -173,7 +174,7 @@ pub fn force(ctx: &Ctx<'_>, state: &State, volume: Volume, confirm: Confirm<'_>)
             "not switched: {}; ~/dev-cache is left as it is",
             volume.describe()
         )));
-        record(ctx, state, &refused);
+        record(ctx, state, &refused, By::Terminal);
         return refused;
     }
     locked(ctx, state, volume, confirm, |switched, _| {
@@ -244,7 +245,7 @@ pub(crate) fn locked<T>(
         adapter::Update::default()
     } else {
         if let Ok(s) = &switched {
-            note(ctx, s);
+            note(ctx, s, By::Terminal);
         }
         recorded(ctx, state, &switched)
     };
@@ -280,11 +281,13 @@ fn switch(
     // Whether it looked for holders before the flip and found none: with
     // the link missing or elsewhere, nothing is looked for.
     let mut looked = false;
+    // A build that starts just before the flip is told by `late`, after it.
     let mut switched = apply_with(
         ctx,
         state,
         volume,
         Duration::ZERO,
+        &[],
         &mut |result, recovering| {
             clear(
                 ctx,
@@ -509,7 +512,7 @@ fn refuse(ctx: &Ctx<'_>, result: &mut Switch, mut procs: Vec<Proc>, recovering: 
 /// When `lsof` fails.
 fn writing_in(ctx: &Ctx<'_>, mount: &Path) -> Result<Holders> {
     let folder = Paths::external_target(mount);
-    let open = ctx.sys.open_files_under(&[], &[&folder])?;
+    let open = ctx.sys.open_files_under(&[], &[], &[&folder])?;
     Ok(Holders {
         list: open
             .into_iter()

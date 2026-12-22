@@ -448,7 +448,7 @@ fn check(ctx: &Ctx<'_>, state: &State, local: &mut Local) -> Result<()> {
     local.open_by.clear();
     local.before_flip.clear();
     local.lsof_failed = None;
-    match ctx.sys.open_files_under(&[&local.folder], &[]) {
+    match ctx.sys.open_files_under(&[&local.folder], &[], &[]) {
         Ok(open) => local.open_by = open,
         Err(e) => local.lsof_failed = Some(e.message().to_owned()),
     }

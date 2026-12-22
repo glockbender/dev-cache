@@ -339,7 +339,7 @@ fn document(ctx: &Ctx<'_>, state: &State, last: Option<&Json>, update: &Update) 
     } else {
         run_error.is_some().then_some("last run failed")
     };
-    let (service, last_error, advice) = service(ctx, run_error);
+    let (service, last_error, advice, repair_reason) = service(ctx, run_error);
     let last_held = last.and_then(|l| l.get("held_by"));
     let held_by = update.held_by.as_ref().map_or_else(
         || last_held.cloned().unwrap_or(Json::Null),
@@ -358,10 +358,13 @@ fn document(ctx: &Ctx<'_>, state: &State, last: Option<&Json>, update: &Update) 
         || closed(last.and_then(|l| l.get("last_action")), now),
         action_json,
     );
+    // A setup stopped before its last step installed no service.
     let partial = state
         .tools
         .values()
-        .any(|t| matches!(t.status, Status::Applying | Status::Restoring));
+        .any(|t| matches!(t.status, Status::Applying | Status::Restoring))
+        || (ctx.fs.symlink_metadata(&ctx.paths.agent_plist()).is_err()
+            && !crate::agent::stopped(ctx));
     with_access(
         ctx,
         &ev,
@@ -387,7 +390,7 @@ fn document(ctx: &Ctx<'_>, state: &State, last: Option<&Json>, update: &Update) 
             ),
             ("status", Json::Obj(status)),
             ("advice", advice),
-            ("repair_reason", Json::Null),
+            ("repair_reason", repair_reason),
             ("actions", actions(ctx, target.as_deref(), &ev)),
             ("last_action", last_action),
             ("held_by", held_by.clone()),
@@ -517,22 +520,35 @@ fn status_line(
     (level, format!("Caches: local — {what}"))
 }
 
-/// `service.state`, its `last_error` and `advice`.
-fn service(ctx: &Ctx<'_>, run_error: Option<Json>) -> (&'static str, Json, Json) {
+/// `service.state`, its `last_error`, `advice` and `repair_reason`.
+fn service(ctx: &Ctx<'_>, run_error: Option<Json>) -> (&'static str, Json, Json, Json) {
     let loaded = ctx.sys.agent_loaded().unwrap_or_else(|e| {
         ctx.log(&format!("Agent Watch's state file: {e}"));
         true
     });
-    // Not loaded, it does not run: `stopped`, though not by a `stop`.
-    let (state, advice) = match (loaded, &run_error) {
+    let (state, advice, reason) = match (loaded, &run_error) {
+        // Stopped as asked: nothing to repair, until a stop left it loaded.
+        _ if crate::agent::stopped(ctx) => (
+            "stopped",
+            if loaded {
+                Json::str("The LaunchAgent stays loaded until logout: Stop again.")
+            } else {
+                Json::Null
+            },
+            Json::Null,
+        ),
+        // Not loaded, it does not run: `stopped`, though not by a `stop`.
         (false, _) => (
             "stopped",
-            Json::str("The LaunchAgent is not loaded: run `dev-cache doctor --fix`."),
+            Json::str(
+                "The LaunchAgent is not loaded: Repair loads it, as `dev-cache doctor --fix` does.",
+            ),
+            Json::str("The LaunchAgent is not loaded"),
         ),
-        (true, None) => ("enabled", Json::Null),
-        (true, Some(_)) => ("failed", Json::Null),
+        (true, None) => ("enabled", Json::Null, Json::Null),
+        (true, Some(_)) => ("failed", Json::Null, Json::Null),
     };
-    (state, run_error.unwrap_or(Json::Null), advice)
+    (state, run_error.unwrap_or(Json::Null), advice, reason)
 }
 
 /// The last action, ended now as `failed` if it never wrote its end: with

@@ -181,8 +181,8 @@ fn crossed(ctx: &Ctx<'_>, ev: &Events, link: Option<&Path>) -> Option<switch::Cr
     (switch::flipped_at(ctx).ok()? == c.at).then_some(c)
 }
 
-/// When `secs` seconds since 1970 was, in words.
-fn ago(now: i64, secs: i64) -> String {
+/// How long before `now` the moment `secs` was, in words.
+pub(crate) fn ago(now: i64, secs: i64) -> String {
     let at = |s: i64| UNIX_EPOCH + Duration::from_secs(u64::try_from(s).unwrap_or(0));
     doctor::ago(at(now), at(secs))
 }
@@ -271,14 +271,7 @@ impl Status {
                 match (&self.access, &self.lsof_failed) {
                     // Off the volume, a switch needs no access.
                     (Some(a), _) if a.keeps_off && matches!(self.volume, Volume::Ready { .. }) =>
-                        format!(
-                            "; it waits for disk access{}",
-                            if a.stopped {
-                                "; Repair or Start then moves it"
-                            } else {
-                                ""
-                            }
-                        ),
+                        format!("; {}", a.of_link("it waits for disk access")),
                     (_, Some(e)) => format!("; it waits until dev-cache can list open files ({e})"),
                     (_, None) => String::new(),
                 }

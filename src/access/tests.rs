@@ -704,7 +704,7 @@ fn the_probe_writes_what_it_found() {
 
 /// What `status` and `doctor` say of access, and `doctor`'s exit.
 fn said(ctx: &Ctx<'_>) -> (Option<String>, Option<String>, bool) {
-    let status = crate::status::run(ctx).unwrap();
+    let status = status::run(ctx).unwrap();
     let lines = status.lines();
     let line = lines.iter().find_map(|l| l.strip_prefix("disk access: "));
     assert_eq!(
@@ -794,7 +794,7 @@ fn status_judges_the_access_of_the_program_the_launchagent_runs() {
         exe: PathBuf::from("/target/debug/dev-cache"),
         ..ctx(&paths, &sys)
     };
-    assert_eq!(crate::status::run(&other).unwrap().access, None);
+    assert_eq!(status::run(&other).unwrap().access, None);
     assert_eq!(*sys.designated_of.borrow(), [PathBuf::from("/a/dev-cache")]);
 }
 
@@ -821,7 +821,7 @@ fn without_access_nothing_says_the_switch_waits_for_builds() {
         .unwrap();
     let target = Paths::external_target(&mount);
     let pending = |ctx: &Ctx<'_>| {
-        let lines = crate::status::run(ctx).unwrap().lines();
+        let lines = status::run(ctx).unwrap().lines();
         lines.into_iter().find(|l| l.starts_with("switch pending"))
     };
     let link = |ctx: &Ctx<'_>| {
@@ -861,12 +861,28 @@ fn without_access_nothing_says_the_switch_waits_for_builds() {
     );
     assert_eq!(link(&ctx).detail, format!("{off}{then}"));
     std::fs::remove_file(paths.service_stopped()).unwrap();
+    std::fs::rename(paths.home().join("list"), paths.agent_plist()).unwrap();
     // A `codesign` that failed this once keeps nothing off: what the switch
     // waits for stays the reason.
     recorded(&ctx, State::Granted, Some(REQUIREMENT), 5);
     *sys.designated.borrow_mut() = Err("codesign did not end within 5s".to_owned());
     assert!(!pending(&ctx).unwrap().contains("access"));
     assert!(link(&ctx).detail.contains("the switch waits"));
+    // With the LaunchAgent's program gone, that is what holds it.
+    let other = Ctx {
+        exe: "/b/dev-cache".into(),
+        paths: paths.clone(),
+        ..ctx
+    };
+    let see = "see `disk access`";
+    for state in [State::Granted, State::Needed] {
+        recorded(&ctx, state, Some(REQUIREMENT), 5);
+        assert!(pending(&other).unwrap().ends_with(&format!("; {see}")));
+        assert_eq!(
+            link(&other).detail,
+            format!("~/dev-cache -> {}, {see}", paths.local_target().display())
+        );
+    }
     // Leaving a disk that is gone needs no access.
     recorded(&ctx, State::Needed, None, 5);
     std::fs::remove_dir_all(&mount).unwrap();
@@ -898,8 +914,32 @@ fn a_look_at_the_signature_that_fails_advises_no_grant() {
             text: format!("{failed} the LaunchAgent's next run looks again"),
             keeps_off: false,
             stopped: false,
+            gone: false,
         })
     );
+    // Switches found the same, the first of them a while ago.
+    let now = events::secs(sys.now.get());
+    let unknown = |since: Option<i64>| {
+        let mut ev = Events::load(&RealFs, &paths);
+        ev.access_unknown = since
+            .map(|since| Json::obj([("since", Json::Int(since)), ("text", Json::str("codesign"))]));
+        ev.save(&RealFs, &paths).unwrap();
+    };
+    unknown(Some(now - 12 * 60));
+    assert_eq!(
+        missing(&ctx),
+        Some(Missing {
+            text: "cannot tell whether dev-cache may access removable volumes: codesign did not \
+                   end within 5s. Switches could not tell either, the first of them 12 min ago, \
+                   and change nothing until one can; the LaunchAgent's next run looks again"
+                .to_owned(),
+            keeps_off: true,
+            stopped: false,
+            gone: false,
+        })
+    );
+    unknown(None);
+    assert!(!missing(&ctx).unwrap().keeps_off);
     std::fs::remove_file(paths.agent_plist()).unwrap();
     std::fs::write(paths.service_stopped(), "{\"program\":\"/a/dev-cache\"}").unwrap();
     assert_eq!(
@@ -973,5 +1013,5 @@ fn a_launchagent_whose_program_is_gone_is_advised_no_command() {
     recorded(&asked, State::Granted, Some(REQUIREMENT), 5);
     *sys.designated.borrow_mut() = Err("No such file or directory".to_owned());
     let m = missing(&asked).unwrap();
-    assert!(!m.keeps_off && m.text.ends_with(&gone), "{}", m.text);
+    assert!(m.keeps_off && m.text.ends_with(&gone), "{}", m.text);
 }

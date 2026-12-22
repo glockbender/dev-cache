@@ -286,7 +286,7 @@ fn switch(
         volume,
         Duration::ZERO,
         &mut |result, recovering| {
-            let cleared = clear(
+            clear(
                 ctx,
                 state,
                 result,
@@ -294,13 +294,7 @@ fn switch(
                 confirm,
                 &mut detail,
                 &mut looked,
-            );
-            // After a recovery, an error ends the switch before anything
-            // records what the recovery deleted.
-            if cleared.is_err() {
-                super::note_recovery(ctx, result);
-            }
-            cleared
+            )
         },
     );
     let stopped = detail.stopped.clone();

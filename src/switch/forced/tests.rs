@@ -66,6 +66,8 @@ impl World {
         let mut w = Self::new();
         w.at = w.paths.volumes_dir().join("devcache");
         std::fs::create_dir_all(w.mount()).unwrap();
+        // Agent Watch's file is written only once set up.
+        w.state.save(&RealFs, &w.paths).unwrap();
         w
     }
     fn mount(&self) -> PathBuf {
@@ -1012,7 +1014,6 @@ fn with_the_service_stopped_it_says_to_eject_before_unplugging() {
     assert_eq!(said(&w, &s), (false, false), "{:?}", s.lines());
     // Stopped, nothing does: said for the move, and in Agent Watch's file.
     let w = World::in_volumes();
-    w.state.save(&RealFs, &w.paths).unwrap();
     stop_service(&w.paths);
     let s = w.force(&never).unwrap();
     assert_eq!(s.outcome, Outcome::Flipped);
@@ -1028,4 +1029,64 @@ fn with_the_service_stopped_it_says_to_eject_before_unplugging() {
     let s = w.force(&answering(false, &Cell::new(0))).unwrap();
     assert!(matches!(s.outcome, Outcome::Deferred(_)));
     assert!(!said(&w, &s).0, "{:?}", s.lines());
+}
+
+/// The real file system, where no flag can be written on the volume.
+struct NoFlag;
+
+impl crate::fs::Fs for NoFlag {
+    fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+        if path.ends_with(crate::paths::DIRTY_NAME) {
+            return Err(std::io::Error::other("disk full"));
+        }
+        RealFs.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+        RealFs.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.remove_dir_all(path)
+    }
+}
+
+#[test]
+fn an_error_with_the_link_on_the_disk_says_to_eject_when_the_service_is_stopped() {
+    let w = World::in_volumes();
+    w.force(&never).unwrap();
+    std::fs::remove_file(dirty_flag(&w.mount())).unwrap();
+    let fails = || {
+        let ctx = Ctx {
+            fs: &NoFlag,
+            ..w.ctx()
+        };
+        let err = force(&ctx, &w.state, w.ready(), &never).unwrap_err();
+        assert!(err.message().contains("disk full"), "{err}");
+        assert_eq!(w.link(), Some(w.external()));
+        err.message().contains("run `dev-cache eject`")
+    };
+    assert!(!fails());
+    stop_service(&w.paths);
+    assert!(fails());
+}
+
+#[test]
+fn with_the_service_stopped_no_launchagent_is_promised() {
+    let forced = |eject_note| Forced {
+        waits: true,
+        eject_note,
+        ..Forced::default()
+    };
+    let said = |f: &Forced| f.lines().join("\n");
+    assert!(said(&forced(None)).contains("the LaunchAgent runs it"));
+    let stopped = said(&forced(Some("eject first".to_owned())));
+    assert!(
+        !stopped.contains("LaunchAgent") && stopped.contains("run it again once they end"),
+        "{stopped}"
+    );
 }

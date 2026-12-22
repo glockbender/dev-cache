@@ -371,13 +371,13 @@ fn start(ctx: &Ctx<'_>) -> Ran {
     ran
 }
 
-/// `ran` of a `setup` or `repair` that may have moved the link, then the
+/// `ran` of a `setup` or `repair` that may have moved the link, after the
 /// eject note of a stopped service: done, cancelled or failed alike.
 fn with_eject_note(ctx: &Ctx<'_>, mut ran: Ran) -> Ran {
     if matches!(ran.0, End::Done | End::Cancelled | End::Failed)
         && let Some(note) = agent::eject_note(ctx)
     {
-        let _ = write!(ran.1, "; {note}");
+        ran.1 = format!("{note}; {}", ran.1);
     }
     ran
 }

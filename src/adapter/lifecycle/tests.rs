@@ -1474,3 +1474,41 @@ fn repair_after_a_setup_that_saved_no_caches_says_so() {
     }
     assert!(seen >= 2, "{seen}");
 }
+
+#[test]
+fn the_eject_advice_survives_the_cut_in_the_state_file() {
+    let advice = "~/dev-cache stays on the devcache disk: run `dev-cache eject` before \
+                  unplugging it";
+    let all: Vec<&str> = crate::tools::TOOLS.iter().map(|t| t.id).collect();
+    let w = World::new();
+    let sys = w.sys();
+    let mount = set_up_before(&w, &sys, &all);
+    let fs = Mounted(mount);
+    assert_eq!(ended(&w.run(&["stop"], &fs, &sys)), DONE);
+    let recorded = || {
+        let doc = w.doc();
+        field(at(&doc, &["last_action"]), "text")
+            .unwrap()
+            .to_owned()
+    };
+    let out = w.setup(&all, &fs, &sys);
+    assert_eq!(ended(&out), DONE, "{:?}", out.lines);
+    assert!(text(&out).starts_with(advice), "{}", text(&out));
+    assert!(recorded().starts_with(advice), "{}", recorded());
+    let out = w.run(&["repair"], &fs, &sys);
+    assert_eq!(ended(&out), DONE, "{:?}", out.lines);
+    assert!(recorded().starts_with(advice), "{}", recorded());
+}
+
+#[test]
+fn the_eject_advice_names_the_disk_the_link_is_on() {
+    let w = World::new();
+    let sys = w.sys();
+    let mount = set_up_before(&w, &sys, &["go-build"]);
+    let fs = Mounted(mount);
+    assert_eq!(ended(&w.run(&["stop"], &fs, &sys)), DONE);
+    // `setup` for another disk, cut off before the link moved.
+    let paths = w.paths().with_volume_name("new");
+    let note = crate::agent::eject_note(&ctx(&paths, &sys)).unwrap();
+    assert!(note.contains("on the devcache disk"), "{note}");
+}

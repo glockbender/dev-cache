@@ -56,6 +56,19 @@ impl Forced {
     }
 }
 
+impl Switch {
+    /// Its lines as one text for Agent Watch, which may cut a long one, and
+    /// what was stopped can fill it: the eject note comes first.
+    pub(crate) fn told(&self) -> String {
+        let mut lines = self.lines();
+        if let Some(note) = self.forced.as_ref().and_then(|f| f.eject_note.as_ref()) {
+            lines.retain(|l| l != note);
+            lines.insert(0, note.clone());
+        }
+        lines.join("; ")
+    }
+}
+
 /// How many times one forced switch stops what holds it: builds that keep
 /// starting refuse it after that.
 const ROUNDS: usize = 3;
@@ -130,8 +143,13 @@ impl Forced {
         }
         if self.waits {
             lines.push(format!(
-                "{NAME} stops no build for the recovery of a disk attached again unnoticed; \
-                 the LaunchAgent runs it once they end"
+                "{NAME} stops no build for the recovery of a disk attached again unnoticed; {}",
+                // Set only while the service is stopped: nothing runs then.
+                if self.eject_note.is_some() {
+                    "run it again once they end"
+                } else {
+                    "the LaunchAgent runs it once they end"
+                }
             ));
         } else if !self.holders.is_empty() {
             let held: Vec<String> = self.holders.iter().map(Holding::line).collect();
@@ -243,16 +261,7 @@ pub(crate) fn locked<T>(
     // recorded in full, as without one.
     let done = matches!(&switched, Ok(s) if !matches!(s.outcome, Outcome::Deferred(_)));
     let cancelled = !done && ctx.sys.cancelled();
-    // The state file cuts a long text, and what was stopped can fill it: what
-    // is still to be done comes first.
-    let lines = |s: &Switch| {
-        let mut lines = s.lines();
-        if let Some(note) = s.forced.as_ref().and_then(|f| f.eject_note.as_ref()) {
-            lines.retain(|l| l != note);
-            lines.insert(0, note.clone());
-        }
-        lines.join("; ")
-    };
+    let lines = Switch::told;
     let (outcome, text) = match &switched {
         Ok(s) if done => ("done", lines(s)),
         Ok(s) if cancelled => ("cancelled", lines(s)),
@@ -276,6 +285,11 @@ pub(crate) fn locked<T>(
         }
         recorded(ctx, state, &switched)
     };
+    // Recorded above as it was; told with what is still to be done.
+    let switched = switched.map_err(|e| match agent::eject_note(ctx) {
+        Some(note) => e.with_note(&note),
+        None => e,
+    });
     let (reply, record) = finish(switched, cancelled);
     if let Some(previous) = previous {
         match record {

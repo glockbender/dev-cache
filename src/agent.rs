@@ -152,14 +152,20 @@ pub(crate) fn link_on_disk(ctx: &Ctx<'_>) -> bool {
 }
 
 /// What to do before unplugging the disk, for a stopped service with the
-/// link on it: nothing moves it off.
+/// link on it: nothing moves it off. Where a text may be cut (Agent Watch's
+/// state file, its page), it comes first: it is what is still to be done.
 pub(crate) fn eject_note(ctx: &Ctx<'_>) -> Option<String> {
-    (stopped(ctx) && link_on_disk(ctx)).then(|| {
-        format!(
-            "~/dev-cache stays on the {} disk: run `dev-cache eject` before unplugging it",
-            ctx.paths.volume_name()
-        )
-    })
+    if !stopped(ctx) {
+        return None;
+    }
+    // Its own name, not the settings': a `setup` for another disk may have
+    // ended before it moved the link.
+    let target = ctx.fs.read_link(&ctx.paths.link()).ok()?;
+    let mount = ctx.paths.mount_of(&target)?;
+    Some(format!(
+        "~/dev-cache stays on the {} disk: run `dev-cache eject` before unplugging it",
+        mount.file_name()?.display()
+    ))
 }
 
 /// The program the stop record names; none when it cannot be read.

@@ -1191,7 +1191,7 @@ fn switch_force_with_the_service_stopped_says_to_eject_before_unplugging() {
     assert_eq!(field(result(&out), "outcome"), Some("done"), "{out:?}");
     assert_eq!(std::fs::read_link(paths.link()).unwrap(), external);
     assert!(
-        field(result(&out), "text").unwrap().contains(advice),
+        field(result(&out), "text").unwrap().starts_with(advice),
         "{out:?}"
     );
     let doc = state_doc(&paths);
@@ -1202,7 +1202,7 @@ fn switch_force_with_the_service_stopped_says_to_eject_before_unplugging() {
     let again = w.run_in(&SWITCH, &fs, &sys, &|_| ());
     assert_eq!(field(result(&again), "outcome"), Some("done"), "{again:?}");
     assert!(
-        field(result(&again), "text").unwrap().contains(advice),
+        field(result(&again), "text").unwrap().starts_with(advice),
         "{again:?}"
     );
 }

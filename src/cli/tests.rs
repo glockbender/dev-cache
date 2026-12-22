@@ -1150,3 +1150,25 @@ fn an_interactive_init_is_not_told_to_drop_a_yes_it_did_not_pass() {
         "{said}"
     );
 }
+
+#[test]
+fn a_plain_switch_with_the_service_stopped_says_to_eject_before_unplugging() {
+    use crate::testutil::Mounted;
+    let w = World::new();
+    let mount = w.paths.volumes_dir().join("devcache");
+    std::fs::create_dir_all(&mount).unwrap();
+    w.sys
+        .uuids
+        .borrow_mut()
+        .insert(mount.clone(), "U".to_owned());
+    let on = Mounted(mount);
+    let ctx = Ctx { fs: &on, ..w.ctx() };
+    execute(&ctx, &parsed("init --yes"), &Script::new(false, &[])).unwrap();
+    let says = || {
+        let r = execute(&ctx, &parsed("switch"), &Script::new(false, &[])).unwrap();
+        r.lines.iter().any(|l| l.contains("run `dev-cache eject`"))
+    };
+    assert!(!says());
+    agent::stop(&ctx).unwrap();
+    assert!(says());
+}

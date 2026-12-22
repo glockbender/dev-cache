@@ -639,7 +639,7 @@ fn eject_watched(
     // the next switch to recover what they left.
     let back = |ctx: &Ctx<'_>| {
         if forced.wrote() {
-            switch::mark_dirty(ctx, mount, uuid)?;
+            mark_in_use(ctx, mount, uuid)?;
             Ok(Left::Recovering(forced.writers()))
         } else {
             point_back(ctx, state, mount, uuid, departure.clone(), timeout)
@@ -735,6 +735,21 @@ fn busy_refusal(ctx: &Ctx<'_>, mount: &Path, busy: Vec<Proc>, mut forced: Detail
     Eject::Busy(mount.to_path_buf(), busy, forced)
 }
 
+/// Sets the dirty flag again after an eject that did not finish. When that
+/// fails because the disk was pulled, the detach is recorded: the link is
+/// local already, so no later switch would. The volumes folder tells, which
+/// is on the internal disk: a volume that is listed may only not answer.
+///
+/// # Errors
+/// When the flag cannot be written.
+fn mark_in_use(ctx: &Ctx<'_>, mount: &Path, uuid: &str) -> Result<()> {
+    switch::mark_dirty(ctx, mount, uuid).inspect_err(|_| {
+        if !volume::listed(ctx.fs, &ctx.paths, mount) {
+            note_gone(ctx);
+        }
+    })
+}
+
 /// After an eject that did not finish, points the link back at the volume
 /// it was on, its `departure`, unless that would move it under Cargo
 /// builds that started in the local folder meanwhile: those get up to
@@ -772,7 +787,7 @@ fn point_back(
     };
     // In use again; set before the wait, so a disk pulled during it is
     // recovered.
-    switch::mark_dirty(ctx, mount, uuid).map_err(not_back)?;
+    mark_in_use(ctx, mount, uuid).map_err(not_back)?;
     let names = switch::unmixable_writers(state);
     let building = |busy: Vec<Proc>| {
         // Do not move the link under the builds. The flag stays: eject got
@@ -1359,7 +1374,7 @@ mod tests {
     use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
 
     struct World {
-        dir: TempDir,
+        _dir: TempDir,
         sys: FakeSys,
         paths: Paths,
         state: State,
@@ -1386,7 +1401,7 @@ mod tests {
                 );
             }
             Self {
-                dir,
+                _dir: dir,
                 sys,
                 paths,
                 state,
@@ -1401,7 +1416,7 @@ mod tests {
             }
         }
         fn mount(&self) -> PathBuf {
-            self.dir.path().join("vol")
+            self.paths.volumes_dir().join("devcache")
         }
         fn attach(&self) {
             std::fs::create_dir_all(self.mount()).unwrap();
@@ -2127,6 +2142,90 @@ mod tests {
             log.contains("could not record the Go commands the eject's move caught"),
             "{log}"
         );
+    }
+
+    /// Pulls the disk right after `at` was looked at with the link local.
+    struct PulledAt<'a> {
+        w: &'a World,
+        at: PathBuf,
+    }
+
+    impl crate::fs::Fs for PulledAt<'_> {
+        fn symlink_metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
+            let found = RealFs.symlink_metadata(path);
+            if path == self.at && self.w.link() == Some(self.w.paths.local_target()) {
+                let _ = std::fs::remove_dir_all(self.w.mount());
+            }
+            found
+        }
+        fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.create_dir_all(path)
+        }
+        fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+            RealFs.write_atomic(path, data)
+        }
+        fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+            RealFs.replace_symlink(target, link)
+        }
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.remove_file(path)
+        }
+        fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.remove_dir_all(path)
+        }
+    }
+
+    #[test]
+    fn a_disk_pulled_after_a_forced_stop_is_recorded_once() {
+        // Gone, or still listed: it may only not answer.
+        for gone in [true, false] {
+            let w = World::with_tools(&["go-build"]);
+            w.attach();
+            go_writing(&w);
+            // Ends at SIGTERM: the disk is pulled in the grace before it.
+            let term = Some(crate::sys::Signal::Term);
+            w.sys.ends_at.borrow_mut().insert(3, term);
+            let mount = w.mount();
+            *w.sys.on_sleep.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(move |_| {
+                let _ = std::fs::remove_dir_all(&mount);
+                if !gone {
+                    std::fs::write(&mount, "").unwrap();
+                }
+            })));
+            let asked = std::cell::Cell::new(0);
+            let err = eject_with(
+                &w.ctx(),
+                &w.state,
+                &w.mount(),
+                "U",
+                Duration::from_secs(3),
+                Some(&yes_to_all(&asked)),
+            )
+            .unwrap_err();
+            assert!(err.message().contains(".dev-cache-dirty"), "{err}");
+            assert_eq!(w.link(), Some(w.paths.local_target()));
+            if gone {
+                assert_detached_once(&w);
+            } else {
+                assert!(Events::load(&RealFs, &w.paths).events.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_disk_pulled_right_before_the_link_points_back_is_recorded_once() {
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        hold_a_file(&w);
+        let fs = PulledAt {
+            w: &w,
+            at: Paths::external_target(&w.mount()),
+        };
+        let ctx = Ctx { fs: &fs, ..w.ctx() };
+        let err = eject_mount(&ctx, &w.state, &w.mount(), "U", Duration::ZERO).unwrap_err();
+        let note = "~/dev-cache could not be pointed back to the volume: write ";
+        assert!(err.message().contains(note), "{err}");
+        assert_detached_once(&w);
     }
 
     #[test]

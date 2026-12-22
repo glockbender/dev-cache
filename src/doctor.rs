@@ -353,23 +353,19 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State, missing: Option<&access::Missing>
             Level::Warn,
             format!("~/dev-cache -> {}", p.display()),
         ),
-        Ok(Some(p)) if *p == local && missing.is_some() => check(
-            "link",
-            Level::Warn,
-            format!(
-                "~/dev-cache -> {}, not on the disk until dev-cache has access to it{}",
-                p.display(),
-                if missing.is_some_and(|m| m.stopped) {
-                    "; Repair or Start then moves it"
-                } else {
-                    ""
-                }
-            ),
-        ),
         Ok(Some(p)) if *p == local => check(
             "link",
             Level::Warn,
-            flip_waits_text(state, recovering, lsof_failed.as_deref()),
+            missing.map_or_else(
+                || flip_waits_text(state, recovering, lsof_failed.as_deref()),
+                |m| {
+                    format!(
+                        "~/dev-cache -> {}, {}",
+                        p.display(),
+                        m.of_link("not on the disk until dev-cache has access to it")
+                    )
+                },
+            ),
         ),
         Ok(Some(p)) => check(
             "link",

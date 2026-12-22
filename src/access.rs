@@ -32,11 +32,12 @@ use crate::adapter::state as adapter;
 use crate::agent;
 use crate::app::Ctx;
 use crate::error::{Error, Result};
-use crate::events;
+use crate::events::{self, Events};
 use crate::fs::{Fs, RealFs};
 use crate::json::Json;
 use crate::lock;
 use crate::paths::{AGENT_LABEL, Paths};
+use crate::status;
 use crate::sys::Designated;
 use crate::volume;
 use crate::zshenv;
@@ -249,6 +250,23 @@ pub struct Missing {
     pub keeps_off: bool,
     /// Whether the service is stopped: a grant alone moves no link then.
     pub stopped: bool,
+    /// Whether the program the LaunchAgent runs is gone: neither access nor
+    /// a start of the service moves the link then.
+    pub gone: bool,
+}
+
+impl Missing {
+    /// `waits`, of the link kept off the volume, with what else that takes;
+    /// for a program that is gone, where that is said.
+    pub(crate) fn of_link(&self, waits: &str) -> String {
+        if self.gone {
+            "see `disk access`".to_owned()
+        } else if self.stopped {
+            format!("{waits}; Repair or Start then moves it")
+        } else {
+            waits.to_owned()
+        }
+    }
 }
 
 /// Why the LaunchAgent keeps off the volume, or why that cannot be told,
@@ -272,7 +290,17 @@ pub fn missing(ctx: &Ctx<'_>) -> Option<Missing> {
     };
     let stopped = agent::stopped(ctx);
     let other = agent::is_other(ctx, &program);
-    let text = if other && is_gone(ctx.fs, &program) {
+    let gone = other && is_gone(ctx.fs, &program);
+    // Since when switches could not tell either.
+    let failing_since = Events::load(ctx.fs, &ctx.paths)
+        .access_unknown
+        .and_then(|u| u.get("since").and_then(Json::as_i64));
+    let next = if stopped {
+        "the next switch"
+    } else {
+        "the LaunchAgent's next run"
+    };
+    let text = if gone {
         // Neither it nor `grant-access` can run, and `doctor --fix`, which
         // would put this copy in its place, may be refused for the access.
         format!(
@@ -307,18 +335,20 @@ pub fn missing(ctx: &Ctx<'_>) -> Option<Missing> {
             "{why}: {allow}with the disk attached and you at the Mac, run `{name} adapter \
              grant-access --json --contract 1`{then}"
         )
+    } else if let Some(since) = failing_since {
+        format!(
+            "{why}. Switches could not tell either, the first of them {}, and change nothing \
+             until one can; {next} looks again",
+            status::ago(events::secs(ctx.sys.now()), since)
+        )
     } else {
-        let next = if stopped {
-            "the next switch"
-        } else {
-            "the LaunchAgent's next run"
-        };
         format!("{why}; only this look failed, and {next} looks again")
     };
     Some(Missing {
         text,
-        keeps_off,
+        keeps_off: keeps_off || gone || failing_since.is_some(),
         stopped,
+        gone,
     })
 }
 

@@ -52,7 +52,15 @@ pub const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The longest a `git` run may take: it only reads a repository's own
 /// records, which takes milliseconds.
+///
+/// The LaunchAgent's sweep runs it under the lock, which a switch after a
+/// detach waits for, and tries again a minute later.
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// [`GIT_TIMEOUT`] for the `git` runs of `swiftpm add`, `link` and
+/// `remove` that find the repository: without them `add` and `link` fail,
+/// and at a load of 50 on 14 cores one ran past 10 s.
+pub const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long `ps` may take to list processes or tell one's age. It takes a
 /// fraction of a second, even at a high load; it runs under the lock and
@@ -519,22 +527,15 @@ pub trait Sys {
     /// # Errors
     /// When git cannot run, fails or runs too long.
     fn git(&self, dir: &Path, args: &[&str]) -> Result<String> {
-        let git = crate::programs::locate("git");
-        let mut all = vec!["-C", path_arg(dir)?];
-        all.extend_from_slice(args);
-        // English words, which callers match; and the repository of `dir`,
-        // not one a calling git hook names.
-        let env = [
-            ("LC_ALL", Some("C")),
-            ("GIT_DIR", None),
-            ("GIT_WORK_TREE", None),
-            ("GIT_COMMON_DIR", None),
-            ("GIT_INDEX_FILE", None),
-            ("GIT_OBJECT_DIRECTORY", None),
-            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", None),
-        ];
-        let out = run_within_env(&git, &all, &env, GIT_TIMEOUT)?;
-        succeeded("git", &all, &out)
+        self.git_within(dir, args, GIT_TIMEOUT)
+    }
+
+    /// [`Sys::git`], run within `limit`.
+    ///
+    /// # Errors
+    /// When git cannot run, fails or runs too long.
+    fn git_within(&self, dir: &Path, args: &[&str], limit: Duration) -> Result<String> {
+        run_git(dir, args, limit)
     }
 
     /// Processes with a file open under any of `dirs` but not under any of
@@ -849,6 +850,26 @@ fn drain<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::Joi
 /// not waited for, since one that macOS blocks may never end.
 fn run_within(program: &Path, args: &[&str], timeout: Duration) -> Result<Output> {
     run_within_env(program, args, &[], timeout)
+}
+
+/// See [`Sys::git_within`].
+pub(crate) fn run_git(dir: &Path, args: &[&str], limit: Duration) -> Result<String> {
+    let git = crate::programs::locate("git");
+    let mut all = vec!["-C", path_arg(dir)?];
+    all.extend_from_slice(args);
+    // English words, which callers match; and the repository of `dir`, not
+    // one a calling git hook names.
+    let env = [
+        ("LC_ALL", Some("C")),
+        ("GIT_DIR", None),
+        ("GIT_WORK_TREE", None),
+        ("GIT_COMMON_DIR", None),
+        ("GIT_INDEX_FILE", None),
+        ("GIT_OBJECT_DIRECTORY", None),
+        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", None),
+    ];
+    let out = run_within_env(&git, &all, &env, limit)?;
+    succeeded("git", &all, &out)
 }
 
 /// [`run_within`], with `env` set in the environment, or taken out of it

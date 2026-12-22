@@ -383,22 +383,42 @@ fi
 
 # 5c. Eject waits for a running Cargo build and refuses when it outlasts the
 #     timeout, leaving the link on the volume; after the build it ejects.
-rs_value 3
-zcargo >/dev/null 2>&1 &
-cargo_job=$!
-for _ in $(seq 1 600); do
-    pgrep -f 'rustc.*--crate-name a ' >/dev/null && break
-    sleep 0.1
+#     The rebuild takes about two seconds, and eject may first wait for the
+#     lock while a LaunchAgent run holds it (one follows the recovery of 5b
+#     by about ten seconds): the build could end before eject looks. A
+#     RUSTC_WRAPPER therefore holds the compile of crate a until the
+#     refusal is in.
+rs_gate="$work/rs-gate"
+rm -rf "$rs_gate" && mkdir -p "$rs_gate"
+cat >"$work/rs-hold" <<EOF
+#!/bin/bash
+# Holds the compile of crate a for up to two minutes, until released.
+prev=
+for a; do
+    if [[ \$prev == --crate-name && \$a == a ]]; then
+        touch "$rs_gate/reached"
+        for _ in \$(seq 1 1200); do [[ -e "$rs_gate/release" ]] && break; sleep 0.1; done
+    fi
+    prev=\$a
 done
+exec "\$@"
+EOF
+chmod +x "$work/rs-hold"
+rs_value 3
+(cd "$work/rs" && RUSTC_WRAPPER="$work/rs-hold" zsh -c 'cargo build -q') >/dev/null 2>&1 &
+cargo_job=$!
+reached=no
+wait_for 120 test -e "$rs_gate/reached" >/dev/null && reached=yes
 out=$(dc --json eject --timeout 0 2>&1)
 code=$?
+touch "$rs_gate/release"
 wait "$cargo_job"
 cargo_exit=$?
 if ((code == 1)) && [[ $out == *'"outcome": "busy"'* ]] && link_is "$external" &&
     [[ -e /Volumes/devcache ]] && ((cargo_exit == 0)); then
     pass "eject refused while a Cargo build runs"
 else
-    fail "eject refused while a Cargo build runs" "code $code, build exit $cargo_exit, link $(link): $out"
+    fail "eject refused while a Cargo build runs" "code $code, build exit $cargo_exit, compile held $reached, link $(link): $out"
 fi
 if dc eject >/dev/null && ! [[ -e /Volumes/devcache ]] && link_is "$local_target"; then
     pass "eject after the Cargo build"

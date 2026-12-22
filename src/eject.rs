@@ -100,10 +100,10 @@ pub enum Left {
     Volume(Option<Box<switch::Crossed>>),
     /// On the local folder, where it was before the eject.
     Local,
-    /// On the local folder, because Cargo builds started there during the
-    /// eject and outlasted the wait for them. The dirty flag stays: eject
-    /// gave up because the volume was in use, so a disk pulled now must be
-    /// recovered. The next switch recovers it and moves the link back once
+    /// On the local folder, because Cargo or Swift builds started there
+    /// during the eject and outlasted the wait for them. The dirty flag
+    /// stays: eject gave up because the volume was in use, so a disk pulled
+    /// now must be recovered. The next switch recovers it and moves the link back once
     /// the builds end.
     Building(Vec<Proc>),
     /// On the local folder, because the volume disappeared; its flag stays
@@ -146,8 +146,8 @@ impl Left {
             ))),
             Self::Volume(_) | Self::Local => None,
             Self::Building(busy) => Some(format!(
-                "~/dev-cache stays on the local folder: Cargo builds started there during the \
-                 eject ({}), and pointing it back would change their build folder halfway; the \
+                "~/dev-cache stays on the local folder: Cargo or Swift builds started there during \
+                 the eject ({}), and pointing it back would change their build folder halfway; the \
                  volume was in use, so it keeps its dirty flag, and `dev-cache switch` (the \
                  LaunchAgent runs it every minute) recovers it and moves the link back once they end",
                 describe_procs(busy)

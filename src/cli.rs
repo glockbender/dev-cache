@@ -37,12 +37,14 @@ Commands:
   switch [--wait S]  point ~/dev-cache at the right target (run by the LaunchAgent)
   switch --force [--yes]
                      move ~/dev-cache onto the attached volume now; stops
-                     Cargo builds and tart that hold the move (after a
-                     confirmation, or with --yes); Go runs on across it
+                     Cargo and Swift builds and tart that hold the move
+                     (after a confirmation, or with --yes); Go runs on
+                     across it
   eject [--timeout S] [--force [--yes]]
-                     wait for Cargo builds, flip to local, wait for open
-                     files, unmount the volume; --force then stops what
-                     still holds it (after a confirmation, or with --yes)
+                     wait for Cargo and Swift builds, flip to local, wait
+                     for open files, unmount the volume; --force then stops
+                     what still holds it (after a confirmation, or with
+                     --yes)
   status             where ~/dev-cache points and why
   doctor [--fix]     check (and repair) the whole setup
   prune [--older-than DAYS] [--dry-run]

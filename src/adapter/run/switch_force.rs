@@ -16,7 +16,7 @@ use super::token::Claimed;
 use super::{
     End, Ran, cancelled, confirmation, count, held, preflight, queued, uncovered, unready,
 };
-use crate::adapter::lifecycle::with_eject_note;
+use crate::adapter::lifecycle::{logs, with_eject_note};
 use crate::agent;
 use crate::app::Ctx;
 use crate::eject::Record;
@@ -159,16 +159,12 @@ fn confirmed(ctx: &Ctx<'_>, state: &State, volume: Volume, claimed: &Claimed) ->
                 |holders| question(ctx, state, &holders),
             ),
             Err(e) if cancel => with_eject_note(ctx, cancelled(e.message())),
-            Err(e) => {
-                let ran = (End::Failed, e.message().to_owned(), Vec::new());
-                let (failed, text, logs) = with_eject_note(ctx, ran);
-                let end = if met == Met::NoDisk {
-                    End::Refused("no_volume")
-                } else {
-                    failed
-                };
-                (end, text, logs)
+            Err(e) if met == Met::NoDisk => {
+                let text = forced::error_text(ctx, &e, met);
+                let rest = (text != e.message()).then(|| e.message().to_owned());
+                (End::Refused("no_volume"), text, logs(rest.as_slice()))
             }
+            Err(e) => with_eject_note(ctx, (End::Failed, e.message().to_owned(), Vec::new())),
         };
         // A question that could not be asked again fails, in the state
         // file too.

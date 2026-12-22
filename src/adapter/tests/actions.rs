@@ -405,13 +405,20 @@ fn a_missing_disk_and_the_older_one_to_eject_are_both_told_by_switch_force() {
     let reply = result(&out);
     assert_eq!(field(reply, "code"), Some("no_volume"), "{out:?}");
     let text = field(reply, "text").unwrap();
-    let advice = "~/dev-cache stays on the old disk: run Repair (`dev-cache doctor --fix`) \
-                  before unplugging it";
-    assert!(text.ends_with(advice), "{text}");
+    // Both whole in the text, which is short; the rest in a `log` line.
+    assert_eq!(
+        text,
+        "not switched: the devcache disk is no longer mounted; ~/dev-cache stays on the old disk: \
+         run Repair (`dev-cache doctor --fix`) before unplugging it"
+    );
     assert_eq!(field(&last_action(&paths), "text"), Some(text));
-    // All of the error, which the text may cut.
-    let all = logs(&out).join("\n") + text;
-    assert!(all.contains("not switched: the devcache disk is no longer mounted"));
+    let logs = logs(&out);
+    assert!(
+        matches!(logs[..], [l] if l.starts_with("not switched: the devcache disk is no longer \
+                                                mounted (create ")
+            && l.ends_with("volumes/old/dev-cache")),
+        "{logs:?}"
+    );
 }
 
 #[test]

@@ -380,15 +380,16 @@ fn found(ev: &Events) -> Vec<Found> {
                 }
             }
             Kind::Hung => {
-                hung = Some(e.at);
-                // Told only when the link left the volume for it, which
-                // only the latest hang keeps.
-                if ev
+                // Only the latest hang keeps whether the link left the
+                // volume for it; only then is it told.
+                let left = ev
                     .last_hang
-                    .is_some_and(|h| h.since == e.at && h.left_volume)
-                {
+                    .filter(|h| h.since == e.at)
+                    .map(|h| h.left_volume);
+                if left == Some(true) {
                     add(e.at, format!("hung:{}", e.at), What::Hung);
                 }
+                hung = (left != Some(false)).then_some(e.at);
             }
             _ => {}
         }

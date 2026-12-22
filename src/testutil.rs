@@ -245,6 +245,8 @@ pub struct FakeSys {
     pub go_file: RefCell<BTreeMap<String, String>>,
     /// Values `go env` prints when the env file has none.
     pub go_defaults: BTreeMap<String, String>,
+    /// How long telling the time of day takes, really slept.
+    pub clock_takes: Cell<Duration>,
     /// `launchctl` environment.
     pub launchctl: RefCell<BTreeMap<String, String>>,
     /// Whether the agent is loaded.
@@ -391,8 +393,6 @@ pub struct FakeSys {
     pub hung: RefCell<Vec<PathBuf>>,
     /// Whether the last hung probe is still waiting.
     pub probe_still_waiting: Cell<bool>,
-    /// How long telling the time of day takes, really slept.
-    pub clock_takes: Cell<Duration>,
     /// How many probes were started.
     pub probes: Cell<usize>,
     /// How long every process has run, as `ps` tells.
@@ -433,6 +433,7 @@ impl FakeSys {
             on_sleep: RefCell::default(),
             go_file: RefCell::default(),
             go_defaults,
+            clock_takes: Cell::new(Duration::ZERO),
             launchctl: RefCell::default(),
             loaded: Cell::new(false),
             agent_program: RefCell::default(),
@@ -500,7 +501,6 @@ impl FakeSys {
             })),
             hung: RefCell::default(),
             probe_still_waiting: Cell::new(false),
-            clock_takes: Cell::new(Duration::ZERO),
             probes: Cell::new(0),
             age: Cell::new(None),
             notifications: RefCell::default(),

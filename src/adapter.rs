@@ -13,6 +13,7 @@
 //! `grant-access` leaves that to its probe job (see [`crate::access`]).
 
 mod cancel;
+mod cap;
 mod run;
 pub mod state;
 mod token;
@@ -224,8 +225,10 @@ pub(crate) fn run_with_output(
     emit: impl FnOnce(&[Json]),
 ) -> Output {
     let (get, fs) = (env.get, env.fs);
+    // Every line within the contract's 64 KB, as it comes.
+    let progress = &|line: &Json| progress(&cap::line(line.clone()));
     // Agent Watch can send SIGTERM when cancel finds no registration.
-    let ((end, text, mut lines), _watch) = match parse(args) {
+    let ((end, text, lines), _watch) = match parse(args) {
         Err((end, text)) => ((end, text, Vec::new()), None),
         Ok(Command::Describe) => (describe(get, fs), None),
         Ok(Command::Status) => (status(get, fs), None),
@@ -251,12 +254,26 @@ pub(crate) fn run_with_output(
         }),
         Ok(Command::Cancel { pid }) => (cancel::cancel(env, pid), None),
     };
-    lines.push(end.result(&text));
+    let (lines, exit_code) = printed(&end, &text, lines);
     emit(&lines);
-    Output {
-        lines,
-        exit_code: end.exit_code(),
-    }
+    Output { lines, exit_code }
+}
+
+/// `lines` and the result `end` and `text` make, each within 64 KB, and
+/// the exit code of the result as printed: one the cap turned `failed` (a
+/// question too long for a line) exits as a failure, not as the question.
+fn printed(end: &End, text: &str, mut lines: Vec<Json>) -> (Vec<Json>, u8) {
+    let result = end.result(text);
+    let outcome = |l: &Json| l.get("outcome").cloned();
+    let meant = outcome(&result);
+    lines.push(result);
+    let lines: Vec<Json> = lines.into_iter().map(cap::line).collect();
+    let exit_code = if lines.last().and_then(outcome) == meant {
+        end.exit_code()
+    } else {
+        End::Failed.exit_code()
+    };
+    (lines, exit_code)
 }
 
 fn cancellable<'a>(

@@ -308,6 +308,10 @@ pub struct FakeSys {
     /// A cancel comes with the first signal: from then on every look sees
     /// it, looking for builds fails, and `lsof_at_cancel` notes `lsof_runs`.
     pub cancel_at_signal: Cell<bool>,
+    /// A file read at each signal, into [`FakeSys::read_at_signal`].
+    pub file_at_signal: RefCell<Option<PathBuf>>,
+    /// Each signal sent, with what [`FakeSys::file_at_signal`] held then.
+    pub read_at_signal: RefCell<Vec<(Signal, Option<String>)>>,
     /// `lsof_runs` when [`FakeSys::cancel_at_signal`] cancelled.
     pub lsof_at_cancel: Cell<Option<usize>>,
     /// Open files that appear right before an eject's unmount.
@@ -492,6 +496,8 @@ impl FakeSys {
             kickstarts: Cell::new(0),
             open_after_signal: RefCell::default(),
             cancel_at_signal: Cell::new(false),
+            file_at_signal: RefCell::default(),
+            read_at_signal: RefCell::default(),
             lsof_at_cancel: Cell::new(None),
             started_since: RefCell::default(),
             start_of_fails: RefCell::default(),
@@ -842,6 +848,10 @@ impl Sys for FakeSys {
     }
     fn signal(&self, pid: u32, signal: Signal) -> Result<()> {
         self.signals.borrow_mut().push((pid, signal));
+        if let Some(file) = &*self.file_at_signal.borrow() {
+            let text = std::fs::read_to_string(file).ok();
+            self.read_at_signal.borrow_mut().push((signal, text));
+        }
         if self.cancel_at_signal.get() && self.lsof_at_cancel.get().is_none() {
             self.cancel_from.set(Some(self.cancel_looks.get() + 1));
             self.lsof_at_cancel.set(Some(self.lsof_runs.get()));

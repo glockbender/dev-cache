@@ -5,7 +5,9 @@
 //! the LaunchAgent. An action that changes things waits for the lock
 //! without a limit, telling who holds it, unless another eject does: then
 //! there is nothing to wait for. `adapter cancel` stops each of them
-//! between its steps and in its waits.
+//! between its steps and in its waits. While an eject waits for builds and
+//! open files, it prints whom it waits for in a `holders` line each time
+//! that changes.
 //!
 //! `eject-force` asks first: run without `--confirm`, it lists who holds
 //! the volume and ends `needs_confirmation` with a token, changing nothing
@@ -13,6 +15,8 @@
 //! `eject --force` does, stopping only holders the token covers: those
 //! shown, each in the role shown (to stop, or to leave running), and what
 //! they started since. Anyone else means `needs_confirmation` again.
+//! `switch-force` asks the same way (see [`switch_force`]), and so does
+//! `prune-local`, which stops nothing (see [`prune_local`]).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -32,6 +36,9 @@ use crate::paths::Paths;
 use crate::state::State;
 use crate::volume::{self, Volume};
 
+pub(super) mod prune_local;
+mod switch_force;
+
 /// How long eject waits for builds and open files, as in a terminal.
 const EJECT_WAIT: Duration = Duration::from_secs(30);
 
@@ -44,10 +51,16 @@ const LOOK: Duration = Duration::from_secs(1);
 const HOLDERS_BYTES: usize = 48 * 1024;
 
 /// The actions, as `describe` lists them.
-pub(super) const ACTIONS: [&str; 3] = ["eject", "eject-force", "doctor"];
+pub(super) const ACTIONS: [&str; 5] = [
+    "eject",
+    "eject-force",
+    "doctor",
+    switch_force::ID,
+    prune_local::ID,
+];
 
 /// The actions that take `--confirm`.
-pub(super) const CONFIRMED: [&str; 1] = ["eject-force"];
+pub(super) const CONFIRMED: [&str; 3] = ["eject-force", switch_force::ID, prune_local::ID];
 
 /// The actions for `describe`.
 pub(super) fn described() -> Json {
@@ -71,6 +84,19 @@ pub(super) fn described() -> Json {
         Json::obj([
             ("id", Json::str("doctor")),
             ("title", Json::str("Check Setup")),
+            ("touches_removable_volume", Json::Bool(true)),
+        ]),
+        Json::obj([
+            ("id", Json::str(switch_force::ID)),
+            ("title", Json::str("Move Caches to Disk Now")),
+            ("menu", Json::Bool(true)),
+            ("touches_removable_volume", Json::Bool(true)),
+            ("may_stop_processes", Json::Bool(true)),
+        ]),
+        // Not in the menu: it frees disk space, rarely and for good.
+        Json::obj([
+            ("id", Json::str(prune_local::ID)),
+            ("title", Json::str("Clear Local Fallback Caches")),
             ("touches_removable_volume", Json::Bool(true)),
         ]),
     ])
@@ -120,6 +146,14 @@ fn checked(ctx: &Ctx<'_>, action: &str, confirm: Option<&str>, progress: &dyn Fn
     match action {
         "doctor" => doctor(ctx),
         "eject" => eject(ctx, None, progress),
+        switch_force::ID => {
+            let claimed = confirm.and_then(|t| token::take(ctx, t, action));
+            switch_force::run(ctx, claimed.as_ref(), progress)
+        }
+        prune_local::ID => {
+            let agreed = confirm.and_then(|t| token::take_for(ctx, t, action));
+            prune_local::run(ctx, agreed.as_ref(), progress)
+        }
         _ => confirm
             .and_then(|t| token::take(ctx, t, action))
             .map_or_else(
@@ -201,6 +235,12 @@ fn doctor(ctx: &Ctx<'_>) -> Ran {
 
 /// How an eject that found nothing to eject ends, by the volume it found.
 fn not_ready(state: &State, found: &Volume) -> Ran {
+    unready(state, found, "nothing to eject")
+}
+
+/// How an action that found the volume not ready ends: `failed`, past a
+/// missing or refused disk, saying `what` came of it.
+fn unready(state: &State, found: &Volume, what: &str) -> Ran {
     match found {
         Volume::Absent | Volume::NotMounted { .. } => (
             End::Refused("no_volume"),
@@ -210,7 +250,7 @@ fn not_ready(state: &State, found: &Volume) -> Ran {
         Volume::Denied { .. } => (End::Refused("denied"), found.describe(), Vec::new()),
         _ => (
             End::Failed,
-            format!("nothing to eject: {}", found.describe()),
+            format!("{what}: {}", found.describe()),
             Vec::new(),
         ),
     }
@@ -258,7 +298,9 @@ fn eject(ctx: &Ctx<'_>, claimed: Option<&Claimed>, progress: &dyn Fn(&Json)) -> 
         Ok(!uncovered)
     };
     let force: Option<eject::Confirm<'_>> = shown.map(|_| &check as eject::Confirm<'_>);
-    eject::locked(ctx, &state, &lock, EJECT_WAIT, force, |result, cancel| {
+    let told = Told::new(progress);
+    let tell = |holders: &[Holding]| told.tell(holders);
+    let finish = |result: Result<eject::Eject>, cancel| {
         let ran = match result {
             Ok(e) if e.succeeded() => (End::Done, e.lines().join("; "), Vec::new()),
             Ok(e) if cancel => cancelled(&e.lines().join("; ")),
@@ -282,9 +324,10 @@ fn eject(ctx: &Ctx<'_>, claimed: Option<&Claimed>, progress: &dyn Fn(&Json)) -> 
             End::Failed => eject::Record::Failed(ran.1.clone()),
             _ => eject::Record::Outcome,
         };
-        (ran, record)
-    })
-    .unwrap_or_else(|found| not_ready(&state, &found))
+        (told.unrepeated(ran), record)
+    };
+    eject::locked(ctx, &state, &lock, EJECT_WAIT, force, Some(&tell), finish)
+        .unwrap_or_else(|found| not_ready(&state, &found))
 }
 
 /// The holders left after a confirmed stop, when one came that no token
@@ -376,34 +419,69 @@ fn ask_queued(ctx: &Ctx<'_>, progress: &dyn Fn(&Json)) -> Ran {
 /// `needs_confirmation` for `holders`, with a token covering those it
 /// shows.
 fn needs_confirmation(ctx: &Ctx<'_>, state: &State, holders: &[Holding]) -> Ran {
+    let name = &state.volume_name;
+    confirmation(ctx, "eject-force", holders, |stopped, left| {
+        match (stopped, left) {
+            (0, 0) => format!("Eject the {name} disk? Nothing holds it now."),
+            (n, 0) => format!("Eject the {name} disk, stopping {}?", count(n)),
+            (0, m) => format!(
+                "Eject the {name} disk, unmounting it under {} that only work in it?",
+                count(m)
+            ),
+            (n, m) => format!(
+                "Eject the {name} disk, stopping {} and unmounting it under {} that only work in \
+             it?",
+                count(n),
+                count(m)
+            ),
+        }
+    })
+}
+
+/// `needs_confirmation` for `holders`, with a token for `command` covering
+/// them; `ask` words the question for how many of them would be stopped
+/// and how many left running. Holders too many to list in a line are
+/// refused `held` instead, a log line saying how many are left out.
+pub(super) fn confirmation(
+    ctx: &Ctx<'_>,
+    command: &str,
+    holders: &[Holding],
+    ask: impl FnOnce(usize, usize) -> String,
+) -> Ran {
     let shown = fitting(holders);
-    let (token, expires_at) = match token::issue(ctx, "eject-force", shown) {
+    // A list cut to fit a line could never be confirmed: those left out
+    // stay uncovered, and each new question would cut it the same way.
+    if shown.len() < holders.len() {
+        let text = format!(
+            "{} hold it, more than one question can list; close some and try again",
+            count(holders.len())
+        );
+        let (end, text, mut lines) = held(&text, holders);
+        lines.push(Json::obj([
+            ("type", Json::str("log")),
+            (
+                "text",
+                Json::str(format!(
+                    "{} of the {} holders are not listed: the list is longer than a line allows",
+                    holders.len() - shown.len(),
+                    holders.len()
+                )),
+            ),
+            ("level", Json::str("warning")),
+        ]));
+        return (end, text, lines);
+    }
+    let (token, expires_at) = match token::issue(ctx, command, shown) {
         Ok(t) => t,
         Err(e) => return (End::Failed, e.message().to_owned(), Vec::new()),
     };
     let stopped = shown.iter().filter(|h| h.stoppable).count();
-    let left = shown.len() - stopped;
-    let name = &state.volume_name;
-    let text = match (stopped, left) {
-        (0, 0) => format!("Eject the {name} disk? Nothing holds it now."),
-        (n, 0) => format!("Eject the {name} disk, stopping {}?", count(n)),
-        (0, m) => format!(
-            "Eject the {name} disk, unmounting it under {} that only work in it?",
-            count(m)
-        ),
-        (n, m) => format!(
-            "Eject the {name} disk, stopping {} and unmounting it under {} that only work in \
-             it?",
-            count(n),
-            count(m)
-        ),
-    };
     let end = End::Confirm {
         token,
         expires_at,
         holders: holdings_json(shown),
     };
-    (end, text, Vec::new())
+    (end, ask(stopped, shown.len() - stopped), Vec::new())
 }
 
 /// "1 process", "2 processes".
@@ -418,8 +496,53 @@ fn count(n: usize) -> String {
 /// `refused` `held`, the holders in a `holders` line too.
 fn held(text: &str, holders: &[Holding]) -> Ran {
     let holders = holdings_json(fitting(holders));
-    let line = Json::obj([("type", Json::str("holders")), ("holders", holders.clone())]);
-    (End::Held(holders), text.to_owned(), vec![line])
+    (
+        End::Held(holders.clone()),
+        text.to_owned(),
+        vec![holders_line(holders)],
+    )
+}
+
+/// A `holders` line: the whole list, which replaces the one before.
+fn holders_line(holders: Json) -> Json {
+    Json::obj([("type", Json::str("holders")), ("holders", holders)])
+}
+
+/// The `holders` lines an action prints as it waits: each only when the
+/// list differs from the last one printed, and an empty one only after one
+/// that was not.
+struct Told<'a> {
+    progress: &'a dyn Fn(&Json),
+    /// The last list printed; none printed is an empty one.
+    last: RefCell<Json>,
+}
+
+impl<'a> Told<'a> {
+    fn new(progress: &'a dyn Fn(&Json)) -> Self {
+        Self {
+            progress,
+            last: RefCell::new(Json::Arr(Vec::new())),
+        }
+    }
+
+    fn tell(&self, holders: &[Holding]) {
+        let list = holdings_json(fitting(holders));
+        if *self.last.borrow() != list {
+            (self.progress)(&holders_line(list.clone()));
+            *self.last.borrow_mut() = list;
+        }
+    }
+
+    /// `ran` without a `holders` line that would repeat the last list
+    /// printed: its result still names them.
+    fn unrepeated(&self, mut ran: Ran) -> Ran {
+        let last = self.last.borrow();
+        ran.2.retain(|line| {
+            line.get("type").and_then(Json::as_str) != Some("holders")
+                || line.get("holders") != Some(&*last)
+        });
+        ran
+    }
 }
 
 /// How an eject ended: done, or refused for its holders, which a `holders`

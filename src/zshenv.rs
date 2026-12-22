@@ -14,7 +14,23 @@ pub const END: &str = "# <<< dev-cache <<<";
 /// `export VAR='value'`, quoted for any value.
 #[must_use]
 pub fn export_line(var: &str, value: &str) -> String {
-    format!("export {var}='{}'", value.replace('\'', r"'\''"))
+    format!("export {var}={}", quoted(value))
+}
+
+fn quoted(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+/// `path` as one word of a command to copy: quoted only where the shell
+/// would read a character otherwise.
+#[must_use]
+pub fn word(path: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "/._-+".contains(c);
+    if path.chars().all(plain) {
+        path.to_owned()
+    } else {
+        quoted(path)
+    }
 }
 
 fn sets_var(line: &str, var: &str) -> bool {
@@ -150,6 +166,14 @@ mod tests {
     fn quotes_values() {
         assert_eq!(export_line("A", "/x y"), "export A='/x y'");
         assert_eq!(export_line("A", "it's"), r"export A='it'\''s'");
+    }
+
+    #[test]
+    fn quotes_a_word_only_where_the_shell_needs_it() {
+        assert_eq!(word("/a/b-1.0_x+y/dev-cache"), "/a/b-1.0_x+y/dev-cache");
+        assert_eq!(word("/a b/dev-cache"), "'/a b/dev-cache'");
+        assert_eq!(word("/it's/dev-cache"), r"'/it'\''s/dev-cache'");
+        assert_eq!(word("/$a/dev-cache"), "'/$a/dev-cache'");
     }
 
     #[test]

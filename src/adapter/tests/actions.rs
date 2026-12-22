@@ -123,7 +123,8 @@ fn run_eject_tells_whom_it_waits_for_each_time_that_changes() {
     let (w, paths) = set_up();
     let sys = FakeSys::new(&w.home(), Steps::none());
     let (fs, external) = with_cargo(&paths, &sys);
-    // A build for three looks, then a file held for two.
+    // A build for three looks, then a file held for eight: long enough
+    // for a listing five seconds after the build's.
     sys.run_proc(7, 1, "/Users/me/.cargo/bin/cargo");
     sys.procs.borrow_mut().push(Proc {
         pid: 7,
@@ -138,7 +139,7 @@ fn run_eject_tells_whom_it_waits_for_each_time_that_changes() {
     sys.open
         .borrow_mut()
         .push((external.join("go-build/x"), go));
-    sys.open_for_calls.set(2);
+    sys.open_for_calls.set(8);
     let told = std::cell::RefCell::new(Vec::new());
     let out = w.run_in(&EJECT, &fs, &sys, &|line| {
         told.borrow_mut().push(line.clone());

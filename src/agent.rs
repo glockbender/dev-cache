@@ -12,6 +12,7 @@ use crate::json::Json;
 use crate::paths::{AGENT_LABEL, Paths, VOLUMES_DIR_ENV};
 use crate::state::{State, Status};
 use crate::tools::{self, Mechanism};
+use crate::volume;
 
 /// Seconds between periodic runs.
 pub const INTERVAL_SECS: u32 = 60;
@@ -152,8 +153,8 @@ pub(crate) fn link_on_disk(ctx: &Ctx<'_>) -> bool {
 }
 
 /// What to do before unplugging the disk, for a stopped service with the
-/// link on it: nothing moves it off. Where a text may be cut (Agent Watch's
-/// state file, its page), it comes first: it is what is still to be done.
+/// link on it: nothing moves it off. `None` once the disk is gone. Nothing
+/// of the disk is read.
 pub(crate) fn eject_note(ctx: &Ctx<'_>) -> Option<String> {
     if !stopped(ctx) {
         return None;
@@ -162,9 +163,23 @@ pub(crate) fn eject_note(ctx: &Ctx<'_>) -> Option<String> {
     // ended before it moved the link.
     let target = ctx.fs.read_link(&ctx.paths.link()).ok()?;
     let mount = ctx.paths.mount_of(&target)?;
+    let name = mount.file_name()?.to_str()?;
+    if !volume::listed(ctx.fs, &ctx.paths.clone().with_volume_name(name), &mount) {
+        return None;
+    }
+    // `eject` looks for the disk the settings name.
+    let settings = State::load(ctx.fs, &ctx.paths).ok().flatten();
+    let named = settings.is_none_or(|s| {
+        let paths = ctx.paths.clone().with_volume_name(&s.volume_name);
+        paths.is_candidate_mount_name(name)
+    });
+    let how = if named {
+        "`dev-cache eject`"
+    } else {
+        "Repair (`dev-cache doctor --fix`)"
+    };
     Some(format!(
-        "~/dev-cache stays on the {} disk: run `dev-cache eject` before unplugging it",
-        mount.file_name()?.display()
+        "~/dev-cache stays on the {name} disk: run {how} before unplugging it"
     ))
 }
 

@@ -482,7 +482,8 @@ fn every_lifecycle_command_but_setup_refuses_another_copy() {
     assert!(crate::agent::stopped(&other));
 }
 
-/// Fails on any look under the volumes folder or behind the link.
+/// Fails on any look under the volumes folder or behind the link. The
+/// folder itself, on the internal disk, may be listed.
 struct NoVolume {
     volumes: PathBuf,
     link: PathBuf,
@@ -535,7 +536,9 @@ impl Fs for NoVolume {
         RealFs.metadata(path)
     }
     fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        self.check(path);
+        if path != self.volumes {
+            self.check(path);
+        }
         RealFs.read_dir(path)
     }
 }
@@ -1511,4 +1514,120 @@ fn the_eject_advice_names_the_disk_the_link_is_on() {
     let paths = w.paths().with_volume_name("new");
     let note = crate::agent::eject_note(&ctx(&paths, &sys)).unwrap();
     assert!(note.contains("on the devcache disk"), "{note}");
+}
+
+/// The advice of a stopped service with the link on the disk `devcache`.
+const EJECT: &str = "~/dev-cache stays on the devcache disk: run `dev-cache eject` before \
+                     unplugging it";
+
+#[test]
+fn a_long_error_and_the_eject_advice_both_fit_in_the_text() {
+    let mut said = 0;
+    for at in 0..60 {
+        let w = World::new();
+        let steps = Steps::none();
+        let sys = FakeSys::new(w.paths().home(), steps.clone());
+        let mount = set_up_before(&w, &sys, &["go-build"]);
+        let fs = FailMounted(steps.clone(), mount);
+        assert_eq!(ended(&w.run(&["stop"], &fs, &sys)), DONE);
+        steps.reset(Some(at));
+        let out = w.setup(&["go-build", "uv"], &fs, &sys);
+        steps.reset(None);
+        if ended(&out).1 != "failed" || !text(&out).contains(EJECT) {
+            continue;
+        }
+        // The error comes first, whole when it fits. The temporary paths
+        // make most longer: one keeps its end, and a log line has it all.
+        assert!(text(&out).chars().count() <= 200, "{}", text(&out));
+        let error = text(&out).strip_suffix(&format!("; {EJECT}")).unwrap();
+        if let Some(end) = error.strip_prefix('…') {
+            said += 1;
+            assert!(!end.is_empty());
+            assert!(
+                out.lines.iter().any(|l| field(l, "type") == Some("log")
+                    && field(l, "text").is_some_and(|t| t.ends_with(end) && t.len() > end.len())),
+                "{at}: {:?}",
+                out.lines
+            );
+        }
+        let doc = w.doc();
+        if field(at_action(&doc), "outcome") == Some("failed") {
+            assert_eq!(field(at_action(&doc), "text"), Some(text(&out)), "{at}");
+        }
+    }
+    assert!(said >= 3, "{said}");
+}
+
+fn at_action(doc: &Json) -> &Json {
+    at(doc, &["last_action"])
+}
+
+#[test]
+fn a_cancelled_setup_says_both_to_repair_and_to_eject() {
+    let mut said = 0;
+    for looks in 1..12 {
+        for fail in [None, Some(6), Some(8), Some(10), Some(12), Some(14)] {
+            let w = World::new();
+            let steps = Steps::none();
+            let sys = FakeSys::new(w.paths().home(), steps.clone());
+            let mount = set_up_before(&w, &sys, &["go-build"]);
+            let fs = FailMounted(steps.clone(), mount);
+            assert_eq!(ended(&w.run(&["stop"], &fs, &sys)), DONE);
+            sys.cancel_from.set(Some(looks));
+            steps.reset(fail);
+            let out = w.setup(&["go-build", "uv"], &fs, &sys);
+            steps.reset(None);
+            let text = text(&out);
+            if ended(&out).1 != "cancelled" || text.contains("nothing was changed") {
+                continue;
+            }
+            said += 1;
+            assert!(text.chars().count() <= 200, "{text}");
+            assert!(text.contains(EJECT), "{text}");
+            assert!(
+                text.contains("Repair finishes it") || text.contains("set up again"),
+                "{text}"
+            );
+        }
+    }
+    assert!(said >= 3, "{said}");
+}
+
+#[test]
+fn a_disk_that_is_gone_needs_no_eject() {
+    let w = World::new();
+    let sys = w.sys();
+    let mount = set_up_before(&w, &sys, &["go-build"]);
+    let fs = Mounted(mount.clone());
+    assert_eq!(ended(&w.run(&["stop"], &fs, &sys)), DONE);
+    let paths = w.paths();
+    assert_eq!(
+        crate::agent::eject_note(&ctx(&paths, &sys)).as_deref(),
+        Some(EJECT)
+    );
+    std::fs::remove_dir_all(&mount).unwrap();
+    assert_eq!(crate::agent::eject_note(&ctx(&paths, &sys)), None);
+}
+
+#[test]
+fn a_disk_the_settings_no_longer_name_is_left_with_repair() {
+    let w = World::new();
+    let sys = w.sys();
+    let mount = set_up_before(&w, &sys, &["go-build"]);
+    let fs = Mounted(mount.clone());
+    assert_eq!(ended(&w.run(&["stop"], &fs, &sys)), DONE);
+    // `setup` for another disk saved its name and failed before the switch.
+    let mut state = w.state().unwrap();
+    state.volume_name = "new".to_owned();
+    state.volume_uuid = None;
+    state.save(&RealFs, &w.paths()).unwrap();
+    let note = crate::agent::eject_note(&ctx(&w.paths(), &sys)).unwrap();
+    assert!(
+        note.contains("on the devcache disk: run Repair (`dev-cache doctor --fix`) before"),
+        "{note}"
+    );
+    // As it says: then the link is off that disk.
+    assert_eq!(ended(&w.run(&["repair"], &fs, &sys)), DONE);
+    let link = std::fs::read_link(w.paths().link()).unwrap();
+    assert!(!link.starts_with(&mount), "{}", link.display());
 }

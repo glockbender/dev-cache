@@ -288,11 +288,6 @@ pub(crate) fn locked<T>(
             },
         )
     });
-    let mount = match &volume {
-        Volume::Ready { mount, .. } => Some(mount.clone()),
-        _ => None,
-    };
-    let gone = || mount.is_some_and(|m| !volume::listed(ctx.fs, &ctx.paths, &m));
     let (switched, stopped) = switch(ctx, state, volume, confirm);
     let ended_at = events::secs(ctx.sys.now());
     // With the link where it goes, the switch is done, however late a
@@ -304,13 +299,28 @@ pub(crate) fn locked<T>(
     let cancelled = !ended && ctx.sys.cancelled();
     let met = if cancelled {
         Met::Cancel
-    } else if left || switched.is_err() && gone() {
+    } else if left || !ended && volume::none_listed(ctx.fs, &ctx.paths) {
         Met::NoDisk
     } else {
         Met::Nothing
     };
+    if let Ok(s) = &switched {
+        if ended || met == Met::Nothing {
+            note(ctx, s, By::Terminal);
+        } else {
+            // Refused after its recovery (a build started during it, or a
+            // holder outlived the stop): the flag is gone, so no later run
+            // recovers again and records it. The same goes for a detach no
+            // run noticed. That the switch waits is not recorded: cancelled
+            // or without its disk, it does not.
+            eject::note_stopped(ctx, &stopped);
+            super::note_recovery(ctx, s);
+        }
+    }
     let switched = match switched {
         Err(e) if met == Met::NoDisk => Err(no_disk(ctx, Some(&e))),
+        // Put off, for builds that no longer hold anything.
+        Ok(_) if met == Met::NoDisk && !left => Err(no_disk(ctx, None)),
         switched => switched,
     };
     let lines = Switch::told;
@@ -333,18 +343,8 @@ pub(crate) fn locked<T>(
         }
     };
     let mut update = if cancelled {
-        if let Ok(s) = &switched {
-            eject::note_stopped(ctx, &stopped);
-            // Refused after its recovery (a build started during it, or a
-            // holder outlived the stop): the flag is gone, so no later run
-            // recovers again and records it.
-            super::note_recovery(ctx, s);
-        }
         adapter::Update::default()
     } else {
-        if let Ok(s) = &switched {
-            note(ctx, s, By::Terminal);
-        }
         recorded(ctx, state, &switched)
     };
     // Recorded above as the move off the disk that it was.

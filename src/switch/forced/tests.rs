@@ -20,7 +20,8 @@ struct World {
 }
 
 impl World {
-    /// Go and Cargo set up, the volume attached, the link local.
+    /// Go and Cargo set up, the volume attached in the volumes folder,
+    /// where it is found on a Mac, the link local.
     fn new() -> Self {
         Self::with_tools(&["go-build", "cargo-build"])
     }
@@ -40,7 +41,7 @@ impl World {
                 },
             );
         }
-        let at = dir.path().join("vol");
+        let at = paths.volumes_dir().join("devcache");
         let w = Self {
             _dir: dir,
             sys,
@@ -60,15 +61,44 @@ impl World {
             exe: PathBuf::from("/x"),
         }
     }
-    /// [`World::new`], with the volume in the volumes folder, where it is
-    /// found on a Mac.
-    fn in_volumes() -> Self {
-        let mut w = Self::new();
-        w.at = w.paths.volumes_dir().join("devcache");
-        std::fs::create_dir_all(w.mount()).unwrap();
-        // Agent Watch's file is written only once set up.
+    /// [`World::new`], with the settings saved: Agent Watch's file is
+    /// written only once set up.
+    fn saved() -> Self {
+        let w = Self::new();
         w.state.save(&RealFs, &w.paths).unwrap();
         w
+    }
+    /// Pulls the disk.
+    fn pull(&self) {
+        std::fs::remove_dir_all(self.mount()).unwrap();
+    }
+    /// The disk attached since `since`, for the dirty flag to name.
+    fn attached_since(&self, since: u64) {
+        *self.sys.attachment.borrow_mut() = Some(crate::sys::Attachment {
+            boot: "B-1".into(),
+            device: "disk9s1".into(),
+            since,
+        });
+    }
+    /// A file system where the disk is pulled at the next write of `file`.
+    fn pulled_at(&self, file: Option<PathBuf>) -> Pulled {
+        Pulled {
+            mount: self.mount(),
+            at_write: file.into(),
+        }
+    }
+    /// How often an event of `kind` was recorded.
+    fn count(&self, kind: Kind) -> usize {
+        let events = self.events().events;
+        events.iter().filter(|e| e.kind == kind).count()
+    }
+    /// The outcome and text of the action in Agent Watch's file.
+    fn action(&self) -> (String, String) {
+        let doc = std::fs::read_to_string(self.paths.adapter_state_file()).unwrap();
+        let doc = Json::parse(&doc).unwrap();
+        let action = doc.get("last_action").unwrap();
+        let of = |key| action.get(key).and_then(Json::as_str).unwrap().to_owned();
+        (of("outcome"), of("text"))
     }
     fn mount(&self) -> PathBuf {
         self.at.clone()
@@ -1022,12 +1052,12 @@ fn with_the_service_stopped_it_says_to_eject_before_unplugging() {
         (s.lines().iter().any(|l| l == advice), doc.contains(advice))
     };
     // A running service moves the link itself when the disk goes.
-    let w = World::in_volumes();
+    let w = World::saved();
     let s = w.force(&never).unwrap();
     assert_eq!(s.outcome, Outcome::Flipped);
     assert_eq!(said(&w, &s), (false, false), "{:?}", s.lines());
     // Stopped, nothing does: said for the move, and in Agent Watch's file.
-    let w = World::in_volumes();
+    let w = World::saved();
     stop_service(&w.paths);
     let s = w.force(&never).unwrap();
     assert_eq!(s.outcome, Outcome::Flipped);
@@ -1037,7 +1067,7 @@ fn with_the_service_stopped_it_says_to_eject_before_unplugging() {
     assert_eq!(s.outcome, Outcome::Unchanged);
     assert!(said(&w, &s).0, "{:?}", s.lines());
     // Refused, the link is on this Mac: nothing to eject.
-    let w = World::in_volumes();
+    let w = World::saved();
     stop_service(&w.paths);
     w.cargo_building();
     let s = w.force(&answering(false, &Cell::new(0))).unwrap();
@@ -1045,78 +1075,165 @@ fn with_the_service_stopped_it_says_to_eject_before_unplugging() {
     assert!(!said(&w, &s).0, "{:?}", s.lines());
 }
 
+const NO_DISK: &str = "not switched: the devcache disk is no longer mounted";
+
 #[test]
 fn a_disk_pulled_before_the_link_left_it_ends_the_switch_with_an_error() {
-    use crate::sys::Attachment;
-    let w = World::in_volumes();
-    let attach = |since| {
-        *w.sys.attachment.borrow_mut() = Some(Attachment {
-            boot: "B-1".into(),
-            device: "disk9s1".into(),
-            since,
-        });
-    };
-    attach(1);
-    w.force(&never).unwrap();
-    // Attached again unnoticed, and pulled right after the switch found it.
-    attach(2);
-    let fs = Pulled {
-        mount: w.mount(),
-        at_flag: Cell::new(true),
-    };
-    let ctx = Ctx { fs: &fs, ..w.ctx() };
-    let err = force(&ctx, &w.state, w.ready(), &never).unwrap_err();
-    assert_eq!(w.link(), Some(w.paths.local_target()));
-    assert_eq!(
-        err.message(),
-        format!(
-            "not switched: the devcache disk is no longer mounted; ~/dev-cache points to {}",
+    // With Cargo set up, the switch looks at the disk before it leaves it;
+    // without, it leaves it at once and fails on the way back.
+    for tools in [&["go-build", "cargo-build"][..], &["go-build"]] {
+        let w = World::with_tools(tools);
+        w.attached_since(1);
+        w.force(&never).unwrap();
+        // Attached again unnoticed, and pulled right after the switch found it.
+        w.attached_since(2);
+        let fs = w.pulled_at(Some(dirty_flag(&w.mount())));
+        let ctx = Ctx { fs: &fs, ..w.ctx() };
+        let err = force(&ctx, &w.state, w.ready(), &never).unwrap_err();
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        let at = format!(
+            "; ~/dev-cache points to {}",
             w.paths.local_target().display()
-        )
-    );
-    // The detach is recorded, once: the next run finds the link local.
-    let detaches = || {
-        let events = w.events().events;
-        events.iter().filter(|e| e.kind == Kind::Detached).count()
-    };
-    assert_eq!(detaches(), 1);
-    let s = switch::apply(&w.ctx(), &w.state, Volume::Absent, Duration::ZERO).unwrap();
-    note(&w.ctx(), &s, By::Agent);
-    assert_eq!(detaches(), 1);
+        );
+        assert!(err.message().starts_with(NO_DISK), "{err}");
+        assert!(err.message().ends_with(&at), "{err}");
+        // The detach is recorded, once: the next run finds the link local.
+        assert_eq!(w.count(Kind::Detached), 1);
+        let s = switch::apply(&w.ctx(), &w.state, Volume::Absent, Duration::ZERO).unwrap();
+        note(&w.ctx(), &s, By::Agent);
+        assert_eq!(w.count(Kind::Detached), 1);
+    }
 }
 
 #[test]
 fn a_disk_pulled_while_the_holders_are_stopped_is_named_as_the_reason() {
-    let w = World::in_volumes();
+    let w = World::saved();
     w.cargo_building();
-    let fs = Pulled {
-        mount: w.mount(),
-        at_flag: Cell::new(false),
-    };
+    let fs = w.pulled_at(None);
     let ctx = Ctx { fs: &fs, ..w.ctx() };
     let pull = |_: &[Holding]| {
-        std::fs::remove_dir_all(w.mount()).unwrap();
+        w.pull();
         Ok(true)
     };
     let err = force(&ctx, &w.state, w.ready(), &pull).unwrap_err();
     assert_eq!(w.link(), Some(w.paths.local_target()));
-    let said = "not switched: the devcache disk is no longer mounted (";
-    assert!(err.message().starts_with(said), "{err}");
-    let doc = std::fs::read_to_string(w.paths.adapter_state_file()).unwrap();
-    let doc = Json::parse(&doc).unwrap();
-    let action = doc.get("last_action").unwrap();
-    assert_eq!(action.get("outcome").unwrap().as_str(), Some("refused"));
-    assert!(
-        action
-            .get("text")
-            .unwrap()
-            .as_str()
-            .unwrap()
-            .starts_with(said)
-    );
+    assert!(err.message().starts_with(&format!("{NO_DISK} (")), "{err}");
+    let (outcome, text) = w.action();
+    assert_eq!(outcome, "refused");
+    assert!(text.starts_with(NO_DISK), "{text}");
     // The link was not on the disk: no command lost it.
-    assert!(!w.events().events.iter().any(|e| e.kind == Kind::Detached));
+    assert_eq!(w.count(Kind::Detached), 0);
     assert!(w.events().stopped.is_some());
+}
+
+#[test]
+fn a_switch_put_off_without_its_disk_ends_in_an_error_not_waiting() {
+    let w = World::saved();
+    w.cargo_building();
+    // Another build starts once the first is agreed to; the disk goes while
+    // the question about it stands, and the answer is no.
+    let asked = Cell::new(0);
+    let answer = |_: &[Holding]| {
+        asked.set(asked.get() + 1);
+        if asked.get() == 1 {
+            w.sys.run_proc(11, 1, "/Users/me/.cargo/bin/cargo");
+            return Ok(true);
+        }
+        w.pull();
+        Ok(false)
+    };
+    let err = w.force(&answer).unwrap_err();
+    assert_eq!(asked.get(), 2);
+    assert_eq!(
+        err.message(),
+        format!(
+            "{NO_DISK}; ~/dev-cache points to {}",
+            w.paths.local_target().display()
+        )
+    );
+    let (outcome, text) = w.action();
+    assert_eq!(outcome, "refused");
+    assert!(text.starts_with(NO_DISK), "{text}");
+    // Nothing waits for the builds, and what was stopped is recorded.
+    assert!(w.events().events.is_empty(), "{:?}", w.events().events);
+    assert!(w.events().stopped.is_some());
+}
+
+#[test]
+fn put_off_without_its_disk_it_records_the_recovery_and_the_detach_before() {
+    // Recovered, then put off for a build started meanwhile.
+    let w = World::new();
+    owing_with_a_recent_file(&w);
+    let fs = AtRecovery {
+        sys: &w.sys,
+        paths: &w.paths,
+        under: w.external(),
+        cancel: false,
+        build: true,
+        stopped_then: Cell::new(None),
+    };
+    let ctx = Ctx { fs: &fs, ..w.ctx() };
+    let no = |_: &[Holding]| {
+        w.pull();
+        Ok(false)
+    };
+    let err = force(&ctx, &w.state, w.ready(), &no).unwrap_err();
+    assert!(err.message().starts_with(NO_DISK), "{err}");
+    assert_eq!(w.count(Kind::Recovered), 1);
+    assert_eq!(w.count(Kind::Deferred), 0);
+    // Left for a detach no run noticed, then put off before the recovery.
+    let w = World::with_tools(&["tart"]);
+    w.attached_since(1);
+    w.force(&never).unwrap();
+    w.attached_since(2);
+    w.sys.run_proc(5, 1, "/opt/homebrew/bin/tart");
+    let no = |_: &[Holding]| {
+        w.pull();
+        Ok(false)
+    };
+    let err = w.force(&no).unwrap_err();
+    assert!(err.message().starts_with(NO_DISK), "{err}");
+    assert_eq!(w.link(), Some(w.paths.local_target()));
+    assert_eq!(w.count(Kind::Detached), 1);
+    assert_eq!(w.count(Kind::Deferred), 0);
+}
+
+#[test]
+fn a_cancel_goes_before_a_missing_disk() {
+    let w = World::saved();
+    w.cargo_building();
+    let cancel = |_: &[Holding]| {
+        w.pull();
+        w.sys.cancel_from.set(Some(0));
+        Ok(true)
+    };
+    let err = w.force(&cancel).unwrap_err();
+    assert!(
+        err.message().starts_with("not switched: cancelled"),
+        "{err}"
+    );
+    assert_eq!(w.action().0, "cancelled");
+}
+
+#[test]
+fn with_the_disk_there_another_error_stays_that_error() {
+    let w = World::saved();
+    *w.sys.table_error.borrow_mut() = Some("ps failed".into());
+    let err = w.force(&never).unwrap_err();
+    assert_eq!(err.message(), "ps failed");
+    assert_eq!(w.action(), ("failed".into(), "ps failed".into()));
+    // Mounted under another of its names, as a recovery may leave it.
+    let w = World::saved();
+    w.cargo_building();
+    let fs = w.pulled_at(None);
+    let ctx = Ctx { fs: &fs, ..w.ctx() };
+    let moved = |_: &[Holding]| {
+        std::fs::rename(w.mount(), w.paths.volumes_dir().join("devcache 1")).unwrap();
+        Ok(true)
+    };
+    let err = force(&ctx, &w.state, w.ready(), &moved).unwrap_err();
+    assert!(!err.message().contains("no longer mounted"), "{err}");
+    assert_eq!(w.action().0, "failed");
 }
 
 #[test]
@@ -1125,7 +1242,7 @@ fn stopped_an_error_says_to_eject_only_while_the_link_is_on_the_disk() {
     // A disk attached again unnoticed: the switch fails before it leaves
     // the disk, or once it left it and recorded the detach.
     for left in [false, true] {
-        let w = World::in_volumes();
+        let w = World::saved();
         let attach = |since| {
             *w.sys.attachment.borrow_mut() = Some(Attachment {
                 boot: "B-1".into(),
@@ -1180,7 +1297,7 @@ impl crate::fs::Fs for NoFlag {
 
 #[test]
 fn an_error_with_the_link_on_the_disk_says_to_eject_when_the_service_is_stopped() {
-    let w = World::in_volumes();
+    let w = World::saved();
     w.force(&never).unwrap();
     std::fs::remove_file(dirty_flag(&w.mount())).unwrap();
     let fails = || {

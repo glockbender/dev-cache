@@ -158,13 +158,17 @@ fn confirmed(ctx: &Ctx<'_>, state: &State, volume: Volume, claimed: &Claimed) ->
                 },
                 |holders| question(ctx, state, &holders),
             ),
-            Err(e) if met == Met::NoDisk => (
-                End::Refused("no_volume"),
-                e.message().to_owned(),
-                Vec::new(),
-            ),
             Err(e) if cancel => with_eject_note(ctx, cancelled(e.message())),
-            Err(e) => with_eject_note(ctx, (End::Failed, e.message().to_owned(), Vec::new())),
+            Err(e) => {
+                let ran = (End::Failed, e.message().to_owned(), Vec::new());
+                let (failed, text, logs) = with_eject_note(ctx, ran);
+                let end = if met == Met::NoDisk {
+                    End::Refused("no_volume")
+                } else {
+                    failed
+                };
+                (end, text, logs)
+            }
         };
         // A question that could not be asked again fails, in the state
         // file too.

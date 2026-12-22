@@ -241,11 +241,16 @@ pub fn start(ctx: &Ctx<'_>) -> Result<bool> {
 #[must_use]
 pub fn other_copy(ctx: &Ctx<'_>) -> Option<PathBuf> {
     let installed = program(ctx)?;
-    let different = |p: &PathBuf| std::fs::canonicalize(p).as_ref().unwrap_or(p) != &ctx.exe;
+    let different = |p: &PathBuf| is_other(ctx, p);
     // A failed reload can leave the old copy loaded after the plist changed.
     Some(installed)
         .filter(different)
         .or_else(|| ctx.sys.agent_program().filter(different))
+}
+
+/// Whether `program` is another copy than this one.
+fn is_other(ctx: &Ctx<'_>, program: &PathBuf) -> bool {
+    std::fs::canonicalize(program).as_ref().unwrap_or(program) != &ctx.exe
 }
 
 /// The property list for `exe`, watching the volumes folder and `watch`.
@@ -335,6 +340,12 @@ pub fn install(ctx: &Ctx<'_>) -> Result<bool> {
         if ctx.sys.agent_loaded()? {
             ctx.sys.agent_unload()?;
         }
+    } else if ctx.sys.agent_loaded()? && ctx.sys.agent_program().is_some_and(|p| is_other(ctx, &p))
+    {
+        // A list of this copy's that a failed reload left behind another
+        // copy's loaded job: every other command would refuse `other_copy`.
+        ctx.sys.agent_unload()?;
+        ctx.log("unloaded the job of another copy");
     }
     let loaded = ctx.sys.agent_loaded()?;
     if !loaded {
@@ -782,6 +793,21 @@ mod tests {
         remove(&moved).unwrap();
         assert!(!sys.loaded.get());
         assert!(!paths.agent_plist().exists());
+    }
+
+    #[test]
+    fn install_reloads_the_job_of_another_copy_behind_this_copy_s_list() {
+        let dir = TempDir::new();
+        let (paths, sys) = setup(&dir);
+        let ctx = ctx(&paths, &sys);
+        assert!(install(&ctx).unwrap());
+        // A reload that failed after the list was written.
+        *sys.agent_program.borrow_mut() = Some("/other/dev-cache".into());
+        assert_eq!(other_copy(&ctx), Some(PathBuf::from("/other/dev-cache")));
+        assert!(install(&ctx).unwrap(), "loaded again");
+        assert_eq!(other_copy(&ctx), None);
+        assert!(sys.loaded.get());
+        assert!(!install(&ctx).unwrap(), "nothing more to do");
     }
 
     #[test]

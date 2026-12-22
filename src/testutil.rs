@@ -579,6 +579,8 @@ impl Sys for FakeSys {
     fn agent_unload(&self) -> Result<()> {
         self.step("agent unload")?;
         self.loaded.set(false);
+        // An unloaded job runs no program.
+        self.agent_program.borrow_mut().take();
         Ok(())
     }
     fn agent_loaded(&self) -> Result<bool> {

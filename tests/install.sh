@@ -25,11 +25,14 @@ fail() {
 
 SIGN_IDENTITY=- INSTALL_DIR="$tmp/bin" "$root/scripts/install.sh" >"$tmp/out" 2>&1 ||
     fail "ad-hoc install failed: $(tail -3 "$tmp/out")"
-codesign -dv "$tmp/bin/dev-cache" 2>&1 | grep -qx 'Identifier=io.github.glockbender.dev-cache' ||
+# Read whole first: `grep -q` stops at its match, and codesign, still
+# writing, would end with SIGPIPE, which pipefail counts as a failure.
+signed=$(codesign -dvv "$tmp/bin/dev-cache" 2>&1)
+grep -qx 'Identifier=io.github.glockbender.dev-cache' <<<"$signed" ||
     fail "the installed program does not carry the fixed identifier"
 codesign --verify --strict "$tmp/bin/dev-cache" || fail "the installed program does not verify"
 # Agent Watch reads the embedded Info.plist; the signature must cover it.
-codesign -dvv "$tmp/bin/dev-cache" 2>&1 | grep -qx 'Info.plist entries=3' ||
+grep -qx 'Info.plist entries=3' <<<"$signed" ||
     fail "the signature does not bind the embedded Info.plist"
 "$tmp/bin/dev-cache" --version >/dev/null || fail "the installed program does not run"
 left=$(find "$tmp/bin" -mindepth 1 ! -name dev-cache)

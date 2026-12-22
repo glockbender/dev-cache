@@ -685,3 +685,79 @@ fn swiftpm_commands_need_the_tool_and_the_agent_sweeps() {
     let linked = r.json.get("swiftpm").unwrap().get("linked").unwrap();
     assert!(linked.as_array().unwrap().is_empty());
 }
+
+#[test]
+fn enable_and_disable_swiftpm_keep_the_agents_program_and_load_nothing() {
+    let w = World::new();
+    let quiet = Script::new(false, &[]);
+    w.run("init --enable go-build --yes", &quiet).unwrap();
+    w.run("enable swiftpm", &quiet).unwrap();
+    let add_repo = || {
+        crate::swiftpm::Registry {
+            repos: vec![PathBuf::from("/r")],
+            ..Default::default()
+        }
+        .save(&RealFs, &w.paths)
+        .unwrap();
+    };
+    add_repo();
+    let test_build = Ctx {
+        exe: PathBuf::from("/src/target/debug/dev-cache"),
+        ..w.ctx()
+    };
+    let plist = || std::fs::read_to_string(w.paths.agent_plist()).unwrap();
+    let r = execute(&test_build, &parsed("enable swiftpm"), &quiet).unwrap();
+    assert!(r.lines.iter().any(|l| l.contains("now watches")), "{r:?}");
+    assert!(plist().contains("<string>/r/.git/worktrees</string>"));
+    assert!(plist().contains("<string>/opt/dev-cache</string>"));
+    // Unloaded since: `disable` rewrites the list and loads nothing.
+    w.sys.loaded.set(false);
+    let r = execute(&test_build, &parsed("disable swiftpm"), &quiet).unwrap();
+    assert!(r.lines.iter().any(|l| l.contains("not loaded")), "{r:?}");
+    assert!(!w.sys.loaded.get());
+    assert!(!plist().contains(".git/worktrees"));
+    assert!(plist().contains("<string>/opt/dev-cache</string>"));
+    // A list it cannot write is told, and the tool stays disabled.
+    add_repo();
+    w.run("enable swiftpm", &quiet).unwrap();
+    assert!(plist().contains("<string>/r/.git/worktrees</string>"));
+    let agents = w.paths.agent_plist().parent().unwrap().to_path_buf();
+    let mode =
+        |m| std::fs::set_permissions(&agents, std::os::unix::fs::PermissionsExt::from_mode(m));
+    mode(0o500).unwrap();
+    let r = w.run("disable swiftpm", &quiet);
+    mode(0o755).unwrap();
+    let r = r.unwrap();
+    assert!(r.lines.iter().any(|l| l.contains("not updated")), "{r:?}");
+    let state = State::load(&RealFs, &w.paths).unwrap().unwrap();
+    assert!(!state.tools.contains_key(crate::swiftpm::TOOL));
+    assert!(!w.paths.swiftpm_file().exists());
+}
+
+#[test]
+fn the_agent_logs_and_prints_a_sweep_failure_once() {
+    let w = World::new();
+    let quiet = Script::new(false, &[]);
+    w.run("init --enable go-build --yes", &quiet).unwrap();
+    w.run("enable swiftpm", &quiet).unwrap();
+    crate::swiftpm::Registry {
+        repos: vec![w.paths.home().join("gone")],
+        packages: Vec::new(),
+        ..Default::default()
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    let failing = |r: &Report| r.lines.iter().any(|l| l.contains("failed for"));
+    let first = w.run("agent", &quiet).unwrap();
+    let second = w.run("agent", &quiet).unwrap();
+    assert!(failing(&first) && !failing(&second), "{second:?}");
+    let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
+    assert_eq!(
+        log.matches("agent: swiftpm: failed for").count(),
+        1,
+        "{log}"
+    );
+    // The JSON form keeps the whole sweep.
+    let failed = second.json.get("swiftpm").unwrap().get("failed").unwrap();
+    assert_eq!(failed.as_array().unwrap().len(), 1);
+}

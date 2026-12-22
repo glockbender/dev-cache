@@ -1135,7 +1135,12 @@ fn agent_watch_sets_up_stops_starts_and_removes_dev_cache_in_its_sandbox() {
 
     // The disk is attached and nothing allows it yet.
     let (code, r) = adapter(&["setup", "--answers", answers]);
-    assert_eq!((code, s(&r, &["code"])), (1, "no_access"), "{}", r.to_line());
+    assert_eq!(
+        (code, s(&r, &["code"])),
+        (1, "no_access"),
+        "{}",
+        r.to_line()
+    );
     let (code, r) = adapter(&["grant-access", "--answers", answers]);
     assert_eq!(code, 0, "{}", r.to_line());
     // The volume is not dev-cache's yet: asked first.
@@ -1174,7 +1179,10 @@ fn agent_watch_sets_up_stops_starts_and_removes_dev_cache_in_its_sandbox() {
     assert_eq!(code, 0, "{}", r.to_line());
     assert!(!loaded.exists() && !plist.exists());
     assert!(fs::symlink_metadata(w.home.join("dev-cache")).is_err());
-    assert!(mount.join("dev-cache").exists(), "the data stays on the disk");
+    assert!(
+        mount.join("dev-cache").exists(),
+        "the data stays on the disk"
+    );
 }
 
 #[test]

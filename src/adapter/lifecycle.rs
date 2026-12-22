@@ -176,6 +176,14 @@ fn context<'a>(env: &Env<'a>, paths: &Paths, volume_name: &str) -> Ctx<'a> {
     }
 }
 
+/// Whether the settings record any cache.
+fn recorded(ctx: &Ctx<'_>) -> bool {
+    State::load(ctx.fs, &ctx.paths)
+        .ok()
+        .flatten()
+        .is_some_and(|s| !s.tools.is_empty())
+}
+
 fn failed(e: &Error) -> Ran {
     (End::Failed, e.message().to_owned(), Vec::new())
 }
@@ -686,6 +694,13 @@ fn setup_locked(
             ran
         }
         Err(e) if ctx.sys.cancelled() => cancelled(&format!("{}; set up again", e.message())),
+        // Failed before the caches were recorded: Repair would finish a
+        // setup of none.
+        Err(e) if !answers.tools.is_empty() && !recorded(ctx) => (
+            End::Failed,
+            format!("{}; set up again", e.message()),
+            Vec::new(),
+        ),
         Err(e) => failed(&e),
     };
     finish(ctx, "setup", started_at, &ran);
@@ -737,6 +752,12 @@ fn steps(
 ) -> Result<(Vec<String>, bool)> {
     let mut lines = Vec::new();
     switch::current_link(ctx)?;
+    // No cancel is answered from the first save until every cache is
+    // recorded: a state without them would read `partial`, and Repair would
+    // finish a setup of no caches.
+    if ctx.sys.cancelled() {
+        return Ok((lines, false));
+    }
     let mut state = state.unwrap_or_else(|| State::new(ctx.paths.volume_name().to_owned()));
     ctx.paths.volume_name().clone_into(&mut state.volume_name);
     ctx.save(&state)?;
@@ -752,9 +773,6 @@ fn steps(
         state.volume_uuid = Some(uuid);
         ctx.save(&state)?;
     }
-    if ctx.sys.cancelled() {
-        return Ok((lines, false));
-    }
     // Without access, as the LaunchAgent: nothing of the volume touched,
     // the link local.
     lines.extend(switch::run_for_agent(ctx, &state)?.lines());
@@ -765,9 +783,6 @@ fn steps(
         .filter(|id| !wanted.iter().any(|t| t.id == id.as_str()))
         .cloned()
         .collect();
-    if ctx.sys.cancelled() {
-        return Ok((lines, false));
-    }
     for tool in wanted {
         ops::record_previous(ctx, &mut state, tool)?;
     }

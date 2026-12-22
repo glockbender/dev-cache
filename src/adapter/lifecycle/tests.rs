@@ -9,7 +9,7 @@ use crate::json::Json;
 use crate::paths::{self, Paths};
 use crate::state::{State, Status};
 use crate::sys::Sys;
-use crate::testutil::{FakeSys, Mounted, REQUIREMENT, Steps, TempDir};
+use crate::testutil::{FailFs, FakeSys, Mounted, REQUIREMENT, Steps, TempDir};
 
 /// A home, a volumes folder and an environment for `adapter`.
 struct World {
@@ -640,10 +640,9 @@ fn a_setup_cancelled_between_its_steps_leaves_what_repair_finishes() {
             out.lines
         );
         if let Some(state) = w.state() {
-            // Recorded before any is changed: the page offers Repair.
-            if !state.tools.is_empty() {
-                assert_eq!(state.tools.len(), 3, "{from}");
-            }
+            // Every cache recorded before any is changed, never none: the
+            // page offers Repair, which sets up all three.
+            assert_eq!(state.tools.len(), 3, "{from}");
             assert!(text(&out).contains("Repair"), "{from}: {}", text(&out));
             assert_eq!(field(&w.doc(), "setup"), Some("partial"), "{from}");
             assert_eq!(
@@ -654,6 +653,7 @@ fn a_setup_cancelled_between_its_steps_leaves_what_repair_finishes() {
             let out = w.run(&["repair"], &RealFs, &sys);
             assert_eq!(ended(&out), DONE, "{from}: {:?}", out.lines);
             let state = w.state().unwrap();
+            assert_eq!(state.tools.len(), 3, "{from}");
             assert!(
                 state.tools.values().all(|r| r.status == Status::Enabled),
                 "{from}"
@@ -662,6 +662,54 @@ fn a_setup_cancelled_between_its_steps_leaves_what_repair_finishes() {
         }
     }
     assert!(cancelled >= 5, "{cancelled}");
+}
+
+#[test]
+fn a_setup_that_fails_at_any_step_says_so_and_ends_done_when_run_again() {
+    let mut failed = 0;
+    let mut early = 0;
+    for at in 0..200 {
+        let w = World::new();
+        // Every changing step, of the files and of the system.
+        let steps = Steps::failing_at(at);
+        let fs = FailFs(steps.clone());
+        let sys = FakeSys::new(w.paths().home(), steps.clone());
+        let out = w.setup(&["go-build", "uv", "go-mod"], &fs, &sys);
+        if steps.count() <= at {
+            assert_eq!(ended(&out), DONE, "{at}: {:?}", out.lines);
+            break;
+        }
+        if ended(&out) != DONE {
+            failed += 1;
+            assert_eq!(ended(&out), (1, "failed", None), "{at}: {:?}", out.lines);
+            // Before the caches are recorded, Repair would set up none.
+            if w.state().is_some_and(|s| s.tools.is_empty()) {
+                early += 1;
+                assert!(text(&out).ends_with("set up again"), "{at}: {}", text(&out));
+            }
+            if w.paths().adapter_state_file().exists() && w.state().is_some() {
+                let last = at_doc(&w);
+                if field(&last, "id") == Some("setup") {
+                    assert_ne!(field(&last, "outcome"), Some("done"), "{at}");
+                }
+            }
+        }
+        steps.reset(None);
+        let out = w.setup(&["go-build", "uv", "go-mod"], &fs, &sys);
+        assert_eq!(ended(&out), DONE, "{at}: {:?}", out.lines);
+        let state = w.state().unwrap();
+        assert_eq!(state.tools.len(), 3, "{at}");
+        assert!(
+            state.tools.values().all(|r| r.status == Status::Enabled),
+            "{at}"
+        );
+        assert_eq!(field(&w.doc(), "setup"), Some("done"), "{at}");
+    }
+    assert!(failed >= 10 && early >= 1, "{failed} failed, {early} early");
+}
+
+fn at_doc(w: &World) -> Json {
+    at(&w.doc(), &["last_action"]).clone()
 }
 
 #[test]

@@ -235,9 +235,9 @@ impl Rewatch {
                 plist.display()
             )),
             Self::Unreloaded { error } => Some(format!(
-                "{} now watches the worktrees of the added repositories, but reloading the \
-                 LaunchAgent failed: {error}; `dev-cache doctor --fix` loads it if it stopped, \
-                 else launchd reads the new list at the next login",
+                "{} now watches the worktrees of the added repositories, but `launchctl` \
+                 failed: {error}; `dev-cache doctor --fix` loads the LaunchAgent if it is not \
+                 loaded, else launchd reads the new list at the next login",
                 plist.display()
             )),
             Self::Loaded => Some("the LaunchAgent is loaded again".to_owned()),
@@ -728,11 +728,7 @@ mod tests {
         let r = rewatch(&test_build, false).unwrap();
         assert!(matches!(r, Rewatch::Unreloaded { .. }), "{r:?}");
         assert!(plist().contains("<string>/r/.git/worktrees</string>"));
-        assert!(
-            r.note(&installed)
-                .unwrap()
-                .contains("reloading the LaunchAgent failed")
-        );
+        assert!(r.note(&installed).unwrap().contains("`launchctl` failed"));
         steps.reset(None);
         // A list not led by the volumes folder is left alone.
         let volumes = format!("<string>{}</string>", paths.volumes_dir().display());

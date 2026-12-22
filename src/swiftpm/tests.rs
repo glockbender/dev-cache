@@ -993,10 +993,15 @@ fn a_package_missing_longer_than_the_age_limit_counts_as_deleted() {
     assert!(!p.removed[0].package_gone);
     assert!(w.folder(&away).is_dir());
     assert_eq!(w.registry().packages, std::slice::from_ref(&away));
-    // Missing for longer than the limit, but its folder was written lately
-    // (made again then, day 100 by the file system's clock): kept, as a
-    // build there may be recent.
+    // Missing for longer than the limit: its folder, made again empty on
+    // day 40 (day 100 by the file system's clock), holds no build, so it
+    // would go however young.
     at(100);
+    let dry = prune(true);
+    assert_eq!(dry.removed.len(), 1);
+    assert!(dry.removed[0].package_gone);
+    // A build written there lately: kept, as that build is recent.
+    fs::write(w.folder(&away).join("build.db"), "x").unwrap();
     assert!(prune(false).removed.is_empty());
     assert!(w.folder(&away).is_dir());
     assert_eq!(w.registry().packages, std::slice::from_ref(&away));
@@ -1057,8 +1062,21 @@ fn a_missing_package_with_folders_in_two_roots_goes_once_both_are_idle() {
     assert!(prune().removed.is_empty());
     assert!(folders.iter().all(|f| f.join("build.db").is_file()));
     assert_eq!(w.registry().packages, std::slice::from_ref(&away));
-    // Both idle: both go, and the record with them.
+    // Both idle, but one it cannot read: that one is named, and nothing
+    // goes.
     at(50);
+    let mode = |m| {
+        fs::set_permissions(&folders[0], std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
+    };
+    mode(0o000);
+    let mut p = Prune::new(30, false);
+    prune_swiftpm(&w.ctx(), &roots, &mut p);
+    mode(0o755);
+    assert_eq!(p.failed.len(), 1, "{p:?}");
+    assert_eq!(p.failed[0].0, folders[0]);
+    assert!(p.removed.is_empty());
+    assert_eq!(w.registry().packages, std::slice::from_ref(&away));
+    // Both idle: both go, and the record with them.
     let p = prune();
     assert_eq!(p.removed.len(), 2);
     assert!(p.removed.iter().all(|f| f.package_gone));

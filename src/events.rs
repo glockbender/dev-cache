@@ -183,8 +183,9 @@ pub struct Events {
     /// [`crate::switch::Crossed`]): `status` names them while the link
     /// stays where that flip put it. Like `stopped`, a field.
     pub crossed: Option<Json>,
-    /// The Go commands that ran when the latest eject took the link off the
-    /// volume, in the same form, for the agent hook. Apart from `crossed`,
+    /// The Go commands that ran when an eject took the link off the volume,
+    /// in the same form, for the agent hook: of the latest eject that caught
+    /// any, or could not list them. Apart from `crossed`,
     /// which the next switch onto the volume writes over.
     pub crossed_off: Option<Json>,
     /// The latest events, oldest first.

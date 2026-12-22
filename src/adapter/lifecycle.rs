@@ -371,14 +371,26 @@ fn start(ctx: &Ctx<'_>) -> Ran {
     ran
 }
 
-/// `ran` of a `setup` or `repair` that may have moved the link, after the
-/// eject note of a stopped service: done, cancelled or failed alike.
+/// `ran` of a `setup` or `repair` that may have moved the link, with the
+/// eject note of a stopped service, both in what Agent Watch shows of a
+/// text. Done, the note comes first: the rest may be cut. Cancelled or
+/// failed, why comes first, cut to its end, with all of it in a `log` line.
 fn with_eject_note(ctx: &Ctx<'_>, mut ran: Ran) -> Ran {
-    if matches!(ran.0, End::Done | End::Cancelled | End::Failed)
-        && let Some(note) = agent::eject_note(ctx)
-    {
-        ran.1 = format!("{note}; {}", ran.1);
+    if !matches!(ran.0, End::Done | End::Cancelled | End::Failed) {
+        return ran;
     }
+    let Some(note) = agent::eject_note(ctx) else {
+        return ran;
+    };
+    if ran.0 == End::Done {
+        ran.1 = format!("{note}; {}", ran.1);
+        return ran;
+    }
+    let text = adapter_state::with_note(&ran.1, &note);
+    if !text.starts_with(&ran.1) {
+        ran.2.extend(logs(std::slice::from_ref(&ran.1)));
+    }
+    ran.1 = text;
     ran
 }
 

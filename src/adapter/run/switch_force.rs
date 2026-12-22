@@ -16,6 +16,7 @@ use super::token::Claimed;
 use super::{
     End, Ran, cancelled, confirmation, count, held, preflight, queued, uncovered, unready,
 };
+use crate::adapter::lifecycle::with_eject_note;
 use crate::agent;
 use crate::app::Ctx;
 use crate::eject::Record;
@@ -155,8 +156,8 @@ fn confirmed(ctx: &Ctx<'_>, state: &State, volume: Volume, claimed: &Claimed) ->
                 },
                 |holders| question(ctx, state, &holders),
             ),
-            Err(e) if cancel => cancelled(e.message()),
-            Err(e) => (End::Failed, e.message().to_owned(), Vec::new()),
+            Err(e) if cancel => with_eject_note(ctx, cancelled(e.message())),
+            Err(e) => with_eject_note(ctx, (End::Failed, e.message().to_owned(), Vec::new())),
         };
         // A question that could not be asked again fails, in the state
         // file too.

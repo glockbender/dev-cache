@@ -1068,6 +1068,7 @@ fn an_error_with_the_link_on_the_disk_says_to_eject_when_the_service_is_stopped(
         let err = force(&ctx, &w.state, w.ready(), &never).unwrap_err();
         assert!(err.message().contains("disk full"), "{err}");
         assert_eq!(w.link(), Some(w.external()));
+        assert!(!err.message().contains('…'), "{err}");
         err.message().contains("run `dev-cache eject`")
     };
     assert!(!fails());

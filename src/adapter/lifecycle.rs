@@ -371,11 +371,11 @@ fn start(ctx: &Ctx<'_>) -> Ran {
     ran
 }
 
-/// `ran` of a `setup` or `repair` that may have moved the link, with the
-/// eject note of a stopped service, both in what Agent Watch shows of a
-/// text. Done, the note comes first: the rest may be cut. Cancelled or
-/// failed, why comes first, cut to its end, with all of it in a `log` line.
-fn with_eject_note(ctx: &Ctx<'_>, mut ran: Ran) -> Ran {
+/// `ran` of a command that may have moved the link, with the eject note of
+/// a stopped service, both in what Agent Watch shows of a text. Done, the
+/// note comes first: the rest may be cut. Cancelled or failed, why comes
+/// first, cut to its end, with all of it in a `log` line.
+pub(super) fn with_eject_note(ctx: &Ctx<'_>, mut ran: Ran) -> Ran {
     if !matches!(ran.0, End::Done | End::Cancelled | End::Failed) {
         return ran;
     }

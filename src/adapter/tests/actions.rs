@@ -568,3 +568,413 @@ fn a_switch_force_token_that_expires_waiting_for_the_lock_asks_again() {
         paths.local_target()
     );
 }
+
+const PRUNE: [&str; 5] = ["run", "prune-local", "--json", "--contract", "1"];
+
+/// `run prune-local --confirm <token>`.
+fn confirmed_prune(token: &str) -> [&str; 7] {
+    [
+        "run",
+        "prune-local",
+        "--confirm",
+        token,
+        "--json",
+        "--contract",
+        "1",
+    ]
+}
+
+/// A file in Cargo's and Go's local folders; the local folder.
+fn with_local_tools(paths: &Paths) -> PathBuf {
+    let local = paths.local_target();
+    std::fs::create_dir_all(local.join("cargo-build/ab/cdef")).unwrap();
+    std::fs::write(local.join("cargo-build/ab/cdef/lib.rlib"), vec![2; 50_000]).unwrap();
+    std::fs::create_dir_all(local.join("go-build/00")).unwrap();
+    std::fs::write(local.join("go-build/00/a"), vec![1; 10_000]).unwrap();
+    local
+}
+
+/// The text of each `log` line.
+fn logs(out: &Output) -> Vec<&str> {
+    out.lines
+        .iter()
+        .filter(|l| field(l, "type") == Some("log"))
+        .filter_map(|l| field(l, "text"))
+        .collect()
+}
+
+fn last_action(paths: &Paths) -> Json {
+    state_doc(paths).get("last_action").unwrap().clone()
+}
+
+/// [`crate::testutil::Mounted`], whose removals under `under` fail for a
+/// file named `fail`, or, with `cancel`, are followed by a cancel.
+struct Hooked<'a> {
+    inner: crate::testutil::Mounted,
+    sys: &'a FakeSys,
+    under: PathBuf,
+    cancel: bool,
+    fail: Option<&'a str>,
+}
+
+impl Hooked<'_> {
+    fn removing(&self, path: &Path, remove: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        if !path.starts_with(&self.under) {
+            return remove();
+        }
+        if self.fail.is_some_and(|name| path.ends_with(name)) {
+            return Err(io::Error::other("refused"));
+        }
+        remove()?;
+        if self.cancel && self.sys.cancel_from.get().is_none() {
+            self.sys
+                .cancel_from
+                .set(Some(self.sys.cancel_looks.get() + 1));
+        }
+        Ok(())
+    }
+}
+
+impl Fs for Hooked<'_> {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.inner.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        self.inner.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        self.inner.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.removing(path, || self.inner.remove_file(path))
+    }
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.removing(path, || self.inner.remove_dir_all(path))
+    }
+    fn symlink_metadata(&self, path: &Path) -> io::Result<std::fs::Metadata> {
+        self.inner.symlink_metadata(path)
+    }
+}
+
+#[test]
+fn prune_local_asks_with_the_sizes_then_empties_the_folders_its_token_names() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, _) = with_cargo(&paths, &sys);
+    let local = with_local_tools(&paths);
+    std::fs::write(local.join("notes.txt"), "x").unwrap();
+    std::fs::write(paths.adapter_state_file(), PREVIOUS_STATE).unwrap();
+    let ask = w.run_in(&PRUNE, &fs, &sys, &|_| ());
+    let reply = result(&ask);
+    assert_eq!(ask.exit_code, 0);
+    assert_eq!(
+        field(reply, "outcome"),
+        Some("needs_confirmation"),
+        "{ask:?}"
+    );
+    let text = field(reply, "text").unwrap();
+    assert!(text.starts_with("Delete "), "{text}");
+    assert!(
+        text.ends_with(&format!(
+            "from {} for good? Each tool rebuilds or downloads what it misses.",
+            local.display()
+        )),
+        "{text}"
+    );
+    assert_eq!(reply.get("holders"), Some(&Json::Arr(Vec::new())));
+    let sizes = logs(&ask);
+    assert_eq!(sizes.len(), 3, "{sizes:?}");
+    assert!(sizes[0].starts_with("cargo-build: ") && sizes[0].ends_with(" KB"));
+    assert!(sizes[1].starts_with("go-build: "), "{sizes:?}");
+    assert_eq!(
+        sizes[2],
+        format!(
+            "left alone: {}: not a tool's folder",
+            local.join("notes.txt").display()
+        )
+    );
+    // Asking deleted nothing, and wrote nothing.
+    assert!(local.join("cargo-build/ab/cdef/lib.rlib").exists());
+    assert_eq!(
+        std::fs::read_to_string(paths.adapter_state_file()).unwrap(),
+        PREVIOUS_STATE
+    );
+    // A tool's folder that appears after the question is not on its list.
+    std::fs::create_dir_all(local.join("uv")).unwrap();
+    std::fs::write(local.join("uv/x"), "x").unwrap();
+    let token = field(reply, "token").unwrap();
+    let out = w.run_in(&confirmed_prune(token), &fs, &sys, &|_| ());
+    let reply = result(&out);
+    assert_eq!(field(reply, "outcome"), Some("done"), "{out:?}");
+    assert!(
+        field(reply, "text")
+            .unwrap()
+            .ends_with("; the tool folders stay")
+    );
+    let freed = logs(&out);
+    assert!(
+        freed[0].starts_with("cargo-build: ") && freed[0].ends_with(" freed"),
+        "{freed:?}"
+    );
+    assert!(!local.join("cargo-build/ab").exists());
+    assert!(!local.join("go-build/00").exists());
+    assert!(local.join("cargo-build").is_dir());
+    assert!(local.join("uv/x").exists());
+    let action = last_action(&paths);
+    assert_eq!(field(&action, "id"), Some("prune-local"));
+    assert_eq!(field(&action, "outcome"), Some("done"));
+    assert!(tokens(&paths).is_empty(), "{:?}", tokens(&paths));
+}
+
+#[test]
+fn prune_local_off_the_disk_is_refused_and_records_nothing() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    std::fs::write(paths.adapter_state_file(), PREVIOUS_STATE).unwrap();
+    let out = w.run_in(&PRUNE, &RealFs, &sys, &|_| ());
+    assert_eq!(out.exit_code, 1);
+    assert_eq!(field(result(&out), "code"), Some("no_volume"), "{out:?}");
+    let (fs, _) = local_with_cargo(&paths, &sys);
+    let local = with_local_tools(&paths);
+    let ctx = ctx_of(&paths, &fs, &sys);
+    let (token, _) = token::issue_for_tools(&ctx, "prune-local", &["cargo-build"]).unwrap();
+    for args in [&PRUNE[..], &confirmed_prune(&token)[..]] {
+        let out = w.run_in(args, &fs, &sys, &|_| ());
+        let reply = result(&out);
+        assert_eq!(field(reply, "outcome"), Some("refused"), "{out:?}");
+        assert_eq!(field(reply, "code"), Some("off_volume"));
+        assert!(
+            field(reply, "text")
+                .unwrap()
+                .starts_with("The caches are not on the devcache disk: ~/dev-cache points to ")
+        );
+    }
+    assert!(local.join("cargo-build/ab/cdef/lib.rlib").exists());
+    assert!(tokens(&paths).is_empty(), "{:?}", tokens(&paths));
+    assert_eq!(
+        std::fs::read_to_string(paths.adapter_state_file()).unwrap(),
+        PREVIOUS_STATE
+    );
+}
+
+#[test]
+fn prune_local_is_held_by_what_works_in_the_local_folder_and_stops_none() {
+    use crate::sys::Proc;
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, _) = with_cargo(&paths, &sys);
+    let local = with_local_tools(&paths);
+    sys.run_proc(40, 1, "/usr/bin/vim");
+    let vim = Proc {
+        pid: 40,
+        name: "vim".into(),
+    };
+    sys.open
+        .borrow_mut()
+        .push((local.join("go-build/00/a"), vim));
+    // Cargo started long before the link last moved.
+    sys.run_proc(7, 1, "/Users/me/.cargo/bin/cargo");
+    let out = w.run_in(&PRUNE, &fs, &sys, &|_| ());
+    let reply = result(&out);
+    assert_eq!(out.exit_code, 1);
+    assert_eq!(field(reply, "code"), Some("held"), "{out:?}");
+    let text = field(reply, "text").unwrap();
+    assert!(text.starts_with("not pruned: vim (40)"), "{text}");
+    let told = told_holders(&out.lines[0]);
+    assert_eq!(told, [(40, "write".to_owned()), (7, "running".to_owned())]);
+    let holders = reply.get("holders").unwrap().as_array().unwrap();
+    assert!(
+        holders
+            .iter()
+            .all(|h| h.get("stoppable") == Some(&Json::Bool(false))),
+        "{holders:?}"
+    );
+    assert!(tokens(&paths).is_empty(), "{:?}", tokens(&paths));
+    // Without a list of open files, nothing is asked.
+    *sys.open_error.borrow_mut() = Some("lsof: status 1".into());
+    let out = w.run_in(&PRUNE, &fs, &sys, &|_| ());
+    let reply = result(&out);
+    assert_eq!(field(reply, "outcome"), Some("failed"), "{out:?}");
+    assert!(field(reply, "text").unwrap().contains("(lsof: status 1)"));
+    assert!(local.join("go-build/00/a").exists());
+    assert!(sys.signals.borrow().is_empty());
+}
+
+#[test]
+fn a_cancel_while_prune_local_looks_for_holders_names_none() {
+    use crate::sys::Proc;
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, _) = with_cargo(&paths, &sys);
+    let local = with_local_tools(&paths);
+    sys.run_proc(40, 1, "/usr/bin/vim");
+    let vim = Proc {
+        pid: 40,
+        name: "vim".into(),
+    };
+    sys.open
+        .borrow_mut()
+        .push((local.join("go-build/00/a"), vim));
+    let out = w.run_in(&PRUNE, &fs, &sys, &|_| ());
+    assert_eq!(field(result(&out), "code"), Some("held"), "{out:?}");
+    // Its last look comes once `lsof` and `ps` found them: cancelled there.
+    sys.cancel_from.set(Some(sys.cancel_looks.replace(0)));
+    let lsof_runs = sys.lsof_runs.replace(0);
+    let out = w.run_in(&PRUNE, &fs, &sys, &|_| ());
+    let reply = result(&out);
+    assert_eq!(out.exit_code, 130);
+    assert_eq!(field(reply, "outcome"), Some("cancelled"), "{out:?}");
+    assert!(reply.get("holders").is_none(), "{reply:?}");
+    // The `lsof` that found them, and none to name them.
+    assert_eq!(sys.lsof_runs.get(), lsof_runs - 1);
+}
+
+#[test]
+fn prune_local_looks_again_once_confirmed() {
+    use crate::sys::Proc;
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, _) = with_cargo(&paths, &sys);
+    let local = with_local_tools(&paths);
+    let ask = w.run_in(&PRUNE, &fs, &sys, &|_| ());
+    let token = field(result(&ask), "token").unwrap().to_owned();
+    sys.run_proc(40, 1, "/usr/bin/vim");
+    let vim = Proc {
+        pid: 40,
+        name: "vim".into(),
+    };
+    sys.open
+        .borrow_mut()
+        .push((local.join("go-build/00/a"), vim));
+    let out = w.run_in(&confirmed_prune(&token), &fs, &sys, &|_| ());
+    let reply = result(&out);
+    assert_eq!(field(reply, "code"), Some("held"), "{out:?}");
+    assert_eq!(told_holders(&out.lines[0]), [(40, "write".to_owned())]);
+    assert!(local.join("cargo-build/ab/cdef/lib.rlib").exists());
+    let action = last_action(&paths);
+    assert_eq!(field(&action, "id"), Some("prune-local"));
+    assert_eq!(field(&action, "outcome"), Some("refused"));
+}
+
+#[test]
+fn prune_local_asks_without_the_lock_and_deletes_only_behind_a_run_not_an_eject() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, _) = with_cargo(&paths, &sys);
+    let local = with_local_tools(&paths);
+    held_by(
+        &paths,
+        &["adapter", "run", "eject", "--json", "--contract", "1"],
+    );
+    let lock = flock(&paths);
+    let ask = w.run_in(&PRUNE, &fs, &sys, &|_| ());
+    assert_eq!(
+        field(result(&ask), "outcome"),
+        Some("needs_confirmation"),
+        "{ask:?}"
+    );
+    let token = field(result(&ask), "token").unwrap();
+    let out = w.run_in(&confirmed_prune(token), &fs, &sys, &|_| ());
+    assert_eq!(out.exit_code, 75, "{out:?}");
+    assert!(local.join("cargo-build/ab/cdef/lib.rlib").exists());
+    drop(lock);
+}
+
+#[test]
+fn prune_local_asks_again_for_a_token_expired_waiting_or_of_another_action() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, _) = with_cargo(&paths, &sys);
+    let local = with_local_tools(&paths);
+    let ask = w.run_in(&PRUNE, &fs, &sys, &|_| ());
+    let token = field(result(&ask), "token").unwrap().to_owned();
+    let expires_at = result(&ask).get("expires_at").unwrap().as_i64().unwrap();
+    let lock = std::cell::RefCell::new(Some(flock(&paths)));
+    let out = w.run_in(&confirmed_prune(&token), &fs, &sys, &|_| {
+        sys.now.set(
+            std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(u64::try_from(expires_at).unwrap()),
+        );
+        if let Some(lock) = lock.borrow_mut().take() {
+            lock.unlock().unwrap();
+        }
+    });
+    assert_eq!(
+        field(result(&out), "outcome"),
+        Some("needs_confirmation"),
+        "{out:?}"
+    );
+    let ctx = ctx_of(&paths, &fs, &sys);
+    let (eject_token, _) = token::issue(&ctx, "eject-force", &[]).unwrap();
+    let out = w.run_in(&confirmed_prune(&eject_token), &fs, &sys, &|_| ());
+    assert_eq!(
+        field(result(&out), "outcome"),
+        Some("needs_confirmation"),
+        "{out:?}"
+    );
+    assert!(local.join("cargo-build/ab/cdef/lib.rlib").exists());
+}
+
+#[test]
+fn a_cancelled_prune_local_keeps_what_it_deleted_and_records_its_end() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (mounted, _) = with_cargo(&paths, &sys);
+    let local = with_local_tools(&paths);
+    let fs = Hooked {
+        inner: mounted,
+        sys: &sys,
+        under: local.clone(),
+        cancel: true,
+        fail: None,
+    };
+    let ask = w.run_in(&PRUNE, &fs, &sys, &|_| ());
+    let token = field(result(&ask), "token").unwrap().to_owned();
+    let out = w.run_in(&confirmed_prune(&token), &fs, &sys, &|_| ());
+    let reply = result(&out);
+    assert_eq!(out.exit_code, 130);
+    assert_eq!(field(reply, "outcome"), Some("cancelled"), "{out:?}");
+    assert_eq!(
+        field(reply, "text").map(str::to_owned),
+        Some(format!(
+            "Cancelled: 0 B freed in {}; what was not deleted stays",
+            local.display()
+        ))
+    );
+    assert!(!local.join("cargo-build/ab/cdef/lib.rlib").exists());
+    assert!(local.join("go-build/00/a").exists());
+    let action = last_action(&paths);
+    assert_eq!(field(&action, "id"), Some("prune-local"));
+    assert_eq!(field(&action, "outcome"), Some("cancelled"));
+}
+
+#[test]
+fn a_file_prune_local_cannot_remove_ends_it_failed_naming_how_many() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (mounted, _) = with_cargo(&paths, &sys);
+    let local = with_local_tools(&paths);
+    let fs = Hooked {
+        inner: mounted,
+        sys: &sys,
+        under: local.clone(),
+        cancel: false,
+        fail: Some("lib.rlib"),
+    };
+    let ask = w.run_in(&PRUNE, &fs, &sys, &|_| ());
+    let token = field(result(&ask), "token").unwrap().to_owned();
+    let out = w.run_in(&confirmed_prune(&token), &fs, &sys, &|_| ());
+    let reply = result(&out);
+    assert_eq!(field(reply, "outcome"), Some("failed"), "{out:?}");
+    let text = field(reply, "text").unwrap();
+    assert!(
+        text.contains(&format!(
+            ", but 1 item could not be deleted, as {}: refused",
+            local.join("cargo-build/ab/cdef/lib.rlib").display()
+        )),
+        "{text}"
+    );
+    assert!(!local.join("go-build/00").exists());
+    let action = last_action(&paths);
+    assert_eq!(field(&action, "outcome"), Some("failed"));
+}

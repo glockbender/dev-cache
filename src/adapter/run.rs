@@ -15,7 +15,8 @@
 //! `eject --force` does, stopping only holders the token covers: those
 //! shown, each in the role shown (to stop, or to leave running), and what
 //! they started since. Anyone else means `needs_confirmation` again.
-//! `switch-force` asks the same way (see [`switch_force`]).
+//! `switch-force` asks the same way (see [`switch_force`]), and so does
+//! `prune-local`, which stops nothing (see [`prune_local`]).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -35,6 +36,7 @@ use crate::paths::Paths;
 use crate::state::State;
 use crate::volume::{self, Volume};
 
+mod prune_local;
 mod switch_force;
 
 /// How long eject waits for builds and open files, as in a terminal.
@@ -49,10 +51,16 @@ const LOOK: Duration = Duration::from_secs(1);
 const HOLDERS_BYTES: usize = 48 * 1024;
 
 /// The actions, as `describe` lists them.
-pub(super) const ACTIONS: [&str; 4] = ["eject", "eject-force", "doctor", switch_force::ID];
+pub(super) const ACTIONS: [&str; 5] = [
+    "eject",
+    "eject-force",
+    "doctor",
+    switch_force::ID,
+    prune_local::ID,
+];
 
 /// The actions that take `--confirm`.
-pub(super) const CONFIRMED: [&str; 2] = ["eject-force", switch_force::ID];
+pub(super) const CONFIRMED: [&str; 3] = ["eject-force", switch_force::ID, prune_local::ID];
 
 /// The actions for `describe`.
 pub(super) fn described() -> Json {
@@ -84,6 +92,12 @@ pub(super) fn described() -> Json {
             ("menu", Json::Bool(true)),
             ("touches_removable_volume", Json::Bool(true)),
             ("may_stop_processes", Json::Bool(true)),
+        ]),
+        // Not in the menu: it frees disk space, rarely and for good.
+        Json::obj([
+            ("id", Json::str(prune_local::ID)),
+            ("title", Json::str("Clear Local Fallback Caches")),
+            ("touches_removable_volume", Json::Bool(true)),
         ]),
     ])
 }
@@ -135,6 +149,10 @@ fn checked(ctx: &Ctx<'_>, action: &str, confirm: Option<&str>, progress: &dyn Fn
         switch_force::ID => {
             let claimed = confirm.and_then(|t| token::take(ctx, t, action));
             switch_force::run(ctx, claimed.as_ref(), progress)
+        }
+        prune_local::ID => {
+            let claimed = confirm.and_then(|t| token::take(ctx, t, action));
+            prune_local::run(ctx, claimed.as_ref(), progress)
         }
         _ => confirm
             .and_then(|t| token::take(ctx, t, action))

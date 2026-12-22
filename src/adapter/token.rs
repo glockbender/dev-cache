@@ -29,6 +29,8 @@ pub(super) struct Shown {
 pub(super) struct Claimed {
     pub expires_at: i64,
     pub holders: Vec<Shown>,
+    /// The tool folders a question about deleting them named.
+    pub tools: Vec<String>,
 }
 
 impl Shown {
@@ -55,6 +57,27 @@ impl Shown {
 /// # Errors
 /// When no random bytes can be read, or the file cannot be written.
 pub(super) fn issue(ctx: &Ctx<'_>, command: &str, holders: &[Holding]) -> Result<(String, i64)> {
+    store(ctx, command, holders, &[])
+}
+
+/// [`issue`] for a question about deleting the tool folders `tools`.
+///
+/// # Errors
+/// As [`issue`].
+pub(super) fn issue_for_tools(
+    ctx: &Ctx<'_>,
+    command: &str,
+    tools: &[&str],
+) -> Result<(String, i64)> {
+    store(ctx, command, &[], tools)
+}
+
+fn store(
+    ctx: &Ctx<'_>,
+    command: &str,
+    holders: &[Holding],
+    tools: &[&str],
+) -> Result<(String, i64)> {
     let now = secs(ctx.sys.now());
     forget_expired(ctx, now);
     let token = random_hex()?;
@@ -71,6 +94,10 @@ pub(super) fn issue(ctx: &Ctx<'_>, command: &str, holders: &[Holding]) -> Result
         ("command", Json::str(command)),
         ("expires_at", Json::Int(expires_at)),
         ("holders", Json::Arr(shown.collect())),
+        (
+            "tools",
+            Json::Arr(tools.iter().map(|&t| Json::str(t)).collect()),
+        ),
     ]);
     let dir = ctx.paths.state_dir().join("confirm");
     let file = dir.join(&token);
@@ -106,9 +133,18 @@ pub(super) fn take(ctx: &Ctx<'_>, token: &str, command: &str) -> Option<Claimed>
         .iter()
         .map(Shown::from_json)
         .collect::<Option<_>>()?;
+    // Tokens of an older dev-cache name no tools.
+    let tools = doc
+        .get("tools")
+        .and_then(Json::as_array)
+        .unwrap_or_default()
+        .iter()
+        .map(|t| t.as_str().map(str::to_owned))
+        .collect::<Option<_>>()?;
     Some(Claimed {
         expires_at,
         holders,
+        tools,
     })
 }
 

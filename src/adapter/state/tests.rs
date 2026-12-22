@@ -177,6 +177,11 @@ fn nothing_is_written_until_set_up_and_removing_it_twice_is_fine() {
                 ("id", Json::str("switch-force")),
                 ("enabled", Json::Bool(true))
             ]),
+            Json::obj([
+                ("id", Json::str("prune-local")),
+                ("enabled", Json::Bool(false)),
+                ("reason", Json::str("The caches are not on the disk")),
+            ]),
         ])
     );
     remove(&w.ctx(&RealFs));
@@ -1072,20 +1077,23 @@ fn moving_the_caches_is_offered_off_the_disk_and_clearing_the_local_folder_on_it
         reason(&w, "switch-force").as_deref(),
         Some("The caches are on the disk")
     );
+    assert_eq!(reason(&w, "prune-local"), None);
     w.run(T0, Volume::Absent);
     assert_eq!(
         reason(&w, "switch-force").as_deref(),
         Some("The disk is not attached")
     );
-    w.run(T0, Volume::NoAccess { mount: w.mount() });
     assert_eq!(
-        reason(&w, "switch-force").as_deref(),
-        Some("Disk access is needed")
+        reason(&w, "prune-local").as_deref(),
+        Some("The caches are not on the disk")
     );
+    w.run(T0, Volume::NoAccess { mount: w.mount() });
+    for id in ["switch-force", "prune-local"] {
+        assert_eq!(reason(&w, id).as_deref(), Some("Disk access is needed"));
+    }
     w.run(T0, w.ready());
     w.run(T0, Volume::Denied { mount: w.mount() });
-    assert_eq!(
-        reason(&w, "switch-force").as_deref(),
-        Some("macOS denies disk access")
-    );
+    for id in ["switch-force", "prune-local"] {
+        assert_eq!(reason(&w, id).as_deref(), Some("macOS denies disk access"));
+    }
 }

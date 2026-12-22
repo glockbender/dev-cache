@@ -259,7 +259,12 @@ fn in_use(ctx: &Ctx<'_>, names: &[&str]) -> Held {
 /// `running`, any other as `lsof` finds it under one of `looked`. One no
 /// longer running, or whose hold is not found, is left out. Nothing is
 /// stopped for these: none is `stoppable`.
-fn holdings(ctx: &Ctx<'_>, names: &[&str], procs: &[Proc], looked: &[PathBuf]) -> Vec<Holding> {
+pub(crate) fn holdings(
+    ctx: &Ctx<'_>,
+    names: &[&str],
+    procs: &[Proc],
+    looked: &[PathBuf],
+) -> Vec<Holding> {
     let tool = |p: &Proc| names.contains(&p.name.as_str());
     let table = ctx.sys.process_table().unwrap_or_else(|e| {
         ctx.log(&format!("held by: {e}"));
@@ -416,22 +421,27 @@ fn actions(ctx: &Ctx<'_>, link: Option<&Path>, ev: &Events) -> Json {
     } else {
         None
     };
-    let eject_off = if access_off.is_some() {
+    // Off for what keeps an action from the volume, a missing disk aside.
+    let reached_off = if access_off.is_some() {
         access_off
     } else if ev.hang.is_some() {
         Some("The disk does not answer")
     } else if situation == Some("denied") {
         Some("macOS denies disk access")
-    } else if link.is_some_and(|l| ctx.paths.mount_of(l).is_some()) {
-        None
-    } else if situation == Some("absent") {
-        Some("The disk is not attached")
     } else {
         None
     };
     let on_volume = link.is_some_and(|l| ctx.paths.mount_of(l).is_some());
+    let eject_off = match reached_off {
+        None if !on_volume && situation == Some("absent") => Some("The disk is not attached"),
+        off => off,
+    };
     let switch_off = match eject_off {
         None if on_volume => Some("The caches are on the disk"),
+        off => off,
+    };
+    let prune_off = match reached_off {
+        None if !on_volume => Some("The caches are not on the disk"),
         off => off,
     };
     let entry = |id: &str, off: Option<&str>| {
@@ -449,6 +459,7 @@ fn actions(ctx: &Ctx<'_>, link: Option<&Path>, ev: &Events) -> Json {
         entry("eject-force", eject_off),
         entry("doctor", access_off),
         entry("switch-force", switch_off),
+        entry("prune-local", prune_off),
     ])
 }
 

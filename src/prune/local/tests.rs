@@ -728,3 +728,172 @@ fn a_local_folder_swapped_for_a_link_while_asked_is_not_followed() {
     assert!(err.message().contains("is not a folder"), "{err}");
     assert!(elsewhere.join("go-build/00/z").exists());
 }
+
+/// Keeps each version of Agent Watch's state file as it is written, and,
+/// with `sys`, cancels once it removed its first file.
+struct Watched<'a> {
+    file: PathBuf,
+    seen: &'a RefCell<Vec<Json>>,
+    sys: Option<&'a FakeSys>,
+}
+
+impl Watched<'_> {
+    fn removed(&self) {
+        if let Some(sys) = self.sys
+            && sys.cancel_from.get().is_none()
+        {
+            sys.cancel_from.set(Some(sys.cancel_looks.get() + 1));
+        }
+    }
+}
+
+impl Fs for Watched<'_> {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        RealFs.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        if path == self.file {
+            let text = String::from_utf8_lossy(data);
+            self.seen.borrow_mut().push(Json::parse(&text).unwrap());
+        }
+        RealFs.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        RealFs.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        RealFs.remove_file(path)?;
+        self.removed();
+        Ok(())
+    }
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        RealFs.remove_dir_all(path)?;
+        self.removed();
+        Ok(())
+    }
+}
+
+/// The `last_action` of each version written.
+fn actions(seen: &RefCell<Vec<Json>>) -> Vec<Json> {
+    seen.borrow()
+        .iter()
+        .map(|doc| doc.get("last_action").unwrap().clone())
+        .collect()
+}
+
+#[test]
+fn agent_watch_records_a_prune_whoever_runs_it_at_its_start_and_end() {
+    let w = World::new();
+    w.state.save(&RealFs, &w.paths).unwrap();
+    let seen = RefCell::new(Vec::new());
+    let fs = Watched {
+        file: w.paths.adapter_state_file(),
+        seen: &seen,
+        sys: None,
+    };
+    let ctx = w.ctx_with(&fs);
+    // Neither a dry run nor a no is an action.
+    for (dry_run, answer) in [(true, true), (false, false)] {
+        let asked = Cell::new(0);
+        prune(
+            &ctx,
+            &w.state,
+            &|| w.ready(),
+            dry_run,
+            &answering(answer, &asked),
+        )
+        .unwrap();
+    }
+    assert!(seen.borrow().is_empty(), "{:?}", seen.borrow());
+    let asked = Cell::new(0);
+    let l = prune(
+        &ctx,
+        &w.state,
+        &|| w.ready(),
+        false,
+        &answering(true, &asked),
+    )
+    .unwrap();
+    assert!(l.complete(), "{l:?}");
+    let written = actions(&seen);
+    assert_eq!(written.len(), 2, "{written:?}");
+    assert_eq!(written[0].get("id").and_then(Json::as_str), Some(ACTION));
+    assert_eq!(written[0].get("ended_at"), None);
+    let end = &written[1];
+    assert_eq!(end.get("outcome").and_then(Json::as_str), Some("done"));
+    assert_eq!(end.get("started_at"), written[0].get("started_at"));
+    let text = end.get("text").and_then(Json::as_str).unwrap();
+    assert!(text.ends_with("the tool folders stay"), "{text}");
+    // What starts while the person reads the list ends it refused.
+    let starting = |_: &[Size]| -> Result<bool> {
+        w.go_started_at(9, w.flipped() - 1);
+        Ok(true)
+    };
+    prune(&ctx, &w.state, &|| w.ready(), false, &starting).unwrap();
+    let written = actions(&seen);
+    let end = written.last().unwrap();
+    assert_eq!(end.get("outcome").and_then(Json::as_str), Some("refused"));
+}
+
+#[test]
+fn a_cancel_keeps_what_was_deleted_and_removes_nothing_after_it() {
+    let w = World::new();
+    w.state.save(&RealFs, &w.paths).unwrap();
+    let local = w.paths.local_target();
+    // A second file beside each tool's first: one unit is left in each.
+    fs::write(local.join("cargo-build/ab/cdef/lib2.rlib"), "x").unwrap();
+    fs::write(local.join("go-build/00/b"), "x").unwrap();
+    let seen = RefCell::new(Vec::new());
+    let fs = Watched {
+        file: w.paths.adapter_state_file(),
+        seen: &seen,
+        sys: Some(&w.sys),
+    };
+    let ctx = w.ctx_with(&fs);
+    let l = locked(&ctx, &w.state, &["go-build", "cargo-build"]).unwrap();
+    assert!(l.cancelled, "{l:?}");
+    assert!(!l.complete());
+    assert_eq!(outcome(&l), "cancelled");
+    // Cargo's folder comes first: its first file went, and only that.
+    assert!(!local.join("cargo-build/ab/cdef/lib.rlib").exists());
+    assert!(local.join("cargo-build/ab/cdef/lib2.rlib").exists());
+    assert!(local.join("go-build/00/a").exists());
+    assert!(local.join("go-build/00/b").exists());
+    // Folders it stopped in are not removed, and are no failure.
+    assert!(l.failed.is_empty(), "{:?}", l.failed);
+    // What was freed is not measured once cancelled.
+    assert!(l.sizes.iter().all(|s| s.freed.is_none()), "{:?}", l.sizes);
+    let lines = l.lines();
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some(
+            format!(
+                "cancelled: 0 B freed in {}; what was not deleted stays",
+                local.display()
+            )
+            .as_str()
+        ),
+        "{lines:?}"
+    );
+    let end = actions(&seen).pop().unwrap();
+    assert_eq!(end.get("outcome").and_then(Json::as_str), Some("cancelled"));
+}
+
+#[test]
+fn a_cancel_during_the_size_walk_reads_no_more_folders_and_deletes_nothing() {
+    let w = World::new();
+    w.sys.cancel_from.set(Some(1));
+    let l = locked(&w.ctx(), &w.state, &["go-build", "cargo-build"]).unwrap();
+    assert!(l.cancelled, "{l:?}");
+    assert!(w.untouched());
+    // Only the tool folders themselves were looked at.
+    let cargo = l.sizes.iter().find(|s| s.tool == "cargo-build").unwrap();
+    assert!(cargo.bytes < 50_000, "{cargo:?}");
+    // No `lsof` to wait for.
+    assert_eq!(w.sys.lsof_runs.get(), 0);
+    assert!(
+        !l.lines().iter().any(|x| x.starts_with("cargo-build")),
+        "{:?}",
+        l.lines()
+    );
+}

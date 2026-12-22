@@ -318,8 +318,16 @@ pub fn plist_text(exe: &Path, paths: &Paths, watch: &[PathBuf]) -> String {
 /// When writing or `launchctl` fails.
 pub fn install(ctx: &Ctx<'_>) -> Result<bool> {
     if stopped(ctx) {
+        // Another copy's `stop` whose bootout did not end left its job
+        // loaded until logout: every other command would refuse it.
+        let theirs =
+            ctx.sys.agent_loaded()? && ctx.sys.agent_program().is_some_and(|p| is_other(ctx, &p));
+        if theirs {
+            ctx.sys.agent_unload()?;
+            ctx.log("unloaded the job another copy's stop left loaded");
+        }
         if stopped_program(ctx).as_deref() == Some(ctx.exe.as_path()) {
-            return Ok(false);
+            return Ok(theirs);
         }
         record_stop(ctx)?;
         ctx.log("the stopped LaunchAgent is now this copy's");
@@ -808,6 +816,27 @@ mod tests {
         assert_eq!(other_copy(&ctx), None);
         assert!(sys.loaded.get());
         assert!(!install(&ctx).unwrap(), "nothing more to do");
+    }
+
+    #[test]
+    fn install_unloads_the_job_another_copy_s_stop_left_loaded() {
+        let dir = TempDir::new();
+        let (paths, sys) = setup(&dir);
+        let ours = ctx(&paths, &sys);
+        let theirs = Ctx {
+            exe: PathBuf::from("/other/dev-cache"),
+            ..ctx(&paths, &sys)
+        };
+        install(&theirs).unwrap();
+        assert!(stop(&theirs).unwrap());
+        // Its bootout did not end: the job stays loaded until logout.
+        sys.loaded.set(true);
+        *sys.agent_program.borrow_mut() = Some("/other/dev-cache".into());
+        assert_eq!(other_copy(&ours), Some(PathBuf::from("/other/dev-cache")));
+        assert!(install(&ours).unwrap());
+        assert_eq!(other_copy(&ours), None);
+        assert!(stopped(&ours) && !sys.loaded.get());
+        assert!(!install(&ours).unwrap(), "nothing more to do");
     }
 
     #[test]

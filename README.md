@@ -75,6 +75,34 @@ eject, or does not answer. The latest events are in
 `~/Library/Application Support/dev-cache/events.json`; `dev-cache status`
 shows the last detach without eject.
 
+### Agent Watch
+
+Agent Watch, a menu bar app, runs dev-cache as
+`dev-cache adapter <command> --json --contract 1`. Each command prints JSON
+lines and ends with a result; DESIGN.md describes them. Besides `describe`,
+`status`, `run`, `grant-access` and `cancel`, these change the setup:
+
+- `setup --answers <file>` does what `dev-cache init` does, with the caches
+  and the volume name Agent Watch asked for. Before it takes an unmarked
+  volume, or moves the LaunchAgent from another installed copy, it asks: the
+  result carries a token to give back with `--confirm`. While the disk is
+  attached and access to removable volumes is not allowed, it refuses:
+  `grant-access` comes first.
+- `repair` does what `dev-cache doctor --fix` does, and `uninstall` what
+  `dev-cache uninstall` does.
+- `stop` unloads the LaunchAgent and removes its property list, so
+  `~/dev-cache` stops following the disk. It stays stopped through `init`,
+  `doctor --fix`, `setup`, `repair` and new logins, until `start`;
+  `doctor` shows a warning. Run `dev-cache eject` before you unplug a disk
+  that the link still points to.
+- `start` loads the LaunchAgent again, or starts a run when it is loaded.
+
+Each waits up to 10 s for another dev-cache command to finish, then ends
+`busy`. The program carries an `Info.plist` in its `__TEXT,__info_plist`
+section: its identifier, its version and the contract versions it speaks.
+Agent Watch reads it without running the program, and `codesign` binds it
+into the signature.
+
 ### Signing identity
 
 Once per Mac, create a self-signed code-signing certificate in your login
@@ -193,8 +221,11 @@ and `brew install shellcheck`.
 - `tests/host.rs` runs the real binary against APFS sparse images made with
   `hdiutil`, inside a temporary `HOME`. `DEV_CACHE_VOLUMES_DIR` moves
   `/Volumes` and `DEV_CACHE_SANDBOX` keeps `launchctl` and process lookups in
-  a folder, so these tests never touch the real account. They are part of
-  `make check`.
+  a folder, so these tests never touch the real account; with
+  `AGENT_WATCH_ADAPTER_SANDBOX` they run the adapter's commands as Agent
+  Watch runs them. They are part of `make check`.
+- `tests/info_plist.rs` reads the `Info.plist` back from the built program
+  with `otool`, and `tests/install.sh` checks that the signature binds it.
 - `tests/sparse-copy.sh` checks `scripts/sparse-copy.py` on a small sparse
   folder; it is part of `make check`.
 - `make vm-test` (`scripts/vm-test.sh`) clones a tart VM, runs

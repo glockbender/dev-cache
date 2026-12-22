@@ -73,7 +73,10 @@ commands wait or say that it is busy), a notification says that macOS may be wai
 the disk or the system does not answer (a busy or restarting system service
 does this too), and the link moves back without a recovery once the volume
 answers. A command that was running then stops with an error; run it again
-once the volume answers. `dev-cache doctor` warns when the program the
+once the volume answers. When a recorded answer keeps the LaunchAgent off the
+disk (access still needed, refused, or given to a dev-cache signed otherwise),
+`dev-cache status` and `dev-cache doctor` say so, with the command that asks
+again. `dev-cache doctor` also warns when the program the
 LaunchAgent runs is signed ad hoc, when an agent run has lasted over a
 minute, and when the volume does not answer.
 

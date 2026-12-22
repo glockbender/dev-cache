@@ -120,6 +120,31 @@ security find-identity -p codesigning   # lists "dev-cache local signing"
   certificate to be trusted, and `make install` looks it up without `-v`.
 - Another name works too: `make install SIGN_IDENTITY="<name or SHA-1>"`.
 
+### Agent Watch actions
+
+Agent Watch, a menu bar app, runs `dev-cache adapter run <action> --json
+--contract 1`. Besides `eject`, `eject-force` and `doctor`, two actions ask
+first: run without `--confirm`, each changes nothing and ends with a question
+and a token; run again with `--confirm <token>` within 2 minutes, it acts.
+
+- `switch-force` ("Move Caches to Disk Now") does what `dev-cache switch
+  --force` does. The question names the Cargo and Swift builds and tart VMs
+  it would stop; with the token it stops only those and moves the link. Go,
+  Hugging Face and files open in the local folder never hold it.
+- `prune-local` ("Clear Local Fallback Caches", not in the menu) does what
+  `dev-cache prune --local` does, and only while `~/dev-cache` points to the
+  disk. The question lists each tool's size; with the token it deletes for
+  good the folders it measured. Files open in `~/.dev-cache-local`, or a
+  tool that started before the link last moved, keep it from deleting
+  anything: it stops no process.
+
+While `eject` or a confirmed `eject-force` waits, it prints a `holders` line
+each time the list of what it waits for changes. Every line, and Agent
+Watch's state file, stays within the contract's 64 KB. `adapter cancel`
+stops either action between steps: a forced switch before its next round of
+stopping, a prune before its next file, keeping what it deleted. Both are
+recorded as Agent Watch's last action, also when run from the terminal.
+
 ### Moving tart VMs
 
 tart keeps every VM in one `TART_HOME`, and a clone shares blocks with its

@@ -852,6 +852,90 @@ else
     fi
 fi
 
+# 7h. Agent Watch's switch-force over a Cargo build, set up as 7d: the
+#     question names the build and changes nothing; with the token the build
+#     is stopped and the link moves, the Go command left running.
+dc eject >/dev/null 2>&1
+detach
+(cd "$work/sleeper" && exec go run .) >/dev/null 2>&1 &
+go_job=$!
+sleep 1
+attach "$work/main"
+wait_for 30 deferred >/dev/null
+rs_value 7
+set -m
+zcargo >/dev/null 2>&1 &
+cargo_job=$!
+set +m
+for _ in $(seq 1 600); do
+    pgrep -f 'rustc.*--crate-name a ' >/dev/null && break
+    sleep 0.1
+done
+aw_run switch-force >"$work/switch-ask.jsonl" 2>&1
+code=$?
+token=$(grep -o '"token":"[0-9a-f]*"' "$work/switch-ask.jsonl" | cut -d'"' -f4)
+if ((code == 0)) && grep -q '"outcome":"needs_confirmation"' "$work/switch-ask.jsonl" &&
+    grep -q '"name":"cargo"' "$work/switch-ask.jsonl" && [[ -n $token ]] &&
+    link_is "$local_target" && pgrep -f 'rustc.*--crate-name a ' >/dev/null; then
+    pass "adapter run switch-force asks first, naming the Cargo build, and changes nothing"
+else
+    fail "adapter run switch-force, asking" "code $code, link $(link): $(cat "$work/switch-ask.jsonl")"
+fi
+aw_run switch-force --confirm "${token:-none}" >"$work/switch-forced.jsonl" 2>&1
+code=$?
+wait "$cargo_job"
+cargo_exit=$?
+if ((code == 0)) && grep '"type":"result"' "$work/switch-forced.jsonl" | grep -q '"outcome":"done"' &&
+    link_is "$external" && ((cargo_exit != 0)) && kill -0 "$go_job" 2>/dev/null &&
+    [[ $(aw last_action.id) == switch-force && $(aw last_action.outcome) == "done" ]]; then
+    pass "adapter run switch-force with its token stops the build and moves the link (build exit $cargo_exit)"
+else
+    fail "adapter run switch-force, confirmed" "code $code, build exit $cargo_exit, link $(link), go $(kill -0 "$go_job" 2>&1 && echo alive), last action $(aw last_action.id) $(aw last_action.outcome): $(cat "$work/switch-forced.jsonl")"
+fi
+wait "$go_job"
+
+# 7i. Agent Watch's prune-local, the link on the volume: a file open in the
+#     local folder refuses it, naming its holder and stopping none; then it
+#     asks with each tool's size, changing nothing, and with the token
+#     empties the local tool folders and keeps them.
+mkdir -p "$local_target/go-build/zz"
+echo x >"$local_target/go-build/zz/f"
+(exec 3>"$local_target/go-build/held"; exec sleep 300) &
+holder=$!
+sleep 1
+aw_run prune-local >"$work/prune-held.jsonl" 2>&1
+code=$?
+if ((code == 1)) && tail -1 "$work/prune-held.jsonl" | grep -q '"code":"held"' &&
+    grep -q "\"pid\":$holder," "$work/prune-held.jsonl" &&
+    ! grep -q '"stoppable":true' "$work/prune-held.jsonl" &&
+    kill -0 "$holder" 2>/dev/null && [[ -e $local_target/go-build/zz/f ]]; then
+    pass "adapter run prune-local names what has a file open in the local folder and stops none"
+else
+    fail "adapter run prune-local with an open file" "code $code: $(cat "$work/prune-held.jsonl")"
+fi
+kill "$holder" 2>/dev/null
+wait "$holder" 2>/dev/null
+aw_run prune-local >"$work/prune-ask.jsonl" 2>&1
+code=$?
+token=$(grep -o '"token":"[0-9a-f]*"' "$work/prune-ask.jsonl" | cut -d'"' -f4)
+if ((code == 0)) && grep -q '"outcome":"needs_confirmation"' "$work/prune-ask.jsonl" &&
+    grep -q '"text":"go-build: ' "$work/prune-ask.jsonl" && [[ -n $token ]] &&
+    [[ -e $local_target/go-build/zz/f ]]; then
+    pass "adapter run prune-local asks with each tool's size and deletes nothing"
+else
+    fail "adapter run prune-local, asking" "code $code: $(cat "$work/prune-ask.jsonl")"
+fi
+aw_run prune-local --confirm "${token:-none}" >"$work/prune-done.jsonl" 2>&1
+code=$?
+if ((code == 0)) && grep '"type":"result"' "$work/prune-done.jsonl" | grep -q '"outcome":"done"' &&
+    [[ -d $local_target/go-build && -z $(ls -A "$local_target/go-build") ]] &&
+    link_is "$external" && [[ -n $(ls -A "$external/go-build") ]] &&
+    [[ $(aw last_action.id) == prune-local && $(aw last_action.outcome) == "done" ]]; then
+    pass "adapter run prune-local with its token empties the local tool folders and keeps them"
+else
+    fail "adapter run prune-local, confirmed" "code $code, link $(link), last action $(aw last_action.id) $(aw last_action.outcome): $(cat "$work/prune-done.jsonl"); $(ls -A "$local_target"/*)"
+fi
+
 # rollback <label>: uninstall, then compare with the state before any test.
 # A leftover here is recorded as "previous" by the next init, so check every
 # uninstall, not only the last one.

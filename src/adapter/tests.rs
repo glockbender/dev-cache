@@ -281,7 +281,16 @@ fn describe_names_the_programs_it_found_by_their_files() {
     // What `run` does, with the ids Agent Watch accepts.
     let actions = d.get("actions").unwrap().as_array().unwrap();
     let ids: Vec<&str> = actions.iter().filter_map(|a| field(a, "id")).collect();
-    assert_eq!(ids, ["eject", "eject-force", "doctor", "switch-force"]);
+    assert_eq!(
+        ids,
+        [
+            "eject",
+            "eject-force",
+            "doctor",
+            "switch-force",
+            "prune-local"
+        ]
+    );
     for a in actions {
         let id = field(a, "id").unwrap();
         assert!(
@@ -310,6 +319,10 @@ fn describe_names_the_programs_it_found_by_their_files() {
         Some(&Json::Bool(true))
     );
     assert_eq!(actions[3].get("deferrable"), None);
+    // Clearing the local folder stops nothing, and stays out of the menu.
+    assert_eq!(actions[4].get("menu"), None);
+    assert_eq!(actions[4].get("may_stop_processes"), None);
+    assert_eq!(actions[4].get("deferrable"), None);
     // The access step `grant-access` takes; no setup step until dev-cache
     // backs one. The hook is optional, and left out.
     let access = d.get("access").unwrap();

@@ -547,12 +547,12 @@ fn init_records_the_uuid_of_the_disk_it_marks_and_forgets_another_volume_s() {
         .borrow_mut()
         .insert(mount.clone(), "U".to_owned());
     let on = Mounted(mount.clone());
-    let adopt = InitOptions {
-        adopt_volume: true,
+    let yes_to = |uuid: &str| InitOptions {
+        adopt: Adopt::Asked(uuid.to_owned()),
         ..InitOptions::default()
     };
     let uuid = || State::load(&RealFs, &w.paths).unwrap().unwrap().volume_uuid;
-    init(&w.ctx(&on), &adopt).unwrap();
+    init(&w.ctx(&on), &yes_to("U")).unwrap();
     assert_eq!(uuid().as_deref(), Some("U"));
     // Reformatted under the same name: no marker, another UUID. The disk
     // marked now is the volume; the old UUID would make it foreign.
@@ -561,8 +561,20 @@ fn init_records_the_uuid_of_the_disk_it_marks_and_forgets_another_volume_s() {
         .uuids
         .borrow_mut()
         .insert(mount.clone(), "V".to_owned());
-    let report = init(&w.ctx(&on), &adopt).unwrap();
+    // A yes to the disk it was before the swap marks nothing.
+    let report = init(&w.ctx(&on), &yes_to("U")).unwrap();
+    assert!(!report.marked && !mount.join(MARKER_NAME).exists());
+    assert_eq!(
+        report.left_unmarked,
+        Some(LeftUnmarked::Changed {
+            asked: "U".to_owned(),
+            now: "V".to_owned()
+        })
+    );
+    assert_eq!(uuid().as_deref(), Some("U"));
+    let report = init(&w.ctx(&on), &yes_to("V")).unwrap();
     assert!(report.marked && matches!(report.volume, Volume::Ready { .. }));
+    assert_eq!(report.left_unmarked, None);
     assert_eq!(uuid().as_deref(), Some("V"));
     assert_eq!(
         fs::read_link(w.paths.link()).unwrap(),

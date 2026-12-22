@@ -869,3 +869,104 @@ fn init_marks_the_disk_recorded_again_when_its_marker_is_lost() {
         Some("U")
     );
 }
+
+#[test]
+fn init_yes_decides_under_the_lock_about_a_disk_changed_while_it_waits() {
+    use crate::testutil::{Mounted, OnSleep};
+    let w = World::new();
+    let mount = w.paths.volumes_dir().join("devcache");
+    std::fs::create_dir_all(&mount).unwrap();
+    w.sys
+        .uuids
+        .borrow_mut()
+        .insert(mount.clone(), "U".to_owned());
+    let on = Mounted(mount.clone());
+    let ctx = Ctx { fs: &on, ..w.ctx() };
+    let uuid = || State::load(&RealFs, &w.paths).unwrap().unwrap().volume_uuid;
+    let marker = mount.join(crate::paths::MARKER_NAME);
+    execute(&ctx, &parsed("init --yes"), &Script::new(false, &[])).unwrap();
+    // The disk recorded loses its marker, which `--yes` would put back; but
+    // while `init` waits for the lock another holds, an unrelated disk of
+    // the name takes its place.
+    std::fs::remove_file(&marker).unwrap();
+    let held = lock::acquire(&w.paths, &w.sys, Duration::ZERO).unwrap();
+    let swapped = mount.clone();
+    *w.sys.on_sleep.borrow_mut() = Some(OnSleep(Box::new(move |sys| {
+        sys.uuids.borrow_mut().insert(swapped, "V".to_owned());
+        drop(held);
+    })));
+    let r = execute(&ctx, &parsed("init --yes"), &Script::new(false, &[])).unwrap();
+    assert!(w.sys.on_sleep.borrow().is_none(), "it waited");
+    assert!(!marker.exists(), "{:?}", r.lines);
+    assert_eq!(uuid().as_deref(), Some("U"));
+    assert!(
+        r.lines
+            .iter()
+            .any(|l| l.contains("a disk was set up under this name before (UUID U)")),
+        "{:?}",
+        r.lines
+    );
+    // The disk stays, and another UUID is recorded while it waits: the note
+    // names that one.
+    w.sys.uuids.borrow_mut().insert(mount, "U".to_owned());
+    let held = lock::acquire(&w.paths, &w.sys, Duration::ZERO).unwrap();
+    let paths = w.paths.clone();
+    *w.sys.on_sleep.borrow_mut() = Some(OnSleep(Box::new(move |_| {
+        let mut state = State::load(&RealFs, &paths).unwrap().unwrap();
+        state.volume_uuid = Some("W".to_owned());
+        state.save(&RealFs, &paths).unwrap();
+        drop(held);
+    })));
+    let r = execute(&ctx, &parsed("init --yes"), &Script::new(false, &[])).unwrap();
+    assert!(w.sys.on_sleep.borrow().is_none(), "it waited");
+    assert!(!marker.exists(), "{:?}", r.lines);
+    assert_eq!(uuid().as_deref(), Some("W"));
+    assert!(
+        r.lines.iter().any(|l| l.contains("(UUID W)")),
+        "{:?}",
+        r.lines
+    );
+}
+
+#[test]
+fn init_yes_says_a_disk_whose_uuid_cannot_be_read_cannot_be_used() {
+    use crate::testutil::Mounted;
+    let w = World::new();
+    let mount = w.paths.volumes_dir().join("devcache");
+    std::fs::create_dir_all(&mount).unwrap();
+    w.sys
+        .uuids
+        .borrow_mut()
+        .insert(mount.clone(), "U".to_owned());
+    let on = Mounted(mount.clone());
+    let ctx = Ctx { fs: &on, ..w.ctx() };
+    let marker = mount.join(crate::paths::MARKER_NAME);
+    execute(&ctx, &parsed("init --yes"), &Script::new(false, &[])).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    w.sys.uuids.borrow_mut().remove(&mount);
+    let r = execute(&ctx, &parsed("init --yes --json"), &Script::new(false, &[])).unwrap();
+    assert!(!marker.exists());
+    assert_eq!(
+        State::load(&RealFs, &w.paths)
+            .unwrap()
+            .unwrap()
+            .volume_uuid
+            .as_deref(),
+        Some("U")
+    );
+    let said = format!("{:?}{:?}", r.lines, r.json);
+    assert!(
+        said.contains("was left unmarked: its UUID cannot be read (no uuid)")
+            && !said.contains("without --yes")
+            && !said.contains("to adopt it"),
+        "{said}"
+    );
+    let detail = r.json.get("volume").unwrap().get("detail").unwrap();
+    assert!(
+        detail
+            .as_str()
+            .unwrap()
+            .contains("until `diskutil info` shows its Volume UUID"),
+        "{detail:?}"
+    );
+}

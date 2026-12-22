@@ -766,6 +766,40 @@ fn a_setup_cancelled_as_a_step_before_its_save_fails_says_to_set_up_again() {
     assert!(seen >= 1);
 }
 
+#[test]
+fn a_cache_asked_for_again_while_restoring_is_set_up_by_repair() {
+    let mut cancelled = 0;
+    for looks in 1..5 {
+        let w = World::new();
+        let sys = w.sys();
+        assert_eq!(ended(&w.setup(&["go-build", "uv"], &RealFs, &sys)), DONE);
+        // A disable of uv cut off before it restored anything.
+        let mut state = w.state().unwrap();
+        state.tools.get_mut("uv").unwrap().status = Status::Restoring;
+        state.save(&RealFs, &w.paths()).unwrap();
+        let sys = w.sys();
+        sys.cancel_from.set(Some(looks));
+        let out = w.setup(&["go-build", "uv"], &RealFs, &sys);
+        if ended(&out).1 != "cancelled" || !text(&out).contains("Repair") {
+            continue;
+        }
+        cancelled += 1;
+        let out = w.run(&["repair"], &RealFs, &w.sys());
+        assert_eq!(ended(&out), DONE, "{looks}: {:?}", out.lines);
+        let state = w.state().unwrap();
+        assert_eq!(
+            state.tools.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["go-build", "uv"],
+            "{looks}"
+        );
+        assert!(
+            state.tools.values().all(|r| r.status == Status::Enabled),
+            "{looks}"
+        );
+    }
+    assert!(cancelled >= 1);
+}
+
 /// A setup to interrupt: what it starts from and what it ends with.
 struct Sweep {
     /// Sets up what comes before, and gives the volume the setup takes

@@ -844,6 +844,12 @@ fn steps(
     for tool in wanted {
         if ops::add_previous(ctx, &mut state, tool)? {
             added.push(tool);
+        } else if let Some(record) = state.tools.get_mut(tool.id) {
+            // Asked for again after a disable was cut off: Repair would
+            // finish restoring it.
+            if record.status == Status::Restoring {
+                record.status = Status::Applying;
+            }
         }
     }
     for id in &unwanted {

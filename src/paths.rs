@@ -10,6 +10,30 @@ use crate::tools::Tool;
 
 /// Default name of the external APFS volume.
 pub const DEFAULT_VOLUME_NAME: &str = "devcache";
+
+/// Why `name` cannot be the volume's name: it becomes one part of a path
+/// under the volumes folder, and an argument of the access probe job.
+///
+/// # Errors
+/// What is wrong with it, for people.
+pub fn check_volume_name(name: &str) -> std::result::Result<(), String> {
+    if name.is_empty() {
+        return Err("it is empty".to_owned());
+    }
+    if name.len() > 255 {
+        return Err("it is longer than 255 bytes".to_owned());
+    }
+    if name == "." || name == ".." {
+        return Err(format!("it cannot be `{name}`"));
+    }
+    if let Some(c) = name
+        .chars()
+        .find(|&c| c == '/' || c == ':' || c.is_control())
+    {
+        return Err(format!("it cannot contain {c:?}"));
+    }
+    Ok(())
+}
 /// Label of the LaunchAgent.
 pub const AGENT_LABEL: &str = "io.github.glockbender.dev-cache";
 /// Name of the marker file at the root of the external volume.
@@ -162,6 +186,25 @@ impl Paths {
         self.home.join(".dev-cache.lock")
     }
 
+    /// Beside the lock: who holds it (see [`crate::lock::Holder`]).
+    #[must_use]
+    pub fn lock_holder_file(&self) -> PathBuf {
+        self.home.join(".dev-cache.lock.holder")
+    }
+
+    /// The mark `adapter cancel` leaves for the dev-cache process `pid`,
+    /// started at `started_at` (seconds since 1970, as `ps` gives it).
+    #[must_use]
+    pub fn cancel_mark(&self, pid: u32, started_at: i64) -> PathBuf {
+        self.cancel_dir().join(format!("{pid}-{started_at}"))
+    }
+
+    /// Where the marks of [`Paths::cancel_mark`] are.
+    #[must_use]
+    pub fn cancel_dir(&self) -> PathBuf {
+        self.state_dir().join("cancel")
+    }
+
     /// The folder holding the state file.
     #[must_use]
     pub fn state_dir(&self) -> PathBuf {
@@ -285,6 +328,25 @@ impl Paths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_volume_name_is_one_part_of_a_path() {
+        for name in ["devcache", "Ext 1", "кэш", ".hidden", &"a".repeat(255)] {
+            assert_eq!(check_volume_name(name), Ok(()), "{name}");
+        }
+        for (name, says) in [
+            ("", "empty"),
+            (".", "`.`"),
+            ("..", "`..`"),
+            ("a/b", "'/'"),
+            ("a:b", "':'"),
+            ("a\nb", "'\\n'"),
+            (&"a".repeat(256), "255 bytes"),
+        ] {
+            let why = check_volume_name(name).unwrap_err();
+            assert!(why.contains(says), "{name:?}: {why}");
+        }
+    }
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let owned: Vec<(String, String)> = pairs

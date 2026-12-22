@@ -66,6 +66,14 @@ pub enum Volume {
         /// so it may be a leftover folder.
         mount: PathBuf,
     },
+    /// macOS refused this process a look at the volume (`EPERM`), maybe
+    /// because access was turned off in System Settings. The link stays
+    /// where it is: whether the refusal is that is not known, and a move off
+    /// the volume would cost a recovery on the way back.
+    Denied {
+        /// Mount point.
+        mount: PathBuf,
+    },
 }
 
 impl Volume {
@@ -81,6 +89,7 @@ impl Volume {
             Self::ReadOnly { .. } => "read-only",
             Self::Hung { .. } => "hung",
             Self::NoAccess { .. } => "no-access",
+            Self::Denied { .. } => "denied",
         }
     }
 
@@ -115,6 +124,12 @@ impl Volume {
                  --contract 1` while you are at the Mac",
                 mount.display()
             ),
+            Self::Denied { mount } => format!(
+                "macOS refuses dev-cache access to {} (EPERM): allow it in System Settings > \
+                 Privacy & Security > Files & Folders > dev-cache > Removable Volumes; \
+                 ~/dev-cache is left as it is",
+                mount.display()
+            ),
         }
     }
 
@@ -128,7 +143,8 @@ impl Volume {
             | Self::Foreign { mount, .. }
             | Self::ReadOnly { mount }
             | Self::Hung { mount, .. }
-            | Self::NoAccess { mount } => (Some(mount), None),
+            | Self::NoAccess { mount }
+            | Self::Denied { mount } => (Some(mount), None),
             Self::Absent => (None, None),
         };
         Json::obj([
@@ -158,10 +174,6 @@ pub fn parse_marker(text: &str) -> Option<&str> {
         .filter(|u| !u.is_empty())
 }
 
-fn is_mount_point(fs: &dyn Fs, path: &Path, parent: &Path) -> bool {
-    mount_point(fs, path, parent).unwrap_or(false)
-}
-
 /// Whether `path` is a folder on another device than `parent`: a mount
 /// point. Looks at it (`lstat`).
 ///
@@ -173,17 +185,23 @@ pub fn mount_point(fs: &dyn Fs, path: &Path, parent: &Path) -> std::io::Result<b
     Ok(m.is_dir() && m.dev() != p.dev())
 }
 
-fn is_writable(mount: &Path) -> bool {
+/// `EPERM`, what macOS gives a program it denies access to a volume.
+/// (`EACCES` is a file's own permissions; `EROFS` a read-only volume.)
+const EPERM: i32 = 1;
+
+fn denied(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(EPERM)
+}
+
+/// Whether a file can be created at `mount`'s root.
+fn writable(mount: &Path) -> std::io::Result<()> {
     let probe = mount.join(format!(".dev-cache-probe-{}", std::process::id()));
-    let created = OpenOptions::new()
+    OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&probe)
-        .is_ok();
-    if created {
-        let _ = std::fs::remove_file(&probe);
-    }
-    created
+        .open(&probe)?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
 }
 
 fn check(
@@ -193,17 +211,20 @@ fn check(
     mount: PathBuf,
     expected: Option<&str>,
 ) -> Volume {
-    if is_mount_point(fs, &mount, paths.volumes_dir()) {
-        check_marked(fs, sys, mount, expected)
-    } else {
-        Volume::NotMounted { path: mount }
+    match mount_point(fs, &mount, paths.volumes_dir()) {
+        Ok(true) => check_marked(fs, sys, mount, expected),
+        Err(e) if denied(&e) => Volume::Denied { mount },
+        _ => Volume::NotMounted { path: mount },
     }
 }
 
 /// Everything after "it is a mount point": marker, UUIDs, writability.
 fn check_marked(fs: &dyn Fs, sys: &dyn Sys, mount: PathBuf, expected: Option<&str>) -> Volume {
-    let Ok(text) = fs.read_to_string(&mount.join(MARKER_NAME)) else {
-        return Volume::Unmarked { mount };
+    let text = match fs.read_to_string(&mount.join(MARKER_NAME)) {
+        Ok(text) => text,
+        // Not "unmarked": that would take the link off the volume.
+        Err(e) if denied(&e) => return Volume::Denied { mount },
+        Err(_) => return Volume::Unmarked { mount },
     };
     let Some(marked) = parse_marker(&text).map(str::to_owned) else {
         return Volume::Foreign {
@@ -232,8 +253,10 @@ fn check_marked(fs: &dyn Fs, sys: &dyn Sys, mount: PathBuf, expected: Option<&st
             reason: format!("this is UUID {actual}, set up for {expected}"),
         };
     }
-    if !is_writable(&mount) {
-        return Volume::ReadOnly { mount };
+    match writable(&mount) {
+        Ok(()) => {}
+        Err(e) if denied(&e) => return Volume::Denied { mount },
+        Err(_) => return Volume::ReadOnly { mount },
     }
     Volume::Ready {
         mount,
@@ -318,9 +341,10 @@ pub fn unanswered_among(
 /// Checks `<name>` and `<name> N` mounts. A mount that does not answer a
 /// probe is not touched. The one `~/dev-cache` points into goes first: when
 /// it does not answer, the result is [`Volume::Hung`] at once, since builds
-/// wait on it, and when it is ready, no other mount is probed. Otherwise the
-/// first mount that is ready wins, then one that does not answer, then the
-/// first one found explains why not. The ready one is watched while the
+/// wait on it; when macOS refuses it, [`Volume::Denied`] at once, since the
+/// switch keeps the link there; and when it is ready, no other mount is
+/// probed. Otherwise the first mount that is ready wins, then one that does
+/// not answer, then the first one found explains why not. The ready one is watched while the
 /// lock is held (see [`crate::watch`]).
 #[must_use]
 pub fn probe(fs: &dyn Fs, sys: &dyn Sys, paths: &Paths, expected_uuid: Option<&str>) -> Volume {
@@ -346,6 +370,11 @@ pub fn probe(fs: &dyn Fs, sys: &dyn Sys, paths: &Paths, expected_uuid: Option<&s
             sys.test_pause("after-probe");
             return found;
         }
+        // Another mount that does not answer would lead the link to the
+        // local folder, and its probe would be left behind on every run.
+        if linked.as_ref() == Some(&mount) && matches!(found, Volume::Denied { .. }) {
+            return found;
+        }
         first.get_or_insert(found);
     }
     hung.or(first).unwrap_or(Volume::Absent)
@@ -355,7 +384,7 @@ pub fn probe(fs: &dyn Fs, sys: &dyn Sys, paths: &Paths, expected_uuid: Option<&s
 mod tests {
     use super::*;
     use crate::fs::RealFs;
-    use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
+    use crate::testutil::{FakeSys, Mounted, Steps, TempDir, test_paths};
     use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
@@ -398,35 +427,6 @@ mod tests {
             Volume::NotMounted { path: mount }
         );
         assert_eq!(sys.probes.get(), 2);
-    }
-
-    /// The real file system, where `mount` looks like a mount point.
-    struct Mounted(PathBuf);
-
-    impl Fs for Mounted {
-        fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
-            RealFs.create_dir_all(path)
-        }
-        fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
-            RealFs.write_atomic(path, data)
-        }
-        fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
-            RealFs.replace_symlink(target, link)
-        }
-        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
-            RealFs.remove_file(path)
-        }
-        fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
-            RealFs.remove_dir_all(path)
-        }
-        fn symlink_metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
-            // Another file system's folder.
-            RealFs.symlink_metadata(if path == self.0 {
-                Path::new("/dev")
-            } else {
-                path
-            })
-        }
     }
 
     #[test]
@@ -580,6 +580,104 @@ mod tests {
         std::fs::set_permissions(&mount, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    /// [`Mounted`], where macOS refuses this process the marker, or the
+    /// mount point itself, as it does a program it denies a volume.
+    struct Refusing {
+        mount: PathBuf,
+        at_mount: bool,
+    }
+
+    impl Fs for Refusing {
+        fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.create_dir_all(path)
+        }
+        fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+            RealFs.write_atomic(path, data)
+        }
+        fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+            RealFs.replace_symlink(target, link)
+        }
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.remove_file(path)
+        }
+        fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.remove_dir_all(path)
+        }
+        fn symlink_metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
+            if self.at_mount && path == self.mount {
+                return Err(std::io::Error::from_raw_os_error(EPERM));
+            }
+            Mounted(self.mount.clone()).symlink_metadata(path)
+        }
+        fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+            if path.starts_with(&self.mount) {
+                return Err(std::io::Error::from_raw_os_error(EPERM));
+            }
+            RealFs.read_to_string(path)
+        }
+    }
+
+    #[test]
+    fn a_look_macos_refuses_is_denied_not_an_unmarked_or_missing_volume() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let mount = paths.volumes_dir().join("devcache");
+        std::fs::create_dir(&mount).unwrap();
+        std::fs::write(mount.join(MARKER_NAME), marker_text("U-1")).unwrap();
+        sys.uuids.borrow_mut().insert(mount.clone(), "U-1".into());
+        assert!(matches!(
+            probe(&Mounted(mount.clone()), &sys, &paths, None),
+            Volume::Ready { .. }
+        ));
+        for at_mount in [false, true] {
+            let fs = Refusing {
+                mount: mount.clone(),
+                at_mount,
+            };
+            assert_eq!(
+                probe(&fs, &sys, &paths, None),
+                Volume::Denied {
+                    mount: mount.clone()
+                },
+                "{at_mount}"
+            );
+        }
+        // Its own permissions are not macOS refusing: EACCES is not EPERM.
+        assert!(!denied(&std::io::Error::from_raw_os_error(13)));
+    }
+
+    #[test]
+    fn a_denial_of_the_linked_volume_outranks_another_mount_that_hangs() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let hung = paths.volumes_dir().join("devcache");
+        let linked = paths.volumes_dir().join("devcache 1");
+        for mount in [&hung, &linked] {
+            std::fs::create_dir(mount).unwrap();
+        }
+        sys.hung.borrow_mut().push(hung.clone());
+        std::os::unix::fs::symlink(Paths::external_target(&linked), paths.link()).unwrap();
+        let fs = Refusing {
+            mount: linked.clone(),
+            at_mount: true,
+        };
+        // A hung answer would lead the switch to move the link off it.
+        let probes = sys.probes.get();
+        assert_eq!(
+            probe(&fs, &sys, &paths, None),
+            Volume::Denied { mount: linked }
+        );
+        assert_eq!(sys.probes.get(), probes + 1, "the hung mount is not probed");
+        // Linked to neither, the one that hangs explains it, as before.
+        std::fs::remove_file(paths.link()).unwrap();
+        assert!(matches!(
+            probe(&fs, &sys, &paths, None),
+            Volume::Hung { mount, .. } if mount == hung
+        ));
+    }
+
     #[test]
     fn describes_every_state() {
         let m = PathBuf::from("/V/devcache");
@@ -597,9 +695,11 @@ mod tests {
             },
             Volume::ReadOnly { mount: m.clone() },
             Volume::Hung {
-                mount: m,
+                mount: m.clone(),
                 probe: Probe { pid: 1, started: 2 },
             },
+            Volume::NoAccess { mount: m.clone() },
+            Volume::Denied { mount: m },
         ];
         let kinds: Vec<&str> = all.iter().map(Volume::kind).collect();
         assert_eq!(
@@ -611,7 +711,9 @@ mod tests {
                 "unmarked",
                 "foreign",
                 "read-only",
-                "hung"
+                "hung",
+                "no-access",
+                "denied"
             ]
         );
         for v in &all {

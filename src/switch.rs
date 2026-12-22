@@ -752,7 +752,8 @@ pub fn wait_for_builds(
         if busy.is_empty() {
             return Ok(Builds::Done);
         }
-        if ctx.sys.now() >= deadline {
+        // A cancelled command waits no longer, as at the deadline.
+        if ctx.sys.now() >= deadline || ctx.sys.cancelled() {
             return Ok(Builds::Running(busy));
         }
         ctx.sys.sleep(BUILD_POLL);
@@ -1065,6 +1066,9 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool) {
             }
             "no-access"
         }
+        // Said by the status line; not an event, which would notify at
+        // each run while it lasts.
+        Volume::Denied { .. } => "denied",
         Volume::Absent | Volume::NotMounted { .. } => {
             // A volume left because it did not answer still had its flag.
             let left_hung = ev.hang.take().is_some_and(|h| h.left_volume);
@@ -1253,6 +1257,13 @@ fn apply_with(
         forced: None,
     };
 
+    // Refused by macOS although the gate let the switch look: the link
+    // stays, as a denial recorded wrongly would cost a recovery on the way
+    // back. Only grant-access records `denied`.
+    if let (Volume::Denied { .. }, Some(at)) = (&result.volume, &from) {
+        result.to.clone_from(at);
+        return Ok(result);
+    }
     let Volume::Ready { mount, uuid } = &result.volume else {
         if from.as_deref() != Some(desired.as_path()) {
             flip(ctx, &desired)?;
@@ -3181,6 +3192,57 @@ mod tests {
         assert_eq!(w.sys.probes.get(), 1);
         assert_eq!(w.events().access_unknown, None);
         assert_ne!(status(&w).1, "Caches: devcache — cannot check disk access");
+    }
+
+    #[test]
+    fn a_volume_macos_refuses_keeps_the_link_where_it_is_and_says_so() {
+        let w = World::new();
+        w.state.save(&RealFs, &w.paths).unwrap();
+        let mount = on_volume(&w);
+        let ctx = w.ctx(&RealFs);
+        let on = Paths::external_target(&mount);
+        let denied = Volume::Denied { mount };
+        let switched = w.switch(denied.clone(), Duration::ZERO);
+        record(&ctx, &w.state, &switched);
+        let s = switched.unwrap();
+        assert_eq!((s.outcome, &s.to), (Outcome::Unchanged, &on));
+        assert_eq!(w.link(), Some(on));
+        assert_eq!(w.events().situation.as_deref(), Some("denied"));
+        // Not an event, nor a record: only grant-access writes `denied`.
+        assert!(w.kinds().is_empty());
+        assert!(!w.paths.access_file().exists());
+        assert_eq!(
+            status(&w),
+            (
+                "problem".to_owned(),
+                "Caches: devcache — macOS denies disk access".to_owned()
+            )
+        );
+        let doc = Json::parse(&fs::read_to_string(w.paths.adapter_state_file()).unwrap()).unwrap();
+        let facts = doc.get("facts").and_then(Json::as_array).unwrap();
+        assert!(facts.iter().any(|f| {
+            f.get("label").and_then(Json::as_str) == Some("Disk access")
+                && f.get("value")
+                    .and_then(Json::as_str)
+                    .is_some_and(|v| v.contains("EPERM"))
+        }));
+
+        // Local, it stays local.
+        let local = w.paths.local_target();
+        flip(&ctx, &local).unwrap();
+        let switched = w.switch(denied, Duration::ZERO);
+        record(&ctx, &w.state, &switched);
+        assert_eq!(switched.unwrap().outcome, Outcome::Unchanged);
+        assert_eq!(w.link(), Some(local));
+        assert_eq!(
+            status(&w).1,
+            "Caches: local — macOS denies disk access".to_owned()
+        );
+
+        // A switch that may look again says what it finds.
+        let switched = w.switch(Volume::Absent, Duration::ZERO);
+        record(&ctx, &w.state, &switched);
+        assert_eq!(status(&w).1, "Caches: local — disk not attached".to_owned());
     }
 
     #[test]

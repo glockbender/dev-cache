@@ -164,7 +164,17 @@ fn nothing_is_written_until_set_up_and_removing_it_twice_is_fine() {
     assert_eq!(w.at_path(&["contract"]), Json::Int(1));
     assert_eq!(w.at_path(&["program"]).as_str(), Some("/bin/dev-cache"));
     assert_eq!(w.at_path(&["setup"]).as_str(), Some("done"));
-    assert_eq!(w.at_path(&["actions"]), Json::Arr(Vec::new()));
+    assert_eq!(
+        w.at_path(&["actions"]),
+        Json::Arr(vec![
+            Json::obj([("id", Json::str("eject")), ("enabled", Json::Bool(true))]),
+            Json::obj([
+                ("id", Json::str("eject-force")),
+                ("enabled", Json::Bool(true))
+            ]),
+            Json::obj([("id", Json::str("doctor")), ("enabled", Json::Bool(true))]),
+        ])
+    );
     remove(&w.ctx(&RealFs));
     assert!(!w.paths.adapter_state_file().exists());
     remove(&w.ctx(&RealFs));
@@ -318,6 +328,34 @@ fn an_action_that_never_wrote_its_end_is_ended_as_failed_by_the_next_writer() {
             .get("ended_at")
             .is_none()
     );
+}
+
+#[test]
+fn restoring_an_action_that_never_ended_closes_it_as_failed() {
+    let w = World::new();
+    let ctx = w.ctx(&RealFs);
+    let starting = |id, started_at| Update {
+        action: Some(Action {
+            id,
+            started_at,
+            ended: None,
+        }),
+        ..Update::default()
+    };
+    w.at(T0);
+    w.write(&starting("eject", T0));
+    w.at(T0 + 30);
+    let previous = start_action(&ctx, &starting("eject-force", T0 + 30));
+    w.at(T0 + 60);
+    restore_action(&ctx, previous);
+
+    assert_eq!(w.at_path(&["last_action", "id"]).as_str(), Some("eject"));
+    assert_eq!(w.at_path(&["last_action", "started_at"]), Json::Int(T0));
+    assert_eq!(
+        w.at_path(&["last_action", "outcome"]).as_str(),
+        Some("failed")
+    );
+    assert_eq!(w.at_path(&["last_action", "ended_at"]), Json::Int(T0 + 60));
 }
 
 #[test]
@@ -883,6 +921,7 @@ fn access_is_written_once_granted_with_since_when_the_volume_does_not_answer() {
         w.at_path(&["access"]),
         Json::obj([
             ("state", Json::str("granted")),
+            ("requirement", Json::str("x")),
             ("certificate_sha1", Json::str("ABC")),
             ("changed_at", Json::Int(7)),
             ("not_answering_since", Json::Null),
@@ -900,5 +939,65 @@ fn access_is_written_once_granted_with_since_when_the_volume_does_not_answer() {
     assert_eq!(
         w.at_path(&["access", "not_answering_since"]),
         Json::Int(T0 - MIN)
+    );
+}
+
+#[test]
+fn eject_is_offered_as_the_last_switch_found_the_volume() {
+    let w = World::new();
+    w.state.save(&RealFs, &w.paths).unwrap();
+    let eject = |w: &World| {
+        let actions = w.at_path(&["actions"]);
+        let eject = &actions.as_array().unwrap()[0];
+        assert_eq!(eject.get("id").and_then(Json::as_str), Some("eject"));
+        let reason = eject
+            .get("reason")
+            .and_then(Json::as_str)
+            .map(str::to_owned);
+        assert_eq!(
+            eject.get("enabled"),
+            Some(&Json::Bool(reason.is_none())),
+            "{eject:?}"
+        );
+        // Forced or not, alike.
+        let force = &actions.as_array().unwrap()[1];
+        assert_eq!(force.get("id").and_then(Json::as_str), Some("eject-force"));
+        assert_eq!(
+            (force.get("enabled"), force.get("reason")),
+            (eject.get("enabled"), eject.get("reason"))
+        );
+        reason
+    };
+    w.run(T0, w.ready());
+    assert_eq!(eject(&w), None);
+    w.run(T0, Volume::Absent);
+    assert_eq!(eject(&w).as_deref(), Some("The disk is not attached"));
+    w.run(T0, Volume::NoAccess { mount: w.mount() });
+    assert_eq!(eject(&w).as_deref(), Some("Disk access is needed"));
+    // Nor is checking the setup, which `adapter run` refuses then too.
+    assert_eq!(
+        w.at_path(&["actions"]).as_array().unwrap()[2],
+        Json::obj([
+            ("id", Json::str("doctor")),
+            ("enabled", Json::Bool(false)),
+            ("reason", Json::str("Disk access is needed")),
+        ])
+    );
+    w.run(T0, w.ready());
+    w.run(T0, Volume::Denied { mount: w.mount() });
+    assert_eq!(eject(&w).as_deref(), Some("macOS denies disk access"));
+    w.run(
+        T0,
+        Volume::Hung {
+            mount: w.mount(),
+            probe: w.sys.hung_probe(),
+        },
+    );
+    assert_eq!(eject(&w).as_deref(), Some("The disk does not answer"));
+    // Checking the setup is offered with access.
+    let actions = w.at_path(&["actions"]);
+    assert_eq!(
+        actions.as_array().unwrap()[2],
+        Json::obj([("id", Json::str("doctor")), ("enabled", Json::Bool(true))])
     );
 }

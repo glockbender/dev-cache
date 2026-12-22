@@ -68,16 +68,32 @@ pub fn run_main() -> ExitCode {
                 .ok()
                 .flatten()
                 .or_else(|| std::env::var_os(sys::SANDBOX_ENV).map(std::path::PathBuf::from));
+            let sys = sys::RealSys::new(sandbox);
+            // Only `run` takes the lock and reaches the volume; the watcher
+            // looks for the volume of the settings, as in a terminal.
+            if rest.first().is_some_and(|c| c == "run")
+                && let Ok(paths) = paths::Paths::from_env(paths::env_var)
+                && let Ok(Some(state)) = state::State::load(&fs::RealFs, &paths)
+            {
+                watch::start(
+                    paths.with_volume_name(&state.volume_name),
+                    sys.clone(),
+                    cli::own_exe(),
+                    watch::Told::Adapter,
+                );
+            }
             let env = adapter::Env {
                 get: &paths::env_var,
                 fs: &fs::RealFs,
-                sys: &sys::RealSys::new(sandbox),
+                sys: &sys,
                 exe: cli::own_exe(),
             };
-            let out = adapter::run(rest, &env, &|line| {
-                output::emit_lines(std::slice::from_ref(line));
-            });
-            output::emit_lines(&out.lines);
+            let out = adapter::run_with_output(
+                rest,
+                &env,
+                &|line| output::emit_lines(std::slice::from_ref(line)),
+                output::emit_lines,
+            );
             return ExitCode::from(out.exit_code);
         }
         _ => {}
@@ -133,8 +149,13 @@ pub fn run(args: &[String], prompt: &dyn output::Prompt) -> error::Result<output
         ctx.paths.clone(),
         sys.clone(),
         ctx.exe.clone(),
-        args.iter().any(|a| a == "--json"),
-        matches!(cli.command, cli::Command::Agent),
+        if matches!(cli.command, cli::Command::Agent) {
+            watch::Told::Agent
+        } else {
+            watch::Told::Terminal {
+                json: args.iter().any(|a| a == "--json"),
+            }
+        },
     );
     cli::execute(&ctx, &cli.command, prompt)
 }

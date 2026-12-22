@@ -728,7 +728,73 @@ else
     fail "prune --local" "code $code, link $(link): $(cat "$work/prune.json"); $(ls -A "$local_target"/*)"
 fi
 
-# 7f. SwiftPM: `swiftpm add` links a repository's .build into the volume and
+# 7f. Agent Watch's eject actions, run as Agent Watch runs them, with the
+#     access 2e granted. `run eject` names a writer in a `holders` line and
+#     ends `refused` `held`; `adapter cancel` stops one waiting for the
+#     writer within 10 s and points the link back; `eject-force` asks
+#     first, changing nothing, then stops the writer its token covers.
+aw_run() { dc adapter run "$@" --json --contract 1; }
+(exec 3>"$external/go-build/held"; exec sleep 300) &
+holder=$!
+sleep 1
+aw_run eject >"$work/run-eject.jsonl" 2>&1
+code=$?
+# Waiting for the lock (the LaunchAgent's run) comes first, if at all.
+if ((code == 1)) && grep -v '"type":"progress"' "$work/run-eject.jsonl" | head -1 | grep -q '"type":"holders"' &&
+    tail -1 "$work/run-eject.jsonl" | grep -q '"code":"held"' &&
+    grep -q "\"pid\":$holder," "$work/run-eject.jsonl" && link_is "$external"; then
+    pass "adapter run eject names its holders and ends held"
+else
+    fail "adapter run eject with a writer" "code $code, link $(link): $(cat "$work/run-eject.jsonl")"
+fi
+# The binary itself, so that its pid is the command's.
+dev-cache adapter run eject --json --contract 1 >"$work/cancelled.jsonl" 2>&1 &
+ejecting=$!
+wait_for 20 link_is "$local_target" >/dev/null
+start=$SECONDS
+dc adapter cancel --pid "$ejecting" --json --contract 1 >"$work/cancel.jsonl" 2>&1
+wait "$ejecting"
+code=$?
+took=$((SECONDS - start))
+if ((code == 130 && took <= 10)) && grep -q '"outcome":"done"' "$work/cancel.jsonl" &&
+    tail -1 "$work/cancelled.jsonl" | grep -q '"outcome":"cancelled"' &&
+    link_is "$external" && [[ $(aw last_action.outcome) == cancelled ]]; then
+    pass "adapter cancel stops an eject waiting for an open file (${took}s)"
+else
+    fail "adapter cancel" "code $code, ${took}s, link $(link): $(cat "$work/cancel.jsonl" "$work/cancelled.jsonl")"
+fi
+aw_run eject-force >"$work/ask.jsonl" 2>&1
+code=$?
+token=$(grep -o '"token":"[0-9a-f]*"' "$work/ask.jsonl" | cut -d'"' -f4)
+if ((code == 0)) && grep -q '"outcome":"needs_confirmation"' "$work/ask.jsonl" &&
+    grep -q "\"pid\":$holder," "$work/ask.jsonl" && [[ -n $token ]] &&
+    link_is "$external" && kill -0 "$holder" 2>/dev/null; then
+    pass "adapter run eject-force asks first and changes nothing"
+else
+    fail "adapter run eject-force, asking" "code $code, link $(link): $(cat "$work/ask.jsonl")"
+fi
+seen=$(recoveries)
+aw_run eject-force --confirm "${token:-none}" >"$work/forced.jsonl" 2>&1
+code=$?
+# The result by its type: bash reaps the holder while the run goes on and
+# writes that it was terminated to the run's output, after the result.
+if ((code == 0)) && grep '"type":"result"' "$work/forced.jsonl" | grep -q '"outcome":"done"' &&
+    ! [[ -e /Volumes/devcache ]] && ! kill -0 "$holder" 2>/dev/null &&
+    link_is "$local_target" && [[ $(aw last_action.id) == eject-force ]]; then
+    pass "adapter run eject-force with its token stops the writer and ejects"
+else
+    fail "adapter run eject-force, confirmed" "code $code, link $(link), holder $(ps -o stat= -p "$holder" 2>&1), volume $(ls -d /Volumes/devcache 2>&1), last action $(aw last_action.id) $(aw last_action.outcome): $(cat "$work/forced.jsonl")"
+fi
+kill "$holder" 2>/dev/null
+wait "$holder" 2>/dev/null
+detach
+attach "$work/main"
+if wait_for 150 link_is "$external" >/dev/null && (($(recoveries) > seen)); then
+    pass "the volume eject-force stopped a writer on is recovered"
+else
+    fail "recovery after adapter eject-force" "link $(link), recoveries $(recoveries) (was $seen)"
+fi
+# 7g. SwiftPM: `swiftpm add` links a repository's .build into the volume and
 #     keeps it out of git status; a worktree made later is linked by the
 #     LaunchAgent (WatchPaths on .git/worktrees, else StartInterval); the
 #     folders follow the link to the local folder on a detach; disable takes

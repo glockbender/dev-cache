@@ -165,9 +165,6 @@ pub struct Events {
     /// access removable volumes, `{since, text}`; cleared by the next switch
     /// made. Like `stopped`, a field.
     pub access_unknown: Option<Json>,
-    /// The switches' looks that found the volume silent and the whole Mac
-    /// slow (see [`crate::patience`]). Like `stopped`, a field.
-    pub slow: Option<Json>,
     /// The Go commands that ran across the latest flip onto the volume from
     /// the local folder, `{at, processes: [{pid, name, started_at}]}` (see
     /// [`crate::switch::Crossed`]): `status` names them while the link
@@ -203,7 +200,6 @@ impl Default for Events {
             seen_in_use: None,
             unclean: None,
             access_unknown: None,
-            slow: None,
             crossed: None,
             events: Vec::new(),
             found: Found::Current,
@@ -387,7 +383,6 @@ impl Events {
                 "access_unknown",
                 self.access_unknown.clone().unwrap_or(Json::Null),
             ),
-            ("slow", self.slow.clone().unwrap_or(Json::Null)),
             ("crossed", self.crossed.clone().unwrap_or(Json::Null)),
             (
                 "events",
@@ -442,7 +437,6 @@ impl Events {
                 .get("access_unknown")
                 .filter(|s| **s != Json::Null)
                 .cloned(),
-            slow: json.get("slow").filter(|s| **s != Json::Null).cloned(),
             crossed: json.get("crossed").filter(|s| **s != Json::Null).cloned(),
             events,
             found: Found::Current,

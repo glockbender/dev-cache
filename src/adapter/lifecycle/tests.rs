@@ -1435,32 +1435,3 @@ fn the_hang_watcher_looks_for_the_volume_of_the_commands_that_reach_it() {
     }
     assert_eq!(watched(&[]), None);
 }
-
-#[test]
-fn setup_and_repair_stop_at_a_volume_silent_on_a_slow_mac() {
-    let w = World::new();
-    let sys = w.sys();
-    let mount = set_up_before(&w, &sys, &["go-build"]);
-    let link = std::fs::read_link(w.paths().link()).unwrap();
-    assert_eq!(link, Paths::external_target(&mount));
-    let fs = Mounted(mount.clone());
-    sys.hung.borrow_mut().push(mount);
-    *sys.waits.internal_slow.borrow_mut() = vec![true];
-    // What the steps after the switch would put back, behind the link.
-    sys.go_file.borrow_mut().remove("GOCACHE");
-    let outs = [
-        w.run(&["repair"], &fs, &sys),
-        w.setup(&["go-build", "uv"], &fs, &sys),
-    ];
-    for out in &outs {
-        assert_eq!(ended(out).1, "failed", "{:?}", out.lines);
-        assert!(text(out).contains("has not answered yet"), "{}", text(out));
-        assert_eq!(std::fs::read_link(w.paths().link()).unwrap(), link);
-        assert_eq!(sys.go_file.borrow().get("GOCACHE"), None);
-    }
-    // Repair finishes it once the disk answers.
-    sys.hung.borrow_mut().clear();
-    assert_eq!(ended(&w.run(&["repair"], &fs, &sys)), DONE);
-    assert!(sys.go_file.borrow().contains_key("GOCACHE"));
-    assert_eq!(w.state().unwrap().tools["uv"].status, Status::Enabled);
-}

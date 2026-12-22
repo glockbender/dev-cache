@@ -188,7 +188,6 @@ pub fn repair_locked(ctx: &Ctx<'_>, by: switch::By, stop: &dyn Fn() -> bool) -> 
         switch::By::Agent => switch::run_for_agent(ctx, &state)?,
         switch::By::Terminal => switch::run_locked(ctx, &state, Duration::ZERO)?,
     };
-    s.settled()?;
     if s.outcome == switch::Outcome::Flipped {
         fixed.push(format!("~/dev-cache now points to {}", s.to.display()));
     }

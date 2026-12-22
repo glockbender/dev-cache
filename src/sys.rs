@@ -38,7 +38,7 @@ pub const HANG_SWITCH: &str = "volume-hangs";
 pub const SLOW_SWITCH: &str = "mac-is-slow";
 
 /// A file in the sandbox folder with other limits than
-/// [`Patience::default`], in seconds: `<alone> <total>`.
+/// [`Patience::default`]: `<answers> <total, in seconds>`.
 const PATIENCE_FILE: &str = "patience";
 
 /// How long a disk has to answer a probe before it counts as silent.
@@ -1663,29 +1663,26 @@ impl Sys for RealSys {
             .as_ref()
             .and_then(|s| fs::read_to_string(s.join(PATIENCE_FILE)).ok())
             .and_then(|text| {
-                let mut secs = text.split_whitespace().map(|n| n.parse().ok());
+                let (answers, total) = text.trim().split_once(' ')?;
                 Some(Patience {
-                    alone: Duration::from_secs(secs.next()??),
-                    total: Duration::from_secs(secs.next()??),
+                    answers: answers.parse().ok()?,
+                    total: Duration::from_secs(total.parse().ok()?),
                 })
             })
             .unwrap_or_default()
     }
 
     fn probe_waiting(&self, probe: Probe) -> bool {
-        let Ok(out) = self.ps(&["-o", "etime=,command=", "-p", &probe.pid.to_string()]) else {
+        let Ok(Some(text)) = self.ps_field("lstart=,command", probe.pid) else {
             return false;
         };
-        let text = String::from_utf8_lossy(&out.stdout);
-        let Some((etime, command)) = text.trim().split_once(char::is_whitespace) else {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let Some((lstart, command)) = words.split_at_checked(5) else {
             return false;
         };
-        let Some(age) = parse_etime(etime) else {
-            return false;
-        };
-        let age = i64::try_from(age.as_secs()).unwrap_or(i64::MAX);
-        let started = epoch_secs(SystemTime::now()).saturating_sub(age);
-        out.status.success() && command.contains(PROBE_ARG) && started.abs_diff(probe.started) <= 2
+        // Recorded before the start, which a slow Mac delays.
+        command.contains(&PROBE_ARG)
+            && lstart_secs(lstart).is_some_and(|at| (-2..=30).contains(&(at - probe.started)))
     }
 
     fn process_age(&self, pid: u32) -> Option<Duration> {
@@ -2370,7 +2367,13 @@ mod tests {
         let started = epoch_secs(SystemTime::now());
         let pid = child.id();
         let probe = |started| Probe { pid, started };
-        assert!(sys.probe_waiting(probe(started)));
+        // Right after the start `ps` may not show the arguments yet.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !sys.probe_waiting(probe(started)) {
+            assert!(Instant::now() < deadline, "never seen waiting");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(sys.probe_waiting(probe(started - 10)), "it started late");
         assert!(!sys.probe_waiting(probe(started - 100)), "a later process");
         let other = Probe {
             pid: std::process::id(),

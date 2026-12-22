@@ -588,7 +588,6 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
         ctx.save(&state)?;
     }
     let switched = switch::run_locked(ctx, &state, Duration::ZERO)?;
-    switched.settled()?;
 
     let mut changes = Vec::new();
     for tool in &options.enable {

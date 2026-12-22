@@ -604,36 +604,3 @@ fn init_records_the_uuid_of_the_disk_it_marks_and_forgets_another_volume_s() {
         Paths::external_target(&other)
     );
 }
-
-#[test]
-fn init_and_doctor_fix_stop_at_a_volume_silent_on_a_slow_mac() {
-    use crate::testutil::Mounted;
-    let w = World::new();
-    let mount = w.paths.volumes_dir().join("devcache");
-    fs::create_dir_all(&mount).unwrap();
-    fs::write(mount.join(MARKER_NAME), marker_text("U")).unwrap();
-    w.sys
-        .uuids
-        .borrow_mut()
-        .insert(mount.clone(), "U".to_owned());
-    let on = Mounted(mount.clone());
-    let ctx = w.ctx(&on);
-    let options = InitOptions {
-        enable: vec![tool("go-build")],
-        ..InitOptions::default()
-    };
-    init(&ctx, &options).unwrap();
-    let link = fs::read_link(w.paths.link()).unwrap();
-    assert_eq!(link, Paths::external_target(&mount));
-    w.sys.hung.borrow_mut().push(mount);
-    *w.sys.waits.internal_slow.borrow_mut() = vec![true];
-    w.sys.go_file.borrow_mut().remove("GOCACHE");
-    for e in [
-        init(&ctx, &options).unwrap_err(),
-        crate::doctor::run(&ctx, true).unwrap_err(),
-    ] {
-        assert!(e.message().contains("Run this again"), "{e}");
-        assert_eq!(fs::read_link(w.paths.link()).unwrap(), link);
-        assert_eq!(w.sys.go_file.borrow().get("GOCACHE"), None);
-    }
-}

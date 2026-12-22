@@ -485,18 +485,14 @@ fn without_a_switch_the_tools_running_hold_a_link_on_the_volume() {
 }
 
 #[test]
-fn a_link_left_on_a_silent_volume_is_held_as_before() {
+fn a_link_a_cancelled_switch_left_on_the_volume_is_held_as_before() {
     let w = World::new();
     w.go(7);
     w.ready();
     let target = Paths::external_target(&w.mount());
     std::fs::create_dir_all(&target).unwrap();
     std::os::unix::fs::symlink(&target, w.paths.link()).unwrap();
-    let slow = Volume::Slow {
-        mount: w.mount(),
-        probe: Some(w.sys.hung_probe()),
-    };
-    w.run(T0, slow);
+    w.run(T0, Volume::Cancelled { mount: w.mount() });
     assert_eq!(
         w.at_path(&["held_by", "reason"]).as_str(),
         Some("in_use"),

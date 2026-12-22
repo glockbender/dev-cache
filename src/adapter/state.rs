@@ -236,7 +236,7 @@ pub fn held_after(ctx: &Ctx<'_>, state: &State, s: &Switch) -> Held {
             lsof_failed: s.lsof_failed.clone(),
         };
     }
-    if matches!(s.volume, Volume::Slow { .. }) {
+    if matches!(s.volume, Volume::Cancelled { .. }) {
         // The link stayed where it was.
         return held_now(ctx, state);
     }

@@ -3,14 +3,15 @@
 //! A path is resolved on every file operation, so a tool that writes a
 //! temporary file and renames it can fail if the link flips in between:
 //! - volume gone → flip to local at once (nothing left to protect);
-//! - volume back → flip only when no Cargo or tart process runs (see
-//!   [`awaited_writers`]) and nothing is open under the local target outside
-//!   Go's caches; until then work continues locally. Go commands run on
-//!   across the flip, and the switch names those that did (see [`Crossed`]);
+//! - volume back → flip only when no Cargo, tart or SwiftPM process runs
+//!   (see [`awaited_writers`]) and nothing is open under the local target
+//!   outside Go's caches; until then work continues locally. Go commands run
+//!   on across the flip, and the switch names those that did (see
+//!   [`Crossed`]);
 //! - volume back before any run saw it gone (the dirty flag names another
-//!   attachment of the disk) → once no Cargo build runs, flip to local and
-//!   go on as above, also waiting for files open for writing in the
-//!   volume's dev-cache folder, since the recovery deletes recent ones;
+//!   attachment of the disk) → once no Cargo or Swift build runs, flip to
+//!   local and go on as above, also waiting for files open for writing in
+//!   the volume's dev-cache folder, since the recovery deletes recent ones;
 //! - `switch --force` → flip now, stopping what holds the flip once a person
 //!   agrees (see [`forced`]).
 
@@ -913,7 +914,7 @@ pub fn holding_writers(state: &State) -> Vec<&'static str> {
 }
 
 /// The writers the switch onto the volume waits for (see
-/// [`crate::tools::Tool::switch_waits`]): Cargo's and tart's.
+/// [`crate::tools::Tool::switch_waits`]): Cargo's, tart's and SwiftPM's.
 #[must_use]
 pub fn awaited_writers(state: &State) -> Vec<&'static str> {
     names(state, |t| t.switch_waits)

@@ -2,10 +2,11 @@
 //!
 //! Go, Hugging Face and uv run on across a flip (see
 //! [`crate::tools::Tool::crosses_flip`]), and so does whatever has files open
-//! under the local target. The others' processes (Cargo, tart) hold the
-//! flip: once a person agrees, they are stopped as `eject --force` stops
-//! builds. They are found from the process list alone: a system-wide `lsof`
-//! can take minutes under load, and runs only while a recovery is owed.
+//! under the local target. The others' processes (Cargo, tart, SwiftPM)
+//! hold the flip: once a person agrees, they are stopped as `eject --force`
+//! stops builds. They are found from the process list alone: a system-wide
+//! `lsof` can take minutes under load, and runs only while a recovery is
+//! owed.
 
 use std::path::Path;
 use std::time::Duration;

@@ -329,7 +329,7 @@ pub(crate) fn reattached(ctx: &Ctx<'_>, mount: &Path, link: Option<&Path>) -> Op
 }
 
 /// What a switch to the volume waits for, as its own wait finds it (see
-/// [`switch::busy`]): Cargo and tart processes, files open in the local
+/// [`switch::busy`]): Cargo, tart and SwiftPM processes, files open in the local
 /// folder outside Go's caches and, with `recovering` the mount of a disk it
 /// recovers first, files open for writing in its dev-cache folder; or a
 /// failed `lsof`.
@@ -352,16 +352,16 @@ pub(crate) fn owed_text(waits: &switch::Busy) -> String {
         .map(|e| format!("dev-cache can list open files ({e})"));
     match (waits.procs.is_empty(), lsof) {
         (true, None) => {
-            "the next switch recovers it, unless by then Cargo or tart runs, a file is \
-                         open in the local folder outside Go's caches, or one is open for writing \
-                         in the volume's dev-cache folder"
+            "the next switch recovers it, unless by then Cargo, tart or a Swift build runs, \
+                         a file is open in the local folder outside Go's caches, or one is open \
+                         for writing in the volume's dev-cache folder"
                 .to_owned()
         }
         (true, Some(lsof)) => format!("its recovery waits until {lsof}"),
         (false, lsof) => format!(
-            "its recovery waits for {} (Cargo or tart running, files open in the local folder \
-             outside Go's caches, or files open for writing in the volume's dev-cache folder){}; \
-             what Cargo builds write on the volume meanwhile goes too",
+            "its recovery waits for {} (Cargo, tart or Swift builds running, files open in the \
+             local folder outside Go's caches, or files open for writing in the volume's dev-cache \
+             folder){}; what Cargo and Swift builds write on the volume meanwhile goes too",
             switch::describe_procs(&waits.procs),
             lsof.map_or_else(String::new, |l| format!(", and until {l}"))
         ),
@@ -865,12 +865,9 @@ mod tests {
             moved: None,
             now: 0,
         };
-        assert!(
-            s.lines()
-                .iter()
-                .any(|l| l
-                    .contains("the next switch recovers it, unless by then Cargo or tart runs"))
-        );
+        assert!(s.lines().iter().any(|l| l.contains(
+            "the next switch recovers it, unless by then Cargo, tart or a Swift build runs"
+        )));
         assert_eq!(
             s.to_json().get("reattached_unnoticed").unwrap().as_bool(),
             Some(true)
@@ -883,12 +880,9 @@ mod tests {
             recovery_waits: vec![cargo],
             ..s
         };
-        assert!(
-            waiting
-                .lines()
-                .iter()
-                .any(|l| l.contains("its recovery waits for cargo (7) (Cargo or tart running"))
-        );
+        assert!(waiting.lines().iter().any(|l| {
+            l.contains("its recovery waits for cargo (7) (Cargo, tart or Swift builds running")
+        }));
         let json = waiting.to_json();
         let waits = json.get("recovery_waits_for").unwrap().as_array().unwrap();
         assert_eq!(waits[0].get("name").unwrap().as_str(), Some("cargo"));
@@ -999,10 +993,10 @@ mod tests {
         );
         assert_eq!(
             owed_text(&waits),
-            "its recovery waits for cargo (7) (Cargo or tart running, files open in the local \
-             folder outside Go's caches, or files open for writing in the volume's dev-cache \
-             folder), and until dev-cache can list open files (lsof failed (exit status: 1)); \
-             what Cargo builds write on the volume meanwhile goes too"
+            "its recovery waits for cargo (7) (Cargo, tart or Swift builds running, files open in \
+             the local folder outside Go's caches, or files open for writing in the volume's \
+             dev-cache folder), and until dev-cache can list open files (lsof failed (exit \
+             status: 1)); what Cargo and Swift builds write on the volume meanwhile goes too"
         );
         sys.procs.borrow_mut().clear();
         let waits = switch_waits(&ctx, Some(&state), Some(&mount));

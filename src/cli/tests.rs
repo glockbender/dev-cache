@@ -729,6 +729,9 @@ fn enable_and_disable_swiftpm_keep_the_agents_program_and_load_nothing() {
     mode(0o755).unwrap();
     let r = r.unwrap();
     assert!(r.lines.iter().any(|l| l.contains("not updated")), "{r:?}");
+    let state = State::load(&RealFs, &w.paths).unwrap().unwrap();
+    assert!(!state.tools.contains_key(crate::swiftpm::TOOL));
+    assert!(!w.paths.swiftpm_file().exists());
 }
 
 #[test]

@@ -1077,14 +1077,16 @@ fn an_error_with_the_link_on_the_disk_says_to_eject_when_the_service_is_stopped(
 
 #[test]
 fn with_the_service_stopped_no_launchagent_is_promised() {
-    let forced = |eject_note| Forced {
+    // Also with no eject note: the link's disk may be gone, and the volume
+    // attached under another name.
+    let forced = |service_stopped| Forced {
         waits: true,
-        eject_note,
+        service_stopped,
         ..Forced::default()
     };
     let said = |f: &Forced| f.lines().join("\n");
-    assert!(said(&forced(None)).contains("the LaunchAgent runs it"));
-    let stopped = said(&forced(Some("eject first".to_owned())));
+    assert!(said(&forced(false)).contains("the LaunchAgent runs it"));
+    let stopped = said(&forced(true));
     assert!(
         !stopped.contains("LaunchAgent") && stopped.contains("run it again once they end"),
         "{stopped}"

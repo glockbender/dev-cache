@@ -88,6 +88,8 @@ pub struct Forced {
     /// What would hold it, started after the last look and no later than
     /// the flip: not stopped, and it may mix both folders.
     pub late: Late,
+    /// Whether the service is stopped: no run of it follows.
+    pub service_stopped: bool,
     /// What to do before unplugging the disk, when the service is stopped
     /// and the link ends on it.
     pub eject_note: Option<String>,
@@ -144,8 +146,7 @@ impl Forced {
         if self.waits {
             lines.push(format!(
                 "{NAME} stops no build for the recovery of a disk attached again unnoticed; {}",
-                // Set only while the service is stopped: nothing runs then.
-                if self.eject_note.is_some() {
+                if self.service_stopped {
                     "run it again once they end"
                 } else {
                     "the LaunchAgent runs it once they end"
@@ -362,6 +363,7 @@ fn switch(
                 stopped: detail.stopped,
                 waits,
                 late,
+                service_stopped: agent::stopped(ctx),
                 eject_note: agent::eject_note(ctx),
             });
         }

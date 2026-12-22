@@ -741,6 +741,21 @@ pub fn wait_for_builds(
     external: &Path,
     deadline: SystemTime,
 ) -> Result<Builds> {
+    watch_builds(ctx, names, external, deadline, &mut |_| {})
+}
+
+/// [`wait_for_builds`], showing `seen` the builds each time it goes on
+/// waiting for them.
+///
+/// # Errors
+/// When `ps` fails.
+pub(crate) fn watch_builds(
+    ctx: &Ctx<'_>,
+    names: &[&str],
+    external: &Path,
+    deadline: SystemTime,
+    seen: &mut dyn FnMut(&[Proc]),
+) -> Result<Builds> {
     loop {
         // A pulled disk takes the folder with it. Only "not found" counts:
         // a flip to local on a passing error would leave the flag behind
@@ -756,6 +771,7 @@ pub fn wait_for_builds(
         if ctx.sys.now() >= deadline || ctx.sys.cancelled() {
             return Ok(Builds::Running(busy));
         }
+        seen(&busy);
         ctx.sys.sleep(BUILD_POLL);
     }
 }

@@ -1,7 +1,7 @@
 //! Planned disconnect: flip to local, wait for open files to close, clear the
 //! dirty flag and unmount the volume (never the other partitions of the disk).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ use crate::lock;
 use crate::paths::Paths;
 use crate::state::State;
 use crate::switch::{self, describe_procs, procs_json};
-use crate::sys::{Hold, Proc};
+use crate::sys::{Hold, Holders, Proc};
 use crate::volume::{self, Volume};
 
 const POLL: Duration = Duration::from_secs(1);
@@ -46,8 +46,59 @@ pub enum Eject {
 /// what each started, as Ctrl-C would.
 pub type Confirm<'a> = &'a dyn Fn(&[Holding]) -> Result<bool>;
 
+/// Told who an eject waits for, each time that changes: Agent Watch shows
+/// them while it waits.
+pub(crate) type Tell<'a> = &'a dyn Fn(&[Holding]);
+
 /// The command that stops holders here, as the log names it.
 const FORCE: &str = "eject --force";
+
+/// What the waits told last, so that they tell again only once the
+/// processes they wait for change: telling costs a `ps`, and for open
+/// files an `lsof`. A side output: it never fails or holds up the eject.
+#[derive(Default)]
+struct Watch<'a> {
+    tell: Option<Tell<'a>>,
+    pids: Option<BTreeSet<u32>>,
+}
+
+impl<'a> Watch<'a> {
+    const fn new(tell: Option<Tell<'a>>) -> Self {
+        Self { tell, pids: None }
+    }
+
+    /// Tells the holders `list` names when `procs` are not those told
+    /// last; none when there are none. Cancelled, it tells nothing: no
+    /// `ps` or `lsof` to wait for after a cancel.
+    fn saw(&mut self, ctx: &Ctx<'_>, procs: &[Proc], list: impl FnOnce() -> Result<Vec<Holding>>) {
+        let Some(tell) = self.tell else {
+            return;
+        };
+        let pids: BTreeSet<u32> = procs.iter().map(|p| p.pid).collect();
+        if ctx.sys.cancelled() || self.pids.as_ref() == Some(&pids) {
+            return;
+        }
+        self.pids = Some(pids);
+        if procs.is_empty() {
+            tell(&[]);
+            return;
+        }
+        match list() {
+            Ok(holders) => tell(&holders),
+            Err(e) => ctx.log(&format!("eject could not list whom it waits for: {e}")),
+        }
+    }
+}
+
+/// `procs` as holders, from `ps` alone: the builds eject waits for. An
+/// `lsof` each second would be a system-wide one each second.
+///
+/// # Errors
+/// When `ps` fails.
+fn building(ctx: &Ctx<'_>, procs: &[Proc]) -> Result<Vec<Holding>> {
+    let table = ctx.sys.process_table()?;
+    Ok(force::survey(ctx, &table, &Holders::default(), procs).holders)
+}
 
 /// Who held the volume when an eject stopped short, and what `--force` did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -288,7 +339,7 @@ fn refused(mount: &Path, open: &[Proc]) -> String {
 pub fn run(ctx: &Ctx<'_>, timeout: Duration, force: Option<Confirm<'_>>) -> Result<Eject> {
     let state = ctx.require_state()?;
     let lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
-    locked(ctx, &state, &lock, timeout, force, |result, _| {
+    locked(ctx, &state, &lock, timeout, force, None, |result, _| {
         (result, Record::Outcome)
     })
     .map_err(|found| Error::new(format!("nothing to eject: {}", found.describe())))?
@@ -307,8 +358,8 @@ pub(crate) enum Record {
 }
 
 /// [`run`] under `_lock`, with the volume as the error when there is
-/// nothing to eject. `finish` returns the reply and what of it the state
-/// file records.
+/// nothing to eject, telling `tell` whom its waits wait for. `finish`
+/// returns the reply and what of it the state file records.
 ///
 /// # Errors
 /// The probed volume when it is not ready.
@@ -318,6 +369,7 @@ pub(crate) fn locked<T>(
     _lock: &lock::Lock,
     timeout: Duration,
     force: Option<Confirm<'_>>,
+    tell: Option<Tell<'_>>,
     finish: impl FnOnce(Result<Eject>, bool) -> (T, Record),
 ) -> std::result::Result<T, Volume> {
     // In Agent Watch's state file as its actions, whoever runs it.
@@ -342,7 +394,8 @@ pub(crate) fn locked<T>(
         Some(Volume::Ready { mount, uuid }) => {
             let previous = adapter::start_action(ctx, &action(None));
             let from = force.and_then(|_| switch::current_link(ctx).ok());
-            let result = eject_with(ctx, state, &mount, &uuid, timeout, force);
+            let watch = Watch::new(tell);
+            let result = eject_watched(ctx, state, &mount, &uuid, timeout, force, watch);
             (result, previous, from)
         }
         Some(other) if !ctx.sys.cancelled() => return Err(other),
@@ -405,6 +458,19 @@ pub fn eject_with(
     timeout: Duration,
     force: Option<Confirm<'_>>,
 ) -> Result<Eject> {
+    eject_watched(ctx, state, mount, uuid, timeout, force, Watch::default())
+}
+
+/// [`eject_with`], telling `watch` whom its waits wait for.
+fn eject_watched(
+    ctx: &Ctx<'_>,
+    state: &State,
+    mount: &Path,
+    uuid: &str,
+    timeout: Duration,
+    force: Option<Confirm<'_>>,
+    mut watch: Watch<'_>,
+) -> Result<Eject> {
     switch::settle_cleared_flag(ctx, mount, uuid)?;
     let from = switch::current_link(ctx)?;
     let external = Paths::external_target(mount);
@@ -420,7 +486,9 @@ pub fn eject_with(
     let names = switch::unmixable_writers(state);
     let mut forced = Detail::default();
     if on_volume && !names.is_empty() {
-        let mut builds = switch::wait_for_builds(ctx, &names, &external, deadline)?;
+        let mut builds = switch::watch_builds(ctx, &names, &external, deadline, &mut |busy| {
+            watch.saw(ctx, busy, || building(ctx, busy));
+        })?;
         // Stopped, the builds no longer mix outputs; the link then moves.
         // What else holds the volume is stopped with them, in one list to
         // confirm: the wait for open files that follows is over by then.
@@ -485,7 +553,9 @@ pub fn eject_with(
     if from.as_deref() != Some(local.as_path()) {
         switch::flip(ctx, &local)?;
     }
-    let result = unmount_when_closed(ctx, mount, uuid, on_volume, deadline, force, &mut forced);
+    let result = wait_for_open(ctx, mount, deadline, &mut watch).and_then(|open| {
+        unmount_when_closed(ctx, mount, uuid, on_volume, open, force, &mut forced)
+    });
     if !result.as_ref().is_ok_and(Eject::succeeded) {
         note_stopped(ctx, &forced.stopped);
     }
@@ -609,7 +679,7 @@ fn survey(ctx: &Ctx<'_>, mount: &Path, running: &[Proc]) -> Result<Survey> {
 ///
 /// # Errors
 /// When `lsof` or `ps` fails.
-fn list_holders(ctx: &Ctx<'_>, mount: &Path) -> Result<(crate::sys::Holders, Survey)> {
+fn list_holders(ctx: &Ctx<'_>, mount: &Path) -> Result<(Holders, Survey)> {
     let table = ctx.sys.process_table()?;
     let holders = ctx.sys.holders(mount)?;
     let found = force::survey(ctx, &table, &holders, &[]);
@@ -766,7 +836,7 @@ fn force_open(
 /// leave running. Told by pid and start (from `found`, the survey of the
 /// same listing): one `ps` does not show, or a pid reused since the
 /// answer, is no process agreed to.
-fn not_left_running(now: &crate::sys::Holders, found: &Survey, forced: &Detail) -> Vec<Proc> {
+fn not_left_running(now: &Holders, found: &Survey, forced: &Detail) -> Vec<Proc> {
     let left_running = |pid| {
         found.holders.iter().any(|h| {
             h.proc.pid == pid && forced.confirmed.get(&(pid, h.started_at)) == Some(&false)
@@ -779,27 +849,49 @@ fn not_left_running(now: &crate::sys::Holders, found: &Survey, forced: &Detail) 
         .collect()
 }
 
-/// With the link off the volume: waits until `deadline` for open files,
-/// then clears the flag and unmounts. With `force`, what still holds the
-/// volume is stopped first, except processes that only work in it: the
-/// unmount goes on with force under them. Leaves the link to the caller.
+/// With the link off the volume: waits until `deadline` for the files open
+/// on `mount` to close, telling `watch` who holds them. Returns what is
+/// still open then.
+///
+/// # Errors
+/// When `lsof` fails.
+fn wait_for_open(
+    ctx: &Ctx<'_>,
+    mount: &Path,
+    deadline: SystemTime,
+    watch: &mut Watch<'_>,
+) -> Result<Vec<Proc>> {
+    loop {
+        let open = ctx.sys.open_files_under(&[mount], &[])?;
+        // The holders shown are gone: told so as the eject goes on.
+        if open.is_empty() {
+            watch.saw(ctx, &open, || Ok(Vec::new()));
+        }
+        // A cancelled command waits no longer, as at the deadline.
+        if open.is_empty() || ctx.sys.now() >= deadline || ctx.sys.cancelled() {
+            return Ok(open);
+        }
+        // Named by a survey of their own: what decides the wait stays the
+        // list of open files.
+        watch.saw(ctx, &open, || survey(ctx, mount, &[]).map(|s| s.holders));
+        ctx.sys.sleep(POLL);
+    }
+}
+
+/// With the link off the volume and `open` still open on it after the
+/// wait: clears the flag and unmounts once none is. With `force`, what
+/// still holds the volume is stopped first, except processes that only
+/// work in it: the unmount goes on with force under them. Leaves the link
+/// to the caller.
 fn unmount_when_closed(
     ctx: &Ctx<'_>,
     mount: &Path,
     uuid: &str,
     on_volume: bool,
-    deadline: SystemTime,
+    mut open: Vec<Proc>,
     force: Option<Confirm<'_>>,
     forced: &mut Detail,
 ) -> Result<Eject> {
-    let mut open = loop {
-        let open = ctx.sys.open_files_under(&[mount], &[])?;
-        // A cancelled command waits no longer, as at the deadline.
-        if open.is_empty() || ctx.sys.now() >= deadline || ctx.sys.cancelled() {
-            break open;
-        }
-        ctx.sys.sleep(POLL);
-    };
     let mut working = Vec::new();
     // Cancelled, it stops nothing.
     if let (false, Some(confirm), false) = (open.is_empty(), force, ctx.sys.cancelled()) {
@@ -1201,16 +1293,20 @@ mod tests {
         *w.sys.panic_at.borrow_mut() = None;
         w.sys.attachment.borrow_mut().as_mut().unwrap().since = 2;
         let deadline = w.sys.now.get() + Duration::from_secs(5);
-        let e = unmount_when_closed(
-            &w.ctx(),
-            &w.mount(),
-            "U",
-            false,
-            deadline,
-            None,
-            &mut Detail::default(),
-        )
-        .unwrap();
+        let ctx = w.ctx();
+        let e = wait_for_open(&ctx, &w.mount(), deadline, &mut Watch::default())
+            .and_then(|open| {
+                unmount_when_closed(
+                    &ctx,
+                    &w.mount(),
+                    "U",
+                    false,
+                    open,
+                    None,
+                    &mut Detail::default(),
+                )
+            })
+            .unwrap();
         assert!(e.succeeded());
         assert_eq!(std::fs::read_to_string(&flag).unwrap(), text);
         assert!(!w.paths.cleared_flag().exists());
@@ -1234,6 +1330,57 @@ mod tests {
             pid,
             name: name.into(),
         }
+    }
+
+    #[test]
+    fn a_watch_tells_each_change_once_and_nothing_once_cancelled() {
+        let w = World::new();
+        let ctx = w.ctx();
+        let told = std::cell::RefCell::new(Vec::new());
+        let tell = |holders: &[Holding]| {
+            let pids: Vec<u32> = holders.iter().map(|h| h.proc.pid).collect();
+            told.borrow_mut().push(pids);
+        };
+        let listed = std::cell::Cell::new(0);
+        let list = |procs: &[Proc]| {
+            listed.set(listed.get() + 1);
+            Ok(procs
+                .iter()
+                .map(|p| Holding {
+                    proc: p.clone(),
+                    started_at: 1,
+                    mode: force::Mode::Running,
+                    path: None,
+                    stoppable: true,
+                    folder: None,
+                    started_by: None,
+                    started: Vec::new(),
+                })
+                .collect())
+        };
+        let (cargo, go) = ([proc(7, "cargo")], [proc(30, "go")]);
+        let mut watch = Watch::new(Some(&tell));
+        watch.saw(&ctx, &cargo, || list(&cargo));
+        // The same processes: neither listed nor told again.
+        watch.saw(&ctx, &cargo, || list(&cargo));
+        watch.saw(&ctx, &go, || list(&go));
+        // None left: told so, with nothing to list.
+        watch.saw(&ctx, &[], || panic!("nothing to list"));
+        watch.saw(&ctx, &[], || panic!("nothing to list"));
+        // A listing that fails is logged and tells nothing.
+        watch.saw(&ctx, &cargo, || Err(Error::new("ps: status 1")));
+        // Cancelled: no listing to wait for.
+        w.sys.cancel_from.set(Some(1));
+        watch.saw(&ctx, &go, || panic!("no listing once cancelled"));
+        assert_eq!(*told.borrow(), [vec![7], vec![30], vec![]]);
+        assert_eq!(listed.get(), 2);
+        let log = std::fs::read_to_string(w.paths.log_file()).unwrap();
+        assert!(
+            log.contains("eject could not list whom it waits for: ps: status 1"),
+            "{log}"
+        );
+        // A watch with no one to tell lists nothing.
+        Watch::default().saw(&ctx, &go, || panic!("no one to tell"));
     }
 
     #[test]

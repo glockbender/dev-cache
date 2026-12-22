@@ -53,6 +53,8 @@ pub(super) fn run(ctx: &Ctx<'_>, claimed: Option<&Claimed>, progress: &dyn Fn(&J
     match local::locked(ctx, &state, &agreed) {
         Err(e) if ctx.sys.cancelled() => cancelled(e.message()),
         Err(e) => (End::Failed, e.message().to_owned(), Vec::new()),
+        // Cancelled once it found what keeps the folder: none is named.
+        Ok(l) if l.cancelled => ended(&l),
         Ok(l) => refusal(ctx, &state, &l).unwrap_or_else(|| ended(&l)),
     }
 }

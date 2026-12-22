@@ -232,6 +232,31 @@ impl std::fmt::Debug for OnSleep {
     }
 }
 
+type Step = dyn Fn(&FakeSys, Duration);
+
+/// What a [`FakeSys`] does at every step of a probe's wait, given how long
+/// it lasted.
+pub struct OnWait(pub Box<Step>);
+
+impl std::fmt::Debug for OnWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnWait")
+    }
+}
+
+/// How a [`FakeSys`]'s probes wait.
+#[derive(Debug, Default)]
+pub struct Waits {
+    /// When a hung volume answers, counted from its probe's start; `None`
+    /// for never.
+    pub answers_after: Cell<Option<Duration>>,
+    /// Whether the internal disk's probe runs out of time, one answer for
+    /// each; the last one stays.
+    pub internal_slow: RefCell<Vec<bool>>,
+    /// Called at every step.
+    pub on_wait: RefCell<Option<OnWait>>,
+}
+
 /// A scripted operating system.
 #[derive(Debug)]
 pub struct FakeSys {
@@ -391,8 +416,10 @@ pub struct FakeSys {
     pub hung: RefCell<Vec<PathBuf>>,
     /// Whether the last hung probe is still waiting.
     pub probe_still_waiting: Cell<bool>,
-    /// How many probes were started.
+    /// How many probes of a volume were started.
     pub probes: Cell<usize>,
+    /// How its probes wait.
+    pub waits: Waits,
     /// How long every process has run, as `ps` tells.
     pub age: Cell<Option<Duration>>,
     /// Notifications posted: (title, text).
@@ -499,6 +526,7 @@ impl FakeSys {
             hung: RefCell::default(),
             probe_still_waiting: Cell::new(false),
             probes: Cell::new(0),
+            waits: Waits::default(),
             age: Cell::new(None),
             notifications: RefCell::default(),
             kickstart: Cell::new(false),
@@ -915,14 +943,45 @@ impl Sys for FakeSys {
             .clone()
             .ok_or_else(|| Error::new("diskutil info failed"))
     }
-    fn probe_volume(&self, mount: &Path, _timeout: Duration) -> Result<Option<Probe>> {
+    fn probe_volume(
+        &self,
+        mount: &Path,
+        wait: &mut dyn FnMut(Duration) -> bool,
+    ) -> Result<Option<Probe>> {
         self.probes.set(self.probes.get() + 1);
-        Ok(self
-            .hung
-            .borrow()
-            .iter()
-            .any(|m| m == mount)
-            .then(|| self.hung_probe()))
+        if !self.hung.borrow().iter().any(|m| m == mount) {
+            return Ok(None);
+        }
+        let probe = self.hung_probe();
+        let start = self.now.get();
+        let waited = || self.now.get().duration_since(start).unwrap();
+        let answered = || {
+            self.waits
+                .answers_after
+                .get()
+                .is_some_and(|a| waited() >= a)
+        };
+        while !answered() {
+            if let Some(OnWait(f)) = self.waits.on_wait.borrow().as_ref() {
+                f(self, waited());
+            }
+            if !wait(waited()) {
+                // As the real one: `wait` may have taken seconds.
+                return Ok((!answered()).then_some(probe));
+            }
+            self.now.set(self.now.get() + Duration::from_millis(100));
+        }
+        Ok(None)
+    }
+    fn probe_internal(&self, _file: &Path, timeout: Duration) -> Result<bool> {
+        let slow = match &mut *self.waits.internal_slow.borrow_mut() {
+            all if all.len() > 1 => all.remove(0),
+            all => all.first().is_some_and(|s| *s),
+        };
+        if slow {
+            self.now.set(self.now.get() + timeout);
+        }
+        Ok(!slow)
     }
     fn probe_waiting(&self, probe: Probe) -> bool {
         probe.pid == 4242 && self.probe_still_waiting.get()

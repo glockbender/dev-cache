@@ -179,6 +179,24 @@ if dc init --enable go-build,go-mod,cargo-build,tart --yes >"$work/init.log" 2>&
 else
     fail "clean first run" "$(cat "$work/init.log"; snapshot)"
 fi
+# 1b. An update from a dev-cache whose LaunchAgent ran at the lowest
+#     priority: doctor names the old property list, and --fix renews it.
+#     launchd calls a job of ProcessType Standard a daemon.
+agent_list="$HOME/Library/LaunchAgents/$label.plist"
+spawn_type() { launchctl print "gui/$(id -u)/$label" 2>/dev/null | awk '/spawn type/ {print $4}'; }
+fresh=$(spawn_type)
+launchctl bootout "gui/$(id -u)/$label" 2>/dev/null
+plutil -replace ProcessType -string Background "$agent_list"
+wait_for 30 launchctl bootstrap "gui/$(id -u)" "$agent_list" >/dev/null 2>&1
+old=$(spawn_type)
+dc doctor >"$work/doctor-old.log" 2>&1
+dc doctor --fix >"$work/doctor-fix.log" 2>&1
+if [[ $fresh == daemon && $old == background && $(spawn_type) == daemon ]] &&
+    grep -q 'an older one wrote it' "$work/doctor-old.log"; then
+    pass "doctor --fix renews an older LaunchAgent list"
+else
+    fail "renew the LaunchAgent list" "fresh $fresh, old $old, now $(spawn_type): $(cat "$work/doctor-old.log" "$work/doctor-fix.log")"
+fi
 # Init's own notification is posted from this shell; from here on only the
 # LaunchAgent posts them.
 sleep 2
@@ -1169,6 +1187,11 @@ done
 detach
 rollback "at the end"
 
+# The VM goes with its log: whether a slow host held a probe up, and what
+# dev-cache made of it.
+echo
+echo "looks at a silent volume and tools that ran out of time (none is best):"
+grep -E 'has not answered|did not answer|answered after all|stopped answering|does not answer|did not end within' "$log_file" || echo "  none"
 echo
 echo "${#passed[@]} passed, ${#failed[@]} failed"
 # macOS bash 3.2 treats an empty array as unset under set -u.

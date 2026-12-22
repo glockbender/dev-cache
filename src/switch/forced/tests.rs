@@ -604,6 +604,28 @@ fn it_refuses_a_volume_that_is_not_ready_and_changes_nothing() {
     assert!(w.events().events.is_empty());
 }
 
+#[test]
+fn a_volume_that_does_not_answer_is_left_and_recorded_as_by_the_plain_switch() {
+    let w = World::new();
+    let mount = w.paths.volumes_dir().join("devcache");
+    std::fs::create_dir_all(Paths::external_target(&mount)).unwrap();
+    w.state.save(&RealFs, &w.paths).unwrap();
+    std::fs::remove_file(w.paths.link()).unwrap();
+    std::os::unix::fs::symlink(Paths::external_target(&mount), w.paths.link()).unwrap();
+    w.sys.hung.borrow_mut().push(mount);
+    *w.sys.waits.internal_slow.borrow_mut() = vec![true];
+    let waiting = w.sys.hung_probe();
+    let e = run(&w.ctx(), &never).unwrap_err();
+    assert!(e.message().starts_with("not switched: "), "{e}");
+    assert_eq!(w.link(), Some(w.paths.local_target()));
+    let hang = w.events().hang.unwrap();
+    assert_eq!((hang.probe, hang.left_volume), (waiting, true));
+    // The probe still waits: the next one starts none beside it.
+    w.sys.probe_still_waiting.set(true);
+    run(&w.ctx(), &never).unwrap_err();
+    assert_eq!(w.sys.probes.get(), 1);
+}
+
 /// Keeps each version of Agent Watch's state file as it is written.
 struct Writes<'a> {
     file: PathBuf,

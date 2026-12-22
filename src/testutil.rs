@@ -418,16 +418,13 @@ impl FakeSys {
 
     /// A fake with Go defaults under `home`.
     pub fn new(home: &Path, steps: Rc<Steps>) -> Self {
-        let mut go_defaults = BTreeMap::new();
-        go_defaults.insert(
-            "GOCACHE".to_owned(),
-            home.join("Library/Caches/go-build").display().to_string(),
-        );
-        go_defaults.insert(
-            "GOMODCACHE".to_owned(),
-            home.join("go/pkg/mod").display().to_string(),
-        );
-        go_defaults.insert("GOPATH".to_owned(), home.join("go").display().to_string());
+        let go_defaults = [
+            ("GOCACHE", "Library/Caches/go-build"),
+            ("GOMODCACHE", "go/pkg/mod"),
+            ("GOPATH", "go"),
+        ]
+        .map(|(key, dir)| (key.to_owned(), home.join(dir).display().to_string()))
+        .into();
         Self {
             steps,
             uuids: RefCell::default(),

@@ -26,7 +26,8 @@ use crate::force::{Holding, Survey};
 use crate::json::Json;
 use crate::paths::Paths;
 use crate::state::State;
-use crate::switch::{self, Outcome, Switch, describe_procs, forced};
+use crate::switch::forced::{self, Met};
+use crate::switch::{self, Outcome, Switch, describe_procs};
 use crate::volume::{self, Volume};
 
 /// Its id, in `describe`, its tokens and the state file.
@@ -141,7 +142,8 @@ fn confirmed(ctx: &Ctx<'_>, state: &State, volume: Volume, claimed: &Claimed) ->
         Ok(covered)
     };
     let lines = Switch::told;
-    let finish = |switched: Result<Switch>, cancel| {
+    let finish = |switched: Result<Switch>, met| {
+        let cancel = met == Met::Cancel;
         let ran = match switched {
             Ok(s) if !matches!(s.outcome, Outcome::Deferred(_)) => {
                 (End::Done, lines(&s), Vec::new())
@@ -155,6 +157,11 @@ fn confirmed(ctx: &Ctx<'_>, state: &State, volume: Volume, claimed: &Claimed) ->
                     held(&lines(&s), holders)
                 },
                 |holders| question(ctx, state, &holders),
+            ),
+            Err(e) if met == Met::NoDisk => (
+                End::Refused("no_volume"),
+                e.message().to_owned(),
+                Vec::new(),
             ),
             Err(e) if cancel => with_eject_note(ctx, cancelled(e.message())),
             Err(e) => with_eject_note(ctx, (End::Failed, e.message().to_owned(), Vec::new())),

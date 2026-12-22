@@ -27,7 +27,7 @@ use crate::lock;
 use crate::paths::Paths;
 use crate::state::State;
 use crate::sys::{Hold, Holder, Holders, Proc, ProcInfo};
-use crate::volume::Volume;
+use crate::volume::{self, Volume};
 
 /// The command, as logs and lines name it.
 const NAME: &str = "switch --force";
@@ -224,19 +224,47 @@ pub fn force(ctx: &Ctx<'_>, state: &State, volume: Volume, confirm: Confirm<'_>)
     })
 }
 
+/// What a forced switch that did not move the link onto the volume met,
+/// beyond its result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Met {
+    /// Nothing the result does not say.
+    Nothing,
+    /// A cancel.
+    Cancel,
+    /// The disk is no longer mounted: the result is the error that says so.
+    NoDisk,
+}
+
+/// The error of a forced switch whose disk went away after it was found
+/// ready, `why` being the step that failed for it.
+fn no_disk(ctx: &Ctx<'_>, why: Option<&Error>) -> Error {
+    let why = why.map_or_else(String::new, |e| format!(" ({})", e.message()));
+    let at = match current_link(ctx) {
+        Ok(Some(at)) => format!("; ~/dev-cache points to {}", at.display()),
+        _ => String::new(),
+    };
+    Error::new(format!(
+        "not switched: the {} disk is no longer mounted{why}{at}",
+        ctx.paths.volume_name()
+    ))
+}
+
 /// [`force()`] for the ready `volume`, recorded in Agent Watch's state file
 /// as its action [`ACTION`], whoever runs it, as eject records itself: at
 /// its start once it finds the link off the volume, and at its end in the
 /// write that records the switch. With the link on the volume nothing is
 /// moved, and only the switch is recorded. A cancel records nothing of the
-/// switch but what was stopped. `finish` returns the reply and what of it
-/// the state file records.
+/// switch but what was stopped. A disk that goes away meanwhile ends it in
+/// an error ([`Met::NoDisk`]), though the link then moved where it should
+/// without the disk: it was to go onto it. `finish` returns the reply and
+/// what of it the state file records.
 pub(crate) fn locked<T>(
     ctx: &Ctx<'_>,
     state: &State,
     volume: Volume,
     confirm: Confirm<'_>,
-    finish: impl FnOnce(Result<Switch>, bool) -> (T, Record),
+    finish: impl FnOnce(Result<Switch>, Met) -> (T, Record),
 ) -> T {
     let started_at = events::secs(ctx.sys.now());
     let action = |ended| adapter::Action {
@@ -260,13 +288,31 @@ pub(crate) fn locked<T>(
             },
         )
     });
+    let mount = match &volume {
+        Volume::Ready { mount, .. } => Some(mount.clone()),
+        _ => None,
+    };
+    let gone = || mount.is_some_and(|m| !volume::listed(ctx.fs, &ctx.paths, &m));
     let (switched, stopped) = switch(ctx, state, volume, confirm);
     let ended_at = events::secs(ctx.sys.now());
     // With the link where it goes, the switch is done, however late a
     // cancel came (during the flip, or the look for late builds after it):
     // recorded in full, as without one.
-    let done = matches!(&switched, Ok(s) if !matches!(s.outcome, Outcome::Deferred(_)));
-    let cancelled = !done && ctx.sys.cancelled();
+    let ended = matches!(&switched, Ok(s) if !matches!(s.outcome, Outcome::Deferred(_)));
+    let left = matches!(&switched, Ok(s) if s.volume == Volume::Absent);
+    let done = ended && !left;
+    let cancelled = !ended && ctx.sys.cancelled();
+    let met = if cancelled {
+        Met::Cancel
+    } else if left || switched.is_err() && gone() {
+        Met::NoDisk
+    } else {
+        Met::Nothing
+    };
+    let switched = match switched {
+        Err(e) if met == Met::NoDisk => Err(no_disk(ctx, Some(&e))),
+        switched => switched,
+    };
     let lines = Switch::told;
     let (outcome, text) = match &switched {
         Ok(s) if done => ("done", lines(s)),
@@ -278,7 +324,12 @@ pub(crate) fn locked<T>(
                 || e.message().to_owned(),
                 |note| adapter::with_note(e.message(), &note),
             );
-            (if cancelled { "cancelled" } else { "failed" }, text)
+            let outcome = match met {
+                Met::Nothing => "failed",
+                Met::Cancel => "cancelled",
+                Met::NoDisk => "refused",
+            };
+            (outcome, text)
         }
     };
     let mut update = if cancelled {
@@ -296,7 +347,13 @@ pub(crate) fn locked<T>(
         }
         recorded(ctx, state, &switched)
     };
-    let (reply, record) = finish(switched, cancelled);
+    // Recorded above as the move off the disk that it was.
+    let switched = if left {
+        Err(no_disk(ctx, None))
+    } else {
+        switched
+    };
+    let (reply, record) = finish(switched, met);
     if let Some(previous) = previous {
         match record {
             // Asked again having stopped and moved nothing: the previous

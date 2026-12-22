@@ -387,7 +387,7 @@ fi
 #     lock while a LaunchAgent run holds it (one follows the recovery of 5b
 #     by about ten seconds): the build could end before eject looks. A
 #     RUSTC_WRAPPER therefore holds the compile of crate a until the
-#     refusal is in.
+#     refusal is in. Released after cargo was stopped, it compiles nothing.
 rs_gate="$work/rs-gate"
 rm -rf "$rs_gate" && mkdir -p "$rs_gate"
 cat >"$work/rs-hold" <<EOF
@@ -398,14 +398,18 @@ for a; do
     if [[ \$prev == --crate-name && \$a == a ]]; then
         touch "$rs_gate/reached"
         for _ in \$(seq 1 1200); do [[ -e "$rs_gate/release" ]] && break; sleep 0.1; done
+        kill -0 "\$PPID" 2>/dev/null || exit 130
     fi
     prev=\$a
 done
 exec "\$@"
 EOF
 chmod +x "$work/rs-hold"
+# The Cargo build, held at crate a. Clear the gate before starting it, in
+# the foreground, so that no wait finds the last build's files.
+zcargo_held() { (cd "$work/rs" && RUSTC_WRAPPER="$work/rs-hold" zsh -c 'cargo build -q'); }
 rs_value 3
-(cd "$work/rs" && RUSTC_WRAPPER="$work/rs-hold" zsh -c 'cargo build -q') >/dev/null 2>&1 &
+zcargo_held >/dev/null 2>&1 &
 cargo_job=$!
 reached=no
 wait_for 120 test -e "$rs_gate/reached" >/dev/null && reached=yes
@@ -883,14 +887,13 @@ sleep 1
 attach "$work/main"
 wait_for 30 deferred >/dev/null
 rs_value 7
+rm -f "$rs_gate/reached" "$rs_gate/release"
 set -m
-zcargo >/dev/null 2>&1 &
+zcargo_held >/dev/null 2>&1 &
 cargo_job=$!
 set +m
-for _ in $(seq 1 600); do
-    pgrep -f 'rustc.*--crate-name a ' >/dev/null && break
-    sleep 0.1
-done
+# Held at the compile of crate a, as in 5c: both runs must find the build.
+wait_for 120 test -e "$rs_gate/reached" >/dev/null
 aw_run switch-force >"$work/switch-ask.jsonl" 2>&1
 code=$?
 token=$(grep -o '"token":"[0-9a-f]*"' "$work/switch-ask.jsonl" | cut -d'"' -f4)
@@ -903,6 +906,7 @@ else
 fi
 aw_run switch-force --confirm "${token:-none}" >"$work/switch-forced.jsonl" 2>&1
 code=$?
+touch "$rs_gate/release"
 wait "$cargo_job"
 cargo_exit=$?
 if ((code == 0)) && grep '"type":"result"' "$work/switch-forced.jsonl" | grep -q '"outcome":"done"' &&

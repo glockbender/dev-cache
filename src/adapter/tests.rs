@@ -2137,3 +2137,58 @@ fn a_result_the_cap_turns_failed_exits_as_a_failure() {
     assert_eq!(field(&lines[0], "outcome"), Some("failed"));
     assert_eq!(code, 1);
 }
+
+#[test]
+fn a_question_too_long_to_list_its_holders_is_a_refusal_naming_how_many() {
+    use crate::force::{Holding, Mode};
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let ctx = Ctx {
+        paths: paths.clone(),
+        fs: &RealFs,
+        sys: &sys,
+        exe: PathBuf::from("/a/dev-cache"),
+    };
+    let holding = |pid: u32| Holding {
+        proc: crate::sys::Proc {
+            pid,
+            name: "p".to_owned(),
+        },
+        started_at: 1_000_000 + i64::from(pid),
+        mode: Mode::Read,
+        path: Some(PathBuf::from("/Volumes/devcache/".repeat(25))),
+        stoppable: true,
+        folder: None,
+        started_by: None,
+        started: Vec::new(),
+    };
+    let ask = |stopped: usize, _| format!("Stop {stopped}?");
+    // A list that fits is asked about.
+    let few: Vec<Holding> = (1..=3).map(holding).collect();
+    let (end, text, _) = run::confirmation(&ctx, "eject-force", &few, ask);
+    assert!(matches!(end, End::Confirm { .. }), "{end:?}");
+    assert_eq!(text, "Stop 3?");
+    // One cut to fit a line could never be confirmed: those left out stay
+    // uncovered, and a new question would cut it the same way.
+    let tokens = std::fs::read_dir(paths.state_dir().join("confirm")).map_or(0, Iterator::count);
+    let many: Vec<Holding> = (1..=200).map(holding).collect();
+    let (end, text, lines) = run::confirmation(&ctx, "eject-force", &many, ask);
+    let End::Held(listed) = &end else {
+        panic!("{end:?}");
+    };
+    let listed = listed.as_array().unwrap().len();
+    assert!(listed < 200, "{listed}");
+    assert!(text.contains("200 processes"), "{text}");
+    let log = lines
+        .iter()
+        .find(|l| field(l, "type") == Some("log"))
+        .unwrap();
+    assert_eq!(field(log, "level"), Some("warning"));
+    let left = format!("{} of the 200", 200 - listed);
+    assert!(field(log, "text").unwrap().contains(&left), "{log:?}");
+    assert_eq!(
+        std::fs::read_dir(paths.state_dir().join("confirm")).map_or(0, Iterator::count),
+        tokens,
+        "no token issued"
+    );
+}

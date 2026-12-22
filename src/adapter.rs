@@ -391,9 +391,32 @@ fn describe(get: &dyn Fn(&str) -> Option<String>, fs: &dyn Fs) -> Ran {
         // No setup step yet.
         ("setup", Json::Null),
         ("actions", run::described()),
+        ("agent_hook", agent_hook()),
         ("rollback_floor", Json::Null),
     ]);
     (End::Done, format!("dev-cache {version}"), vec![line])
+}
+
+/// The agent hook `dev-cache hook` (see [`crate::hook`]), as the contract
+/// has `describe` declare it: Agent Watch turns the triggers into each
+/// agent's events and writes the hook entry.
+fn agent_hook() -> Json {
+    Json::obj([
+        (
+            "triggers",
+            Json::Arr(vec![Json::str("tool_failure"), Json::str("turn_start")]),
+        ),
+        ("arguments", Json::Arr(vec![Json::str(crate::hook::ARG)])),
+        ("timeout", Json::Int(5)),
+        ("output_reaches_agent", Json::Bool(true)),
+        ("optional", Json::Bool(true)),
+        (
+            "purpose",
+            Json::str(
+                "Tells agents when errors come from the cache disk, so that they rerun instead of fixing",
+            ),
+        ),
+    ])
 }
 
 /// `go`, `cargo` and `rustup`: where each is, and the tools that need it.

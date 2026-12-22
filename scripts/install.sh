@@ -7,6 +7,8 @@
 #   SIGN_IDENTITY  the certificate's name or SHA-1; "-" signs ad hoc
 #                  (default: dev-cache local signing)
 #   INSTALL_DIR    where dev-cache goes (default: cargo's bin folder)
+#   AGENT_LIST     the LaunchAgent's property list (default: the installed
+#                  one; for tests)
 set -euo pipefail
 
 identity=${SIGN_IDENTITY:-dev-cache local signing}
@@ -14,6 +16,7 @@ identifier=io.github.glockbender.dev-cache
 dest_dir=${INSTALL_DIR:-${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin}
 repo=$(cd "$(dirname "$0")/.." && pwd)
 stage=$repo/target/install-stage
+agent_list=${AGENT_LIST:-$HOME/Library/LaunchAgents/$identifier.plist}
 
 # The SHA-1 of each code-signing identity whose name or SHA-1 is $1. No
 # `-v`: it lists only trusted identities, and a self-signed one is not.
@@ -58,6 +61,10 @@ codesign --verify --strict "$tmp"
 # at any moment, never runs an unsigned or half-written one.
 mv -f "$tmp" "$dest_dir/dev-cache"
 trap - EXIT
+# Replacing the program does not renew its LaunchAgent's property list.
+if grep -qsF "<string>$dest_dir/dev-cache</string>" "$agent_list"; then
+    echo "The LaunchAgent keeps the settings an earlier dev-cache gave it: run \`dev-cache doctor --fix\` to renew them."
+fi
 if [[ $identity == - ]]; then
     echo "installed $dest_dir/dev-cache, signed ad hoc as $identifier"
 else

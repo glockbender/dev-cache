@@ -22,6 +22,7 @@ pub mod lock;
 pub mod ops;
 pub mod output;
 pub mod paths;
+pub mod patience;
 pub mod programs;
 pub mod prune;
 pub mod recovery;
@@ -48,6 +49,10 @@ pub fn run_main() -> ExitCode {
         [hook, ..] if hook == hook::ARG => return hook::main(),
         [probe, mount] if probe == sys::PROBE_ARG => {
             volume::answer_probe(std::path::Path::new(mount));
+            return ExitCode::SUCCESS;
+        }
+        [probe, file] if probe == sys::INTERNAL_PROBE_ARG => {
+            volume::answer_internal_probe(std::path::Path::new(file));
             return ExitCode::SUCCESS;
         }
         [probe, volumes, name, result, token] if probe == access::PROBE_ARG => {

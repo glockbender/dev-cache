@@ -134,8 +134,11 @@ impl Doctor {
 }
 
 /// How long a LaunchAgent run lasts before doctor says it may be stuck and
-/// stops reading the volume. A run takes seconds; a recovery's disk check
-/// can take minutes, and the warning says so.
+/// stops reading the volume.
+///
+/// A run takes seconds; a recovery's disk check
+/// can take minutes, and so can a silent disk on a Mac that is slow as a
+/// whole (see [`crate::patience`]); the warning says so.
 pub const STUCK_AFTER: Duration = Duration::from_secs(60);
 
 /// Runs the checks, repairing first when `fix` is set.
@@ -298,7 +301,8 @@ fn checks(ctx: &Ctx<'_>, agent_run: &Result<Option<sys::AgentRun>>) -> Vec<Check
 fn stuck_text(run: sys::AgentRun, granted: bool) -> String {
     format!(
         "the run with pid {} has lasted {} min: {}; or a recovery is checking the disk, which \
-         can take minutes. While it lasts, other programs' access to the volume may hang too, \
+         can take minutes; or the whole Mac is slow and the disk silent, and the run gives it \
+         about 2 minutes before ~/dev-cache leaves it. While it lasts, other programs' access to the volume may hang too, \
          doctor reads nothing on the volume and `--fix` repairs nothing",
         run.pid,
         run.elapsed.as_secs() / 60,
@@ -335,6 +339,12 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
             Level::Warn,
             format!("~/dev-cache -> {}, left as it is", p.display()),
         ),
+        // Not left yet: the volume line says why.
+        Ok(Some(p)) if stays_on_silent(&volume, p) => check(
+            "link",
+            Level::Warn,
+            format!("~/dev-cache -> {}", p.display()),
+        ),
         Ok(Some(p)) if *p == local => check(
             "link",
             Level::Warn,
@@ -353,6 +363,19 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
     out.push(match &volume {
         Volume::Ready { .. } => check("volume", Level::Ok, volume.describe()),
         Volume::Absent => check("volume", Level::Ok, "not attached; using the local folder"),
+        Volume::Hung { .. } if matches!(&link, Ok(Some(p)) if stays_on_silent(&volume, p)) => {
+            check(
+                "volume",
+                Level::Warn,
+                format!(
+                    "{}. Answer a disk access prompt if one is on screen. ~/dev-cache still \
+                     points to it: the LaunchAgent's next run, or `dev-cache switch`, \
+                     moves it to the local folder once it is clear that the disk, not the whole \
+                     Mac, is slow, or after about 2 minutes on a Mac that stays slow",
+                    volume.describe()
+                ),
+            )
+        }
         Volume::Hung { .. } => check(
             "volume",
             Level::Warn,
@@ -371,6 +394,12 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
         out.extend(recovery_check(ctx, state, mount, link.as_deref()));
     }
     out
+}
+
+/// Whether the link, at `link`, still points into a volume that does not
+/// answer: a switch takes longer than a check to leave it.
+fn stays_on_silent(volume: &Volume, link: &Path) -> bool {
+    matches!(volume, Volume::Hung { mount, .. } if link == crate::paths::Paths::external_target(mount))
 }
 
 /// Why the link stays local with the volume attached: what the switch
@@ -451,11 +480,20 @@ fn agent_checks(ctx: &Ctx<'_>) -> Vec<Check> {
         check(
             "LaunchAgent file",
             Level::Fail,
-            format!(
-                "{} is missing or does not run {}",
-                ctx.paths.agent_plist().display(),
-                ctx.exe.display()
-            ),
+            // An update of the program does not renew the list.
+            if agent::program(ctx).as_ref() == Some(&ctx.exe) {
+                format!(
+                    "{} is not as this dev-cache writes it (an older one wrote it, or it was \
+                     edited); `dev-cache doctor --fix` writes it anew and reloads the LaunchAgent",
+                    ctx.paths.agent_plist().display()
+                )
+            } else {
+                format!(
+                    "{} is missing or does not run {}",
+                    ctx.paths.agent_plist().display(),
+                    ctx.exe.display()
+                )
+            },
         )
     });
     out.push(match ctx.sys.agent_loaded() {
@@ -1409,6 +1447,29 @@ mod tests {
         let d = run(&ctx, false).unwrap();
         assert!(d.healthy(), "{:#?}", d.checks);
         assert_eq!(d.to_json().get("healthy").unwrap().as_bool(), Some(true));
+
+        // An older dev-cache's list, which an update of the program keeps.
+        let plist = paths.agent_plist();
+        let old = fs::read_to_string(&plist)
+            .unwrap()
+            .replace("<string>Standard</string>", "<string>Background</string>");
+        fs::write(&plist, old).unwrap();
+        let list = |d: &Doctor| {
+            let c = d.checks.iter().find(|c| c.name == "LaunchAgent file");
+            c.map(|c| (c.level, c.detail.clone())).unwrap()
+        };
+        let (level, detail) = list(&run(&ctx, false).unwrap());
+        assert_eq!(level, Level::Fail);
+        assert!(detail.contains("an older one wrote it"), "{detail}");
+        assert!(detail.contains("doctor --fix"), "{detail}");
+        let d = run(&ctx, true).unwrap();
+        assert!(d.healthy() && sys.loaded.get(), "{:#?}", d.checks);
+        assert!(d.fixed.iter().any(|f| f.contains("LaunchAgent rewritten")));
+        // Another program's list is told apart.
+        fs::write(&plist, agent::plist_text(Path::new("/y"), &paths, &[])).unwrap();
+        let (_, detail) = list(&run(&ctx, false).unwrap());
+        assert!(detail.contains("does not run /x"), "{detail}");
+        run(&ctx, true).unwrap();
 
         // Drift: Go setting reset, session variable lost, agent unloaded, link gone.
         sys.go_file.borrow_mut().remove("GOCACHE");

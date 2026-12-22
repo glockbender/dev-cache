@@ -485,6 +485,22 @@ fn without_a_switch_the_tools_running_hold_a_link_on_the_volume() {
 }
 
 #[test]
+fn a_link_a_cancelled_switch_left_on_the_volume_is_held_as_before() {
+    let w = World::new();
+    w.go(7);
+    w.ready();
+    let target = Paths::external_target(&w.mount());
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, w.paths.link()).unwrap();
+    w.run(T0, Volume::Cancelled { mount: w.mount() });
+    assert_eq!(
+        w.at_path(&["held_by", "reason"]).as_str(),
+        Some("in_use"),
+        "what uses the volume does not vanish for a run"
+    );
+}
+
+#[test]
 fn the_line_says_where_the_link_points_and_what_the_agent_waits_for() {
     let w = World::new().with_cargo();
     w.write(&Update::default());

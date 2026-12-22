@@ -5,8 +5,9 @@
 //! the volume waits, and a command holding the lock holds up every other
 //! command, the LaunchAgent's runs included. So while this process holds the
 //! lock, a thread probes every few seconds the volume it found ready and the
-//! mount the link points into. When one does not answer, the thread takes
-//! the process over: it points the link to the local folder, records and
+//! mount the link points into. When one does not answer and the Mac as a
+//! whole is not to blame (see [`crate::patience`]), the thread takes the
+//! process over: it points the link to the local folder, records and
 //! shows that, releases the lock and ends the process. The link and the
 //! event file change only in [`guarded`] sections, so the two threads never
 //! act on them at the same time, and the process stops before it releases
@@ -24,6 +25,7 @@ use crate::error::Error;
 use crate::fs::RealFs;
 use crate::output;
 use crate::paths::Paths;
+use crate::patience::{self, Verdict};
 use crate::state::State;
 use crate::switch;
 use crate::sys::RealSys;
@@ -59,8 +61,21 @@ struct Shared {
     /// The volumes this process unmounted: a probe of one that ran into the
     /// unmount is no hang.
     unmounted: Vec<PathBuf>,
+    /// The process's own first look judges the volume: the watcher waits.
+    judging: bool,
     /// The thread that took the process over.
     taker: Option<ThreadId>,
+}
+
+/// While it lives, the process's own look judges the volume (see
+/// [`Watch::judging`]).
+#[derive(Debug)]
+pub struct Judging<'a>(&'a Watch);
+
+impl Drop for Judging<'_> {
+    fn drop(&mut self) {
+        self.0.lock().judging = false;
+    }
 }
 
 /// What the command's threads and the watcher share.
@@ -90,6 +105,7 @@ impl Watch {
                 may_reach: false,
                 left: Vec::new(),
                 unmounted: Vec::new(),
+                judging: false,
                 taker: None,
             }),
         }
@@ -132,6 +148,13 @@ impl Watch {
         }
     }
 
+    /// The process judges the volume itself, touching nothing of it, until
+    /// what this returns is dropped: the watcher looks at none meanwhile.
+    pub fn judging(&self) -> Judging<'_> {
+        self.lock().judging = true;
+        Judging(self)
+    }
+
     /// The process found the volume at `mount` ready.
     pub fn reached(&self, mount: &Path) {
         let mut s = self.lock();
@@ -165,7 +188,8 @@ impl Watch {
         s.unmounted.push(mount.to_path_buf());
     }
 
-    /// The mounts to watch; `None` while the lock is not held, and for a
+    /// The mounts to watch; `None` while the lock is not held or the
+    /// process judges the volume itself, and for a
     /// LaunchAgent run (`agent`) until its switch found that it may reach
     /// the volume: without access for the requirement dev-cache has, or
     /// when that cannot be told, the run touches nothing of the volume, and
@@ -174,7 +198,7 @@ impl Watch {
     /// in the terminal's name.
     pub(crate) fn watched(&self, agent: bool) -> Option<Vec<PathBuf>> {
         let s = self.lock();
-        (s.holding && (!agent || s.may_reach)).then(|| s.mounts.clone())
+        (s.holding && !s.judging && (!agent || s.may_reach)).then(|| s.mounts.clone())
     }
 
     /// Takes the process over for `mount`, which does not answer, unless
@@ -247,15 +271,25 @@ pub fn guarded<T>(f: impl FnOnce() -> T) -> T {
     WATCH.try_guarded(f).unwrap_or_else(|| wait_for_exit())
 }
 
-/// A volume among `mounts`, or the one the link points into, that does not
-/// answer.
-fn look(ctx: &Ctx<'_>, mut mounts: Vec<PathBuf>) -> Option<Volume> {
+/// A volume `watch` has to watch, or the one the link points into, that the
+/// link should leave (see [`patience::judge`]). The look ends when there is
+/// nothing to watch any more, and not for a cancel: a command cancelled
+/// while the volume does not answer may be the one that never ends, and
+/// holds the lock until it is taken over.
+fn look(ctx: &Ctx<'_>, watch: &Watch, agent: bool) -> Option<Volume> {
+    let mut mounts = watch.watched(agent)?;
+    let stop = || watch.watched(agent).is_none();
     if let Some(m) = link_mount(ctx)
         && !mounts.contains(&m)
     {
         mounts.push(m);
     }
-    volume::unanswered_among(ctx.fs, ctx.sys, &ctx.paths, &mounts)
+    mounts
+        .into_iter()
+        .find_map(|mount| match patience::judge(ctx, &mount, &stop) {
+            Verdict::Hung(probe) => Some(Volume::Hung { mount, probe }),
+            Verdict::Answers | Verdict::Gone | Verdict::Stopped => None,
+        })
 }
 
 /// Who is told when the watcher takes the process over.
@@ -281,16 +315,13 @@ pub fn start(paths: Paths, sys: RealSys, exe: PathBuf, told: Told) {
     thread::spawn(move || {
         loop {
             thread::sleep(EVERY);
-            let Some(mounts) = WATCH.watched(agent) else {
-                continue;
-            };
             let ctx = Ctx {
                 paths: paths.clone(),
                 fs: &RealFs,
                 sys: &sys,
                 exe: exe.clone(),
             };
-            let Some(hung) = look(&ctx, mounts) else {
+            let Some(hung) = look(&ctx, &WATCH, agent) else {
                 continue;
             };
             let Volume::Hung { mount, .. } = &hung else {
@@ -382,6 +413,7 @@ pub fn hand_over(ctx: &Ctx<'_>, hung: Volume, by: switch::By) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::Sys as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::RecvTimeoutError;
@@ -439,7 +471,58 @@ mod tests {
         ]);
         std::fs::write(paths.access_file(), record.to_line()).unwrap();
         *sys.designated.borrow_mut() = Err("codesign did not end within 5s".to_owned());
-        assert!(matches!(look(&ctx, vec![mount]), Some(Volume::Hung { .. })));
+        let watch = Watch::new();
+        watch.hold(None);
+        watch.reached(&mount);
+        assert_eq!(look(&ctx, &watch, true), None, "not decided yet");
+        watch.may_reach();
+        assert!(matches!(
+            look(&ctx, &watch, true),
+            Some(Volume::Hung { .. })
+        ));
+    }
+
+    #[test]
+    fn a_look_ends_with_the_lock_and_not_for_a_cancel() {
+        use crate::testutil::{FakeSys, OnWait, Steps, TempDir, test_paths};
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/a/dev-cache"),
+        };
+        let mount = paths.volumes_dir().join("devcache");
+        std::fs::create_dir_all(&mount).unwrap();
+        sys.hung.borrow_mut().push(mount.clone());
+        let watch = Arc::new(Watch::new());
+        watch.hold(None);
+        watch.reached(&mount);
+        // The command was cancelled and is stuck on the volume all the same.
+        sys.cancel_from.set(Some(0));
+        assert!(sys.cancelled());
+        assert!(matches!(
+            look(&ctx, &watch, false),
+            Some(Volume::Hung { .. })
+        ));
+
+        // The process's own look judges the volume.
+        let judging = watch.judging();
+        assert_eq!(watch.watched(false), None);
+        assert_eq!(look(&ctx, &watch, false), None);
+        drop(judging);
+        assert_eq!(watch.watched(false), Some(vec![mount]));
+
+        // The command ends while the watcher looks.
+        let w = Arc::clone(&watch);
+        *sys.waits.on_wait.borrow_mut() = Some(OnWait(Box::new(move |_, waited| {
+            if waited > Duration::from_secs(4) {
+                w.release();
+            }
+        })));
+        assert_eq!(look(&ctx, &watch, false), None);
     }
 
     #[test]

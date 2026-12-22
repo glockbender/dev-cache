@@ -161,6 +161,8 @@ impl World {
             go_dir,
             images: Vec::new(),
         };
+        // Short, so that each hang does not cost its full 19 s.
+        fs::write(world.sandbox.join("patience"), "1 2").unwrap();
         // Containment check before anything can write a Go setting.
         let goenv = world.go(&["env", "GOENV"]);
         assert!(
@@ -541,6 +543,39 @@ fn a_volume_that_does_not_answer_is_left_and_taken_back_without_recovery() {
     let shown = fs::read_to_string(w.sandbox.join("notifications")).unwrap();
     assert!(shown.contains("does not answer"), "{shown}");
     assert!(shown.contains("answers again"), "{shown}");
+}
+
+#[test]
+fn while_the_whole_mac_is_slow_the_link_stays_on_the_volume() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    let there = mount.join("dev-cache");
+
+    // Every probe hangs, the internal disk's too. More than one answer in a
+    // row: once it is over, either probe may be the first to end.
+    fs::write(w.sandbox.join("patience"), "3 15").unwrap();
+    let slow = w.sandbox.join("mac-is-slow");
+    fs::write(&slow, "").unwrap();
+    let over = slow.clone();
+    let recovers = std::thread::spawn(move || {
+        sleep(Duration::from_secs(8));
+        fs::remove_file(over).unwrap();
+    });
+    let run = w.ok(&["agent"]);
+    recovers.join().unwrap();
+    assert_eq!(s(&run, &["switch", "volume", "state"]), "ready");
+    assert_eq!(s(&run, &["switch", "outcome"]), "unchanged");
+    assert_eq!(w.link(), there);
+    assert_eq!(events(&w).get("hang"), Some(&Json::Null));
+
+    // Lasting past the limit, it is left all the same.
+    fs::write(w.sandbox.join("patience"), "1 2").unwrap();
+    fs::write(&slow, "").unwrap();
+    let run = w.ok(&["agent"]);
+    assert_eq!(s(&run, &["switch", "volume", "state"]), "hung");
+    assert_eq!(w.link(), w.local());
 }
 
 /// Pauses the next run once its probe found the volume, and makes the

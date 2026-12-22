@@ -152,6 +152,20 @@ pub fn run(ctx: &Ctx<'_>, confirm: Confirm<'_>) -> Result<Switch> {
     let state = ctx.require_state()?;
     let _lock = lock::acquire(&ctx.paths, ctx.sys, LOCK_TIMEOUT)?;
     match reach(ctx, &state, By::Terminal) {
+        // Left and recorded as by the plain switch: builds wait on it, and
+        // the next run must find the probe.
+        Ok(hung @ Volume::Hung { .. }) => {
+            let why = hung.describe();
+            let refused = super::apply(ctx, &state, hung, Duration::ZERO).and_then(|s| {
+                note(ctx, &s, By::Terminal);
+                Err(Error::new(format!(
+                    "not switched: {why}; ~/dev-cache points to {}",
+                    s.to.display()
+                )))
+            });
+            record(ctx, &state, &refused, By::Terminal);
+            refused
+        }
         Ok(volume) => force(ctx, &state, volume, confirm),
         // Recorded as a switch that waits records it.
         Err(e) => {

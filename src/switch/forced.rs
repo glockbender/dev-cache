@@ -234,8 +234,12 @@ pub(crate) fn locked<T>(
         Err(e) => ("failed", e.message().to_owned()),
     };
     let mut update = if cancelled {
-        if switched.is_ok() {
+        if let Ok(s) = &switched {
             eject::note_stopped(ctx, &stopped);
+            // Refused after its recovery (a build started during it, or a
+            // holder outlived the stop): the flag is gone, so no later run
+            // recovers again and records it.
+            super::note_recovery(ctx, s);
         }
         adapter::Update::default()
     } else {

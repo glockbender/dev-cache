@@ -740,6 +740,8 @@ struct AtRecovery<'a> {
     paths: &'a Paths,
     under: PathBuf,
     cancel: bool,
+    /// Whether cargo starts a build there, in the local folder.
+    build: bool,
     stopped_then: Cell<Option<bool>>,
 }
 
@@ -759,6 +761,9 @@ impl crate::fs::Fs for AtRecovery<'_> {
             self.stopped_then.set(Some(ev.stopped.is_some()));
             if self.cancel {
                 self.sys.cancel_from.set(Some(0));
+            }
+            if self.build {
+                self.sys.run_proc(7, 1, "/Users/me/.cargo/bin/cargo");
             }
         }
         RealFs.remove_file(path)
@@ -798,6 +803,7 @@ fn what_it_stopped_is_recorded_before_the_recovery_starts() {
         paths: &w.paths,
         under: w.external(),
         cancel: false,
+        build: false,
         stopped_then: Cell::new(None),
     };
     let ctx = Ctx { fs: &fs, ..w.ctx() };
@@ -819,6 +825,7 @@ fn a_cancel_after_the_recovery_records_what_it_deleted() {
         paths: &w.paths,
         under: w.external(),
         cancel: true,
+        build: false,
         stopped_then: Cell::new(None),
     };
     let ctx = Ctx { fs: &fs, ..w.ctx() };
@@ -828,5 +835,33 @@ fn a_cancel_after_the_recovery_records_what_it_deleted() {
     assert_eq!(w.link(), Some(w.paths.local_target()));
     let ev = w.events();
     let text = &ev.last(Kind::Recovered).unwrap().text;
+    assert!(text.contains("recently written files deleted"), "{text}");
+}
+
+#[test]
+fn a_cancel_that_defers_it_after_the_recovery_records_what_it_deleted() {
+    let w = World::new();
+    let recent = owing_with_a_recent_file(&w);
+    // A build starts during the recovery; the cancel comes during the look
+    // that finds it, and the question is declined for it.
+    let fs = AtRecovery {
+        sys: &w.sys,
+        paths: &w.paths,
+        under: w.external(),
+        cancel: false,
+        build: true,
+        stopped_then: Cell::new(None),
+    };
+    let ctx = Ctx { fs: &fs, ..w.ctx() };
+    let cancelled = |_: &[Holding]| {
+        w.sys.cancel_from.set(Some(0));
+        Ok(false)
+    };
+    let _ = force(&ctx, &w.state, w.ready(), &cancelled);
+    assert!(!recent.exists(), "recovered");
+    assert_eq!(w.link(), Some(w.paths.local_target()));
+    assert!(!dirty_flag(&w.mount()).exists(), "no second recovery owed");
+    let ev = w.events();
+    let text = &ev.last(Kind::Recovered).expect("recovery recorded").text;
     assert!(text.contains("recently written files deleted"), "{text}");
 }

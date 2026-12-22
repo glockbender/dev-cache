@@ -618,15 +618,12 @@ fn eject_watched(
 
     let stopped = noting(ctx, &forced.stopped);
     if ctx.sys.cancelled() {
-        return Err(stopped(Error::new(format!(
-            "not ejected: cancelled before ~/dev-cache moved; {} stays in use",
-            mount.display()
-        ))));
+        return Err(stopped(cancelled_in_use(mount)));
     }
     switch::ensure_target(ctx, &local, state).map_err(stopped)?;
     let mut departure = None;
     if from.as_deref() != Some(local.as_path()) {
-        match move_off(ctx, state, on_volume, &names).map_err(stopped)? {
+        match move_off(ctx, state, mount, on_volume, &names).map_err(stopped)? {
             Ok(left) => departure = left,
             Err(busy) => return Ok(busy_refusal(ctx, mount, busy, forced)),
         }
@@ -678,6 +675,14 @@ fn noting<'a>(ctx: &'a Ctx<'_>, stopped: &'a [Target]) -> impl Fn(Error) -> Erro
     }
 }
 
+/// The error of an eject cancelled before the link moved.
+fn cancelled_in_use(mount: &Path) -> Error {
+    Error::new(format!(
+        "not ejected: cancelled before ~/dev-cache moved; {} stays in use",
+        mount.display()
+    ))
+}
+
 /// Moves the link to the local folder. Returns the move off the volume,
 /// for a move back to name the Go commands that ran across both: `None`
 /// with the link missing or elsewhere (`on_volume` false), where no command
@@ -685,10 +690,12 @@ fn noting<'a>(ctx: &'a Ctx<'_>, stopped: &'a [Target]) -> impl Fn(Error) -> Erro
 /// for builds refuses the move, `--force` included, and is returned instead.
 ///
 /// # Errors
-/// When `ps` fails for the builds, or the link cannot be written.
+/// When `ps` fails for the builds, the eject was cancelled meanwhile, or
+/// the link cannot be written.
 fn move_off(
     ctx: &Ctx<'_>,
     state: &State,
+    mount: &Path,
     on_volume: bool,
     names: &[&str],
 ) -> Result<std::result::Result<Option<switch::Departure>, Vec<Proc>>> {
@@ -701,6 +708,11 @@ fn move_off(
         switch::Looked::Held(busy) => return Ok(Err(busy)),
         switch::Looked::Clear(ran) => ran,
     };
+    // The look takes seconds on a loaded Mac; moving off and back again
+    // would catch the Go commands twice for nothing.
+    if on_volume && ctx.sys.cancelled() {
+        return Err(cancelled_in_use(mount));
+    }
     switch::flip(ctx, &ctx.paths.local_target())?;
     Ok(Ok(on_volume.then(|| switch::Departure {
         at: switch::flip_time(ctx),
@@ -771,9 +783,15 @@ fn point_back(
         }
     }
     let crossing = switch::crossing_writers(state);
-    let before = match switch::look(ctx, &crossing, &names).map_err(not_back)? {
-        switch::Looked::Held(busy) => return Ok(building(busy)),
-        switch::Looked::Clear(ran) => ran,
+    // Cancelled, there are seconds left before a SIGTERM. The wait's `ps`
+    // just looked for builds, and no slow table was read since.
+    let before = if ctx.sys.cancelled() {
+        Err(switch::CANCELLED_LOOK.to_owned())
+    } else {
+        match switch::look(ctx, &crossing, &names).map_err(not_back)? {
+            switch::Looked::Held(busy) => return Ok(building(busy)),
+            switch::Looked::Clear(ran) => ran,
+        }
     };
     switch::flip(ctx, &external).map_err(not_back)?;
     if crossing.is_empty() {
@@ -1633,7 +1651,7 @@ mod tests {
         // Asked once the link is local, before the second look at the
         // files: the wait for them ends then.
         let asked = std::cell::Cell::new(0);
-        w.sys.cancel_from.set(Some(3));
+        w.sys.cancel_from.set(Some(4));
         let e = forced_eject(&w, &yes_to_all(&asked));
         assert!(
             matches!(e, Eject::Refused(_, _, Left::Volume(_), _)),
@@ -1645,6 +1663,60 @@ mod tests {
         assert_eq!(asked.get(), 0);
         assert!(w.sys.signals.borrow().is_empty());
         assert_eq!(w.link(), external);
+    }
+
+    #[test]
+    fn a_cancel_during_the_look_before_the_move_leaves_the_link() {
+        let w = World::with_tools(&["go-build"]);
+        w.attach();
+        let external = w.link();
+        w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+        // Not cancelled before the look, cancelled after it.
+        w.sys.cancel_from.set(Some(2));
+        let err = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO).unwrap_err();
+        assert!(
+            err.message().contains("cancelled before ~/dev-cache moved"),
+            "{err}"
+        );
+        assert_eq!(w.sys.table_reads.get(), 1);
+        assert_eq!(w.sys.lsof_runs.get(), 0);
+        assert_eq!(w.link(), external);
+        assert!(Events::load(&RealFs, &w.paths).crossed.is_none());
+    }
+
+    #[test]
+    fn a_cancelled_eject_points_back_after_one_ps_and_names_what_it_saw_before() {
+        // `go` runs at the first move; whether one did is not known when
+        // that look saw none.
+        for go in [true, false] {
+            let w = World::with_tools(&["go-build", "cargo-build"]);
+            w.attach();
+            let external = w.link();
+            w.sys
+                .open
+                .borrow_mut()
+                .push((w.mount().join("dev-cache/go-build/x"), proc(9, "sh")));
+            if go {
+                w.sys.run_proc(3, 1, "/usr/local/go/bin/go");
+            }
+            // The wait for builds, the look after it, and one look for
+            // builds before pointing back; one more would fail.
+            *w.sys.procs_error.borrow_mut() = Some((3, "one ps too many".into()));
+            // Seen once the link is local, in the wait for open files.
+            w.sys.cancel_from.set(Some(4));
+            let e =
+                eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(3)).unwrap();
+            assert!(
+                matches!(e, Eject::Refused(_, _, Left::Volume(Some(_)), _)),
+                "{e:?}"
+            );
+            assert_eq!(w.sys.table_reads.get(), 1, "only before the first move");
+            assert_eq!(w.link(), external);
+            let crossed = Events::load(&RealFs, &w.paths).crossed.unwrap();
+            let crossed = switch::Crossed::from_json(&crossed).unwrap();
+            assert_eq!(crossed.ran.len(), usize::from(go));
+            assert_eq!(crossed.unknown.is_none(), go, "{crossed:?}");
+        }
     }
 
     #[test]
@@ -1700,7 +1772,7 @@ mod tests {
         go_writing(&w);
         let external = w.link();
         w.sys.open_for_calls.set(1);
-        w.sys.cancel_from.set(Some(3));
+        w.sys.cancel_from.set(Some(4));
         let result = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(3));
         assert!(result.unwrap_err().message().contains("cancelled"));
         assert!(w.sys.unmounted.borrow().is_empty());
@@ -1714,7 +1786,7 @@ mod tests {
         w.attach();
         let external = w.link();
         // The link moved and the dirty flag was saved for unmount.
-        w.sys.cancel_from.set(Some(4));
+        w.sys.cancel_from.set(Some(5));
         let result = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO);
         assert!(result.unwrap_err().message().contains("cancelled"));
         assert!(w.sys.unmounted.borrow().is_empty());
@@ -1731,7 +1803,7 @@ mod tests {
         let flag = switch::dirty_flag(&w.mount());
         let inode = std::fs::metadata(&flag).unwrap().ino();
         // Asked once the link is local, before the flag is looked at.
-        w.sys.cancel_from.set(Some(3));
+        w.sys.cancel_from.set(Some(4));
         let result = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::ZERO);
         assert!(result.unwrap_err().message().contains("cancelled"));
         assert!(w.sys.unmounted.borrow().is_empty());
@@ -1960,16 +2032,28 @@ mod tests {
         assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
     }
 
+    /// The compiler ends only at SIGTERM, a grace after the first signals
+    /// went out: the stop is recorded then, and what fails later has a later
+    /// time.
+    fn outlives_sigint(w: &World) {
+        w.sys
+            .ends_at
+            .borrow_mut()
+            .insert(8, Some(crate::sys::Signal::Term));
+    }
+
+    /// When the event file says builds were stopped.
+    fn stop_recorded_at(w: &World) -> Option<i64> {
+        let stopped = Events::load(&RealFs, &w.paths).stopped?;
+        stopped.get("at").and_then(Json::as_i64)
+    }
+
     #[test]
     fn a_stop_is_recorded_when_the_look_right_before_leaving_the_volume_fails() {
         let w = World::with_tools(&["go-build", "cargo-build"]);
         w.attach();
         cargo_building(&w);
-        // The compiler ends at its own SIGINT, not with cargo's.
-        w.sys
-            .ends_at
-            .borrow_mut()
-            .insert(8, Some(crate::sys::Signal::Int));
+        outlives_sigint(&w);
         // The waits for builds work, before the stop and after it; the look
         // right before the flip fails.
         *w.sys.procs_error.borrow_mut() = Some((5, "ps failed".into()));
@@ -1987,13 +2071,17 @@ mod tests {
         assert!(err.message().contains("ps failed"), "{err}");
         assert_eq!(
             *w.sys.signals.borrow(),
-            vec![(7, crate::sys::Signal::Int), (8, crate::sys::Signal::Int)]
+            vec![
+                (7, crate::sys::Signal::Int),
+                (8, crate::sys::Signal::Int),
+                (8, crate::sys::Signal::Term)
+            ]
         );
         // Before the flip: the link and its flag stay on the volume, and
         // the stop is recorded.
         assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
         assert!(switch::dirty_flag(&w.mount()).exists());
-        assert!(Events::load(&RealFs, &w.paths).stopped.is_some());
+        assert_eq!(stop_recorded_at(&w), Some(events::secs(w.sys.now.get())));
     }
 
     #[test]
@@ -2001,6 +2089,7 @@ mod tests {
         let w = World::with_tools(&["go-build", "cargo-build"]);
         w.attach();
         cargo_building(&w);
+        outlives_sigint(&w);
         // A file where the local folder goes.
         let local = w.paths.local_target();
         if local.exists() {
@@ -2020,7 +2109,7 @@ mod tests {
         assert!(err.is_err(), "{err:?}");
         assert!(!w.sys.signals.borrow().is_empty());
         assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
-        assert!(Events::load(&RealFs, &w.paths).stopped.is_some());
+        assert_eq!(stop_recorded_at(&w), Some(events::secs(w.sys.now.get())));
     }
 
     #[test]

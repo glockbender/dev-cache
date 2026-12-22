@@ -121,6 +121,10 @@ pub struct Departure {
     pub ran: Seen,
 }
 
+/// Why a look that only names Go commands was skipped: once cancelled, no
+/// `ps` is waited for that nothing depends on.
+pub(crate) const CANCELLED_LOOK: &str = "cancelled";
+
 /// What a look for the Go commands around a flip saw: those running, or
 /// why `ps` failed.
 pub type Seen = std::result::Result<Vec<ProcInfo>, String>;
@@ -1786,12 +1790,16 @@ pub(crate) fn crossed(
     before: Seen,
 ) -> Crossed {
     let at = flip_time(ctx);
-    let after = ctx.sys.process_table().map_err(|e| {
-        ctx.log(&format!(
-            "could not list the Go commands running after the move: {e}"
-        ));
-        e.message().to_owned()
-    });
+    let after = if ctx.sys.cancelled() {
+        Err(CANCELLED_LOOK.to_owned())
+    } else {
+        ctx.sys.process_table().map_err(|e| {
+            ctx.log(&format!(
+                "could not list the Go commands running after the move: {e}"
+            ));
+            e.message().to_owned()
+        })
+    };
     let left_at = departure.as_ref().map(|d| d.at);
     let mut ran: Vec<ProcInfo> = Vec::new();
     let mut failed = None;

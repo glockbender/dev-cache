@@ -13,25 +13,26 @@ use crate::events::Events;
 use crate::sys::{PROBE_TIMEOUT, Probe, Sys};
 use crate::volume;
 
-/// How long a silent volume is given before the link leaves it.
+/// How long a silent volume is given before the link leaves it, in looks at
+/// the internal disk. Not in seconds: a stall of dev-cache itself is no time
+/// the volume had.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Patience {
-    /// How many times in a row the internal disk answers meanwhile. Answers,
-    /// not seconds: a stall of dev-cache itself is no time the volume had.
+    /// How many times in a row the internal disk answers.
     pub answers: u32,
-    /// In all, however slow the internal disk is.
-    pub total: Duration,
+    /// How many looks in all, however slow the internal disk is.
+    pub looks: u32,
 }
 
 impl Default for Patience {
     fn default() -> Self {
         // `answers` make 19 s, past the slowest answers seen from a working
         // disk, and with the takeover fit in the 30 s a command waits for
-        // the lock. `total` is past a stall of the whole system seen to last
-        // over a minute.
+        // the lock. `looks` make some two minutes, past a stall of the whole
+        // system seen to last over a minute.
         Self {
             answers: 5,
-            total: Duration::from_secs(120),
+            looks: 30,
         }
     }
 }
@@ -84,12 +85,13 @@ pub fn judge(ctx: &Ctx<'_>, mount: &Path, stop: &dyn Fn() -> bool) -> Verdict {
     if let Some(probe) = left_waiting(ctx.sys, &Events::load(ctx.fs, &ctx.paths), mount) {
         return Verdict::Hung(probe);
     }
-    let Patience { answers, total } = ctx.sys.patience();
+    let Patience { answers, looks } = ctx.sys.patience();
     let name = mount.display();
     let mut end = None;
     let (mut next_probe, mut next_list) = (PROBE_TIMEOUT, PROBE_TIMEOUT);
-    // The internal disk's answers in a row, and whether the last was late.
-    let (mut in_a_row, mut slow_before) = (0, None);
+    // The looks at the internal disk, its answers in a row, and whether the
+    // last was late.
+    let (mut looked, mut in_a_row, mut slow_before) = (0, 0, None);
     let probe = ctx.sys.probe_volume(mount, &mut |waited| {
         if stop() {
             end = Some(End::Stopped);
@@ -99,12 +101,10 @@ pub fn judge(ctx: &Ctx<'_>, mount: &Path, stop: &dyn Fn() -> bool) -> Verdict {
                 end = Some(End::Gone);
             }
         }
-        if end.is_none() && waited >= total {
-            end = Some(End::Hung(waited));
-        }
         if end.is_none() && waited >= next_probe {
             next_probe = waited + AGAIN;
             let slow = !internal_answers(ctx);
+            looked += 1;
             in_a_row = if slow { 0 } else { in_a_row + 1 };
             if slow_before != Some(slow) {
                 slow_before = Some(slow);
@@ -118,7 +118,7 @@ pub fn judge(ctx: &Ctx<'_>, mount: &Path, stop: &dyn Fn() -> bool) -> Verdict {
                     }
                 ));
             }
-            if in_a_row >= answers {
+            if in_a_row >= answers || looked >= looks {
                 end = Some(End::Hung(waited));
             }
         }
@@ -265,7 +265,7 @@ mod tests {
         w.internal(&[true]);
         let (verdict, took) = w.judge(&|| false);
         assert!(matches!(verdict, Verdict::Hung(_)), "{verdict:?}");
-        assert!((120..=123).contains(&took), "{took}");
+        assert_eq!(took, 122);
         assert!(w.log().contains("slow as a whole"), "{}", w.log());
 
         // The Mac recovers, and the volume still does not answer: it gets
@@ -279,15 +279,19 @@ mod tests {
 
     #[test]
     fn a_stall_of_dev_cache_itself_is_no_time_the_volume_had() {
-        let w = World::new();
-        let stalled = Cell::new(false);
-        w.on_wait(move |sys, waited| {
-            if waited >= 5 * SEC && !stalled.replace(true) {
-                sys.now.set(sys.now.get() + 60 * SEC);
-            }
-        });
-        w.answers_after(67 * SEC);
-        assert_eq!(w.judge(&|| false).0, Verdict::Answers);
+        // The second stall alone is longer than a look may take.
+        for (stall, slow) in [(60, false), (150, false), (150, true)] {
+            let w = World::new();
+            w.internal(&[slow]);
+            let stalled = Cell::new(false);
+            w.on_wait(move |sys, waited| {
+                if waited >= 5 * SEC && !stalled.replace(true) {
+                    sys.now.set(sys.now.get() + stall * SEC);
+                }
+            });
+            w.answers_after((stall + 12) * SEC);
+            assert_eq!(w.judge(&|| false).0, Verdict::Answers, "{stall}, {slow}");
+        }
     }
 
     #[test]

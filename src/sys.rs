@@ -38,7 +38,7 @@ pub const HANG_SWITCH: &str = "volume-hangs";
 pub const SLOW_SWITCH: &str = "mac-is-slow";
 
 /// A file in the sandbox folder with other limits than
-/// [`Patience::default`]: `<answers> <total, in seconds>`.
+/// [`Patience::default`]: `<answers> <looks>`.
 const PATIENCE_FILE: &str = "patience";
 
 /// How long a disk has to answer a probe before it counts as silent.
@@ -1663,10 +1663,10 @@ impl Sys for RealSys {
             .as_ref()
             .and_then(|s| fs::read_to_string(s.join(PATIENCE_FILE)).ok())
             .and_then(|text| {
-                let (answers, total) = text.trim().split_once(' ')?;
+                let (answers, looks) = text.trim().split_once(' ')?;
                 Some(Patience {
                     answers: answers.parse().ok()?,
-                    total: Duration::from_secs(total.parse().ok()?),
+                    looks: looks.parse().ok()?,
                 })
             })
             .unwrap_or_default()

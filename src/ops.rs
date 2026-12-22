@@ -362,6 +362,8 @@ pub struct InitReport {
     pub changes: Vec<(&'static str, Change)>,
     /// Whether the LaunchAgent was written or loaded now.
     pub agent_changed: bool,
+    /// Whether `adapter stop` stopped it, so it stays stopped.
+    pub agent_stopped: bool,
 }
 
 impl InitReport {
@@ -374,6 +376,7 @@ impl InitReport {
             ("switch", self.switch.to_json()),
             ("tools", changes_json(&self.changes)),
             ("agent_changed", Json::Bool(self.agent_changed)),
+            ("agent_stopped", Json::Bool(self.agent_stopped)),
         ])
     }
 
@@ -386,7 +389,11 @@ impl InitReport {
         }
         lines.extend(self.switch.lines());
         lines.extend(change_lines(&self.changes));
-        lines.push(if self.agent_changed {
+        lines.push(if self.agent_stopped {
+            "LaunchAgent stopped by `dev-cache adapter stop`; it stays stopped until \
+             `dev-cache adapter start --json --contract 1`"
+                .to_owned()
+        } else if self.agent_changed {
             "LaunchAgent installed and loaded".to_owned()
         } else {
             "LaunchAgent already installed".to_owned()
@@ -497,6 +504,7 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
         switch: switched,
         changes,
         agent_changed,
+        agent_stopped: agent::stopped(ctx),
     })
 }
 

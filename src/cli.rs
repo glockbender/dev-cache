@@ -586,7 +586,8 @@ fn init_cmd(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<Rep
     let report = ops::init(ctx, &options)?;
     let mut lines = report.lines();
     let mut json = report.to_json();
-    if let Volume::Ready { mount, .. } = &report.volume {
+    // A stopped LaunchAgent makes no run to wait for.
+    if let (Volume::Ready { mount, .. }, false) = (&report.volume, report.agent_stopped) {
         let access = agent::first_access(ctx, mount, &|t| prompt.say(t));
         if let Json::Obj(pairs) = &mut json {
             pairs.push(("agent_access".to_owned(), Json::str(access.clone())));

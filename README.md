@@ -21,7 +21,7 @@ dev-cache eject                   # before unplugging: wait for Cargo and Swift 
 dev-cache eject --force           # then stop what still holds the volume (lists it and asks; --yes skips)
 dev-cache doctor --fix            # check and repair the whole setup
 dev-cache switch --force          # move onto the attached volume now; stops Cargo and Swift builds and tart after asking
-dev-cache prune --dry-run         # Cargo build folders with no build for 30 days (drop --dry-run to remove)
+dev-cache prune --dry-run         # Cargo and SwiftPM build folders with no build for 30 days, SwiftPM ones of packages gone (drop --dry-run to remove)
 dev-cache prune --local           # once on the volume: delete what ~/.dev-cache-local holds (asks; --yes skips)
 dev-cache enable swiftpm          # then: link the .build of every worktree of a Swift package repository
 dev-cache swiftpm add <repo>      #   now, and as worktrees are made (the LaunchAgent links them)
@@ -73,7 +73,12 @@ commands wait or say that it is busy), a notification says that macOS may be wai
 the disk or the system does not answer (a busy or restarting system service
 does this too), and the link moves back without a recovery once the volume
 answers. A command that was running then stops with an error; run it again
-once the volume answers. `dev-cache doctor` warns when the program the
+once the volume answers. When a recorded answer keeps the LaunchAgent off the
+disk (access still needed, refused, or given to a dev-cache signed otherwise),
+`dev-cache status` and `dev-cache doctor` say so, with the command that asks
+again. While the LaunchAgent is stopped (`adapter stop`), a grant alone does not
+move `~/dev-cache`: `dev-cache doctor --fix`, or `repair` or `start` of the
+adapter, then does. `dev-cache doctor` also warns when the program the
 LaunchAgent runs is signed ad hoc, when an agent run has lasted over a
 minute, and when the volume does not answer.
 
@@ -104,8 +109,9 @@ lines and ends with a result; DESIGN.md describes them. Besides `describe`,
   `~/dev-cache` stops following the disk. It stays stopped through `setup`,
   `repair` and new logins, until `start`, or until you run `dev-cache init`
   or `dev-cache doctor --fix`; `doctor` shows a warning. Run `dev-cache eject` before you unplug a disk
-  that the link still points to; `setup` and `repair` say so too when they
-  move it there while the service is stopped. From the next login until `start`, apps
+  that the link still points to; `setup`, `repair`, `switch` and
+  `switch --force` say so too when they leave it there while the service is
+  stopped. From the next login until `start`, apps
   opened from the Dock or Finder lose the variables of `cargo-build`, `tart`,
   `huggingface` and `uv` (a shell keeps them), and `stop` names those set up.
 - `start` loads the LaunchAgent again, or starts a run when it is loaded.
@@ -302,7 +308,10 @@ and `brew install shellcheck`.
   `tests/vm/guest.sh` in the real user session there (LaunchAgent, WatchPaths,
   `launchctl setenv`, forced detach mid-build) and deletes the clone. Set
   `DEV_CACHE_VM_BASE` to choose the base VM. It needs a VM with the tart guest
-  agent and is not part of `make check`.
+  agent and is not part of `make check`. Its waits have time limits, so a loaded
+  Mac can fail a scenario that is fine: the script prints the load average at
+  the start, warns when it is above the number of cores, and prints it again
+  when the run failed.
 
 ## License
 

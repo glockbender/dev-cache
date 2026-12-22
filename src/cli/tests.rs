@@ -977,6 +977,72 @@ fn init_yes_says_a_disk_whose_uuid_cannot_be_read_cannot_be_used() {
 }
 
 #[test]
+fn a_first_init_refuses_a_disk_whose_uuid_cannot_be_read_unasked() {
+    use crate::testutil::Mounted;
+    for (command, interactive) in [("init --yes", false), ("init", true)] {
+        let w = World::new();
+        let mount = w.paths.volumes_dir().join("devcache");
+        std::fs::create_dir_all(&mount).unwrap();
+        let on = Mounted(mount.clone());
+        let ctx = Ctx { fs: &on, ..w.ctx() };
+        let script = Script::new(interactive, &["", "y", "y"]);
+        let err = execute(&ctx, &parsed(command), &script).unwrap_err();
+        assert!(
+            script.asked.borrow().is_empty(),
+            "{command}: {:?}",
+            script.asked.borrow()
+        );
+        assert!(
+            err.message().contains("(no uuid)")
+                && err
+                    .message()
+                    .contains(&format!("`diskutil info \"{}\"`", mount.display()))
+                && err.message().contains("detach the disk")
+                && err.message().contains("--volume"),
+            "{command}: {err}"
+        );
+        // Nothing half set up.
+        assert!(!w.paths.state_file().exists(), "{command}");
+        assert!(!w.paths.local_target().exists(), "{command}");
+        assert!(!mount.join(crate::paths::MARKER_NAME).exists(), "{command}");
+    }
+}
+
+#[test]
+fn init_asks_nothing_about_a_disk_whose_uuid_cannot_be_read_when_one_is_recorded() {
+    use crate::testutil::Mounted;
+    let w = World::new();
+    let mount = w.paths.volumes_dir().join("devcache");
+    std::fs::create_dir_all(&mount).unwrap();
+    w.sys
+        .uuids
+        .borrow_mut()
+        .insert(mount.clone(), "U".to_owned());
+    let on = Mounted(mount.clone());
+    let ctx = Ctx { fs: &on, ..w.ctx() };
+    let marker = mount.join(crate::paths::MARKER_NAME);
+    execute(&ctx, &parsed("init --yes"), &Script::new(false, &[])).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    w.sys.uuids.borrow_mut().remove(&mount);
+    // The checklist and the plan alone.
+    let script = Script::new(true, &["", "y"]);
+    let r = execute(&ctx, &parsed("init"), &script).unwrap();
+    let asked = script.asked.borrow();
+    assert!(
+        asked.len() == 2 && !asked.iter().any(|q| q.contains("UUID")),
+        "{asked:?}"
+    );
+    assert!(!marker.exists());
+    assert!(
+        r.lines
+            .iter()
+            .any(|l| l.contains("was left unmarked: its UUID cannot be read (no uuid)")),
+        "{:?}",
+        r.lines
+    );
+}
+
+#[test]
 fn a_yes_to_init_s_question_marks_only_the_disk_it_named() {
     use crate::testutil::{Mounted, OnSleep};
     let w = World::new();
@@ -1010,4 +1076,135 @@ fn a_yes_to_init_s_question_marks_only_the_disk_it_named() {
         "{:?}",
         r.lines
     );
+}
+
+/// Runs a hook at each question, numbered from 0, then answers from the
+/// script.
+struct Hooked<'a>(Script, &'a dyn Fn(usize));
+
+impl Prompt for Hooked<'_> {
+    fn interactive(&self) -> bool {
+        true
+    }
+    fn ask(&self, text: &str) -> io::Result<String> {
+        (self.1)(self.0.asked.borrow().len());
+        self.0.ask(text)
+    }
+    fn say(&self, text: &str) {
+        self.0.say(text);
+    }
+}
+
+#[test]
+fn init_marks_no_disk_it_could_not_ask_about() {
+    use crate::testutil::Mounted;
+    let w = World::new();
+    let mount = w.paths.volumes_dir().join("devcache");
+    std::fs::create_dir_all(&mount).unwrap();
+    let on = Mounted(mount.clone());
+    let ctx = Ctx { fs: &on, ..w.ctx() };
+    let uuid = |readable: bool| {
+        let mut uuids = w.sys.uuids.borrow_mut();
+        if readable {
+            uuids.insert(mount.clone(), "U".to_owned());
+        } else {
+            uuids.remove(&mount);
+        }
+    };
+    // Read before the checklist, not at the question about the disk, and
+    // again once `init` holds the lock.
+    uuid(true);
+    let hook = |n| uuid(n != 0);
+    let prompt = Hooked(Script::new(true, &["", "y", "y"]), &hook);
+    let err = execute(&ctx, &parsed("init"), &prompt).unwrap_err();
+    assert!(err.message().contains("(no uuid)"), "{err}");
+    assert!(!mount.join(crate::paths::MARKER_NAME).exists());
+    assert!(!w.paths.state_file().exists());
+}
+
+#[test]
+fn an_interactive_init_is_not_told_to_drop_a_yes_it_did_not_pass() {
+    use crate::testutil::Mounted;
+    let w = World::new();
+    let mount = w.paths.volumes_dir().join("devcache");
+    std::fs::create_dir_all(&mount).unwrap();
+    let on = Mounted(mount.clone());
+    let ctx = Ctx { fs: &on, ..w.ctx() };
+    let uuid = |now: Option<&str>| {
+        let mut uuids = w.sys.uuids.borrow_mut();
+        uuids.remove(&mount);
+        uuids.extend(now.map(|u| (mount.clone(), u.to_owned())));
+    };
+    let marker = mount.join(crate::paths::MARKER_NAME);
+    uuid(Some("U"));
+    execute(&ctx, &parsed("init --yes"), &Script::new(false, &[])).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    // Another disk of the name, its UUID read only once `init` has the lock.
+    let hook = |n| uuid((n == 1).then_some("V"));
+    let prompt = Hooked(Script::new(true, &["", "y"]), &hook);
+    let r = execute(&ctx, &parsed("init"), &prompt).unwrap();
+    assert!(!marker.exists());
+    let said = r.lines.join("\n");
+    assert!(
+        said.contains("run `dev-cache init` again, which asks") && !said.contains("--yes"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_plain_switch_with_the_service_stopped_says_to_eject_before_unplugging() {
+    use crate::testutil::Mounted;
+    let w = World::new();
+    let mount = w.paths.volumes_dir().join("devcache");
+    std::fs::create_dir_all(&mount).unwrap();
+    w.sys
+        .uuids
+        .borrow_mut()
+        .insert(mount.clone(), "U".to_owned());
+    let on = Mounted(mount);
+    let ctx = Ctx { fs: &on, ..w.ctx() };
+    execute(&ctx, &parsed("init --yes"), &Script::new(false, &[])).unwrap();
+    let says = || {
+        let r = execute(&ctx, &parsed("switch"), &Script::new(false, &[])).unwrap();
+        r.lines.iter().any(|l| l.contains("run `dev-cache eject`"))
+    };
+    assert!(!says());
+    agent::stop(&ctx).unwrap();
+    assert!(says());
+}
+
+#[test]
+fn init_marks_no_disk_once_the_recorded_one_is_forgotten() {
+    use crate::testutil::Mounted;
+    let w = World::new();
+    let mount = w.paths.volumes_dir().join("devcache");
+    std::fs::create_dir_all(&mount).unwrap();
+    let on = Mounted(mount.clone());
+    let ctx = Ctx { fs: &on, ..w.ctx() };
+    let readable = |uuid: &str| {
+        w.sys
+            .uuids
+            .borrow_mut()
+            .insert(mount.clone(), uuid.to_owned());
+    };
+    let marker = mount.join(crate::paths::MARKER_NAME);
+    readable("U");
+    execute(&ctx, &parsed("init --yes"), &Script::new(false, &[])).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    // The UUID cannot be read at the question about the disk; while the plan
+    // waits for an answer it can, and the settings forget the disk.
+    let hook = |n| {
+        if n == 0 {
+            w.sys.uuids.borrow_mut().remove(&mount);
+        } else {
+            readable("V");
+            let mut state = State::load(&RealFs, &w.paths).unwrap().unwrap();
+            state.volume_uuid = None;
+            state.save(&RealFs, &w.paths).unwrap();
+        }
+    };
+    let prompt = Hooked(Script::new(true, &["", "y"]), &hook);
+    let err = execute(&ctx, &parsed("init"), &prompt).unwrap_err();
+    assert!(err.message().contains("Nothing was changed"), "{err}");
+    assert!(!marker.exists());
 }

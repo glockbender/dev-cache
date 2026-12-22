@@ -230,7 +230,7 @@ fn cargo_writers() -> Vec<&'static str> {
 /// package is gone.
 ///
 /// # Errors
-/// When not set up, the lock is held too long, or Cargo builds run (unless
+/// When not set up, the lock is held too long, or Cargo or Swift builds run (unless
 /// `dry_run`). Trouble during the run is in the report instead.
 pub fn run(ctx: &Ctx<'_>, older_than_days: u64, dry_run: bool) -> Result<Prune> {
     let state = ctx.require_state()?;

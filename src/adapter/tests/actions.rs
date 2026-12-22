@@ -1172,3 +1172,106 @@ fn a_file_prune_local_cannot_remove_ends_it_failed_naming_how_many() {
     let action = last_action(&paths);
     assert_eq!(field(&action, "outcome"), Some("failed"));
 }
+
+#[test]
+fn switch_force_with_the_service_stopped_says_to_eject_before_unplugging() {
+    let advice = "~/dev-cache stays on the devcache disk: run `dev-cache eject` before \
+                  unplugging it";
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, external) = local_with_cargo(&paths, &sys);
+    sys.run_proc(7, 1, "/Users/me/.cargo/bin/cargo");
+    std::fs::write(paths.service_stopped(), "{\"program\":\"/a/dev-cache\"}").unwrap();
+    let _ = std::fs::remove_file(paths.agent_plist());
+    let ask = w.run_in(&SWITCH, &fs, &sys, &|_| ());
+    let token = field(result(&ask), "token").unwrap().to_owned();
+    // The caches are still on this Mac: nothing to eject.
+    assert!(!field(result(&ask), "text").unwrap().contains(advice));
+    let out = w.run_in(&confirmed_switch(&token), &fs, &sys, &|_| ());
+    assert_eq!(field(result(&out), "outcome"), Some("done"), "{out:?}");
+    assert_eq!(std::fs::read_link(paths.link()).unwrap(), external);
+    assert!(
+        field(result(&out), "text").unwrap().starts_with(advice),
+        "{out:?}"
+    );
+    let doc = state_doc(&paths);
+    let recorded = field(doc.get("last_action").unwrap(), "text").unwrap();
+    // First: the text is cut, and what it stopped can be long.
+    assert!(recorded.starts_with(advice), "{recorded}");
+    // Asked again, with nothing left to move.
+    let again = w.run_in(&SWITCH, &fs, &sys, &|_| ());
+    assert_eq!(field(result(&again), "outcome"), Some("done"), "{again:?}");
+    assert!(
+        field(result(&again), "text").unwrap().starts_with(advice),
+        "{again:?}"
+    );
+}
+
+/// A disk that takes no dirty flag, for a switch that fails right before
+/// it moves the link.
+struct NoFlag(crate::testutil::Mounted);
+
+impl Fs for NoFlag {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.0.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        if path.ends_with(paths::DIRTY_NAME) {
+            return Err(io::Error::other(format!(
+                "{}the disk is full",
+                "a long reason, ".repeat(20)
+            )));
+        }
+        self.0.write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        self.0.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.0.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.0.remove_dir_all(path)
+    }
+    fn symlink_metadata(&self, path: &Path) -> io::Result<std::fs::Metadata> {
+        self.0.symlink_metadata(path)
+    }
+}
+
+#[test]
+fn a_long_error_of_switch_force_and_what_to_do_before_unplugging_both_fit() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, _) = local_with_cargo(&paths, &sys);
+    let fs = NoFlag(fs);
+    // The link is still on a disk set up before, attached too.
+    let old = paths.volumes_dir().join("old/dev-cache");
+    std::fs::create_dir_all(&old).unwrap();
+    RealFs.replace_symlink(&old, &paths.link()).unwrap();
+    std::fs::write(paths.service_stopped(), "{\"program\":\"/a/dev-cache\"}").unwrap();
+    let _ = std::fs::remove_file(paths.agent_plist());
+    let ask = w.run_in(&SWITCH, &fs, &sys, &|_| ());
+    let token = field(result(&ask), "token").unwrap().to_owned();
+    let out = w.run_in(&confirmed_switch(&token), &fs, &sys, &|_| ());
+    assert_eq!(field(result(&out), "outcome"), Some("failed"), "{out:?}");
+    assert_eq!(std::fs::read_link(paths.link()).unwrap(), old);
+    let text = field(result(&out), "text").unwrap();
+    let end = "the disk is full; ~/dev-cache stays on the old disk: run Repair (`dev-cache \
+               doctor --fix`) before unplugging it";
+    assert!(text.starts_with('…') && text.ends_with(end), "{text}");
+    assert!(text.chars().count() <= 200, "{text}");
+    // All of the error, once.
+    let logs: Vec<&str> = out
+        .lines
+        .iter()
+        .filter(|l| field(l, "type") == Some("log"))
+        .filter_map(|l| field(l, "text"))
+        .collect();
+    assert!(
+        matches!(logs[..], [l] if l.starts_with("write ") && l.ends_with("the disk is full")),
+        "{logs:?}"
+    );
+    let doc = state_doc(&paths);
+    let recorded = field(doc.get("last_action").unwrap(), "text");
+    assert_eq!(recorded, Some(text));
+}

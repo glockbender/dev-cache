@@ -16,6 +16,8 @@ use super::token::Claimed;
 use super::{
     End, Ran, cancelled, confirmation, count, held, preflight, queued, uncovered, unready,
 };
+use crate::adapter::lifecycle::with_eject_note;
+use crate::agent;
 use crate::app::Ctx;
 use crate::eject::Record;
 use crate::error::Result;
@@ -56,10 +58,12 @@ pub(super) fn run(ctx: &Ctx<'_>, claimed: Option<&Claimed>, progress: &dyn Fn(&J
         Err(e) => return (End::Failed, e.message().to_owned(), Vec::new()),
     };
     if link.as_deref() == Some(Paths::external_target(mount).as_path()) {
-        let text = format!(
+        let done = format!(
             "The caches are already on the {} disk; nothing was changed",
             state.volume_name
         );
+        let text =
+            agent::eject_note(ctx).map_or_else(|| done.clone(), |note| format!("{note}; {done}"));
         return (End::Done, text, Vec::new());
     }
     match claimed {
@@ -136,7 +140,7 @@ fn confirmed(ctx: &Ctx<'_>, state: &State, volume: Volume, claimed: &Claimed) ->
         }
         Ok(covered)
     };
-    let lines = |s: &Switch| s.lines().join("; ");
+    let lines = Switch::told;
     let finish = |switched: Result<Switch>, cancel| {
         let ran = match switched {
             Ok(s) if !matches!(s.outcome, Outcome::Deferred(_)) => {
@@ -152,8 +156,8 @@ fn confirmed(ctx: &Ctx<'_>, state: &State, volume: Volume, claimed: &Claimed) ->
                 },
                 |holders| question(ctx, state, &holders),
             ),
-            Err(e) if cancel => cancelled(e.message()),
-            Err(e) => (End::Failed, e.message().to_owned(), Vec::new()),
+            Err(e) if cancel => with_eject_note(ctx, cancelled(e.message())),
+            Err(e) => with_eject_note(ctx, (End::Failed, e.message().to_owned(), Vec::new())),
         };
         // A question that could not be asked again fails, in the state
         // file too.

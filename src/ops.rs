@@ -386,6 +386,9 @@ pub enum Adopt {
     /// Unasked (`--yes`): only where no UUID is recorded for the name, or
     /// the disk is the one recorded and lost its marker.
     Unasked,
+    /// Only the disk of this UUID, recorded when a person was asked nothing
+    /// about it, and only while it still is the one recorded.
+    Recorded(String),
     /// A person's yes to the disk of this UUID.
     Asked(String),
 }
@@ -515,6 +518,33 @@ fn write_marker(ctx: &Ctx<'_>, mount: &std::path::Path, uuid: &str) -> Result<()
     Ok(())
 }
 
+/// The refusal of a disk with no marker at `mount`, whose UUID cannot be
+/// read, for `e`, before anything changed.
+#[must_use]
+pub fn no_uuid(mount: &std::path::Path, e: &Error) -> Error {
+    let mount = mount.display();
+    Error::new(format!(
+        "{mount} cannot be used: its UUID cannot be read ({e}), and dev-cache takes a disk only \
+         by its UUID. Nothing was changed. Check that `diskutil info \"{mount}\"` shows a Volume \
+         UUID, then run `dev-cache init` again; or detach the disk to set up without it, or \
+         name another volume with `--volume`"
+    ))
+}
+
+/// Refuses, before a first `init` asks anything, the attached disk that it
+/// could not mark for want of a UUID.
+///
+/// # Errors
+/// When the disk has no marker and its UUID cannot be read.
+pub fn check_uuid(ctx: &Ctx<'_>) -> Result<()> {
+    if let Volume::Unmarked { mount } = volume::probe(ctx.fs, ctx.sys, &ctx.paths, None) {
+        ctx.sys
+            .volume_uuid(&mount)
+            .map_err(|e| no_uuid(&mount, &e))?;
+    }
+    Ok(())
+}
+
 /// The UUID to mark the disk at `mount` with, or why it is left alone.
 /// Called under the lock, with the settings read under it: a disk swapped
 /// or another UUID recorded while the lock was awaited counts.
@@ -526,20 +556,30 @@ fn adoption(
 ) -> Result<Option<std::result::Result<String, LeftUnmarked>>> {
     Ok(Some(match (adopt, state.volume_uuid.as_deref()) {
         (Adopt::No, _) => return Ok(None),
-        // The first one, as before: its UUID it must have.
-        (Adopt::Unasked, None) => Ok(ctx.sys.volume_uuid(mount)?),
-        (Adopt::Unasked, Some(old)) => match ctx.sys.volume_uuid(mount) {
+        (Adopt::Recorded(then), now) if now != Some(then.as_str()) => {
+            return Err(Error::new(
+                "the settings changed while `dev-cache init` waited: they name another disk, or \
+                 none. Nothing was changed. Run `dev-cache init` again",
+            ));
+        }
+        // The first one: its UUID it must have.
+        (Adopt::Unasked | Adopt::Recorded(_), None) => {
+            Ok(ctx.sys.volume_uuid(mount).map_err(|e| no_uuid(mount, &e))?)
+        }
+        (Adopt::Unasked | Adopt::Recorded(_), Some(old)) => match ctx.sys.volume_uuid(mount) {
             Ok(uuid) if uuid == old => Ok(uuid),
             Ok(_) => Err(LeftUnmarked::Replaces(old.to_owned())),
             Err(e) => Err(LeftUnmarked::UuidUnreadable(e.message().to_owned())),
         },
-        (Adopt::Asked(asked), _) => match ctx.sys.volume_uuid(mount)? {
-            uuid if uuid == *asked => Ok(uuid),
-            now => Err(LeftUnmarked::Changed {
-                asked: asked.clone(),
-                now,
-            }),
-        },
+        (Adopt::Asked(asked), _) => {
+            match ctx.sys.volume_uuid(mount).map_err(|e| no_uuid(mount, &e))? {
+                uuid if uuid == *asked => Ok(uuid),
+                now => Err(LeftUnmarked::Changed {
+                    asked: asked.clone(),
+                    now,
+                }),
+            }
+        }
     }))
 }
 
@@ -559,14 +599,20 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
         ctx.paths.volume_name().clone_into(&mut state.volume_name);
         state.volume_uuid = None;
     }
+    // Decided before the first save: a disk refused for its UUID leaves
+    // nothing half set up.
+    let mut volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
+    let adopted = match &volume {
+        Volume::Unmarked { mount } => adoption(ctx, &state, mount, &options.adopt)?,
+        _ => None,
+    };
     ctx.save(&state)?;
     ctx.mkdir(&ctx.paths.local_target())?;
 
-    let mut volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
     let mut marked = false;
     let mut left_unmarked = None;
     if let Volume::Unmarked { mount } = &volume {
-        match adoption(ctx, &state, mount, &options.adopt)? {
+        match adopted {
             // The disk just marked is the volume, whatever was recorded: a
             // replaced or reformatted one a person said yes to would
             // otherwise read as foreign.

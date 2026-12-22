@@ -59,6 +59,8 @@ pub fn test_paths(dir: &TempDir) -> Paths {
 /// A shared counter of changing steps that can fail one of them.
 #[derive(Debug, Default)]
 pub struct Steps {
+    /// What an injected failure starts with, to make it long.
+    pub before: RefCell<String>,
     fail_at: Cell<Option<usize>>,
     count: Cell<usize>,
 }
@@ -72,6 +74,7 @@ impl Steps {
     /// Fails the step with zero-based index `n`.
     pub fn failing_at(n: usize) -> Rc<Self> {
         Rc::new(Self {
+            before: RefCell::default(),
             fail_at: Cell::new(Some(n)),
             count: Cell::new(0),
         })
@@ -92,7 +95,10 @@ impl Steps {
         let n = self.count.get();
         self.count.set(n + 1);
         if self.fail_at.get() == Some(n) {
-            Err(format!("injected failure at step {n}: {what}"))
+            Err(format!(
+                "{}injected failure at step {n}: {what}",
+                self.before.borrow()
+            ))
         } else {
             Ok(())
         }
@@ -384,6 +390,8 @@ pub struct FakeSys {
     pub agent_run: RefCell<std::result::Result<Option<AgentRun>, String>>,
     /// Result of `signature`.
     pub signature: RefCell<std::result::Result<Signature, String>>,
+    /// The programs `designated` was asked about.
+    pub designated_of: RefCell<Vec<PathBuf>>,
     /// Result of `designated`.
     pub designated: RefCell<std::result::Result<Designated, String>>,
     /// The property lists of the launchd jobs started, as they were then.
@@ -436,6 +444,17 @@ pub struct FakeSys {
     pub git_stalls: Cell<bool>,
 }
 
+/// This process, as `ps` lists it.
+fn own_process() -> ProcInfo {
+    ProcInfo {
+        pid: 10,
+        ppid: 9,
+        uid: 501,
+        started_at: 1_000_010,
+        path: "/usr/local/bin/dev-cache".to_owned(),
+    }
+}
+
 impl FakeSys {
     /// The probe a hung mount leaves, started now.
     pub fn hung_probe(&self) -> Probe {
@@ -477,13 +496,7 @@ impl FakeSys {
             unmount_error: RefCell::default(),
             unmounted: RefCell::default(),
             forced: RefCell::default(),
-            table: RefCell::new(vec![ProcInfo {
-                pid: 10,
-                ppid: 9,
-                uid: 501,
-                started_at: 1_000_010,
-                path: "/usr/local/bin/dev-cache".to_owned(),
-            }]),
+            table: RefCell::new(vec![own_process()]),
             table_error: RefCell::default(),
             table_changes: RefCell::default(),
             table_reads: Cell::new(0),
@@ -511,6 +524,7 @@ impl FakeSys {
                 identifier: "io.github.glockbender.dev-cache".to_owned(),
                 authority: "dev-cache local signing".to_owned(),
             })),
+            designated_of: RefCell::default(),
             designated: RefCell::new(Ok(designated())),
             jobs: RefCell::default(),
             job_answer: RefCell::default(),
@@ -685,7 +699,8 @@ impl Sys for FakeSys {
     fn signature(&self, _program: &Path) -> Result<Signature> {
         self.signature.borrow().clone().map_err(Error::new)
     }
-    fn designated(&self, _program: &Path) -> Result<Designated> {
+    fn designated(&self, program: &Path) -> Result<Designated> {
+        self.designated_of.borrow_mut().push(program.to_path_buf());
         self.access_looks.set(self.access_looks.get() + 1);
         self.designated.borrow().clone().map_err(Error::new)
     }

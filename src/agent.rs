@@ -12,6 +12,7 @@ use crate::json::Json;
 use crate::paths::{AGENT_LABEL, Paths, VOLUMES_DIR_ENV};
 use crate::state::{State, Status};
 use crate::tools::{self, Mechanism};
+use crate::volume;
 
 /// Seconds between periodic runs.
 pub const INTERVAL_SECS: u32 = 60;
@@ -144,6 +145,44 @@ pub fn is_stopped(fs: &dyn crate::fs::Fs, paths: &Paths) -> bool {
         && fs.symlink_metadata(&paths.agent_plist()).is_err()
 }
 
+/// Whether the link points at a volume.
+pub(crate) fn link_on_disk(ctx: &Ctx<'_>) -> bool {
+    ctx.fs
+        .read_link(&ctx.paths.link())
+        .is_ok_and(|t| t.starts_with(ctx.paths.volumes_dir()))
+}
+
+/// What to do before unplugging the disk, for a stopped service with the
+/// link on it: nothing moves it off. `None` once the disk is gone. Nothing
+/// of the disk is read.
+pub(crate) fn eject_note(ctx: &Ctx<'_>) -> Option<String> {
+    if !stopped(ctx) {
+        return None;
+    }
+    // Its own name, not the settings': a `setup` for another disk may have
+    // ended before it moved the link.
+    let target = ctx.fs.read_link(&ctx.paths.link()).ok()?;
+    let mount = ctx.paths.mount_of(&target)?;
+    let name = mount.file_name()?.to_str()?;
+    if !volume::listed(ctx.fs, &ctx.paths.clone().with_volume_name(name), &mount) {
+        return None;
+    }
+    // `eject` looks for the disk the settings name.
+    let settings = State::load(ctx.fs, &ctx.paths).ok().flatten();
+    let named = settings.is_none_or(|s| {
+        let paths = ctx.paths.clone().with_volume_name(&s.volume_name);
+        paths.is_candidate_mount_name(name)
+    });
+    let how = if named {
+        "`dev-cache eject`"
+    } else {
+        "Repair (`dev-cache doctor --fix`)"
+    };
+    Some(format!(
+        "~/dev-cache stays on the {name} disk: run {how} before unplugging it"
+    ))
+}
+
 /// The program the stop record names; none when it cannot be read.
 fn stopped_program(ctx: &Ctx<'_>) -> Option<PathBuf> {
     let text = ctx.fs.read_to_string(&ctx.paths.service_stopped()).ok()?;
@@ -249,7 +288,7 @@ pub fn other_copy(ctx: &Ctx<'_>) -> Option<PathBuf> {
 }
 
 /// Whether `program` is another copy than this one.
-fn is_other(ctx: &Ctx<'_>, program: &PathBuf) -> bool {
+pub(crate) fn is_other(ctx: &Ctx<'_>, program: &PathBuf) -> bool {
     std::fs::canonicalize(program).as_ref().unwrap_or(program) != &ctx.exe
 }
 

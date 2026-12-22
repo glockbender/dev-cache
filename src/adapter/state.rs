@@ -741,6 +741,18 @@ fn facts(state: &State, link: Option<&Path>, held_by: &Json, ev: &Events) -> Jso
     Json::Arr(list)
 }
 
+/// `text` and then `note`, both within [`MAX_TEXT`]: a longer `text` loses
+/// its start, since an error says why at its end, and what to do next.
+pub(crate) fn with_note(text: &str, note: &str) -> String {
+    let room = MAX_TEXT.saturating_sub(note.chars().count() + 2);
+    let length = text.chars().count();
+    if length <= room {
+        return format!("{text}; {note}");
+    }
+    let end: String = text.chars().skip(length + 1 - room.max(1)).collect();
+    format!("…{end}; {note}")
+}
+
 /// `text` cut to [`MAX_TEXT`] characters, with an ellipsis.
 fn clip(text: &str) -> String {
     if text.chars().count() <= MAX_TEXT {

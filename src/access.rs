@@ -32,13 +32,15 @@ use crate::adapter::state as adapter;
 use crate::agent;
 use crate::app::Ctx;
 use crate::error::{Error, Result};
-use crate::events;
+use crate::events::{self, Events};
 use crate::fs::{Fs, RealFs};
 use crate::json::Json;
 use crate::lock;
 use crate::paths::{AGENT_LABEL, Paths};
+use crate::status;
 use crate::sys::Designated;
 use crate::volume;
+use crate::zshenv;
 
 /// The hidden subcommand the probe job runs as.
 pub const PROBE_ARG: &str = "__access-probe";
@@ -235,6 +237,132 @@ pub enum Gate {
 /// record that says `granted`.
 #[must_use]
 pub fn gate(ctx: &Ctx<'_>) -> Gate {
+    gate_of(ctx, &ctx.exe)
+}
+
+/// What `status` and `doctor` say of the LaunchAgent's access.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Missing {
+    /// What is wrong and what to do about it.
+    pub text: String,
+    /// Whether that keeps the link off the volume, rather than this one
+    /// look at the program's signature having failed.
+    pub keeps_off: bool,
+    /// Whether the service is stopped: a grant alone moves no link then.
+    pub stopped: bool,
+    /// Whether the program the LaunchAgent runs is gone: neither access nor
+    /// a start of the service moves the link then.
+    pub gone: bool,
+}
+
+impl Missing {
+    /// `waits`, of the link kept off the volume, with what else that takes;
+    /// for a program that is gone, where that is said.
+    pub(crate) fn of_link(&self, waits: &str) -> String {
+        if self.gone {
+            "see `disk access`".to_owned()
+        } else if self.stopped {
+            format!("{waits}; Repair or Start then moves it")
+        } else {
+            waits.to_owned()
+        }
+    }
+}
+
+/// Why the LaunchAgent keeps off the volume, or why that cannot be told,
+/// for `status` and `doctor`; `None` with access, and without a record.
+///
+/// It goes by the program the LaunchAgent runs, not this one, which may be
+/// another build. Nothing of the volume is read.
+#[must_use]
+pub fn missing(ctx: &Ctx<'_>) -> Option<Missing> {
+    let program = agent::program(ctx).unwrap_or_else(|| ctx.exe.clone());
+    let gate = gate_of(ctx, &program);
+    let unreadable = Record::load(ctx.fs, &ctx.paths).is_err();
+    let (why, keeps_off) = match gate {
+        Gate::Open => return None,
+        Gate::Closed(why) => (
+            format!("{why}, so the LaunchAgent does not use the disk"),
+            true,
+        ),
+        Gate::Unknown(why) if unreadable => (format!("{why}, so no switch changes anything"), true),
+        Gate::Unknown(why) => (why, false),
+    };
+    let stopped = agent::stopped(ctx);
+    let other = agent::is_other(ctx, &program);
+    let gone = other && is_gone(ctx.fs, &program);
+    // Since when switches could not tell either.
+    let failing_since = Events::load(ctx.fs, &ctx.paths)
+        .access_unknown
+        .and_then(|u| u.get("since").and_then(Json::as_i64));
+    let next = if stopped {
+        "the next switch"
+    } else {
+        "the LaunchAgent's next run"
+    };
+    let text = if gone {
+        // Neither it nor `grant-access` can run, and `doctor --fix`, which
+        // would put this copy in its place, may be refused for the access.
+        format!(
+            "{why}. The program the LaunchAgent runs, {}, is gone: install dev-cache there again",
+            program.display()
+        )
+    } else if keeps_off {
+        // Refused once, macOS likely asks no more: only its settings allow
+        // it then.
+        let allow = if denied(ctx) {
+            "allow it in System Settings > Privacy & Security > Files & Folders > dev-cache > \
+             Removable Volumes, then, "
+        } else {
+            ""
+        };
+        // Any other copy would be refused `other_copy`, and its repair would
+        // put itself in the place of the one granted.
+        let name = if other {
+            zshenv::word(&program.display().to_string())
+        } else {
+            "dev-cache".to_owned()
+        };
+        let then = if stopped {
+            format!(
+                ". The service is stopped: Repair (`{name} doctor --fix`) or Start then moves the \
+                 link"
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "{why}: {allow}with the disk attached and you at the Mac, run `{name} adapter \
+             grant-access --json --contract 1`{then}"
+        )
+    } else if let Some(since) = failing_since {
+        format!(
+            "{why}. Switches could not tell either, the first of them {}, and change nothing \
+             until one can; {next} looks again",
+            status::ago(events::secs(ctx.sys.now()), since)
+        )
+    } else {
+        format!("{why}; only this look failed, and {next} looks again")
+    };
+    Some(Missing {
+        text,
+        keeps_off: keeps_off || gone || failing_since.is_some(),
+        stopped,
+        gone,
+    })
+}
+
+/// Whether nothing is at `program` any more.
+fn is_gone(fs: &dyn Fs, program: &Path) -> bool {
+    matches!(fs.metadata(program), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn denied(ctx: &Ctx<'_>) -> bool {
+    matches!(Record::load(ctx.fs, &ctx.paths), Ok(Some(r)) if r.state == State::Denied)
+}
+
+/// [`gate`] for `program`.
+fn gate_of(ctx: &Ctx<'_>, program: &Path) -> Gate {
     let unknown = |why: &str| {
         Gate::Unknown(format!(
             "cannot tell whether dev-cache may access removable volumes: {why}"
@@ -256,12 +384,12 @@ pub fn gate(ctx: &Ctx<'_>) -> Gate {
         }
         State::Granted => {}
     }
-    match ctx.sys.designated(&ctx.exe) {
+    match ctx.sys.designated(program) {
         Ok(now) if now.requirement == record.requirement => Gate::Open,
         Ok(_) => Gate::Closed(format!(
             "{} is signed otherwise than the dev-cache that was granted access to removable \
              volumes",
-            ctx.exe.display()
+            program.display()
         )),
         Err(e) => unknown(e.message()),
     }

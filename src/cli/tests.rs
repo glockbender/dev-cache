@@ -970,3 +970,39 @@ fn init_yes_says_a_disk_whose_uuid_cannot_be_read_cannot_be_used() {
         "{detail:?}"
     );
 }
+
+#[test]
+fn a_yes_to_init_s_question_marks_only_the_disk_it_named() {
+    use crate::testutil::{Mounted, OnSleep};
+    let w = World::new();
+    let mount = w.paths.volumes_dir().join("devcache");
+    std::fs::create_dir_all(&mount).unwrap();
+    w.sys
+        .uuids
+        .borrow_mut()
+        .insert(mount.clone(), "V".to_owned());
+    let on = Mounted(mount.clone());
+    let ctx = Ctx { fs: &on, ..w.ctx() };
+    // Asked about V; while init waits for the lock, W takes its place.
+    let held = lock::acquire(&w.paths, &w.sys, Duration::ZERO).unwrap();
+    let swapped = mount.clone();
+    *w.sys.on_sleep.borrow_mut() = Some(OnSleep(Box::new(move |sys| {
+        sys.uuids.borrow_mut().insert(swapped, "W".to_owned());
+        drop(held);
+    })));
+    let script = Script::new(true, &["", "y", "y"]);
+    let r = execute(&ctx, &parsed("init"), &script).unwrap();
+    assert!(
+        script.asked.borrow().iter().any(|q| q.contains("(UUID V)")),
+        "{:?}",
+        script.asked.borrow()
+    );
+    assert!(!mount.join(crate::paths::MARKER_NAME).exists());
+    assert!(
+        r.lines
+            .iter()
+            .any(|l| l.contains("was left unmarked: its UUID is now W, not V as asked about")),
+        "{:?}",
+        r.lines
+    );
+}

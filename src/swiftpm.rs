@@ -1263,9 +1263,10 @@ pub fn unlink_all(ctx: &Ctx<'_>) -> Result<Vec<PathBuf>> {
                 }
             }
             Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            // A disk that is not mounted or a folder that cannot be read:
-            // its link may still be there, so the record keeps it.
+            // Gone, or below a folder that became a file: no link there.
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            // A folder that cannot be read: its link may still be there, so
+            // the record keeps it.
             Err(e) => {
                 unreachable.push(Error::io("inspect", &package, &e).message().to_owned());
                 continue;

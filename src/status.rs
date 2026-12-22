@@ -634,13 +634,9 @@ mod tests {
                 .as_str(),
             Some("detached")
         );
-        assert!(
-            doctor::run(&ctx, false)
-                .unwrap()
-                .lines()
-                .iter()
-                .any(|l| l.contains("answer it, and until then"))
-        );
+        assert!(doctor::run(&ctx, false).unwrap().lines().iter().any(|l| {
+            l.contains("Answer a disk access prompt if one is on screen; until the volume")
+        }));
 
         // Answering again before the next switch: the record is not shown.
         sys.hung.borrow_mut().clear();

@@ -21,7 +21,7 @@ dev-cache eject                   # before unplugging: wait for Cargo and Swift 
 dev-cache eject --force           # then stop what still holds the volume (lists it and asks; --yes skips)
 dev-cache doctor --fix            # check and repair the whole setup
 dev-cache switch --force          # move onto the attached volume now; stops Cargo and Swift builds and tart after asking
-dev-cache prune --dry-run         # Cargo build folders with no build for 30 days (drop --dry-run to remove)
+dev-cache prune --dry-run         # Cargo and SwiftPM build folders with no build for 30 days, SwiftPM ones of packages gone (drop --dry-run to remove)
 dev-cache prune --local           # once on the volume: delete what ~/.dev-cache-local holds (asks; --yes skips)
 dev-cache enable swiftpm          # then: link the .build of every worktree of a Swift package repository
 dev-cache swiftpm add <repo>      #   now, and as worktrees are made (the LaunchAgent links them)

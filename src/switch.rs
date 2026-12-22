@@ -1050,6 +1050,8 @@ fn leave_volume(
                 flip(ctx, local)?;
                 result.to = local.to_path_buf();
                 result.outcome = Outcome::Flipped;
+                // Found ready, and pulled since: recorded as a detach.
+                result.volume = Volume::Absent;
                 return Ok(None);
             }
         }
@@ -2826,6 +2828,34 @@ mod tests {
         let s = w.switch_at(seen + 2 * HOUR + MIN, w.ready()).unwrap();
         assert_eq!(s.outcome, Outcome::Unchanged);
         assert!(!s.reattached && s.recovery.is_none());
+    }
+
+    #[test]
+    fn a_disk_attached_again_unnoticed_and_pulled_during_the_wait_is_detached() {
+        let w = World::new().with_cargo();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        w.attach_at("B-1", t0 + 40 * SEC);
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 7,
+            name: "cargo".into(),
+        });
+        // Pulled while the run waits for the build.
+        let mount = w.mount();
+        *w.sys.on_sleep.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(move |_| {
+            fs::remove_dir_all(&mount).unwrap();
+        })));
+        w.sys.now.set(t0 + MIN);
+        let s = apply(&w.ctx(&RealFs), &w.state, w.ready(), MIN).unwrap();
+        note(&w.ctx(&RealFs), &s, By::Agent);
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert_eq!(w.kinds(), [Kind::Attached, Kind::Detached]);
+        assert_eq!(w.events().situation.as_deref(), Some("absent"));
+        // Once: the next run finds the link local.
+        w.noted(t0 + 2 * MIN, Volume::Absent);
+        assert_eq!(w.kinds(), [Kind::Attached, Kind::Detached]);
     }
 
     #[test]

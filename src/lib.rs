@@ -69,18 +69,12 @@ pub fn run_main() -> ExitCode {
                 .flatten()
                 .or_else(|| std::env::var_os(sys::SANDBOX_ENV).map(std::path::PathBuf::from));
             let sys = sys::RealSys::new(sandbox);
-            // Only `run` takes the lock and reaches the volume; the watcher
-            // looks for the volume of the settings, as in a terminal.
-            if rest.first().is_some_and(|c| c == "run")
-                && let Ok(paths) = paths::Paths::from_env(paths::env_var)
-                && let Ok(Some(state)) = state::State::load(&fs::RealFs, &paths)
+            // Only the commands that take the lock and may reach the volume
+            // get the watcher, as in a terminal.
+            if let Ok(paths) = paths::Paths::from_env(paths::env_var)
+                && let Some(paths) = adapter::watched(rest, &fs::RealFs, paths)
             {
-                watch::start(
-                    paths.with_volume_name(&state.volume_name),
-                    sys.clone(),
-                    cli::own_exe(),
-                    watch::Told::Adapter,
-                );
+                watch::start(paths, sys.clone(), cli::own_exe(), watch::Told::Adapter);
             }
             let env = adapter::Env {
                 get: &paths::env_var,

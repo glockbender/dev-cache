@@ -637,6 +637,29 @@ fn read_result(fs: &dyn Fs, file: &Path, token: &str) -> Option<(String, String)
     ))
 }
 
+/// Records `needed` where no record exists, never over one.
+///
+/// Returns whether it did: `adapter setup` does so, so that the service
+/// waits for the access step. Call it with the lock held, as `grant-access` records
+/// its answer under it.
+///
+/// # Errors
+/// When the file cannot be written.
+pub fn record_needed(ctx: &Ctx<'_>) -> Result<bool> {
+    if ctx.fs.symlink_metadata(&ctx.paths.access_file()).is_ok() {
+        return Ok(false);
+    }
+    Record {
+        state: State::Needed,
+        requirement: None,
+        certificate: None,
+        changed_at: Some(events::secs(ctx.sys.now())),
+    }
+    .save(ctx.fs, &ctx.paths)?;
+    ctx.log("access to removable volumes: needed, until the access step");
+    Ok(true)
+}
+
 /// Records `state` for the requirement in `signed`, and rewrites Agent
 /// Watch's state file with it. Under the lock, which it waits for up to
 /// [`WAIT`], not the usual limit: a LaunchAgent run that waits for the same

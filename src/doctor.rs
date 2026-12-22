@@ -158,10 +158,35 @@ pub fn run(ctx: &Ctx<'_>, fix: bool) -> Result<Doctor> {
 }
 
 fn repair(ctx: &Ctx<'_>) -> Result<Vec<String>> {
-    let mut fixed = Vec::new();
     let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
+    repair_locked(ctx, switch::By::Terminal, &|| false).map(|r| r.fixed)
+}
+
+/// What a repair did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repaired {
+    /// What it fixed, for people.
+    pub fixed: Vec<String>,
+    /// Whether it got to its end; otherwise it was stopped between steps,
+    /// and repairing again finishes.
+    pub done: bool,
+}
+
+/// The repairs of `doctor --fix`, with the lock held.
+///
+/// They are the switch as `by` switches, each tool, the LaunchAgent (a stopped one stays stopped) and
+/// SwiftPM's links. `stop` is asked between the steps whether to end there.
+///
+/// # Errors
+/// When a step fails; repairing again goes on from there.
+pub fn repair_locked(ctx: &Ctx<'_>, by: switch::By, stop: &dyn Fn() -> bool) -> Result<Repaired> {
+    let mut fixed = Vec::new();
     // The link first: re-applying a tool needs it.
-    let s = switch::run_locked(ctx, &ctx.require_state()?, Duration::ZERO)?;
+    let state = ctx.require_state()?;
+    let s = match by {
+        switch::By::Agent => switch::run_for_agent(ctx, &state)?,
+        switch::By::Terminal => switch::run_locked(ctx, &state, Duration::ZERO)?,
+    };
     if s.outcome == switch::Outcome::Flipped {
         fixed.push(format!("~/dev-cache now points to {}", s.to.display()));
     }
@@ -172,6 +197,9 @@ fn repair(ctx: &Ctx<'_>) -> Result<Vec<String>> {
         .map(|(id, r)| (id.clone(), r.status))
         .collect();
     for (id, status) in records {
+        if stop() {
+            return Ok(Repaired { fixed, done: false });
+        }
         if status == Status::Restoring {
             ops::disable(ctx, &mut state, &id)?;
             fixed.push(format!("{id}: finished restoring the previous setting"));
@@ -179,6 +207,9 @@ fn repair(ctx: &Ctx<'_>) -> Result<Vec<String>> {
             ops::enable(ctx, &mut state, tool)?;
             fixed.push(format!("{id}: settings re-applied"));
         }
+    }
+    if stop() {
+        return Ok(Repaired { fixed, done: false });
     }
     if agent::install(ctx)? {
         fixed.push(if agent::stopped(ctx) {
@@ -188,7 +219,7 @@ fn repair(ctx: &Ctx<'_>) -> Result<Vec<String>> {
         });
     }
     fixed.extend(swiftpm::sweep(ctx, &state).lines());
-    Ok(fixed)
+    Ok(Repaired { fixed, done: true })
 }
 
 fn checks(ctx: &Ctx<'_>, agent_run: &Result<Option<sys::AgentRun>>) -> Vec<Check> {

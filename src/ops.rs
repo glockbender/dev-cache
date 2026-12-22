@@ -156,6 +156,47 @@ fn tool_dir_value(ctx: &Ctx<'_>, tool: &Tool) -> String {
     ctx.paths.tool_value(tool)
 }
 
+/// Records `tool`'s previous setting, `applying`, unless it has a record:
+/// from then on an interruption leaves it for `doctor --fix` to finish.
+///
+/// # Errors
+/// When the setting cannot be read or the state file written.
+pub fn record_previous(ctx: &Ctx<'_>, state: &mut State, tool: &'static Tool) -> Result<()> {
+    if state.tools.contains_key(tool.id) {
+        return Ok(());
+    }
+    let var = tool.mechanism.var();
+    let value = tool_dir_value(ctx, tool);
+    let previous = match tool.mechanism {
+        Mechanism::GoEnv(_) => Previous::GoEnv {
+            value: ctx.sys.go_env_file_value(var)?,
+        },
+        Mechanism::EnvVar(_) => {
+            let (_, _, exists) = zshenv_file(ctx)?;
+            if !exists {
+                state.zshenv_created = true;
+            }
+            Previous::EnvVar {
+                launchctl: ctx.sys.launchctl_getenv(var)?,
+                zshenv_line: zshenv::export_line(var, &value),
+            }
+        }
+        Mechanism::Link(_) => Previous::Links,
+    };
+    state.tools.insert(
+        tool.id.to_owned(),
+        ToolRecord {
+            status: Status::Applying,
+            var: var.to_owned(),
+            previous,
+            enabled_at: None,
+        },
+    );
+    ctx.save(state)?;
+    ctx.log(&format!("{}: recorded previous setting of {var}", tool.id));
+    Ok(())
+}
+
 /// Points `tool` at `~/dev-cache/<tool>`.
 ///
 /// # Errors
@@ -167,42 +208,13 @@ pub fn enable(ctx: &Ctx<'_>, state: &mut State, tool: &'static Tool) -> Result<C
             "~/dev-cache does not exist yet; run `dev-cache init` first",
         ));
     }
-    let var = tool.mechanism.var();
-    let value = tool_dir_value(ctx, tool);
     let was_enabled = state
         .tools
         .get(tool.id)
         .is_some_and(|r| r.status == Status::Enabled);
-
-    if !state.tools.contains_key(tool.id) {
-        let previous = match tool.mechanism {
-            Mechanism::GoEnv(_) => Previous::GoEnv {
-                value: ctx.sys.go_env_file_value(var)?,
-            },
-            Mechanism::EnvVar(_) => {
-                let (_, _, exists) = zshenv_file(ctx)?;
-                if !exists {
-                    state.zshenv_created = true;
-                }
-                Previous::EnvVar {
-                    launchctl: ctx.sys.launchctl_getenv(var)?,
-                    zshenv_line: zshenv::export_line(var, &value),
-                }
-            }
-            Mechanism::Link(_) => Previous::Links,
-        };
-        state.tools.insert(
-            tool.id.to_owned(),
-            ToolRecord {
-                status: Status::Applying,
-                var: var.to_owned(),
-                previous,
-                enabled_at: None,
-            },
-        );
-        ctx.save(state)?;
-        ctx.log(&format!("{}: recorded previous setting of {var}", tool.id));
-    }
+    record_previous(ctx, state, tool)?;
+    let var = tool.mechanism.var();
+    let value = tool_dir_value(ctx, tool);
 
     // The folder first, so the tool never sees a missing directory.
     ctx.mkdir(&ctx.paths.local_target().join(tool.id))?;
@@ -442,6 +454,21 @@ pub fn change_lines(changes: &[(&str, Change)]) -> Vec<String> {
         .collect()
 }
 
+/// Marks the volume at `mount` as dev-cache's, naming its UUID, which it
+/// returns.
+///
+/// # Errors
+/// When the UUID cannot be read or the marker written.
+pub fn mark_volume(ctx: &Ctx<'_>, mount: &std::path::Path) -> Result<String> {
+    let uuid = ctx.sys.volume_uuid(mount)?;
+    let marker_file = mount.join(MARKER_NAME);
+    ctx.fs
+        .write_atomic(&marker_file, marker_text(&uuid).as_bytes())
+        .map_err(|e| Error::io("write", &marker_file, &e))?;
+    ctx.log(&format!("marked {} (UUID {uuid})", mount.display()));
+    Ok(uuid)
+}
+
 /// First setup: targets, marker, link, tools, LaunchAgent. Safe to re-run.
 ///
 /// # Errors
@@ -462,12 +489,7 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
     if let Volume::Unmarked { mount } = &volume
         && options.adopt_volume
     {
-        let uuid = ctx.sys.volume_uuid(mount)?;
-        let marker_file = mount.join(MARKER_NAME);
-        ctx.fs
-            .write_atomic(&marker_file, marker_text(&uuid).as_bytes())
-            .map_err(|e| Error::io("write", &marker_file, &e))?;
-        ctx.log(&format!("marked {} (UUID {uuid})", mount.display()));
+        let uuid = mark_volume(ctx, mount)?;
         marked = true;
         volume = volume::probe(ctx.fs, ctx.sys, &ctx.paths, Some(&uuid));
     }
@@ -525,6 +547,29 @@ fn uninstall_with(
     probe: impl FnOnce(Option<&str>) -> Volume,
 ) -> Result<Vec<(&'static str, Change)>> {
     let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
+    uninstall_locked(ctx, probe, &|| false).map(|u| u.changes)
+}
+
+/// What an uninstall did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Uninstalled {
+    /// Per-tool changes.
+    pub changes: Vec<(&'static str, Change)>,
+    /// Whether it got to its end; otherwise it was stopped before
+    /// removing the service, and running it again finishes.
+    pub done: bool,
+}
+
+/// [`uninstall`] with the lock held, asking `stop` before each tool and
+/// before removing the service whether to end there.
+///
+/// # Errors
+/// When a step fails; re-running finishes the job.
+pub fn uninstall_locked(
+    ctx: &Ctx<'_>,
+    probe: impl FnOnce(Option<&str>) -> Volume,
+    stop: &dyn Fn() -> bool,
+) -> Result<Uninstalled> {
     let mut changes = Vec::new();
     let state = State::load(ctx.fs, &ctx.paths)?;
     // The flag an eject cut off before its unmount cleared goes back on its
@@ -539,10 +584,22 @@ fn uninstall_with(
     if let Some(mut state) = state {
         let ids: Vec<String> = state.tools.keys().cloned().collect();
         for id in ids {
+            if stop() {
+                return Ok(Uninstalled {
+                    changes,
+                    done: false,
+                });
+            }
             let change = disable(ctx, &mut state, &id)?;
             let id = crate::tools::find(&id).map_or("unknown", |t| t.id);
             changes.push((id, change));
         }
+    }
+    if stop() {
+        return Ok(Uninstalled {
+            changes,
+            done: false,
+        });
     }
     agent::remove(ctx)?;
     // In one guarded section: a takeover in between would point the link to
@@ -561,7 +618,10 @@ fn uninstall_with(
         Events::remove(ctx.fs, &ctx.paths)
     })?;
     ctx.log("uninstalled; data left in place");
-    Ok(changes)
+    Ok(Uninstalled {
+        changes,
+        done: true,
+    })
 }
 
 #[cfg(test)]

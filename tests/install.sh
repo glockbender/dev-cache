@@ -23,8 +23,13 @@ fail() {
     exit 1
 }
 
-SIGN_IDENTITY=- INSTALL_DIR="$tmp/bin" "$root/scripts/install.sh" >"$tmp/out" 2>&1 ||
+# A LaunchAgent that runs the program being replaced keeps its old list.
+echo "<string>$tmp/bin/dev-cache</string>" >"$tmp/list"
+SIGN_IDENTITY=- INSTALL_DIR="$tmp/bin" AGENT_LIST="$tmp/list" \
+    "$root/scripts/install.sh" >"$tmp/out" 2>&1 ||
     fail "ad-hoc install failed: $(tail -3 "$tmp/out")"
+grep -qF 'dev-cache doctor --fix' "$tmp/out" ||
+    fail "did not say how to renew the LaunchAgent's list: $(tail -3 "$tmp/out")"
 # Read whole first: grep -q would stop at the match and close the pipe, and
 # codesign, still writing, would end with SIGPIPE, which pipefail fails.
 signature=$(codesign -dv "$tmp/bin/dev-cache" 2>&1) || fail "codesign cannot read the installed program: $signature"

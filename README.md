@@ -51,7 +51,9 @@ certificate once per Mac (see "Signing identity"); without it `make install`
 stops and changes nothing. `make install SIGN_IDENTITY=-` signs ad hoc instead.
 `INSTALL_DIR=<folder>` installs elsewhere. The LaunchAgent never sees a
 half-installed program: `make install` builds in `target/install-stage`, then
-signs a copy next to the installed one and renames it over it. Cargo's install
+signs a copy next to the installed one and renames it over it. After an update,
+run `dev-cache doctor --fix` once: the LaunchAgent keeps the settings an earlier
+version gave it until then, and `doctor` says when they are old. Cargo's install
 record is not updated. If you once installed with `cargo install`, that old
 record stays: `cargo install --list` shows its version, and `cargo uninstall
 dev-cache` deletes the copy `make install` put there. To remove dev-cache,
@@ -63,9 +65,11 @@ for that run when the volume is attached: click Allow if macOS asks. Until
 someone answers, other programs' access to the volume waits behind the same
 question: on 2026-12-19, `go` and Cargo builds using the volume hung for
 almost two hours. The same holds for any script launchd runs against the
-volume. dev-cache itself no longer waits: when the volume does not answer
-within 3 s, before or during a command, `~/dev-cache` points to the local
-folder, a notification says that macOS may be waiting for an answer or that
+volume. dev-cache itself no longer waits for good: when the volume does not
+answer for about 20 s while the internal disk does, before or during a
+command, `~/dev-cache` points to the local folder (while the whole Mac is slow
+it stays on the volume, for up to about two minutes, and other dev-cache
+commands wait or say that it is busy), a notification says that macOS may be waiting for an answer or that
 the disk or the system does not answer (a busy or restarting system service
 does this too), and the link moves back without a recovery once the volume
 answers. A command that was running then stops with an error; run it again

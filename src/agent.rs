@@ -254,6 +254,10 @@ fn is_other(ctx: &Ctx<'_>, program: &PathBuf) -> bool {
 }
 
 /// The property list for `exe`, watching the volumes folder and `watch`.
+///
+/// `Standard`, not `Background`: at the lowest priority starting a program
+/// takes seconds on a loaded Mac, and the time limits of the volume probe,
+/// `ps` and `lsof` then run out on a disk that works.
 #[must_use]
 pub fn plist_text(exe: &Path, paths: &Paths, watch: &[PathBuf]) -> String {
     let exe = xml(&exe.display().to_string());
@@ -297,7 +301,7 @@ pub fn plist_text(exe: &Path, paths: &Paths, watch: &[PathBuf]) -> String {
     <key>StartInterval</key>
     <integer>{INTERVAL_SECS}</integer>
     <key>ProcessType</key>
-    <string>Background</string>
+    <string>Standard</string>
     <key>StandardOutPath</key>
     <string>{log}</string>
     <key>StandardErrorPath</key>
@@ -797,6 +801,14 @@ mod tests {
                 .unwrap()
                 .contains("/b/dev-cache")
         );
+        // The list of an older dev-cache, which ran at the lowest priority.
+        let old = std::fs::read_to_string(paths.agent_plist())
+            .unwrap()
+            .replace("<string>Standard</string>", "<string>Background</string>");
+        std::fs::write(paths.agent_plist(), &old).unwrap();
+        assert!(!plist_current(&moved));
+        assert!(install(&moved).unwrap());
+        assert!(plist_current(&moved) && sys.loaded.get());
         remove(&moved).unwrap();
         remove(&moved).unwrap();
         assert!(!sys.loaded.get());

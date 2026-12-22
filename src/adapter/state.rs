@@ -236,6 +236,10 @@ pub fn held_after(ctx: &Ctx<'_>, state: &State, s: &Switch) -> Held {
             lsof_failed: s.lsof_failed.clone(),
         };
     }
+    if matches!(s.volume, Volume::Cancelled { .. }) {
+        // The link stayed where it was.
+        return held_now(ctx, state);
+    }
     let on_volume =
         matches!(&s.volume, Volume::Ready { mount, .. } if s.to == Paths::external_target(mount));
     if on_volume {

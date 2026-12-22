@@ -1268,12 +1268,7 @@ fn reach(ctx: &Ctx<'_>, state: &State, by: By) -> Result<Volume> {
             // failing, must not keep it from leaving a volume this run
             // may block on.
             watch::WATCH.may_reach();
-            Ok(volume::probe(
-                ctx.fs,
-                ctx.sys,
-                &ctx.paths,
-                state.volume_uuid.as_deref(),
-            ))
+            Ok(volume::probe_to_switch(ctx, state.volume_uuid.as_deref()))
         }
         // macOS would ask the LaunchAgent, maybe with nobody at the Mac:
         // nothing of the volume is touched, and the link goes local.
@@ -1347,6 +1342,10 @@ fn holders(ctx: &Ctx<'_>, procs: &[Proc]) -> String {
 /// a minute later, a volume still not answering) is not an event. Failures
 /// are logged: the switch itself is done.
 pub fn note(ctx: &Ctx<'_>, s: &Switch, by: By) {
+    if matches!(s.volume, Volume::Cancelled { .. }) {
+        // Nothing changed: no event, and the situation stays what it was.
+        return;
+    }
     // Asked before the guarded section, which holds the watcher's lock.
     let left = match &s.volume {
         Volume::Hung { mount, .. } => watch::WATCH.has_left(mount),
@@ -1667,7 +1666,8 @@ fn apply_with(
     // Refused by macOS although the gate let the switch look: the link
     // stays, as a denial recorded wrongly would cost a recovery on the way
     // back. Only grant-access records `denied`.
-    if let (Volume::Denied { .. }, Some(at)) = (&result.volume, &from) {
+    // Nor does it move for a look cancelled: the disk may well work.
+    if let (Volume::Denied { .. } | Volume::Cancelled { .. }, Some(at)) = (&result.volume, &from) {
         result.to.clone_from(at);
         return Ok(result);
     }
@@ -4100,6 +4100,101 @@ mod tests {
             terminal_told.contains("behind other windows"),
             "{terminal_told}"
         );
+    }
+
+    /// A world whose link is on a volume that does not answer.
+    fn silent() -> (World, PathBuf) {
+        let w = World::new();
+        w.state.save(&RealFs, &w.paths).unwrap();
+        let mount = on_volume(&w);
+        access(
+            &w,
+            access::State::Granted,
+            Some(crate::testutil::REQUIREMENT),
+        );
+        w.sys.hung.borrow_mut().push(mount.clone());
+        (w, mount)
+    }
+
+    #[test]
+    fn while_the_whole_mac_is_slow_the_link_stays_until_the_bound() {
+        let (w, mount) = silent();
+        let there = Some(Paths::external_target(&mount));
+        fs::write(
+            mount.join(crate::paths::MARKER_NAME),
+            volume::marker_text("U"),
+        )
+        .unwrap();
+        w.sys
+            .uuids
+            .borrow_mut()
+            .insert(mount.clone(), "U".to_owned());
+        let on = crate::testutil::Mounted(mount);
+        let agent = || run_for_agent(&w.ctx(&on), &w.state).unwrap();
+        *w.sys.waits.internal_slow.borrow_mut() = vec![true];
+        let answers = &w.sys.waits.answers_after;
+        // Late, not silent.
+        answers.set(Some(Duration::from_secs(100)));
+        let s = agent();
+        assert!(matches!(s.volume, Volume::Ready { .. }), "{:?}", s.volume);
+        assert_eq!((s.outcome, w.link()), (Outcome::Unchanged, there));
+
+        answers.set(None);
+        assert!(matches!(agent().volume, Volume::Hung { .. }));
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+    }
+
+    #[test]
+    fn a_volumes_folder_that_cannot_be_listed_is_no_detach() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (w, _) = silent();
+        let folder = w.paths.volumes_dir().to_path_buf();
+        // What is in it can still be reached.
+        let mode = |m| fs::set_permissions(&folder, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o300);
+        // With the link on the volume, then with it local after the hang.
+        let runs = [agent(&w), agent(&w)];
+        mode(0o755);
+        for s in runs {
+            let s = s.unwrap();
+            assert!(matches!(s.volume, Volume::Hung { .. }), "{:?}", s.volume);
+        }
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert_eq!(w.kinds(), [Kind::Hung]);
+        assert!(w.events().hang.unwrap().left_volume);
+    }
+
+    #[test]
+    fn a_look_cancelled_leaves_the_link_and_records_nothing() {
+        let (w, mount) = silent();
+        *w.sys.waits.on_wait.borrow_mut() =
+            Some(crate::testutil::OnWait(Box::new(|sys, waited| {
+                if waited > Duration::from_secs(4) {
+                    sys.cancel_from.set(Some(0));
+                }
+            })));
+        let s = agent(&w).unwrap();
+        assert!(matches!(s.volume, Volume::Cancelled { .. }));
+        assert_eq!(w.link(), Some(Paths::external_target(&mount)));
+        assert_eq!(w.kinds(), []);
+    }
+
+    #[test]
+    fn a_volume_gone_while_it_is_silent_is_left_at_once() {
+        let (w, mount) = silent();
+        let start = w.sys.now.get();
+        *w.sys.waits.on_wait.borrow_mut() =
+            Some(crate::testutil::OnWait(Box::new(move |_, waited| {
+                if waited > Duration::from_secs(4) {
+                    let _ = fs::remove_dir_all(&mount);
+                }
+            })));
+        let s = agent(&w).unwrap();
+        assert_eq!(s.volume, Volume::Absent);
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        let took = w.sys.now.get().duration_since(start).unwrap();
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        assert_eq!(w.kinds().last(), Some(&Kind::Detached));
     }
 
     #[test]

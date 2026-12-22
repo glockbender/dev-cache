@@ -17,10 +17,10 @@ Status: implemented and tested (unit, host and VM scenarios); in use by the auth
 make install                      # build, sign with your local certificate, put it in ~/.cargo/bin
 dev-cache init                    # checklist of tools; asks before adopting the volume
 dev-cache status                  # where ~/dev-cache points and why
-dev-cache eject                   # before unplugging: wait for Cargo builds and open files, unmount
+dev-cache eject                   # before unplugging: wait for Cargo and Swift builds and open files, unmount
 dev-cache eject --force           # then stop what still holds the volume (lists it and asks; --yes skips)
 dev-cache doctor --fix            # check and repair the whole setup
-dev-cache switch --force          # move onto the attached volume now; stops Cargo builds and tart after asking
+dev-cache switch --force          # move onto the attached volume now; stops Cargo and Swift builds and tart after asking
 dev-cache prune --dry-run         # Cargo build folders with no build for 30 days (drop --dry-run to remove)
 dev-cache prune --local           # once on the volume: delete what ~/.dev-cache-local holds (asks; --yes skips)
 dev-cache enable swiftpm          # then: link the .build of every worktree of a Swift package repository
@@ -33,7 +33,7 @@ without questions. A disk pulled without `dev-cache eject` is checked on its
 return, and what the caches got in the minutes before the pull is deleted,
 so builds redo it. A restart with the disk attached counts as such a pull
 once: it also deletes what the caches got after the restart until the first
-check, usually seconds, longer while a Cargo build holds it. Roll out in the
+check, usually seconds, longer while a Cargo or Swift build holds it. Roll out in the
 order from DESIGN.md: the switcher and the LaunchAgent first, then
 `go-build`, then `go-mod`, then the rest. Enabling a Go tool runs
 `go env -w`, which changes every running shell at once.

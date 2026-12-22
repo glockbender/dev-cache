@@ -337,6 +337,43 @@ fn switch_force_asks_first_then_stops_the_build_its_token_covers_and_moves_the_l
 }
 
 #[test]
+fn switch_force_whose_disk_is_pulled_while_it_stops_a_build_ends_no_volume() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (_, external) = local_with_cargo(&paths, &sys);
+    let mount = external.parent().unwrap().to_path_buf();
+    let fs = crate::testutil::Pulled {
+        mount: mount.clone(),
+        at_flag: std::cell::Cell::new(false),
+    };
+    sys.run_proc(7, 1, "/Users/me/.cargo/bin/cargo");
+    let ask = w.run_in(&SWITCH, &fs, &sys, &|_| ());
+    let token = field(result(&ask), "token").unwrap();
+    // Ends in the grace after its SIGINT, in which the disk goes.
+    sys.ends_at
+        .borrow_mut()
+        .insert(7, Some(crate::sys::Signal::Term));
+    *sys.on_sleep.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(move |_| {
+        std::fs::remove_dir_all(&mount).unwrap();
+    })));
+    let out = w.run_in(&confirmed_switch(token), &fs, &sys, &|_| ());
+    let reply = result(&out);
+    assert_eq!(out.exit_code, 1);
+    assert_eq!(field(reply, "outcome"), Some("refused"), "{out:?}");
+    assert_eq!(field(reply, "code"), Some("no_volume"), "{out:?}");
+    let text = field(reply, "text").unwrap();
+    assert!(text.starts_with("not switched: the devcache disk is no longer mounted"));
+    assert_eq!(
+        std::fs::read_link(paths.link()).unwrap(),
+        paths.local_target()
+    );
+    let action = last_action(&paths);
+    assert_eq!(field(&action, "outcome"), Some("refused"));
+    let kept = field(&action, "text").unwrap().trim_end_matches('…');
+    assert!(text.starts_with(kept), "{kept}");
+}
+
+#[test]
 fn switch_force_with_the_caches_on_the_disk_is_done_changing_nothing() {
     let (w, paths) = set_up();
     let sys = FakeSys::new(&w.home(), Steps::none());

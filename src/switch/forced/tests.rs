@@ -8,7 +8,7 @@ use crate::fs::RealFs;
 use crate::state::{Previous, Status, ToolRecord};
 use crate::switch::{self, dirty_flag};
 use crate::sys::{ProcInfo, Signal};
-use crate::testutil::{FakeSys, Steps, TableChange, TempDir, test_paths};
+use crate::testutil::{FakeSys, Pulled, Steps, TableChange, TempDir, test_paths};
 
 struct World {
     _dir: TempDir,
@@ -1043,6 +1043,80 @@ fn with_the_service_stopped_it_says_to_eject_before_unplugging() {
     let s = w.force(&answering(false, &Cell::new(0))).unwrap();
     assert!(matches!(s.outcome, Outcome::Deferred(_)));
     assert!(!said(&w, &s).0, "{:?}", s.lines());
+}
+
+#[test]
+fn a_disk_pulled_before_the_link_left_it_ends_the_switch_with_an_error() {
+    use crate::sys::Attachment;
+    let w = World::in_volumes();
+    let attach = |since| {
+        *w.sys.attachment.borrow_mut() = Some(Attachment {
+            boot: "B-1".into(),
+            device: "disk9s1".into(),
+            since,
+        });
+    };
+    attach(1);
+    w.force(&never).unwrap();
+    // Attached again unnoticed, and pulled right after the switch found it.
+    attach(2);
+    let fs = Pulled {
+        mount: w.mount(),
+        at_flag: Cell::new(true),
+    };
+    let ctx = Ctx { fs: &fs, ..w.ctx() };
+    let err = force(&ctx, &w.state, w.ready(), &never).unwrap_err();
+    assert_eq!(w.link(), Some(w.paths.local_target()));
+    assert_eq!(
+        err.message(),
+        format!(
+            "not switched: the devcache disk is no longer mounted; ~/dev-cache points to {}",
+            w.paths.local_target().display()
+        )
+    );
+    // The detach is recorded, once: the next run finds the link local.
+    let detaches = || {
+        let events = w.events().events;
+        events.iter().filter(|e| e.kind == Kind::Detached).count()
+    };
+    assert_eq!(detaches(), 1);
+    let s = switch::apply(&w.ctx(), &w.state, Volume::Absent, Duration::ZERO).unwrap();
+    note(&w.ctx(), &s, By::Agent);
+    assert_eq!(detaches(), 1);
+}
+
+#[test]
+fn a_disk_pulled_while_the_holders_are_stopped_is_named_as_the_reason() {
+    let w = World::in_volumes();
+    w.cargo_building();
+    let fs = Pulled {
+        mount: w.mount(),
+        at_flag: Cell::new(false),
+    };
+    let ctx = Ctx { fs: &fs, ..w.ctx() };
+    let pull = |_: &[Holding]| {
+        std::fs::remove_dir_all(w.mount()).unwrap();
+        Ok(true)
+    };
+    let err = force(&ctx, &w.state, w.ready(), &pull).unwrap_err();
+    assert_eq!(w.link(), Some(w.paths.local_target()));
+    let said = "not switched: the devcache disk is no longer mounted (";
+    assert!(err.message().starts_with(said), "{err}");
+    let doc = std::fs::read_to_string(w.paths.adapter_state_file()).unwrap();
+    let doc = Json::parse(&doc).unwrap();
+    let action = doc.get("last_action").unwrap();
+    assert_eq!(action.get("outcome").unwrap().as_str(), Some("refused"));
+    assert!(
+        action
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .starts_with(said)
+    );
+    // The link was not on the disk: no command lost it.
+    assert!(!w.events().events.iter().any(|e| e.kind == Kind::Detached));
+    assert!(w.events().stopped.is_some());
 }
 
 #[test]

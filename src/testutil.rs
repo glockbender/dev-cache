@@ -199,6 +199,43 @@ impl Fs for Mounted {
     }
 }
 
+/// [`Mounted`], for a disk that is pulled: as on a Mac, where the volumes
+/// folder is root's, nothing can be made where it was.
+pub struct Pulled {
+    /// Where it is mounted.
+    pub mount: PathBuf,
+    /// Whether to pull it once its dirty flag was written.
+    pub at_flag: Cell<bool>,
+}
+
+impl Fs for Pulled {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        if path.starts_with(&self.mount) && !self.mount.exists() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        RealFs.create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        RealFs.write_atomic(path, data)?;
+        if path.ends_with(crate::paths::DIRTY_NAME) && self.at_flag.get() {
+            std::fs::remove_dir_all(&self.mount)?;
+        }
+        Ok(())
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        RealFs.replace_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        RealFs.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        RealFs.remove_dir_all(path)
+    }
+    fn symlink_metadata(&self, path: &Path) -> io::Result<std::fs::Metadata> {
+        Mounted(self.mount.clone()).symlink_metadata(path)
+    }
+}
+
 /// A change to [`FakeSys::table`] at one of its reads.
 #[derive(Debug, Clone)]
 pub enum TableChange {

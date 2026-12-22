@@ -636,6 +636,12 @@ fn setup_locked(
         _ => None,
     };
     if let (Some(why), Some(theirs)) = (&closed, &takes.service_from) {
+        // Before the load: the moved service's first run would otherwise
+        // find no record, an open gate, and reach the volume under a
+        // signature macOS never allowed.
+        if let Err(e) = access::record_needed(ctx) {
+            return failed(&e);
+        }
         let started_at = begin(ctx, "setup");
         let ran = match agent::install(ctx) {
             Ok(_) => (

@@ -363,9 +363,7 @@ type Guard<'a> = dyn Fn() -> Result<Option<String>> + 'a;
 /// [`link_one`], asking `guard` before making anything and again right
 /// after making the link. When the second answer is no, or the guard fails,
 /// the link goes if it is still the one made: something removing the
-/// package meanwhile then finds the folder as it left it. A guard that
-/// fails before anything is made leaves `.build` alone: it may fail at
-/// every run, and leaving one alone is not logged.
+/// package meanwhile then finds the folder as it left it.
 fn link_with(ctx: &Ctx<'_>, package: &Path, guard: &Guard<'_>) -> Result<Outcome> {
     let build = package.join(LINKED);
     let found = look(ctx, package)?;
@@ -377,10 +375,8 @@ fn link_with(ctx: &Ctx<'_>, package: &Path, guard: &Guard<'_>) -> Result<Outcome
         }
         Found::Free => {}
     }
-    match guard() {
-        Ok(None) => {}
-        Ok(Some(why)) => return Ok(Outcome::Left(why)),
-        Err(e) => return Ok(Outcome::Left(unchecked(&e))),
+    if let Some(why) = guard()? {
+        return Ok(Outcome::Left(why));
     }
     make_folders(ctx, package)?;
     match ctx.fs.remove_dir(&build) {
@@ -423,15 +419,6 @@ fn link_with(ctx: &Ctx<'_>, package: &Path, guard: &Guard<'_>) -> Result<Outcome
             Err(r) => Err(e.with_note(&format!("the link just made stays: {}", r.message()))),
         },
     }
-}
-
-/// The reason a package is left alone when the checks for a removal
-/// cannot run.
-fn unchecked(e: &Error) -> String {
-    format!(
-        "could not check whether git is removing it ({}); not linked",
-        e.message()
-    )
 }
 
 /// Removes the link just made at `build` if it is still `value`, and only
@@ -963,7 +950,7 @@ pub fn survey(ctx: &Ctx<'_>) -> Result<Survey> {
             Ok(Found::Free) => match refusal(ctx, &package, &worktrees) {
                 Ok(None) => s.free.push(package),
                 Ok(Some(why)) => s.left.push((package, why)),
-                Err(e) => s.left.push((package, unchecked(&e))),
+                Err(e) => s.failed.push((package, e.message().to_owned())),
             },
             Ok(Found::Left(why)) => s.left.push((package, why)),
             Err(e) => s.failed.push((package, e.message().to_owned())),

@@ -2121,3 +2121,19 @@ fn a_cancelled_grant_access_before_setup_leaves_the_state_file_absent() {
     assert!(!paths.state_file().exists());
     assert!(!paths.access_file().exists());
 }
+
+#[test]
+fn a_result_the_cap_turns_failed_exits_as_a_failure() {
+    let ask = |n: usize| End::Confirm {
+        token: "0123456789abcdef0123456789abcdef".into(),
+        expires_at: 1,
+        holders: Json::Arr(vec![Json::str("é".repeat(8)); n]),
+    };
+    let (lines, code) = printed(&ask(1), "Eject?", Vec::new());
+    assert_eq!(field(&lines[0], "outcome"), Some("needs_confirmation"));
+    assert_eq!(code, 0);
+    // Too long for a line: printed `failed`, and exiting so.
+    let (lines, code) = printed(&ask(10_000), "Eject?", Vec::new());
+    assert_eq!(field(&lines[0], "outcome"), Some("failed"));
+    assert_eq!(code, 1);
+}

@@ -896,10 +896,11 @@ else
 fi
 aw_cmd start >"$work/start.jsonl" 2>&1
 code=$?
-if ((code == 0)) && job_loaded && [[ -e $agent_plist ]]; then
-    pass "adapter start loads the LaunchAgent again"
+# Its first run puts the link back on the disk, if repair had not.
+if ((code == 0)) && job_loaded && [[ -e $agent_plist ]] && wait_for 60 link_is "$external" >/dev/null; then
+    pass "adapter start loads the LaunchAgent again, and the link is on the disk"
 else
-    fail "adapter start" "code $code, loaded $(job_loaded && echo yes): $(cat "$work/start.jsonl")"
+    fail "adapter start" "code $code, loaded $(job_loaded && echo yes), link $(link): $(cat "$work/start.jsonl")"
 fi
 detach
 if wait_for 90 link_is "$local_target" >/dev/null; then

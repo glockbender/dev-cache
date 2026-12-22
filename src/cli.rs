@@ -1,7 +1,7 @@
 //! Argument parsing and command dispatch.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::adapter::state as adapter;
@@ -14,7 +14,7 @@ use crate::events;
 use crate::force::Holding;
 use crate::json::Json;
 use crate::lock;
-use crate::ops::{self, InitOptions};
+use crate::ops::{self, Adopt, InitOptions, LeftUnmarked};
 use crate::output::{Prompt, Report};
 use crate::prune;
 use crate::state::State;
@@ -496,13 +496,20 @@ fn init_choices(
             .sys
             .volume_uuid(mount)
             .unwrap_or_else(|_| "unknown".to_owned());
-        options.adopt_volume = yes(&ask(
+        let instead = recorded_uuid(ctx, state)
+            .filter(|old| *old != uuid)
+            .map_or_else(String::new, |old| {
+                format!(" in place of the disk set up before (UUID {old}),")
+            });
+        if yes(&ask(
             prompt,
             &format!(
-                "Use {} (UUID {uuid}) as the dev-cache volume and mark it? [y/N] ",
+                "Use {} (UUID {uuid}) as the dev-cache volume{instead} and mark it? [y/N] ",
                 mount.display()
             ),
-        )?);
+        )?) {
+            options.adopt = Adopt::Asked(uuid);
+        }
     }
     let plan = format!(
         "Enable: {}. Disable: {}. Go settings change for every running session at once. Apply? [y/N] ",
@@ -549,6 +556,25 @@ fn tools_report() -> Report {
     Report::ok(lines, json)
 }
 
+/// The UUID the settings record for the volume of this name.
+fn recorded_uuid<'a>(ctx: &Ctx<'_>, state: Option<&'a State>) -> Option<&'a str> {
+    state
+        .filter(|s| s.volume_name == ctx.paths.volume_name())
+        .and_then(|s| s.volume_uuid.as_deref())
+}
+
+/// Puts `new` wherever `json` says `old`.
+fn replace_text(json: &mut Json, old: &str, new: &str) {
+    match json {
+        Json::Str(s) if s == old => new.clone_into(s),
+        Json::Arr(items) => items.iter_mut().for_each(|j| replace_text(j, old, new)),
+        Json::Obj(pairs) => pairs
+            .iter_mut()
+            .for_each(|(_, j)| replace_text(j, old, new)),
+        _ => {}
+    }
+}
+
 fn nothing_changed() -> Report {
     Report::ok(
         vec!["nothing changed".to_owned()],
@@ -571,7 +597,10 @@ fn init_cmd(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<Rep
         InitOptions {
             enable: enable.clone(),
             disable: disable.clone(),
-            adopt_volume: true,
+            // Marking takes the disk in place of one recorded, which may
+            // only be away while an unrelated disk of the name is attached:
+            // that takes a person's answer to a question naming both.
+            adopt: Adopt::Unasked,
         }
     } else if prompt.interactive() {
         match init_choices(ctx, prompt, state.as_ref(), command)? {
@@ -586,6 +615,36 @@ fn init_cmd(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<Rep
     let report = ops::init(ctx, &options)?;
     let mut lines = report.lines();
     let mut json = report.to_json();
+    if let (Volume::Unmarked { mount }, Some(why)) = (&report.volume, &report.left_unmarked) {
+        let mount = mount.display();
+        let note = match why {
+            LeftUnmarked::Replaces(old) => format!(
+                "{mount} was left unmarked: a disk was set up under this name before (UUID \
+                 {old}); to use this one in its place, run `dev-cache init` without --yes, \
+                 which asks"
+            ),
+            LeftUnmarked::UuidUnreadable(e) => format!(
+                "{mount} was left unmarked: its UUID cannot be read ({e}); dev-cache takes a \
+                 disk only by its UUID, so it cannot use this one until `diskutil info` shows \
+                 its Volume UUID"
+            ),
+            LeftUnmarked::Changed { asked, now } => format!(
+                "{mount} was left unmarked: its UUID is now {now}, not {asked} as asked about; \
+                 run `dev-cache init` again"
+            ),
+        };
+        // In place of the volume's description, which says to run `init`.
+        let described = report.volume.describe();
+        replace_text(&mut json, &described, &note);
+        let mut placed = false;
+        for line in lines.iter_mut().filter(|l| l.contains(&described)) {
+            *line = line.replace(&described, &note);
+            placed = true;
+        }
+        if !placed {
+            lines.push(note);
+        }
+    }
     if let Volume::Ready { mount, .. } = &report.volume {
         let access = agent::first_access(ctx, mount, &|t| prompt.say(t));
         if let Json::Obj(pairs) = &mut json {
@@ -763,7 +822,7 @@ fn prune_local_cmd(
 /// it for good.
 fn confirm_prune_local(
     prompt: &dyn Prompt,
-    folder: &std::path::Path,
+    folder: &Path,
     sizes: &[prune::local::Size],
 ) -> Result<bool> {
     prompt.say(&format!(

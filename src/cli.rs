@@ -599,6 +599,16 @@ fn init_cmd(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<Rep
     let report = ops::init(ctx, &options)?;
     let mut lines = report.lines();
     let mut json = report.to_json();
+    if let (Volume::Unmarked { mount }, Some(old)) =
+        (&report.volume, recorded_uuid(ctx, state.as_ref()))
+        && *confirmed
+    {
+        lines.push(format!(
+            "{} was left unmarked: a disk was set up under this name before (UUID {old}); \
+             to use this one in its place, run `dev-cache init` without --yes, which asks",
+            mount.display()
+        ));
+    }
     if let Volume::Ready { mount, .. } = &report.volume {
         let access = agent::first_access(ctx, mount, &|t| prompt.say(t));
         if let Json::Obj(pairs) = &mut json {

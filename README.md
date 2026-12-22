@@ -30,7 +30,7 @@ dev-cache uninstall               # restore every previous setting; the data sta
 
 Every command takes `--json`. `init --enable go-build,go-mod --yes` runs
 without questions; it marks a disk with no dev-cache marker only when no disk
-was set up under that name before, and a plain `init` asks to use one in
+was set up under that name before or it is that disk, and a plain `init` asks to use one in
 place of the disk set up before. A disk pulled without `dev-cache eject` is checked on its
 return, and what the caches got in the minutes before the pull is deleted,
 so builds redo it. A restart with the disk attached counts as such a pull

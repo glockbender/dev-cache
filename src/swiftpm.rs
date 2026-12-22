@@ -54,9 +54,9 @@ pub const HOLDS_A_BUILD: &str = ".build holds a build, which dev-cache neither m
 /// deletes them; the sweep leaves every worktree under one alone.
 pub const QUARANTINE: &str = ".worktree-quarantine";
 
-/// Why the sweep does not link a worktree whose `.git` no longer leads to
-/// its record in the repository.
-const UNREGISTERED: &str = "its .git or its record in the repository is gone, as while git \
+/// Why the sweep does not link a package in a worktree whose `.git` no
+/// longer leads to its record in the repository.
+const UNREGISTERED: &str = "the .git or the record of its worktree is gone, as while git \
      removes a worktree; not linked";
 
 /// The folder name of `package`: FNV-1a over its path, 16 hex digits.

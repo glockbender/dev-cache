@@ -344,6 +344,12 @@ impl Switch {
                      its recovery waits for {}, and deletes what they write there meanwhile too",
                     describe_procs(busy)
                 ),
+                // Pulled again while the run waited to leave it.
+                _ if self.volume == Volume::Absent => {
+                    "the disk was detached and attached again before dev-cache noticed, then \
+                     detached once more; it is recovered when attached again"
+                        .to_owned()
+                }
                 _ => "the disk was detached and attached again before dev-cache noticed; \
                       it is recovered as on any reattach"
                     .to_owned(),
@@ -1521,13 +1527,16 @@ fn record_recovered(ev: &mut Events, s: &Switch, now: i64, name: &str, crossed: 
         .is_some_and(|s| s.starts_with("deferred"));
     if s.reattached && !was_deferred {
         let crossed = crossed.map_or_else(String::new, |t| format!(" {t}"));
+        // Without a recovery yet (deferred, or it failed), nothing is.
+        let deleted = if s.recovery.is_some() {
+            "what was written just before is deleted"
+        } else {
+            "its recovery will delete what was written just before"
+        };
         ev.record(
             now,
             Kind::Detached,
-            format!(
-                "{name} was detached and attached again without eject; what was written just \
-                 before is deleted.{crossed}"
-            ),
+            format!("{name} was detached and attached again without eject; {deleted}.{crossed}"),
         );
     }
     if let Some(r) = &s.recovery {
@@ -2770,12 +2779,33 @@ mod tests {
             text.ends_with("may fail once; rerun them: go (8)."),
             "{text}"
         );
+        assert!(text.contains("its recovery will delete"), "{text}");
         w.switch_at(t0 + 3 * MIN, w.ready()).unwrap_err();
         assert_eq!(w.kinds(), [Kind::Attached, Kind::Detached]);
         *w.sys.verify_error.borrow_mut() = None;
         w.noted(t0 + 4 * MIN, w.ready());
         assert_eq!(w.kinds()[2..], [Kind::Recovered, Kind::Attached]);
         assert!(w.events().unclean.unwrap().recovered_at.is_some());
+    }
+
+    #[test]
+    fn a_recovery_that_fails_after_a_deferral_records_no_second_detach() {
+        let w = World::new().with_cargo();
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        w.attach_at("B-1", t0 + MIN);
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 7,
+            name: "cargo".into(),
+        });
+        w.noted(t0 + 2 * MIN, w.ready());
+        assert_eq!(w.link(), Some(w.external()), "held by the build");
+        w.sys.procs.borrow_mut().clear();
+        *w.sys.verify_error.borrow_mut() = Some("pulled".into());
+        w.switch_at(t0 + 3 * MIN, w.ready()).unwrap_err();
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert_eq!(w.kinds(), [Kind::Attached, Kind::Detached, Kind::Deferred]);
     }
 
     #[test]
@@ -3005,6 +3035,11 @@ mod tests {
         let s = apply(&w.ctx(&RealFs), &w.state, w.ready(), MIN).unwrap();
         note(&w.ctx(&RealFs), &s, By::Agent);
         assert_eq!(s.outcome, Outcome::Flipped);
+        let lines = s.lines();
+        assert!(
+            lines[0].ends_with("detached once more; it is recovered when attached again"),
+            "{lines:?}"
+        );
         assert_eq!(w.link(), Some(w.paths.local_target()));
         assert_eq!(w.kinds(), [Kind::Attached, Kind::Detached]);
         assert_eq!(w.events().situation.as_deref(), Some("absent"));

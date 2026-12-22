@@ -639,7 +639,7 @@ fn eject_watched(
     // the next switch to recover what they left.
     let back = |ctx: &Ctx<'_>| {
         if forced.wrote() {
-            mark_in_use(ctx, mount, uuid)?;
+            mark_in_use(ctx, mount, uuid, departure.is_some())?;
             Ok(Left::Recovering(forced.writers()))
         } else {
             point_back(ctx, state, mount, uuid, departure.clone(), timeout)
@@ -739,12 +739,14 @@ fn busy_refusal(ctx: &Ctx<'_>, mount: &Path, busy: Vec<Proc>, mut forced: Detail
 /// fails because the disk was pulled, the detach is recorded: the link is
 /// local already, so no later switch would. The volumes folder tells, which
 /// is on the internal disk: a volume that is listed may only not answer.
+/// Without a move off the volume by this eject (`left` false), no command
+/// used it through the link, and there is no detach to tell.
 ///
 /// # Errors
 /// When the flag cannot be written.
-fn mark_in_use(ctx: &Ctx<'_>, mount: &Path, uuid: &str) -> Result<()> {
+fn mark_in_use(ctx: &Ctx<'_>, mount: &Path, uuid: &str, left: bool) -> Result<()> {
     switch::mark_dirty(ctx, mount, uuid).inspect_err(|_| {
-        if !volume::listed(ctx.fs, &ctx.paths, mount) {
+        if left && !volume::listed(ctx.fs, &ctx.paths, mount) {
             note_gone(ctx);
         }
     })
@@ -787,7 +789,7 @@ fn point_back(
     };
     // In use again; set before the wait, so a disk pulled during it is
     // recovered.
-    mark_in_use(ctx, mount, uuid).map_err(not_back)?;
+    mark_in_use(ctx, mount, uuid, true).map_err(not_back)?;
     let names = switch::unmixable_writers(state);
     let building = |busy: Vec<Proc>| {
         // Do not move the link under the builds. The flag stays: eject got
@@ -2177,10 +2179,14 @@ mod tests {
 
     #[test]
     fn a_disk_pulled_after_a_forced_stop_is_recorded_once() {
-        // Gone, or still listed: it may only not answer.
-        for gone in [true, false] {
+        // Gone; still listed, so it may only not answer; or gone with the
+        // link local since before the eject.
+        for (gone, linked) in [(true, true), (false, true), (true, false)] {
             let w = World::with_tools(&["go-build"]);
             w.attach();
+            if !linked {
+                switch::flip(&w.ctx(), &w.paths.local_target()).unwrap();
+            }
             go_writing(&w);
             // Ends at SIGTERM: the disk is pulled in the grace before it.
             let term = Some(crate::sys::Signal::Term);
@@ -2204,7 +2210,7 @@ mod tests {
             .unwrap_err();
             assert!(err.message().contains(".dev-cache-dirty"), "{err}");
             assert_eq!(w.link(), Some(w.paths.local_target()));
-            if gone {
+            if gone && linked {
                 assert_detached_once(&w);
             } else {
                 assert!(Events::load(&RealFs, &w.paths).events.is_empty());

@@ -69,7 +69,7 @@ pub struct Forced {
     /// What it stopped.
     pub stopped: Vec<Target>,
     /// Refused as `switch` refuses the recovery of a disk attached again
-    /// unnoticed, for the Cargo builds that hold it: nothing was asked or
+    /// unnoticed, for the Cargo or Swift builds that hold it: nothing was asked or
     /// stopped.
     pub waits: bool,
     /// What would hold it, started after the last look and no later than

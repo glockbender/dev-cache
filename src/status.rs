@@ -32,7 +32,7 @@ pub struct Status {
     /// stayed on its volume, so a recovery is owed (`None`: no flag, or
     /// cannot tell).
     pub reattached: Option<bool>,
-    /// The Cargo builds that owed recovery waits for.
+    /// The Cargo or Swift builds that owed recovery waits for.
     pub recovery_waits: Vec<Proc>,
     /// Why `lsof` failed while a switch to the volume or an owed recovery
     /// waits: until it works, what it waits for is not known.

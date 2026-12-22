@@ -35,9 +35,9 @@ pub enum Eject {
     /// `--force` does not stop these, or they outlived it; nothing was
     /// unmounted.
     Held(PathBuf, Vec<Proc>, Left, Detail),
-    /// Builds were running, so the link was left alone: Cargo's build folder
-    /// is not content-addressed, and a build that changes folders halfway
-    /// can link outputs from both.
+    /// Builds were running, so the link was left alone: Cargo's and SwiftPM's
+    /// build folders are not content-addressed, and a build that changes
+    /// folders halfway can link outputs from both.
     Busy(PathBuf, Vec<Proc>, Detail),
 }
 
@@ -508,7 +508,7 @@ pub(crate) fn locked<T>(
 ///
 /// # Errors
 /// When a step fails; the link is then pointed back where it was, unless
-/// Cargo builds started in the local folder meanwhile.
+/// Cargo or Swift builds started in the local folder meanwhile.
 pub fn eject_mount(
     ctx: &Ctx<'_>,
     state: &State,
@@ -720,8 +720,8 @@ fn move_off(
     })))
 }
 
-/// Refuses the eject for Cargo builds that still run, with the link on
-/// the volume.
+/// Refuses the eject for Cargo or Swift builds that still run, with the
+/// link on the volume.
 fn busy_refusal(ctx: &Ctx<'_>, mount: &Path, busy: Vec<Proc>, mut forced: Detail) -> Eject {
     ctx.log(&format!("eject refused: busy {}", describe_procs(&busy)));
     note_stopped(ctx, &forced.stopped);
@@ -731,7 +731,7 @@ fn busy_refusal(ctx: &Ctx<'_>, mount: &Path, busy: Vec<Proc>, mut forced: Detail
 
 /// After an eject that did not finish, points the link back at the volume
 /// it was on, its `departure`, unless that would move it under Cargo
-/// builds that started in the local folder meanwhile: those get up to
+/// or Swift builds that started in the local folder meanwhile: those get up to
 /// `timeout` to end. The Go commands that ran across the moves are named,
 /// and kept for `status`, as a switch onto the volume names them.
 ///

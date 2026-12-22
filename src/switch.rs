@@ -50,7 +50,7 @@ pub enum Outcome {
     /// The link now points at the right target.
     Flipped,
     /// The volume is back but these processes are busy, and the link stays
-    /// where `to` says: local, or on the volume while Cargo builds started
+    /// where `to` says: local, or on the volume while Cargo or Swift builds started
     /// there before a run noticed its disk was attached again.
     Deferred(Vec<Proc>),
 }
@@ -315,8 +315,8 @@ impl Switch {
     #[must_use]
     pub fn lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        // Deferred with the link still on the volume: Cargo builds started
-        // there hold the recovery.
+        // Deferred with the link still on the volume: Cargo or Swift builds
+        // started there hold the recovery.
         let held_on_volume = matches!(&self.volume, Volume::Ready { mount, .. }
             if Paths::external_target(mount) == self.to);
         if self.reattached {
@@ -819,7 +819,7 @@ pub(crate) fn record_reattached(ctx: &Ctx<'_>, mount: &Path, current: Option<&At
 ///
 /// The first run that finds another attachment also records when it was
 /// made, and no later run changes that while the recovery is owed: Cargo
-/// builds may hold the recovery for hours, writing to the volume, and the
+/// or Swift builds may hold the recovery for hours, writing to the volume, and the
 /// disk may be attached once more meanwhile (eject keeps the flag, a restart,
 /// a pull the agent notices), so the attachment found at the recovery would
 /// let those writes end its window.
@@ -1016,7 +1016,7 @@ pub(crate) fn watch_builds(
 
 /// Moves the link to `local`, off a volume whose disk was attached again
 /// before any run noticed, so that it is recovered as on any reattach.
-/// Cargo builds that started since get up to `wait` to end first: like
+/// Cargo and Swift builds that started since get up to `wait` to end first: like
 /// eject, this never moves the link under them, since a build that sees its
 /// folder change halfway can link outputs from both. Go builds may go on:
 /// Go's caches are content-addressed, and with the link local a Go command
@@ -1636,8 +1636,8 @@ pub fn apply(ctx: &Ctx<'_>, state: &State, volume: Volume, wait: Duration) -> Re
 type Idle<'a> = dyn FnMut(&mut Switch, Option<&Path>) -> Result<bool> + 'a;
 
 /// [`apply`], with `idle` clearing the way for a flip onto the volume;
-/// `wait` bounds the wait for Cargo builds before the link leaves a disk
-/// attached again unnoticed. Processes named `holders` that the look right
+/// `wait` bounds the wait for Cargo and Swift builds before the link leaves
+/// a disk attached again unnoticed. Processes named `holders` that the look right
 /// before the flip finds, started after `idle` cleared the way, defer it.
 fn apply_with(
     ctx: &Ctx<'_>,

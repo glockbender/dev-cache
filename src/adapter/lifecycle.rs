@@ -673,10 +673,10 @@ fn setup_locked(
         match volume::probe(ctx.fs, ctx.sys, &ctx.paths, expected) {
             Volume::Unmarked { mount } => match ctx.sys.volume_uuid(&mount) {
                 Ok(uuid) => {
-                    takes.mark = Some((mount, uuid));
                     // It may be the disk recorded, reformatted, or another
                     // one while that is away: the question says which.
-                    takes.replaces = expected.map(str::to_owned);
+                    takes.replaces = expected.filter(|old| *old != uuid).map(str::to_owned);
+                    takes.mark = Some((mount, uuid));
                 }
                 Err(e) => return failed(&e),
             },

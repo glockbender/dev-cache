@@ -937,6 +937,33 @@ fn setup_asks_to_use_a_disk_marked_for_itself_in_place_of_the_one_recorded() {
     );
 }
 
+#[test]
+fn setup_asks_to_mark_the_disk_recorded_again_without_naming_it_twice() {
+    let w = World::new();
+    let sys = w.sys();
+    let mount = set_up_before(&w, &sys, &["go-build"]);
+    // The same disk, its marker gone.
+    std::fs::remove_file(mount.join(paths::MARKER_NAME)).unwrap();
+    let fs = Mounted(mount.clone());
+    let file = w.answers(&["go-build"], None);
+    let out = w.run(&["setup", "--answers", &file], &fs, &sys);
+    assert_eq!(ended(&out).1, "needs_confirmation", "{:?}", out.lines);
+    assert!(
+        text(&out).contains("take the volume at") && !text(&out).contains("in place of"),
+        "{}",
+        text(&out)
+    );
+    let token = field(result(&out), "token").unwrap().to_owned();
+    let out = w.run(
+        &["setup", "--answers", &file, "--confirm", &token],
+        &fs,
+        &sys,
+    );
+    assert_eq!(ended(&out), DONE, "{:?}", out.lines);
+    assert!(mount.join(paths::MARKER_NAME).exists());
+    assert_eq!(w.state().unwrap().volume_uuid.as_deref(), Some("U"));
+}
+
 /// A setup to interrupt: what it starts from and what it ends with.
 struct Sweep {
     /// Sets up what comes before, and gives the volume the setup takes

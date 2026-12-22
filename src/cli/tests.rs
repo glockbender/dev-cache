@@ -782,9 +782,20 @@ fn init_yes_takes_no_disk_in_place_of_the_one_recorded() {
     // is attached. `--yes` leaves it alone.
     std::fs::remove_file(&marker).unwrap();
     w.sys.uuids.borrow_mut().insert(mount, "V".to_owned());
-    let r = execute(&ctx, &parsed("init --yes"), &Script::new(false, &[])).unwrap();
+    let r = execute(&ctx, &parsed("init --yes --json"), &Script::new(false, &[])).unwrap();
     assert!(!marker.exists());
     assert_eq!(uuid().as_deref(), Some("U"));
+    let volume = r.json.get("volume").unwrap();
+    assert_eq!(volume.get("state").unwrap().as_str(), Some("unmarked"));
+    assert!(
+        volume
+            .get("detail")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("was left unmarked: a disk was set up under this name before (UUID U)"),
+        "{volume:?}"
+    );
     assert!(
         r.lines
             .iter()
@@ -805,4 +816,49 @@ fn init_yes_takes_no_disk_in_place_of_the_one_recorded() {
     );
     assert!(marker.exists());
     assert_eq!(uuid().as_deref(), Some("V"));
+}
+
+#[test]
+fn init_marks_the_disk_recorded_again_when_its_marker_is_lost() {
+    use crate::testutil::Mounted;
+    let w = World::new();
+    let mount = w.paths.volumes_dir().join("devcache");
+    std::fs::create_dir_all(&mount).unwrap();
+    w.sys
+        .uuids
+        .borrow_mut()
+        .insert(mount.clone(), "U".to_owned());
+    let on = Mounted(mount.clone());
+    let ctx = Ctx { fs: &on, ..w.ctx() };
+    let marker = mount.join(crate::paths::MARKER_NAME);
+    execute(&ctx, &parsed("init --yes"), &Script::new(false, &[])).unwrap();
+    // The same disk loses its marker: a person is asked without "in place
+    // of", and `--yes` marks it again unasked.
+    std::fs::remove_file(&marker).unwrap();
+    let script = Script::new(true, &["", "y", "y"]);
+    execute(&ctx, &parsed("init"), &script).unwrap();
+    let asked = script.asked.borrow();
+    assert!(
+        asked
+            .iter()
+            .any(|q| q.contains("(UUID U) as the dev-cache volume and mark it?")),
+        "{asked:?}"
+    );
+    assert!(marker.exists());
+    std::fs::remove_file(&marker).unwrap();
+    let r = execute(&ctx, &parsed("init --yes"), &Script::new(false, &[])).unwrap();
+    assert!(marker.exists(), "{:?}", r.lines);
+    assert!(
+        !r.lines.iter().any(|l| l.contains("left unmarked")),
+        "{:?}",
+        r.lines
+    );
+    assert_eq!(
+        State::load(&RealFs, &w.paths)
+            .unwrap()
+            .unwrap()
+            .volume_uuid
+            .as_deref(),
+        Some("U")
+    );
 }

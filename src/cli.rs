@@ -1,7 +1,7 @@
 //! Argument parsing and command dispatch.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::adapter::state as adapter;
@@ -496,9 +496,11 @@ fn init_choices(
             .sys
             .volume_uuid(mount)
             .unwrap_or_else(|_| "unknown".to_owned());
-        let instead = recorded_uuid(ctx, state).map_or_else(String::new, |old| {
-            format!(" in place of the disk set up before (UUID {old}),")
-        });
+        let instead = recorded_uuid(ctx, state)
+            .filter(|old| *old != uuid)
+            .map_or_else(String::new, |old| {
+                format!(" in place of the disk set up before (UUID {old}),")
+            });
         options.adopt_volume = yes(&ask(
             prompt,
             &format!(
@@ -559,6 +561,27 @@ fn recorded_uuid<'a>(ctx: &Ctx<'_>, state: Option<&'a State>) -> Option<&'a str>
         .and_then(|s| s.volume_uuid.as_deref())
 }
 
+/// The UUID recorded for the name, when the disk at `mount` is not that
+/// disk, or its UUID cannot be read.
+fn replaced<'a>(ctx: &Ctx<'_>, state: Option<&'a State>, mount: &Path) -> Option<&'a str> {
+    recorded_uuid(ctx, state).filter(|old| ctx.sys.volume_uuid(mount).ok().as_deref() != Some(*old))
+}
+
+/// Whether `init --yes` marks a disk with no marker: where no disk is
+/// recorded for the name, or that disk lost its marker. Marking takes it in
+/// place of the one recorded otherwise, which may only be away while an
+/// unrelated disk of the name is attached: that takes a person's answer to
+/// a question naming both.
+fn marks_unasked(ctx: &Ctx<'_>, state: Option<&State>) -> bool {
+    let Some(recorded) = recorded_uuid(ctx, state) else {
+        return true;
+    };
+    matches!(
+        volume::probe(ctx.fs, ctx.sys, &ctx.paths, Some(recorded)),
+        Volume::Unmarked { mount } if replaced(ctx, state, &mount).is_none()
+    )
+}
+
 fn nothing_changed() -> Report {
     Report::ok(
         vec!["nothing changed".to_owned()],
@@ -581,10 +604,7 @@ fn init_cmd(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<Rep
         InitOptions {
             enable: enable.clone(),
             disable: disable.clone(),
-            // Marking takes the disk in place of one recorded, which may
-            // only be away while an unrelated disk of the name is attached:
-            // that takes a person's answer to a question naming both.
-            adopt_volume: recorded_uuid(ctx, state.as_ref()).is_none(),
+            adopt_volume: marks_unasked(ctx, state.as_ref()),
         }
     } else if prompt.interactive() {
         match init_choices(ctx, prompt, state.as_ref(), command)? {
@@ -599,15 +619,23 @@ fn init_cmd(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<Rep
     let report = ops::init(ctx, &options)?;
     let mut lines = report.lines();
     let mut json = report.to_json();
-    if let (Volume::Unmarked { mount }, Some(old)) =
-        (&report.volume, recorded_uuid(ctx, state.as_ref()))
+    if let Volume::Unmarked { mount } = &report.volume
+        && let Some(old) = replaced(ctx, state.as_ref(), mount)
         && *confirmed
     {
-        lines.push(format!(
+        let note = format!(
             "{} was left unmarked: a disk was set up under this name before (UUID {old}); \
              to use this one in its place, run `dev-cache init` without --yes, which asks",
             mount.display()
-        ));
+        );
+        // In place of the volume's detail, which says to run `init`.
+        if let Json::Obj(pairs) = &mut json
+            && let Some((_, Json::Obj(volume))) = pairs.iter_mut().find(|(k, _)| k == "volume")
+            && let Some((_, detail)) = volume.iter_mut().find(|(k, _)| k == "detail")
+        {
+            *detail = Json::str(note.clone());
+        }
+        lines.push(note);
     }
     if let Volume::Ready { mount, .. } = &report.volume {
         let access = agent::first_access(ctx, mount, &|t| prompt.say(t));
@@ -786,7 +814,7 @@ fn prune_local_cmd(
 /// it for good.
 fn confirm_prune_local(
     prompt: &dyn Prompt,
-    folder: &std::path::Path,
+    folder: &Path,
     sizes: &[prune::local::Size],
 ) -> Result<bool> {
     prompt.say(&format!(

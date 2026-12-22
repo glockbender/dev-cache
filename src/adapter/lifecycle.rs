@@ -601,6 +601,8 @@ struct Takes {
     /// disk reformatted or replaced under the same name, or a setup that
     /// stopped between the mark and its save).
     mark: Option<(PathBuf, String)>,
+    /// For one marked for itself: the UUID of the disk it replaces.
+    replaces: Option<String>,
 }
 
 impl Takes {
@@ -628,6 +630,7 @@ impl Takes {
                     Json::obj([
                         ("mount", Json::str(mount.display().to_string())),
                         ("uuid", Json::str(uuid)),
+                        ("replaces", Json::opt_str(self.replaces.clone())),
                     ])
                 }),
             ),
@@ -655,6 +658,7 @@ fn setup_locked(
     let mut takes = Takes {
         service_from: agent::other_copy(ctx),
         mark: None,
+        replaces: None,
     };
     // Only with access is the volume looked at.
     if gate == Gate::Open {
@@ -674,6 +678,7 @@ fn setup_locked(
                     volume::probe(ctx.fs, ctx.sys, &ctx.paths, None)
                 {
                     takes.mark = Some((mount, uuid));
+                    takes.replaces = expected.map(str::to_owned);
                 }
             }
             _ => {}
@@ -828,11 +833,17 @@ fn ask(ctx: &Ctx<'_>, takes: &Takes, subject: Json) -> Ran {
             ctx.exe.display()
         ));
     }
-    if let Some((mount, _)) = &takes.mark {
-        what.push(format!(
+    match (&takes.mark, &takes.replaces) {
+        (Some((mount, uuid)), Some(old)) => what.push(format!(
+            "use the volume at {} in place of the disk set up before (UUID {old}): it already \
+             carries a dev-cache marker of its own (UUID {uuid})",
+            mount.display()
+        )),
+        (Some((mount, _)), None) => what.push(format!(
             "take the volume at {} for dev-cache",
             mount.display()
-        ));
+        )),
+        _ => {}
     }
     let end = End::Confirm {
         token,

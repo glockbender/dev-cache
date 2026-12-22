@@ -872,6 +872,42 @@ fn setup_and_repair_say_to_eject_when_cut_off_with_a_stopped_service_on_the_disk
     assert!(said >= 3, "{said}");
 }
 
+#[test]
+fn setup_asks_to_use_a_disk_marked_for_itself_in_place_of_the_one_recorded() {
+    let w = World::new();
+    let sys = w.sys();
+    let mount = set_up_before(&w, &sys, &["go-build"]);
+    // Replaced by a disk that dev-cache marked elsewhere.
+    std::fs::write(
+        mount.join(paths::MARKER_NAME),
+        crate::volume::marker_text("V"),
+    )
+    .unwrap();
+    sys.uuids.borrow_mut().insert(mount.clone(), "V".to_owned());
+    let fs = Mounted(mount.clone());
+    let file = w.answers(&["go-build"], None);
+    let out = w.run(&["setup", "--answers", &file], &fs, &sys);
+    assert_eq!(ended(&out).1, "needs_confirmation", "{:?}", out.lines);
+    assert!(
+        text(&out).contains("in place of the disk set up before (UUID U)")
+            && text(&out).contains("(UUID V)"),
+        "{}",
+        text(&out)
+    );
+    let token = field(result(&out), "token").unwrap().to_owned();
+    let out = w.run(
+        &["setup", "--answers", &file, "--confirm", &token],
+        &fs,
+        &sys,
+    );
+    assert_eq!(ended(&out), DONE, "{:?}", out.lines);
+    assert_eq!(w.state().unwrap().volume_uuid.as_deref(), Some("V"));
+    assert_eq!(
+        std::fs::read_link(w.paths().link()).unwrap(),
+        Paths::external_target(&mount)
+    );
+}
+
 /// A setup to interrupt: what it starts from and what it ends with.
 struct Sweep {
     /// Sets up what comes before, and gives the volume the setup takes

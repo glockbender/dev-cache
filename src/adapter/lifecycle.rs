@@ -328,18 +328,8 @@ fn stop(ctx: &Ctx<'_>) -> Ran {
             } else {
                 "The service was stopped already".to_owned()
             };
-            // Nothing moves the link off the disk while it is stopped.
-            if ctx
-                .fs
-                .read_link(&ctx.paths.link())
-                .is_ok_and(|t| t.starts_with(ctx.paths.volumes_dir()))
-            {
-                let _ = write!(
-                    text,
-                    "; ~/dev-cache stays on the {} disk: run `dev-cache eject` before unplugging \
-                     it",
-                    ctx.paths.volume_name()
-                );
+            if let Some(note) = eject_note(ctx) {
+                let _ = write!(text, "; {note}");
             }
             // Only the service sets them at login (`launchctl setenv`).
             let vars = env_vars(ctx);
@@ -381,6 +371,29 @@ fn start(ctx: &Ctx<'_>) -> Ran {
     ran
 }
 
+/// For a stopped service with the link on the disk: nothing moves it off.
+fn eject_note(ctx: &Ctx<'_>) -> Option<String> {
+    ctx.fs
+        .read_link(&ctx.paths.link())
+        .is_ok_and(|t| t.starts_with(ctx.paths.volumes_dir()))
+        .then(|| {
+            format!(
+                "~/dev-cache stays on the {} disk: run `dev-cache eject` before unplugging it",
+                ctx.paths.volume_name()
+            )
+        })
+}
+
+/// `text`, then the eject note of a stopped service.
+fn with_eject_note(ctx: &Ctx<'_>, mut text: String) -> String {
+    if agent::stopped(ctx)
+        && let Some(note) = eject_note(ctx)
+    {
+        let _ = write!(text, "; {note}");
+    }
+    text
+}
+
 /// The variables the service gives apps for the tools set up.
 fn env_vars(ctx: &Ctx<'_>) -> Vec<&'static str> {
     let Ok(Some(state)) = State::load(ctx.fs, &ctx.paths) else {
@@ -416,10 +429,15 @@ fn repair(ctx: &Ctx<'_>) -> Ran {
             ran.2 = logs(&r.fixed);
             ran
         }
-        Ok(r) if r.fixed.is_empty() => (End::Done, "Nothing needed repair".to_owned(), Vec::new()),
+        // A stopped service leaves the link where the repair put it.
+        Ok(r) if r.fixed.is_empty() => (
+            End::Done,
+            with_eject_note(ctx, "Nothing needed repair".to_owned()),
+            Vec::new(),
+        ),
         Ok(r) => (
             End::Done,
-            format!("Repaired: {}", r.fixed.join("; ")),
+            with_eject_note(ctx, format!("Repaired: {}", r.fixed.join("; "))),
             logs(&r.fixed),
         ),
         Err(e) if ctx.sys.cancelled() => cancelled(&format!("{}; repair again", e.message())),
@@ -741,7 +759,7 @@ fn finished_text(ctx: &Ctx<'_>, answers: &Answers, gate: &Gate) -> String {
     if agent::stopped(ctx) {
         text.push_str("; the service stays stopped until Start");
     }
-    text
+    with_eject_note(ctx, text)
 }
 
 /// `needs_confirmation` for what `setup` would take over.

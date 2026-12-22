@@ -391,6 +391,8 @@ pub struct FakeSys {
     pub kickstart: Cell<bool>,
     /// How often the agent was kickstarted.
     pub kickstarts: Cell<usize>,
+    /// Each `git` run's first argument and time limit.
+    pub git_runs: RefCell<Vec<(String, Duration)>>,
 }
 
 impl FakeSys {
@@ -490,6 +492,7 @@ impl FakeSys {
             notifications: RefCell::default(),
             kickstart: Cell::new(false),
             kickstarts: Cell::new(0),
+            git_runs: RefCell::default(),
             open_after_signal: RefCell::default(),
             cancel_at_signal: Cell::new(false),
             lsof_at_cancel: Cell::new(None),
@@ -601,6 +604,10 @@ impl Sys for FakeSys {
         self.step(&format!("launchctl unsetenv {var}"))?;
         self.launchctl.borrow_mut().remove(var);
         Ok(())
+    }
+    fn git_within(&self, dir: &Path, args: &[&str], limit: Duration) -> Result<String> {
+        self.git_runs.borrow_mut().push((args[0].to_owned(), limit));
+        crate::sys::run_git(dir, args, limit)
     }
     fn agent_load(&self, _plist: &Path) -> Result<()> {
         self.step("agent load")?;

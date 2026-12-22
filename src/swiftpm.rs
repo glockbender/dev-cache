@@ -1014,7 +1014,11 @@ fn exclude_entry(ctx: &Ctx<'_>, package: &Path) -> Result<Option<ExcludeEntry>> 
         "--show-prefix",
     ];
     // git runs with `LC_ALL=C` (see `Sys::git`), so its words are English.
-    let text = match ctx.sys.git(package, &args) {
+    // Only commands someone typed come here, never the sweep.
+    let text = match ctx
+        .sys
+        .git_within(package, &args, crate::sys::GIT_COMMAND_TIMEOUT)
+    {
         Ok(t) => t,
         Err(e) if e.message().contains("not a git repository") => return Ok(None),
         Err(e) => return Err(e),

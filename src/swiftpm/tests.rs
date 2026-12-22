@@ -514,6 +514,34 @@ fn the_line_an_earlier_version_wrote_unescaped_goes_too() {
 }
 
 #[test]
+fn git_gets_longer_in_a_command_someone_typed_than_in_the_sweep() {
+    use crate::sys::{GIT_COMMAND_TIMEOUT, GIT_TIMEOUT};
+    assert!(GIT_COMMAND_TIMEOUT > GIT_TIMEOUT);
+    let w = World::new();
+    let repo = repo(&w, "repo");
+    exclude(&w.ctx(), &repo).unwrap();
+    repository(&w.ctx(), &repo).unwrap();
+    unexclude(&w.ctx(), &repo).unwrap();
+    let runs = w.sys.git_runs.take();
+    assert_eq!(runs.len(), 3);
+    assert!(
+        runs.iter().all(|(_, l)| *l == GIT_COMMAND_TIMEOUT),
+        "{runs:?}"
+    );
+    // The sweep holds the lock a switch waits for, and comes again.
+    Registry {
+        repos: vec![repo.clone()],
+        ..Default::default()
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    assert_eq!(sweep(&w.ctx(), &state(true)).linked, [repo]);
+    let runs = w.sys.git_runs.take();
+    assert!(!runs.is_empty());
+    assert!(runs.iter().all(|(_, l)| *l == GIT_TIMEOUT), "{runs:?}");
+}
+
+#[test]
 fn unlinking_all_removes_only_dev_caches_links_and_keeps_the_builds() {
     let w = World::new();
     let a = w.package("a");

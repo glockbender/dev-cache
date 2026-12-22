@@ -302,7 +302,7 @@ fn a_hang_is_told_only_when_the_link_left_the_volume() {
         "PostToolUseFailure",
     );
     assert!(
-        note.starts_with("dev-cache: the cache disk \"devcache\" did not answer in time at "),
+        note.starts_with("dev-cache: the cache disk \"devcache\" did not answer in time, so at "),
         "{note}"
     );
     assert!(note.contains("fix nothing"));
@@ -560,6 +560,36 @@ fn a_detach_after_a_hang_moved_the_link_is_not_told() {
     });
     let note = say("s5");
     assert!(note.contains("was detached"), "{note}");
+}
+
+#[test]
+fn a_hang_a_forced_switch_records_is_told_and_the_later_detach_is_not() {
+    let w = World::new();
+    let mount = w.paths.volumes_dir().join("devcache");
+    let there = Paths::external_target(&mount);
+    fs::create_dir_all(&there).unwrap();
+    std::os::unix::fs::symlink(&there, w.paths.link()).unwrap();
+    w.sys.hung.borrow_mut().push(mount.clone());
+    // The whole Mac is slow: the link leaves after two minutes of silence.
+    *w.sys.waits.internal_slow.borrow_mut() = vec![true];
+    let ctx = w.ctx(&RealFs);
+    let nobody = |_: &[crate::force::Holding]| panic!("asked to stop something");
+    crate::switch::forced::run(&ctx, &nobody).unwrap_err();
+    fs::remove_dir_all(&mount).unwrap();
+    w.later(600);
+    let state = State::load(&RealFs, &w.paths).unwrap().unwrap();
+    let s = crate::switch::apply(&ctx, &state, crate::volume::Volume::Absent, Duration::ZERO);
+    crate::switch::note(&ctx, &s.unwrap(), crate::switch::By::Agent);
+    let kinds: Vec<_> = Events::load(&RealFs, &w.paths)
+        .events
+        .iter()
+        .map(|e| e.kind)
+        .collect();
+    assert_eq!(kinds, [Kind::Hung, Kind::Detached]);
+    let event = "PostToolUseFailure";
+    let note = note_of(&w.say(&input(event, "s1")).unwrap(), event);
+    assert!(note.contains("(10 min ago) dev-cache moved"), "{note}");
+    assert!(!note.contains("detached"), "{note}");
 }
 
 #[test]

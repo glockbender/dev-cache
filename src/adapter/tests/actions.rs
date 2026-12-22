@@ -476,6 +476,25 @@ fn switch_force_queues_behind_any_run_but_an_eject_and_an_eject_waits_for_it() {
     let out = w.run_in(&SWITCH, &RealFs, &sys, &|_| ());
     assert_eq!(out.exit_code, 75, "{out:?}");
     drop(lock);
+    // Behind any other run, the LaunchAgent's say, it waits, then goes on.
+    let (w, paths) = set_up();
+    held_by(&paths, &["agent"]);
+    let lock = std::cell::RefCell::new(Some(flock(&paths)));
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let told = std::cell::RefCell::new(Vec::new());
+    let out = w.run_in(&SWITCH, &RealFs, &sys, &|line| {
+        told.borrow_mut().push(line.clone());
+        if let Some(lock) = lock.borrow_mut().take() {
+            lock.unlock().unwrap();
+        }
+    });
+    assert!(
+        field(&told.borrow()[0], "text")
+            .unwrap()
+            .starts_with("Waiting for another dev-cache run: "),
+        "{told:?}"
+    );
+    assert_eq!(field(result(&out), "code"), Some("no_volume"), "{out:?}");
     // A confirmed switch-force holding the lock is waited for.
     let (w, paths) = set_up();
     let token = "0123456789abcdef0123456789abcdef";
@@ -919,6 +938,28 @@ fn prune_local_asks_without_the_lock_and_deletes_only_behind_a_run_not_an_eject(
     assert_eq!(out.exit_code, 75, "{out:?}");
     assert!(local.join("cargo-build/ab/cdef/lib.rlib").exists());
     drop(lock);
+    // Behind any other run, the LaunchAgent's say, it waits, then deletes.
+    // Freed once it says so: the fake clock its waits move would outrun the
+    // token's two minutes in a few real milliseconds.
+    held_by(&paths, &["agent"]);
+    let lock = std::cell::RefCell::new(Some(flock(&paths)));
+    let ctx = ctx_of(&paths, &fs, &sys);
+    let (token, _) = run::prune_local::issue(&ctx, &["cargo-build"]).unwrap();
+    let told = std::cell::RefCell::new(Vec::new());
+    let out = w.run_in(&confirmed_prune(&token), &fs, &sys, &|line| {
+        told.borrow_mut().push(line.clone());
+        if let Some(lock) = lock.borrow_mut().take() {
+            lock.unlock().unwrap();
+        }
+    });
+    assert!(
+        field(&told.borrow()[0], "text")
+            .unwrap()
+            .starts_with("Waiting for another dev-cache run: "),
+        "{told:?}"
+    );
+    assert_eq!(field(result(&out), "outcome"), Some("done"), "{out:?}");
+    assert!(!local.join("cargo-build/ab/cdef/lib.rlib").exists());
 }
 
 #[test]

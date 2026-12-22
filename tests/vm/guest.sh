@@ -855,7 +855,8 @@ fi
 # 7h. Agent Watch's lifecycle commands. `adapter stop` unloads the job and
 #     removes its property list: after an eject the link stays local when
 #     the disk comes back (a loaded job moves it within seconds), doctor
-#     only warns, and repair and setup keep it stopped.
+#     only warns, and repair and setup keep it stopped; with the link on
+#     the disk they say to eject first, as stop does.
 #     `start` loads it again and the link follows the disk. `uninstall`
 #     restores what `dev-cache uninstall` restores, and `setup` sets up
 #     again from Agent Watch's answers.
@@ -889,10 +890,11 @@ repair_code=$?
 aw_cmd setup --answers "$work/answers.json" >"$work/setup-stopped.jsonl" 2>&1
 setup_code=$?
 if ((repair_code == 0 && setup_code == 0)) && ! job_loaded && [[ ! -e $agent_plist ]] &&
-    grep -q '"outcome":"done"' "$work/setup-stopped.jsonl"; then
-    pass "adapter repair and setup keep a stopped LaunchAgent stopped"
+    grep -q '"outcome":"done"' "$work/setup-stopped.jsonl" && link_is "$external" &&
+    grep -q 'run .dev-cache eject. before unplugging' "$work/setup-stopped.jsonl"; then
+    pass "adapter repair and setup keep a stopped LaunchAgent stopped and say to eject"
 else
-    fail "repair and setup while stopped" "repair $repair_code, setup $setup_code, loaded $(job_loaded && echo yes): $(cat "$work/repair.jsonl" "$work/setup-stopped.jsonl")"
+    fail "repair and setup while stopped" "repair $repair_code, setup $setup_code, loaded $(job_loaded && echo yes), link $(link): $(cat "$work/repair.jsonl" "$work/setup-stopped.jsonl")"
 fi
 aw_cmd start >"$work/start.jsonl" 2>&1
 code=$?

@@ -268,6 +268,13 @@ impl Paths {
         self.state_dir().join("swiftpm.json")
     }
 
+    /// What the LaunchAgent's sweep last logged as failing (see
+    /// `swiftpm::log_lines`).
+    #[must_use]
+    pub fn swiftpm_failed_file(&self) -> PathBuf {
+        self.state_dir().join("swiftpm-failed.json")
+    }
+
     /// The step log.
     #[must_use]
     pub fn log_file(&self) -> PathBuf {

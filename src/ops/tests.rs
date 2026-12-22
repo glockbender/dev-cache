@@ -493,6 +493,7 @@ fn swiftpm_records_no_setting_and_uninstall_takes_every_link_away() {
         Registry {
             repos: Vec::new(),
             packages: vec![pkg.clone()],
+            ..Default::default()
         }
         .save(&RealFs, &w.paths)
         .unwrap();

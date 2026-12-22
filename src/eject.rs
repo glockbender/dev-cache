@@ -2112,6 +2112,54 @@ mod tests {
         assert_eq!(stop_recorded_at(&w), Some(events::secs(w.sys.now.get())));
     }
 
+    /// The real file system, where no link can be written.
+    struct NoLink;
+
+    impl crate::fs::Fs for NoLink {
+        fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.create_dir_all(path)
+        }
+        fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+            RealFs.write_atomic(path, data)
+        }
+        fn replace_symlink(&self, _: &Path, _: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::other("disk full"))
+        }
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.remove_file(path)
+        }
+        fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.remove_dir_all(path)
+        }
+    }
+
+    #[test]
+    fn a_stop_is_recorded_when_the_link_cannot_be_moved() {
+        let w = World::with_tools(&["go-build", "cargo-build"]);
+        w.attach();
+        cargo_building(&w);
+        outlives_sigint(&w);
+        let asked = std::cell::Cell::new(0);
+        let confirm = yes_to_all(&asked);
+        let err = eject_with(
+            &Ctx {
+                fs: &NoLink,
+                ..w.ctx()
+            },
+            &w.state,
+            &w.mount(),
+            "U",
+            Duration::from_secs(3),
+            Some(&confirm),
+        )
+        .unwrap_err();
+        assert!(err.message().contains("disk full"), "{err}");
+        assert!(!w.sys.signals.borrow().is_empty());
+        assert_eq!(w.link(), Some(Paths::external_target(&w.mount())));
+        assert!(switch::dirty_flag(&w.mount()).exists());
+        assert_eq!(stop_recorded_at(&w), Some(events::secs(w.sys.now.get())));
+    }
+
     #[test]
     fn a_failing_lsof_names_the_go_commands_in_its_error() {
         // Eject ends in that error: the move back is told in it and kept

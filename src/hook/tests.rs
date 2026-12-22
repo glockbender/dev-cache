@@ -102,9 +102,14 @@ fn each_agent_event_gets_its_own_name_back() {
         let line = w.say(&input(event, "s1")).unwrap();
         let note = note_of(&line, event);
         assert!(
-            note.starts_with("dev-cache: the cache disk devcache was detached without eject at ")
+            note.starts_with(
+                "dev-cache: the cache disk devcache was detached without eject; dev-cache noticed it at "
+            )
         );
-        assert!(note.contains("rerun such a command, fix nothing"), "{note}");
+        assert!(
+            note.contains("that is the cause: rerun it, fix nothing."),
+            "{note}"
+        );
         assert!(!line.contains('\n'));
     }
 }
@@ -259,7 +264,7 @@ fn a_hang_is_told_only_when_the_link_left_the_volume() {
         "PostToolUseFailure",
     );
     assert!(
-        note.starts_with("dev-cache: the cache disk devcache stopped answering at "),
+        note.starts_with("dev-cache: the cache disk devcache did not answer in time at "),
         "{note}"
     );
     assert!(note.contains("fix nothing"));
@@ -309,7 +314,10 @@ fn a_forced_eject_names_what_it_stopped_and_whose_folder_it_was() {
         "PostToolUseFailure",
     );
     assert!(
-        note.starts_with("dev-cache: a forced eject of the cache disk devcache at "),
+        note.starts_with(
+            "dev-cache: a forced eject of the cache disk devcache or a forced switch onto it, \
+             recorded at "
+        ),
         "{note}"
     );
     assert!(
@@ -325,6 +333,30 @@ fn a_forced_eject_names_what_it_stopped_and_whose_folder_it_was() {
         note.contains("If a command of yours was among them"),
         "{note}"
     );
+    // Recorded again at the end of the same stop, later: no news.
+    w.later(20);
+    stopped(
+        &w,
+        &[
+            ("go", 4242, "/src/app/cmd"),
+            ("cargo", 4250, &format!("{home}/other")),
+        ],
+    );
+    assert_eq!(w.say(&input("PostToolUseFailure", "s1")), None);
+    // A second round of the same stop named one more: told.
+    stopped(
+        &w,
+        &[
+            ("go", 4242, "/src/app/cmd"),
+            ("cargo", 4250, &format!("{home}/other")),
+            ("tail", 4260, "/src/app"),
+        ],
+    );
+    let note = note_of(
+        &w.say(&input("PostToolUseFailure", "s1")).unwrap(),
+        "PostToolUseFailure",
+    );
+    assert!(note.contains("tail (4260) in /src/app"), "{note}");
     // A record that names nobody tells nothing.
     let w = World::new();
     stopped(&w, &[]);
@@ -363,9 +395,27 @@ fn go_commands_a_flip_crossed_are_named_and_a_flip_that_crossed_none_is_not() {
         ),
         "{note}"
     );
+    assert!(note.contains("moved onto the cache disk"), "{note}");
     crossed(Vec::new(), Some("ps failed"));
     let note = note_of(&w.say(&input("PostToolUse", "s1")).unwrap(), "PostToolUse");
     assert!(note.contains("could not list the Go commands"), "{note}");
+    // Off the volume and back in one run, as after an eject that did not
+    // unmount: a command may have failed at either move.
+    let at = w.now() - 1;
+    let c = Crossed {
+        at,
+        left_at: Some(at - 40),
+        ran: vec![go(9)],
+        unknown: None,
+        clock: None,
+    };
+    w.events(|ev| ev.crossed = Some(c.to_json()));
+    let note = note_of(&w.say(&input("PostToolUse", "s1")).unwrap(), "PostToolUse");
+    assert!(
+        note.contains("left the cache disk devcache and moved back onto it at "),
+        "{note}"
+    );
+    assert!(note.contains("failed while the link moved"), "{note}");
 }
 
 #[test]

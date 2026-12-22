@@ -295,7 +295,8 @@ impl Record {
 /// An event the hook tells of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Found {
-    /// What tells it apart from every other: its kind and time.
+    /// What tells it apart from every other: its kind and time; for what
+    /// was stopped, its first process and how many there are.
     key: String,
     /// When, in seconds since 1970.
     at: i64,
@@ -306,11 +307,12 @@ struct Found {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum What {
     /// The volume went away without eject while `~/dev-cache` pointed to
-    /// it.
+    /// it, and maybe came back before a run noticed.
     Detached,
-    /// The volume stopped answering while `~/dev-cache` pointed to it.
+    /// The volume did not answer in time, and the link left it.
     Hung,
-    /// A forced eject stopped these processes: name, pid and folder.
+    /// A forced eject or a forced switch, the record does not say which,
+    /// signalled these processes to stop: name, pid and folder.
     Stopped(Vec<(String, i64, Option<PathBuf>)>),
     /// The Go commands a flip onto the volume crossed.
     Crossed(Crossed),
@@ -319,8 +321,7 @@ enum What {
 /// What the event file has to tell, oldest first.
 fn found(ev: &Events) -> Vec<Found> {
     let mut found = Vec::new();
-    let mut add = |at: i64, kind: &str, what: What| {
-        let key = format!("{kind}:{at}");
+    let mut add = |at: i64, key: String, what: What| {
         if !found.iter().any(|f: &Found| f.key == key) {
             found.push(Found { key, at, what });
         }
@@ -328,11 +329,15 @@ fn found(ev: &Events) -> Vec<Found> {
     // Every detach recorded is one the link was on the volume for. The
     // latest is kept apart from the events, which roll over.
     if let Some(u) = &ev.unclean {
-        add(u.noticed_at, "detached", What::Detached);
+        add(
+            u.noticed_at,
+            format!("detached:{}", u.noticed_at),
+            What::Detached,
+        );
     }
     for e in &ev.events {
         match e.kind {
-            Kind::Detached => add(e.at, "detached", What::Detached),
+            Kind::Detached => add(e.at, format!("detached:{}", e.at), What::Detached),
             // A hang tells only when the link left the volume for it, which
             // only the latest hang keeps.
             Kind::Hung
@@ -340,7 +345,7 @@ fn found(ev: &Events) -> Vec<Found> {
                     .last_hang
                     .is_some_and(|h| h.since == e.at && h.left_volume) =>
             {
-                add(e.at, "hung", What::Hung);
+                add(e.at, format!("hung:{}", e.at), What::Hung);
             }
             _ => {}
         }
@@ -348,10 +353,11 @@ fn found(ev: &Events) -> Vec<Found> {
     if let Some(s) = &ev.stopped
         && let Some(at) = s.get("at").and_then(Json::as_i64)
     {
-        let procs: Vec<_> = s
+        let listed = s
             .get("processes")
             .and_then(Json::as_array)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let procs: Vec<_> = listed
             .iter()
             .filter_map(|p| {
                 Some((
@@ -361,14 +367,23 @@ fn found(ev: &Events) -> Vec<Found> {
                 ))
             })
             .collect();
-        if !procs.is_empty() {
-            add(at, "stopped", What::Stopped(procs));
+        // The same stop is recorded once its first signals went out and
+        // again at the end, with another time, and its list only grows: it
+        // is told again only when it names more.
+        if let Some((_, pid, _)) = procs.first() {
+            let started = listed
+                .first()
+                .and_then(|p| p.get("started_at"))
+                .and_then(Json::as_i64)
+                .unwrap_or(at);
+            let key = format!("stopped:{pid}:{started}:{}", procs.len());
+            add(at, key, What::Stopped(procs));
         }
     }
     if let Some(c) = ev.crossed.as_ref().and_then(Crossed::from_json)
         && c.tells()
     {
-        add(c.at, "crossed", What::Crossed(c));
+        add(c.at, format!("crossed:{}", c.at), What::Crossed(c));
     }
     found.sort_by_key(|f| f.at);
     found
@@ -420,15 +435,17 @@ const ERRORS: &str = "SIGBUS, `package … is not in std`, build-cache errors or
 
 fn paragraph(what: &What, disk: &str, when: &str, home: &Path, cwd: Option<&Path>) -> String {
     match what {
+        // Noticed, not detached: a disk attached again between two runs is
+        // told by the next one, and then the link never left it.
         What::Detached => format!(
-            "dev-cache: {disk} was detached without eject {when}, and ~/dev-cache moved to a \
-             local folder. Errors in commands that ran then, such as {ERRORS}, come from that: \
-             rerun such a command, fix nothing."
+            "dev-cache: {disk} was detached without eject; dev-cache noticed it {when}. If a \
+             command of yours failed around then, with errors such as {ERRORS}, that is the \
+             cause: rerun it, fix nothing."
         ),
         What::Hung => format!(
-            "dev-cache: {disk} stopped answering {when}, and ~/dev-cache moved to a local \
-             folder. Commands that used ~/dev-cache then may have hung or failed with errors \
-             such as {ERRORS}; those come from that: rerun such a command, fix nothing."
+            "dev-cache: {disk} did not answer in time {when}, so dev-cache moved ~/dev-cache to \
+             a local folder under the commands then running. If one of yours hung or failed \
+             then, with errors such as {ERRORS}, that is the cause: rerun it, fix nothing."
         ),
         What::Stopped(procs) => {
             let ours = cwd.is_some_and(|cwd| {
@@ -443,28 +460,41 @@ fn paragraph(what: &What, disk: &str, when: &str, home: &Path, cwd: Option<&Path
                 )
             }));
             let yours = if ours {
-                "One ran in this session's folder: a command of yours stopped then was stopped \
-                 by the eject, not broken; rerun it, fix nothing."
+                "One ran in this session's folder: if it was yours, that is why it ended; rerun \
+                 it, fix nothing."
             } else {
-                "If a command of yours was among them, it was stopped by the eject, not broken: \
-                 rerun it, fix nothing."
+                "If a command of yours was among them, that is why it ended: rerun it, fix \
+                 nothing."
             };
             format!(
-                "dev-cache: a forced eject of {disk} {when} stopped these processes: {list}. {yours}"
+                "dev-cache: a forced eject of {disk} or a forced switch onto it, recorded {when}, \
+                 signalled these processes to stop: {list}. {yours}"
             )
         }
         What::Crossed(c) => {
-            let lead = format!("dev-cache: ~/dev-cache moved onto {disk} {when}");
+            // `left_at`: the link left the volume earlier in the same run, and
+            // the commands ran across either move.
+            let (lead, ran) = if c.left_at.is_some() {
+                (
+                    format!("dev-cache: ~/dev-cache left {disk} and moved back onto it {when}"),
+                    "while the link moved",
+                )
+            } else {
+                (
+                    format!("dev-cache: ~/dev-cache moved onto {disk} {when}"),
+                    "then",
+                )
+            };
             if c.unknown.is_some() {
                 format!(
-                    "{lead}; dev-cache could not list the Go commands running then. A Go command \
-                     of yours that failed then, with errors such as {ERRORS}, can simply be \
-                     rerun: fix nothing."
+                    "{lead}; dev-cache could not list the Go commands running then. If a Go \
+                     command of yours failed {ran}, with errors such as {ERRORS}, rerun it, fix \
+                     nothing."
                 )
             } else {
                 let list = named(c.ran.iter().map(|p| format!("{} ({})", p.name(), p.pid)));
                 format!(
-                    "{lead} while these Go commands ran: {list}. If one of yours failed then, \
+                    "{lead} while these Go commands ran: {list}. If one of yours failed {ran}, \
                      with errors such as {ERRORS}, rerun it, fix nothing."
                 )
             }

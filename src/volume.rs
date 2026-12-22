@@ -14,7 +14,7 @@ use crate::events::Events;
 use crate::fs::Fs;
 use crate::json::Json;
 use crate::paths::{MARKER_NAME, Paths};
-use crate::patience::{self, Judge, Verdict};
+use crate::patience::{self, Verdict};
 use crate::sys::{HANG_SWITCH, PROBE_TIMEOUT, Probe, SANDBOX_ENV, SLOW_SWITCH, Sys};
 
 /// What was found where the volume should be.
@@ -61,14 +61,11 @@ pub enum Volume {
         /// The probe left waiting.
         probe: Probe,
     },
-    /// Mounted, and a switch cannot tell whether it answers: the internal
-    /// disk is slow too, or the look was cancelled. The link stays where it
-    /// is (see [`crate::patience`]).
-    Slow {
+    /// Mounted, and the switch was cancelled before it answered. The link
+    /// stays where it is.
+    Cancelled {
         /// Mount point.
         mount: PathBuf,
-        /// The probe given up; `None` when the look was cancelled.
-        probe: Option<Probe>,
     },
     /// Listed, and left untouched: dev-cache has no access to removable
     /// volumes for the certificate it is signed with now (see
@@ -100,7 +97,7 @@ impl Volume {
             Self::Foreign { .. } => "foreign",
             Self::ReadOnly { .. } => "read-only",
             Self::Hung { .. } => "hung",
-            Self::Slow { .. } => "slow",
+            Self::Cancelled { .. } => "cancelled",
             Self::NoAccess { .. } => "no-access",
             Self::Denied { .. } => "denied",
         }
@@ -133,15 +130,7 @@ impl Volume {
                     not_answering(false)
                 )
             }
-            Self::Slow {
-                mount,
-                probe: Some(_),
-            } => format!(
-                "{} has not answered yet, and the internal disk was slow too: the whole Mac is \
-                 busy, so ~/dev-cache is left as it is, and the next switch looks again",
-                mount.display()
-            ),
-            Self::Slow { mount, probe: None } => format!(
+            Self::Cancelled { mount } => format!(
                 "cancelled before {} answered; ~/dev-cache is left as it is",
                 mount.display()
             ),
@@ -170,7 +159,7 @@ impl Volume {
             | Self::Foreign { mount, .. }
             | Self::ReadOnly { mount }
             | Self::Hung { mount, .. }
-            | Self::Slow { mount, .. }
+            | Self::Cancelled { mount }
             | Self::NoAccess { mount }
             | Self::Denied { mount } => (Some(mount), None),
             Self::Absent => (None, None),
@@ -346,17 +335,38 @@ fn wait_while(switches: &[&str]) {
 
 /// The candidate mount points: `<name>` and `<name> N` under the volumes
 /// folder, which is on the internal disk.
+///
+/// When it cannot be listed, the one the link points into: a failed listing
+/// is no detach.
 #[must_use]
 pub fn candidates(fs: &dyn Fs, paths: &Paths) -> Vec<PathBuf> {
-    fs.read_dir(paths.volumes_dir())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|m| {
-            m.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| paths.is_candidate_mount_name(n))
-        })
-        .collect()
+    list(fs, paths).unwrap_or_else(|_| linked(fs, paths).into_iter().collect())
+}
+
+/// Whether `mount` is still in the volumes folder, as far as that can be
+/// told.
+#[must_use]
+pub fn listed(fs: &dyn Fs, paths: &Paths, mount: &Path) -> bool {
+    list(fs, paths).map_or(true, |all| all.iter().any(|m| m == mount))
+}
+
+fn list(fs: &dyn Fs, paths: &Paths) -> std::io::Result<Vec<PathBuf>> {
+    let mut all = match fs.read_dir(paths.volumes_dir()) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        all => all?,
+    };
+    all.retain(|m| {
+        m.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| paths.is_candidate_mount_name(n))
+    });
+    Ok(all)
+}
+
+/// The mount the link points into.
+fn linked(fs: &dyn Fs, paths: &Paths) -> Option<PathBuf> {
+    let target = fs.read_link(&paths.link()).ok()?;
+    paths.mount_of(&target)
 }
 
 /// The volume as a switch without access finds it, touching nothing of it.
@@ -403,14 +413,14 @@ pub fn probe(fs: &dyn Fs, sys: &dyn Sys, paths: &Paths, expected_uuid: Option<&s
 
 /// [`probe`] for a switch, which moves the link by what it finds: the mount
 /// the link points into is [`patience::judge`]d, and may be
-/// [`Volume::Slow`].
+/// [`Volume::Cancelled`].
 #[must_use]
 pub fn probe_to_switch(ctx: &Ctx<'_>, expected_uuid: Option<&str>) -> Volume {
     look(ctx.fs, ctx.sys, &ctx.paths, expected_uuid, &|mount| {
         // The watcher would judge the same mount beside it. It looks again
         // for the reads of the volume that follow, which may block.
         let _alone = crate::watch::WATCH.judging();
-        patience::judge(ctx, mount, Judge::FirstLook, &|| ctx.sys.cancelled())
+        patience::judge(ctx, mount, &|| ctx.sys.cancelled())
     })
 }
 
@@ -423,10 +433,7 @@ fn look(
     expected_uuid: Option<&str>,
     judge_linked: &dyn Fn(&Path) -> Verdict,
 ) -> Volume {
-    let linked = fs
-        .read_link(&paths.link())
-        .ok()
-        .and_then(|t| paths.mount_of(&t));
+    let linked = linked(fs, paths);
     let mut mounts = candidates(fs, paths);
     // A stable sort: the linked one first, the others in name order.
     mounts.sort_by_key(|m| linked.as_ref() != Some(m));
@@ -437,11 +444,7 @@ fn look(
                 Verdict::Answers => {}
                 Verdict::Gone => continue,
                 Verdict::Hung(probe) => return Volume::Hung { mount, probe },
-                Verdict::Slow(probe) => {
-                    let probe = Some(probe);
-                    return Volume::Slow { mount, probe };
-                }
-                Verdict::Stopped => return Volume::Slow { mount, probe: None },
+                Verdict::Stopped => return Volume::Cancelled { mount },
             }
         } else if let Some(probe) = unanswered(fs, sys, paths, &mount) {
             hung.get_or_insert(Volume::Hung { mount, probe });
@@ -775,14 +778,7 @@ mod tests {
                 mount: m.clone(),
                 probe: Probe { pid: 1, started: 2 },
             },
-            Volume::Slow {
-                mount: m.clone(),
-                probe: Some(Probe { pid: 1, started: 2 }),
-            },
-            Volume::Slow {
-                mount: m.clone(),
-                probe: None,
-            },
+            Volume::Cancelled { mount: m.clone() },
             Volume::NoAccess { mount: m.clone() },
             Volume::Denied { mount: m },
         ];
@@ -797,8 +793,7 @@ mod tests {
                 "foreign",
                 "read-only",
                 "hung",
-                "slow",
-                "slow",
+                "cancelled",
                 "no-access",
                 "denied"
             ]

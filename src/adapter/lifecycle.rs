@@ -980,7 +980,6 @@ fn steps(
     let mut switching = state.clone();
     switching.tools.retain(|id, _| applied.contains(id));
     let switched = switch::run_for_agent(ctx, &switching)?;
-    switched.settled()?;
     lines.extend(switched.lines());
     let mut changes: Vec<(&'static str, Change)> = Vec::new();
     for tool in wanted {

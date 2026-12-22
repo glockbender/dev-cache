@@ -905,12 +905,7 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
     ctx.log(&format!("agent: {}", s.lines().join("; ")));
     // After the switch, so the folders go where the link now points. It
     // never fails the run: a worktree it cannot link waits for the next.
-    // Nor does it follow a volume that may not answer.
-    let swept = if matches!(s.volume, Volume::Slow { .. }) {
-        crate::swiftpm::Sweep::default()
-    } else {
-        crate::swiftpm::sweep(ctx, &state)
-    };
+    let swept = crate::swiftpm::sweep(ctx, &state);
     // Changes only, in the log and in what launchd appends to its own log:
     // what stays the same would get a line a minute. The JSON has it all.
     let swept_lines = crate::swiftpm::log_lines(ctx, &swept);

@@ -28,7 +28,6 @@ use crate::events::{self, Events, Hang, Kind};
 use crate::json::Json;
 use crate::lock;
 use crate::paths::{DIRTY_NAME, Paths};
-use crate::patience;
 use crate::recovery;
 use crate::state::State;
 use crate::sys::{Attachment, Proc, ProcInfo};
@@ -276,21 +275,6 @@ impl Crossed {
 }
 
 impl Switch {
-    /// For a caller that goes on to what is behind the link.
-    ///
-    /// # Errors
-    /// When the link stays on a volume that has not answered: going on would
-    /// block on it. A cancelled look is no error: the caller sees the cancel.
-    pub fn settled(&self) -> Result<()> {
-        match &self.volume {
-            Volume::Slow { probe: Some(_), .. } => Err(Error::new(format!(
-                "stopped before the rest: {}. Run this again once the Mac is less busy",
-                self.volume.describe()
-            ))),
-            _ => Ok(()),
-        }
-    }
-
     /// The JSON form.
     #[must_use]
     pub fn to_json(&self) -> Json {
@@ -1358,11 +1342,8 @@ fn holders(ctx: &Ctx<'_>, procs: &[Proc]) -> String {
 /// a minute later, a volume still not answering) is not an event. Failures
 /// are logged: the switch itself is done.
 pub fn note(ctx: &Ctx<'_>, s: &Switch, by: By) {
-    if let Volume::Slow { mount, probe } = &s.volume {
+    if matches!(s.volume, Volume::Cancelled { .. }) {
         // Nothing changed: no event, and the situation stays what it was.
-        if let Some(probe) = probe {
-            watch::guarded(|| patience::note(ctx, mount, *probe));
-        }
         return;
     }
     // Asked before the guarded section, which holds the watcher's lock.
@@ -1383,7 +1364,6 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool, by: By) {
     }
     let now = events::secs(ctx.sys.now());
     let name = ctx.paths.volume_name().to_owned();
-    ev.slow = None;
     let situation = match &s.volume {
         Volume::Hung { mount, probe } => {
             if let Some(h) = &mut ev.hang {
@@ -1686,8 +1666,8 @@ fn apply_with(
     // Refused by macOS although the gate let the switch look: the link
     // stays, as a denial recorded wrongly would cost a recovery on the way
     // back. Only grant-access records `denied`.
-    // Nor does it move while the whole Mac is slow: the disk may well work.
-    if let (Volume::Denied { .. } | Volume::Slow { .. }, Some(at)) = (&result.volume, &from) {
+    // Nor does it move for a look cancelled: the disk may well work.
+    if let (Volume::Denied { .. } | Volume::Cancelled { .. }, Some(at)) = (&result.volume, &from) {
         result.to.clone_from(at);
         return Ok(result);
     }
@@ -4140,32 +4120,28 @@ mod tests {
     fn while_the_whole_mac_is_slow_the_link_stays_until_the_bound() {
         let (w, mount) = silent();
         let there = Some(Paths::external_target(&mount));
+        fs::write(
+            mount.join(crate::paths::MARKER_NAME),
+            volume::marker_text("U"),
+        )
+        .unwrap();
+        w.sys
+            .uuids
+            .borrow_mut()
+            .insert(mount.clone(), "U".to_owned());
+        let on = crate::testutil::Mounted(mount);
+        let agent = || run_for_agent(&w.ctx(&on), &w.state).unwrap();
         *w.sys.waits.internal_slow.borrow_mut() = vec![true];
-        for _ in 0..2 {
-            let s = agent(&w).unwrap();
-            assert!(matches!(s.volume, Volume::Slow { probe: Some(_), .. }));
-            assert_eq!(s.outcome, Outcome::Unchanged);
-            assert_eq!(w.link(), there);
-            // Nothing happened to tell of, and nothing failed.
-            assert_eq!(w.kinds(), []);
-            assert_eq!(status(&w), ("ok".to_owned(), "Caches: devcache".to_owned()));
-            w.sys.now.set(w.sys.now.get() + MIN);
-        }
-        // Answered in between: counted afresh.
-        assert!(w.events().slow.is_some());
-        w.noted(w.sys.now.get(), w.ready());
-        assert_eq!(w.events().slow, None);
-        on_volume(&w);
-        for _ in 0..2 {
-            agent(&w).unwrap();
-            assert_eq!(w.link(), there);
-            w.sys.now.set(w.sys.now.get() + MIN);
-        }
-        let s = agent(&w).unwrap();
-        assert!(matches!(s.volume, Volume::Hung { .. }));
+        let answers = &w.sys.waits.answers_after;
+        // Late, not silent.
+        answers.set(Some(Duration::from_secs(100)));
+        let s = agent();
+        assert!(matches!(s.volume, Volume::Ready { .. }), "{:?}", s.volume);
+        assert_eq!((s.outcome, w.link()), (Outcome::Unchanged, there));
+
+        answers.set(None);
+        assert!(matches!(agent().volume, Volume::Hung { .. }));
         assert_eq!(w.link(), Some(w.paths.local_target()));
-        assert_eq!(w.kinds().last(), Some(&Kind::Hung));
-        assert_eq!(w.events().slow, None);
     }
 
     #[test]
@@ -4178,9 +4154,9 @@ mod tests {
                 }
             })));
         let s = agent(&w).unwrap();
-        assert!(matches!(s.volume, Volume::Slow { probe: None, .. }));
+        assert!(matches!(s.volume, Volume::Cancelled { .. }));
         assert_eq!(w.link(), Some(Paths::external_target(&mount)));
-        assert_eq!((w.kinds(), w.events().slow), (vec![], None));
+        assert_eq!(w.kinds(), []);
     }
 
     #[test]

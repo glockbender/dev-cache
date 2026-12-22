@@ -25,7 +25,7 @@ use crate::error::Error;
 use crate::fs::RealFs;
 use crate::output;
 use crate::paths::Paths;
-use crate::patience::{self, Judge, Verdict};
+use crate::patience::{self, Verdict};
 use crate::state::State;
 use crate::switch;
 use crate::sys::RealSys;
@@ -284,12 +284,12 @@ fn look(ctx: &Ctx<'_>, watch: &Watch, agent: bool) -> Option<Volume> {
     {
         mounts.push(m);
     }
-    mounts.into_iter().find_map(
-        |mount| match patience::judge(ctx, &mount, Judge::Watcher, &stop) {
+    mounts
+        .into_iter()
+        .find_map(|mount| match patience::judge(ctx, &mount, &stop) {
             Verdict::Hung(probe) => Some(Volume::Hung { mount, probe }),
-            Verdict::Answers | Verdict::Gone | Verdict::Slow(_) | Verdict::Stopped => None,
-        },
-    )
+            Verdict::Answers | Verdict::Gone | Verdict::Stopped => None,
+        })
 }
 
 /// Who is told when the watcher takes the process over.

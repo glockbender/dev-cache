@@ -32,9 +32,11 @@ cleanup() {
     fi
     rm -r "$stage"
 }
+cores=unknown
+load_at_start=unknown
+trap cleanup EXIT
 cores=$(sysctl -n hw.ncpu)
 load_at_start=$(load)
-trap cleanup EXIT
 
 echo "load average: $load_at_start; cores: $cores"
 if awk -v load="${load_at_start%% *}" -v cores="$cores" 'BEGIN { exit !(load > cores) }'; then

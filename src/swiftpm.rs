@@ -103,6 +103,11 @@ pub struct Registry {
     pub repos: Vec<PathBuf>,
     /// Packages whose `.build` was linked, by path.
     pub packages: Vec<PathBuf>,
+    /// Recorded packages a prune found missing along with the folder they
+    /// were in, as on a disk that is not mounted, and since when (seconds
+    /// since 1970): once that is longer ago than prune's age limit, prune
+    /// takes them for deleted. Only recorded packages' entries are kept.
+    pub missing: Vec<(PathBuf, i64)>,
 }
 
 impl Registry {
@@ -137,9 +142,25 @@ impl Registry {
                 .map(|p| p.as_str().map(PathBuf::from))
                 .collect()
         };
+        // Optional: dev-cache wrote none before it, and an entry that
+        // cannot be read only starts its package's time again.
+        let missing = json
+            .get("missing")
+            .and_then(Json::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|e| {
+                        let path = e.get("path")?.as_str()?;
+                        Some((PathBuf::from(path), e.get("since")?.as_i64()?))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Some(Self {
             repos: list("repos")?,
             packages: list("packages")?,
+            missing,
         })
     }
 
@@ -153,11 +174,43 @@ impl Registry {
                     .collect(),
             )
         };
-        Json::obj([
+        let mut json = Json::obj([
             ("version", Json::Int(VERSION)),
             ("repos", list(&self.repos)),
             ("packages", list(&self.packages)),
-        ])
+        ]);
+        let missing: Vec<Json> = self
+            .missing
+            .iter()
+            .filter(|(p, _)| self.packages.contains(p))
+            .map(|(p, since)| {
+                Json::obj([
+                    ("path", Json::str(p.display().to_string())),
+                    ("since", Json::Int(*since)),
+                ])
+            })
+            .collect();
+        if !missing.is_empty()
+            && let Json::Obj(pairs) = &mut json
+        {
+            pairs.push(("missing".to_owned(), Json::Arr(missing)));
+        }
+        json
+    }
+
+    /// Since when `package` has been missing, as a prune found it.
+    #[must_use]
+    pub fn missing_since(&self, package: &Path) -> Option<i64> {
+        self.missing
+            .iter()
+            .find_map(|(p, since)| (p == package).then_some(*since))
+    }
+
+    /// Forgets that `package` was missing; returns whether it was.
+    pub fn found(&mut self, package: &Path) -> bool {
+        let before = self.missing.len();
+        self.missing.retain(|(p, _)| p != package);
+        self.missing.len() != before
     }
 
     /// Writes the record atomically; an empty one removes the file.
@@ -756,6 +809,7 @@ pub fn sweep(ctx: &Ctx<'_>, state: &State) -> Sweep {
         if !ctx.fs.symlink_metadata(&package).is_ok_and(|m| m.is_dir()) || quarantined(&package) {
             continue;
         }
+        changed |= registry.found(&package);
         // A worktree of an older branch may hold no package; its `.build`
         // is none of SwiftPM's.
         if !registry.packages.contains(&package) && !has_manifest(ctx, &package) {
@@ -776,6 +830,64 @@ pub fn sweep(ctx: &Ctx<'_>, state: &State) -> Sweep {
             .push((ctx.paths.swiftpm_file(), e.message().to_owned()));
     }
     done
+}
+
+/// The lines a LaunchAgent run logs of its sweep, and prints.
+///
+/// Runs come a minute apart, and a failure or a `.build` left alone stays
+/// the same from one to the next. So the lines are what was linked, and the
+/// failures only when they differ from those the last run logged, kept in
+/// [`Paths::swiftpm_failed_file`]; once none fail, a line says so once. A
+/// `.build` left alone is never logged: `status` and `doctor` name it.
+pub fn log_lines(ctx: &Ctx<'_>, swept: &Sweep) -> Vec<String> {
+    let mut lines = Sweep {
+        linked: swept.linked.clone(),
+        ..Sweep::default()
+    }
+    .lines();
+    let failed = Sweep {
+        failed: swept.failed.clone(),
+        ..Sweep::default()
+    }
+    .lines();
+    let file = ctx.paths.swiftpm_failed_file();
+    // A record that cannot be read reads as none: the failures are then
+    // logged once more.
+    let logged: Vec<String> = ctx
+        .fs
+        .read_to_string(&file)
+        .ok()
+        .and_then(|t| Json::parse(&t).ok())
+        .and_then(|j| {
+            j.as_array()?
+                .iter()
+                .map(|l| l.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if failed == logged {
+        return lines;
+    }
+    let saved = if failed.is_empty() {
+        lines.push("swiftpm: nothing fails any more".to_owned());
+        match ctx.fs.remove_file(&file) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::io("remove", &file, &e)),
+            _ => Ok(()),
+        }
+    } else {
+        lines.extend(failed.iter().cloned());
+        let json = Json::Arr(failed.into_iter().map(Json::Str).collect());
+        ctx.fs
+            .write_atomic(&file, json.to_pretty().as_bytes())
+            .map_err(|e| Error::io("write", &file, &e))
+    };
+    if let Err(e) = saved {
+        lines.push(format!(
+            "swiftpm: {}; what fails is logged again next run",
+            e.message()
+        ));
+    }
+    lines
 }
 
 fn has_manifest(ctx: &Ctx<'_>, package: &Path) -> bool {
@@ -860,16 +972,54 @@ pub fn survey(ctx: &Ctx<'_>) -> Result<Survey> {
     Ok(s)
 }
 
-/// The line a repository's `info/exclude` needs for `package`'s link, and
-/// that file; `None` outside a git repository. `.gitignore`'s `.build/`
-/// matches only a folder, so git shows the link as an untracked file
-/// (checked with git 2.50), which a commit gate that wants a clean tree
-/// refuses. `info/exclude` is the repository's own and shared by its
-/// worktrees.
+/// Where a package's link is excluded from git: the repository's
+/// `info/exclude` and the package's folder within the worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExcludeEntry {
+    file: PathBuf,
+    /// `git rev-parse --show-prefix`: empty, or ending in `/`.
+    prefix: String,
+}
+
+impl ExcludeEntry {
+    /// The line that ignores exactly the link.
+    fn line(&self) -> String {
+        format!("/{}{LINKED}", glob_literal(&self.prefix))
+    }
+
+    /// The line an earlier dev-cache wrote, unescaped; `None` when the
+    /// folder's path holds a `\\`: that line may then be another package's
+    /// escaped one (the folder `a\\*b` wrote what `a*b` now writes), so it
+    /// stays. Without a `\\` it is no other package's line.
+    fn unescaped(&self) -> Option<String> {
+        (!self.prefix.contains('\\')).then(|| format!("/{}{LINKED}", self.prefix))
+    }
+}
+
+/// `text` as a literal part of a gitignore pattern. Checked with git 2.50:
+/// unescaped, `/a*b/.build` also ignores `axb/.build`, and `/a[x]/.build`
+/// misses `a[x]/.build`. A space needs no escape: git drops only the spaces
+/// that end a line, and the line ends in `.build`.
+fn glob_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Where `package`'s link is excluded; `None` outside a git repository.
+/// `.gitignore`'s `.build/` matches only a folder, so git shows the link as
+/// an untracked file (checked with git 2.50), which a commit gate that
+/// wants a clean tree refuses. `info/exclude` is the repository's own and
+/// shared by its worktrees.
 ///
 /// # Errors
 /// When git fails for another reason than "not a git repository".
-fn exclude_entry(ctx: &Ctx<'_>, package: &Path) -> Result<Option<(PathBuf, String)>> {
+fn exclude_entry(ctx: &Ctx<'_>, package: &Path) -> Result<Option<ExcludeEntry>> {
     let args = [
         "rev-parse",
         "--path-format=absolute",
@@ -889,79 +1039,154 @@ fn exclude_entry(ctx: &Ctx<'_>, package: &Path) -> Result<Option<(PathBuf, Strin
             package.display()
         )));
     };
-    let prefix = lines.next().unwrap_or("");
-    Ok(Some((
-        Path::new(common).join("info/exclude"),
-        format!("/{prefix}{LINKED}"),
+    let prefix = lines.next().unwrap_or("").to_owned();
+    Ok(Some(ExcludeEntry {
+        file: Path::new(common).join("info/exclude"),
+        prefix,
+    }))
+}
+
+/// The file a write to `path` replaces: `path`, or the file its link leads
+/// to. `write_atomic` renames over what it writes, which would put a plain
+/// file in place of a link (an `info/exclude` linked to a shared one).
+///
+/// # Errors
+/// When a link cannot be read, or leads through more than 40 links.
+fn through_links(fs: &dyn Fs, path: &Path) -> Result<PathBuf> {
+    let mut at = path.to_path_buf();
+    for _ in 0..40 {
+        if !fs
+            .symlink_metadata(&at)
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Ok(at);
+        }
+        let to = fs.read_link(&at).map_err(|e| Error::io("read", &at, &e))?;
+        // A relative link is read from its folder; `join` keeps an absolute one.
+        at = at.parent().map_or_else(|| to.clone(), |dir| dir.join(&to));
+    }
+    Err(Error::new(format!(
+        "{} leads through too many links",
+        path.display()
     )))
 }
 
-/// Adds `package`'s line to its repository's `info/exclude`, under
-/// [`EXCLUDE_MARK`], unless the line is there. Returns the file when it
-/// wrote it.
+/// The line ending `text` uses: that of its first line, `\n` for none.
+fn line_ending(text: &str) -> &'static str {
+    match text.find('\n') {
+        Some(i) if text[..i].ends_with('\r') => "\r\n",
+        _ => "\n",
+    }
+}
+
+/// `piece` of [`str::split_inclusive`] without its line ending.
+fn bare(piece: &str) -> &str {
+    let piece = piece.strip_suffix('\n').unwrap_or(piece);
+    piece.strip_suffix('\r').unwrap_or(piece)
+}
+
+/// `text` without each of `lines` that sits under [`EXCLUDE_MARK`], the
+/// mark with it, every other byte kept; `None` when there is none.
+fn without(text: &str, lines: &[&str]) -> Option<String> {
+    let pieces: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut kept = Vec::with_capacity(pieces.len());
+    let mut i = 0;
+    while let Some(piece) = pieces.get(i) {
+        let ours = pieces
+            .get(i + 1)
+            .is_some_and(|next| lines.contains(&bare(next)));
+        if bare(piece) == EXCLUDE_MARK && ours {
+            i += 2;
+            continue;
+        }
+        kept.push(*piece);
+        i += 1;
+    }
+    (kept.len() != pieces.len()).then(|| kept.concat())
+}
+
+/// Adds `package`'s line to its repository's `info/exclude`.
+///
+/// Under [`EXCLUDE_MARK`], unless the line is there, and without the line
+/// an earlier dev-cache wrote unescaped. Returns the file when it added the
+/// line. The file keeps its line endings, and a link stays a link.
 ///
 /// # Errors
 /// When git fails or the file cannot be written.
 pub fn exclude(ctx: &Ctx<'_>, package: &Path) -> Result<Option<PathBuf>> {
-    let Some((file, line)) = exclude_entry(ctx, package)? else {
+    let Some(entry) = exclude_entry(ctx, package)? else {
         return Ok(None);
     };
+    let line = entry.line();
+    let file = through_links(ctx.fs, &entry.file)?;
     let text = match ctx.fs.read_to_string(&file) {
         Ok(t) => t,
         Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
         Err(e) => return Err(Error::io("read", &file, &e)),
     };
-    if text.lines().any(|l| l.trim() == line) {
+    // The line an earlier dev-cache wrote unescaped is a pattern: it goes.
+    let unescaped = entry.unescaped().filter(|u| *u != line);
+    let legacy = unescaped.as_deref().and_then(|u| without(&text, &[u]));
+    let present = text.lines().any(|l| l.trim() == line);
+    if present && legacy.is_none() {
         return Ok(None);
     }
-    let mut updated = text;
-    if !updated.is_empty() && !updated.ends_with('\n') {
-        updated.push('\n');
+    let eol = line_ending(&text);
+    let mut updated = legacy.unwrap_or(text);
+    if present {
+        ctx.fs
+            .write_atomic(&file, updated.as_bytes())
+            .map_err(|e| Error::io("write", &file, &e))?;
+        ctx.log(&format!(
+            "swiftpm: removed {} from {}",
+            unescaped.unwrap_or_default(),
+            file.display()
+        ));
+        return Ok(None);
     }
-    for part in [EXCLUDE_MARK, "\n", &line, "\n"] {
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push_str(eol);
+    }
+    for part in [EXCLUDE_MARK, eol, &line, eol] {
         updated.push_str(part);
     }
-    if let Some(dir) = file.parent() {
+    // Only the repository's own folder: the folder a link leads to is
+    // someone else's to make.
+    if file == entry.file
+        && let Some(dir) = file.parent()
+    {
         ctx.mkdir(dir)?;
     }
     ctx.fs
         .write_atomic(&file, updated.as_bytes())
         .map_err(|e| Error::io("write", &file, &e))?;
     ctx.log(&format!("swiftpm: added {line} to {}", file.display()));
-    Ok(Some(file))
+    Ok(Some(entry.file))
 }
 
 /// Removes the lines [`exclude`] added for `package`, its mark with them.
 ///
+/// Also those an earlier dev-cache wrote unescaped. Every other byte stays,
+/// line endings included, and a link stays a link.
+///
 /// # Errors
 /// When git fails or the file cannot be written.
 pub fn unexclude(ctx: &Ctx<'_>, package: &Path) -> Result<()> {
-    let Some((file, line)) = exclude_entry(ctx, package)? else {
+    let Some(entry) = exclude_entry(ctx, package)? else {
         return Ok(());
     };
+    let (line, unescaped) = (entry.line(), entry.unescaped());
+    let mut lines = vec![line.as_str()];
+    lines.extend(unescaped.as_deref());
+    let file = through_links(ctx.fs, &entry.file)?;
     let text = match ctx.fs.read_to_string(&file) {
         Ok(t) => t,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(Error::io("read", &file, &e)),
     };
-    let lines: Vec<&str> = text.lines().collect();
-    let mut kept = Vec::with_capacity(lines.len());
-    let mut i = 0;
-    while let Some(l) = lines.get(i) {
-        if *l == EXCLUDE_MARK && lines.get(i + 1) == Some(&line.as_str()) {
-            i += 2;
-            continue;
-        }
-        kept.push(*l);
-        i += 1;
-    }
-    if kept.len() == lines.len() {
+    let Some(updated) = without(&text, &lines) else {
         return Ok(());
-    }
-    let mut updated = kept.join("\n");
-    if !updated.is_empty() {
-        updated.push('\n');
-    }
+    };
     ctx.fs
         .write_atomic(&file, updated.as_bytes())
         .map_err(|e| Error::io("write", &file, &e))?;
@@ -1007,6 +1232,13 @@ pub fn unlink_all(ctx: &Ctx<'_>) -> Result<Vec<PathBuf>> {
     }
     registry.repos.clear();
     registry.save(ctx.fs, &ctx.paths)?;
+    let failed = ctx.paths.swiftpm_failed_file();
+    match ctx.fs.remove_file(&failed) {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            return Err(Error::io("remove", &failed, &e));
+        }
+        _ => {}
+    }
     if !unreachable.is_empty() {
         return Err(Error::new(format!(
             "{}; run it again once they can be read",
@@ -1097,12 +1329,13 @@ pub fn run(ctx: &Ctx<'_>, command: Command, path: &Path) -> Result<(Vec<String>,
             let main = repository(ctx, &path).unwrap_or_else(|_| path.clone());
             registry.repos.retain(|r| *r != path && *r != main);
             registry.save(ctx.fs, &ctx.paths)?;
-            crate::agent::install(ctx)?;
-            let line = format!(
+            let mut lines: Vec<String> =
+                crate::agent::rewatch_note(ctx, false).into_iter().collect();
+            lines.push(format!(
                 "{}: new worktrees are no longer linked; links made stay (`swiftpm unlink` removes one)",
                 path.display()
-            );
-            (vec![line], Vec::new())
+            ));
+            (lines, Vec::new())
         }
         Command::Link => link(ctx, &mut registry, &path)?,
         Command::Unlink => unlink(ctx, &mut registry, &path)?,
@@ -1123,13 +1356,13 @@ type Ran = (Vec<String>, Vec<(String, Json)>);
 /// worktree: the sweep links each worktree's top `.build`, which would not
 /// be the package's.
 fn repository(ctx: &Ctx<'_>, path: &Path) -> Result<PathBuf> {
-    let Some((file, line)) = exclude_entry(ctx, path)? else {
+    let Some(entry) = exclude_entry(ctx, path)? else {
         return Err(Error::usage(format!(
             "{} is not in a git repository; `swiftpm link` links a package alone",
             path.display()
         )));
     };
-    if line != format!("/{LINKED}") {
+    if !entry.prefix.is_empty() {
         return Err(Error::usage(format!(
             "{} is not the top folder of its repository; `swiftpm add` takes the top \
              folder, and `swiftpm link` links a package in a subfolder",
@@ -1140,7 +1373,7 @@ fn repository(ctx: &Ctx<'_>, path: &Path) -> Result<PathBuf> {
     // checkout. Another (a bare repository, a separate git folder) has no
     // `.git/worktrees` to watch there, so the path stays and the minute
     // timer alone finds new worktrees.
-    let common = file.parent().and_then(Path::parent);
+    let common = entry.file.parent().and_then(Path::parent);
     Ok(match common {
         Some(c) if c.file_name().is_some_and(|n| n == ".git") => c
             .parent()
@@ -1165,8 +1398,9 @@ fn add(ctx: &Ctx<'_>, state: &State, registry: &mut Registry, path: &Path) -> Re
     if let Some(file) = exclude(ctx, repo)? {
         lines.push(format!("added /.build to {}", file.display()));
     }
-    if crate::agent::install(ctx)? {
-        lines.push("the LaunchAgent now watches the repository's worktrees".to_owned());
+    // The agent is what links worktrees made later, so `add` loads it.
+    if let Some(note) = crate::agent::rewatch_note(ctx, true) {
+        lines.push(note);
     }
     let swept = sweep(ctx, state);
     lines.extend(swept.lines());
@@ -1195,7 +1429,8 @@ fn link(ctx: &Ctx<'_>, registry: &mut Registry, package: &Path) -> Result<Ran> {
             format!("{} is already linked", package.join(LINKED).display()),
         ),
     };
-    if registry.remember(package) {
+    // Both, not either: a package linked again is no longer missing.
+    if registry.remember(package) | registry.found(package) {
         registry.save(ctx.fs, &ctx.paths)?;
     }
     if let Some(file) = exclude(ctx, package)? {

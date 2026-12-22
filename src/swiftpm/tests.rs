@@ -252,6 +252,7 @@ fn folders_of_recorded_packages_are_made_in_any_target() {
     let reg = Registry {
         repos: Vec::new(),
         packages: vec![a.clone()],
+        ..Default::default()
     };
     reg.save(&RealFs, &w.paths).unwrap();
     ensure_folders(&w.ctx(), &target, &state(true)).unwrap();
@@ -272,9 +273,25 @@ fn the_record_round_trips_and_an_empty_one_is_removed() {
     let reg = Registry {
         repos: vec![PathBuf::from("/r")],
         packages: vec![PathBuf::from("/r"), PathBuf::from("/w")],
+        ..Default::default()
     };
     reg.save(&RealFs, &w.paths).unwrap();
     assert_eq!(w.registry(), reg);
+    // Missing times are kept for recorded packages only; one that cannot
+    // be read is dropped, not the record.
+    let with_missing = Registry {
+        missing: vec![(PathBuf::from("/w"), 7), (PathBuf::from("/x"), 8)],
+        ..reg
+    };
+    with_missing.save(&RealFs, &w.paths).unwrap();
+    assert_eq!(w.registry().missing, [(PathBuf::from("/w"), 7)]);
+    fs::write(
+        w.paths.swiftpm_file(),
+        r#"{"version": 1, "repos": [], "packages": ["/w"], "missing": [{"path": "/w"}, 3]}"#,
+    )
+    .unwrap();
+    assert_eq!(w.registry().packages, [PathBuf::from("/w")]);
+    assert!(w.registry().missing.is_empty());
     Registry::default().save(&RealFs, &w.paths).unwrap();
     assert!(!w.paths.swiftpm_file().exists());
     fs::write(
@@ -304,6 +321,7 @@ fn a_sweep_links_every_free_worktree_of_an_added_repository() {
     Registry {
         repos: vec![repo.clone()],
         packages: Vec::new(),
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -335,6 +353,7 @@ fn a_sweep_links_every_free_worktree_of_an_added_repository() {
     Registry {
         repos: vec![repo, w.dir.path().join("nothing")],
         packages: w.registry().packages,
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -380,6 +399,121 @@ fn the_link_is_kept_out_of_git_status_and_the_line_goes_with_it() {
 }
 
 #[test]
+fn an_exclude_line_matches_only_its_own_link_whatever_the_folder_is_named() {
+    let w = World::new();
+    let repo = repo(&w, "repo");
+    // Each folder's name is a pattern for the one after it unless escaped;
+    // a trailing space ends no line, so it needs no escape.
+    let named = ["a*b", "a[x]", r"a\b", "q?", "sp "];
+    let decoys = ["axb", "ax", "qz", "sp"];
+    for name in named.iter().chain(&decoys) {
+        let dir = repo.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        link_one(&w.ctx(), &dir).unwrap();
+    }
+    for name in named {
+        assert!(exclude(&w.ctx(), &repo.join(name)).unwrap().is_some());
+    }
+    let mut seen: Vec<String> = untracked(&repo).lines().map(str::to_owned).collect();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            "?? ax/.build",
+            "?? axb/.build",
+            "?? qz/.build",
+            "?? sp/.build"
+        ]
+    );
+    for name in named {
+        unexclude(&w.ctx(), &repo.join(name)).unwrap();
+    }
+    let text = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+    assert!(!text.contains(EXCLUDE_MARK), "{text}");
+}
+
+#[test]
+fn a_linked_exclude_file_stays_a_link_and_keeps_its_line_endings() {
+    let w = World::new();
+    let repo = repo(&w, "repo");
+    link_one(&w.ctx(), &repo).unwrap();
+    let info = repo.join(".git/info/exclude");
+    let shared = repo.join(".git/shared-exclude");
+    let before = "# mine\r\n*.log\r\n";
+    fs::write(&shared, before).unwrap();
+    fs::remove_file(&info).unwrap();
+    std::os::unix::fs::symlink("../shared-exclude", &info).unwrap();
+    assert_eq!(exclude(&w.ctx(), &repo).unwrap(), Some(info.clone()));
+    assert!(fs::symlink_metadata(&info).unwrap().is_symlink());
+    assert_eq!(
+        fs::read_to_string(&shared).unwrap(),
+        format!("{before}{EXCLUDE_MARK}\r\n/.build\r\n")
+    );
+    assert_eq!(untracked(&repo), "");
+    // A line added after it stays as it was.
+    let mut text = fs::read_to_string(&shared).unwrap();
+    text.push_str("tail\r\n");
+    fs::write(&shared, text).unwrap();
+    unexclude(&w.ctx(), &repo).unwrap();
+    assert!(fs::symlink_metadata(&info).unwrap().is_symlink());
+    assert_eq!(
+        fs::read_to_string(&shared).unwrap(),
+        format!("{before}tail\r\n")
+    );
+    // A file that does not end its last line gets its own ending first.
+    fs::write(&shared, "# mine\r\n*.log").unwrap();
+    exclude(&w.ctx(), &repo).unwrap();
+    assert_eq!(
+        fs::read_to_string(&shared).unwrap(),
+        format!("{before}{EXCLUDE_MARK}\r\n/.build\r\n")
+    );
+    // A link that leads to itself is refused, not followed forever.
+    fs::remove_file(&info).unwrap();
+    std::os::unix::fs::symlink("exclude", &info).unwrap();
+    let e = exclude(&w.ctx(), &repo).unwrap_err();
+    assert!(e.message().contains("too many links"), "{e:?}");
+}
+
+#[test]
+fn the_line_an_earlier_version_wrote_unescaped_goes_too() {
+    let w = World::new();
+    let repo = repo(&w, "repo");
+    let star = repo.join("a*b");
+    fs::create_dir_all(&star).unwrap();
+    let info = repo.join(".git/info/exclude");
+    let before = fs::read_to_string(&info).unwrap();
+    let legacy = format!("{EXCLUDE_MARK}\n/a*b/.build\n");
+    let escaped = format!("{EXCLUDE_MARK}\n/a\\*b/.build\n");
+    fs::write(&info, format!("{before}{legacy}")).unwrap();
+    unexclude(&w.ctx(), &star).unwrap();
+    assert_eq!(fs::read_to_string(&info).unwrap(), before);
+    // `exclude` puts the escaped line in its place.
+    fs::write(&info, format!("{before}{legacy}")).unwrap();
+    assert!(exclude(&w.ctx(), &star).unwrap().is_some());
+    assert_eq!(
+        fs::read_to_string(&info).unwrap(),
+        format!("{before}{escaped}")
+    );
+    // Both there: the unescaped one goes, and nothing is added.
+    fs::write(&info, format!("{before}{escaped}{legacy}")).unwrap();
+    assert_eq!(exclude(&w.ctx(), &star).unwrap(), None);
+    assert_eq!(
+        fs::read_to_string(&info).unwrap(),
+        format!("{before}{escaped}")
+    );
+    // The folder `a\*b` once wrote, unescaped, what `a*b` writes now: that
+    // line stays, whichever package it is.
+    let slash = repo.join(r"a\*b");
+    fs::create_dir_all(&slash).unwrap();
+    assert!(exclude(&w.ctx(), &slash).unwrap().is_some());
+    unexclude(&w.ctx(), &slash).unwrap();
+    assert_eq!(
+        fs::read_to_string(&info).unwrap(),
+        format!("{before}{escaped}")
+    );
+}
+
+#[test]
 fn unlinking_all_removes_only_dev_caches_links_and_keeps_the_builds() {
     let w = World::new();
     let a = w.package("a");
@@ -392,6 +526,7 @@ fn unlinking_all_removes_only_dev_caches_links_and_keeps_the_builds() {
     Registry {
         repos: vec![a.clone()],
         packages: vec![a.clone(), b.clone(), gone],
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -405,12 +540,77 @@ fn unlinking_all_removes_only_dev_caches_links_and_keeps_the_builds() {
 }
 
 #[test]
+fn the_agent_logs_a_failure_once_until_it_changes() {
+    let w = World::new();
+    fs::create_dir_all(w.paths.state_dir()).unwrap();
+    let failing = |why: &str| Sweep {
+        failed: vec![(PathBuf::from("/r"), why.to_owned())],
+        ..Sweep::default()
+    };
+    let lines = |s: &Sweep| log_lines(&w.ctx(), s);
+    assert_eq!(lines(&failing("gone")), ["swiftpm: failed for /r: gone"]);
+    assert!(lines(&failing("gone")).is_empty(), "the same failure again");
+    // What was linked is always logged; what was left alone never is.
+    let more = Sweep {
+        linked: vec![PathBuf::from("/p")],
+        left: vec![(PathBuf::from("/q"), HOLDS_A_BUILD.to_owned())],
+        ..failing("gone")
+    };
+    assert_eq!(lines(&more), ["swiftpm: linked /p/.build"]);
+    assert_eq!(lines(&failing("moved")), ["swiftpm: failed for /r: moved"]);
+    assert_eq!(
+        lines(&Sweep::default()),
+        ["swiftpm: nothing fails any more"]
+    );
+    assert!(!w.paths.swiftpm_failed_file().exists());
+    assert!(lines(&Sweep::default()).is_empty());
+    // A record that cannot be written: the failure is logged, and why it
+    // will be again.
+    let fail_fs = FailFs(Steps::failing_at(0));
+    let said = log_lines(&w.ctx_with(&fail_fs), &failing("gone"));
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[1].contains("logged again next run"), "{said:?}");
+    // A record that cannot be read is no record.
+    fs::write(w.paths.swiftpm_failed_file(), "not json").unwrap();
+    assert_eq!(lines(&failing("gone")).len(), 1);
+    // `disable` forgets it with the rest.
+    unlink_all(&w.ctx()).unwrap();
+    assert!(!w.paths.swiftpm_failed_file().exists());
+}
+
+#[test]
+fn add_and_remove_run_by_a_test_build_keep_the_agents_program() {
+    let w = World::new();
+    w.ctx().save(&state(true)).unwrap();
+    let installed = Ctx {
+        exe: PathBuf::from("/opt/dev-cache"),
+        ..w.ctx()
+    };
+    crate::agent::install(&installed).unwrap();
+    let plist = || fs::read_to_string(w.paths.agent_plist()).unwrap();
+    let repo = repo(&w, "repo");
+    // `w.ctx()` runs `/x`, as `cargo run` would run a test build.
+    let (lines, _) = run(&w.ctx(), Command::Add, &repo).unwrap();
+    assert!(lines.iter().any(|l| l.contains("now watches")), "{lines:?}");
+    assert!(plist().contains("<string>/opt/dev-cache</string>"));
+    assert!(plist().contains("/.git/worktrees</string>"));
+    assert!(!plist().contains("<string>/x</string>"));
+    // Unloaded since: `remove` rewrites the list and loads nothing.
+    w.sys.loaded.set(false);
+    run(&w.ctx(), Command::Remove, &repo).unwrap();
+    assert!(!w.sys.loaded.get());
+    assert!(!plist().contains(".git/worktrees"));
+    assert!(plist().contains("<string>/opt/dev-cache</string>"));
+}
+
+#[test]
 fn the_agent_watches_the_worktree_records_of_each_added_repository() {
     let w = World::new();
     assert!(watched(&RealFs, &w.paths).is_empty());
     Registry {
         repos: vec![PathBuf::from("/r")],
         packages: Vec::new(),
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -479,6 +679,7 @@ fn prune_removes_folders_of_packages_gone_and_empties_idle_ones() {
             gone.clone(),
             replaced.clone(),
         ],
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -529,6 +730,7 @@ fn prune_stops_while_a_swift_build_runs() {
     Registry {
         repos: Vec::new(),
         packages: vec![gone.clone()],
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -626,6 +828,7 @@ fn unlinking_one_worktree_keeps_the_line_the_others_need() {
     Registry {
         repos: vec![repo.clone()],
         packages: Vec::new(),
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -644,6 +847,7 @@ fn unlinking_one_worktree_keeps_the_line_the_others_need() {
     let mut registry = Registry {
         repos: Vec::new(),
         packages: vec![repo.clone(), wt.clone()],
+        ..Default::default()
     };
     unlink(&w.ctx(), &mut registry, &wt).unwrap();
     assert_eq!(untracked(&repo), "");
@@ -686,6 +890,7 @@ fn a_sweep_leaves_a_worktree_without_a_manifest_alone() {
     Registry {
         repos: vec![repo.clone()],
         packages: Vec::new(),
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -706,6 +911,7 @@ fn unlinking_all_keeps_the_record_of_a_package_it_cannot_read() {
     Registry {
         repos: Vec::new(),
         packages: vec![hidden.clone(), a.clone()],
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -726,6 +932,7 @@ fn prune_keeps_a_package_whose_disk_is_away() {
     Registry {
         repos: Vec::new(),
         packages: vec![away.clone()],
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -737,6 +944,191 @@ fn prune_keeps_a_package_whose_disk_is_away() {
 }
 
 #[test]
+fn a_package_missing_longer_than_the_age_limit_counts_as_deleted() {
+    let w = World::new();
+    let disk = w.dir.path().join("Volumes/away");
+    let away = disk.join("p");
+    fs::create_dir_all(w.folder(&away)).unwrap();
+    fs::write(w.folder(&away).join("build.db"), "x").unwrap();
+    Registry {
+        packages: vec![away.clone()],
+        ..Default::default()
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    let days = |n: u64| Duration::from_secs(n * 86_400);
+    // The test's clock starts 100 days back, so that a folder made now by
+    // the file system's clock reads as made on day 100; its build is dated
+    // day 0.
+    let real = w.sys.now.get();
+    let start = real - days(100);
+    w.sys.now.set(start);
+    age(&w.folder(&away), days(100), real);
+    let at = |n: u64| w.sys.now.set(start + days(n));
+    let prune = |dry_run: bool| {
+        let mut p = Prune::new(30, dry_run);
+        prune_swiftpm(&w.ctx(), &[w.paths.local_target().join(TOOL)], &mut p);
+        assert!(p.failed.is_empty(), "{p:?}");
+        p
+    };
+    let since = || w.registry().missing_since(&away);
+    // A dry run records nothing; the first prune records the time.
+    assert!(prune(true).removed.is_empty());
+    assert_eq!(since(), None);
+    assert!(prune(false).removed.is_empty());
+    assert_eq!(since(), Some(crate::events::secs(start)));
+    at(29);
+    assert!(prune(false).removed.is_empty());
+    // Found again, then missing again: the time starts again.
+    fs::create_dir_all(&away).unwrap();
+    prune(false);
+    assert_eq!(since(), None);
+    fs::remove_dir_all(&disk).unwrap();
+    prune(false);
+    assert_eq!(since(), Some(crate::events::secs(w.sys.now.get())));
+    // Idle past the limit but missing for less: emptied, kept, made again.
+    at(40);
+    let p = prune(false);
+    assert_eq!(p.removed.len(), 1);
+    assert!(!p.removed[0].package_gone);
+    assert!(w.folder(&away).is_dir());
+    assert_eq!(w.registry().packages, std::slice::from_ref(&away));
+    // Missing for longer than the limit: its folder, made again empty on
+    // day 40 (day 100 by the file system's clock), holds no build, so it
+    // would go however young.
+    at(100);
+    let dry = prune(true);
+    assert_eq!(dry.removed.len(), 1);
+    assert!(dry.removed[0].package_gone);
+    // A build written there lately: kept, as that build is recent.
+    fs::write(w.folder(&away).join("build.db"), "x").unwrap();
+    assert!(prune(false).removed.is_empty());
+    assert!(w.folder(&away).is_dir());
+    assert_eq!(w.registry().packages, std::slice::from_ref(&away));
+    // Missing and idle for longer than the limit: deleted, folder and record.
+    at(131);
+    let p = prune(false);
+    assert_eq!(p.removed.len(), 1);
+    assert!(p.removed[0].package_gone);
+    assert!(!w.folder(&away).exists());
+    assert!(w.registry().packages.is_empty());
+}
+
+#[test]
+fn a_missing_package_with_folders_in_two_roots_goes_once_both_are_idle() {
+    let w = World::new();
+    let away = w.dir.path().join("Volumes/away/p");
+    let volume = w.dir.path().join("ext");
+    let roots = [w.paths.local_target().join(TOOL), volume.join(TOOL)];
+    let folders: Vec<PathBuf> = roots.iter().map(|r| r.join(folder_name(&away))).collect();
+    for f in &folders {
+        fs::create_dir_all(f).unwrap();
+        fs::write(f.join("build.db"), "x").unwrap();
+    }
+    Registry {
+        packages: vec![away.clone()],
+        ..Default::default()
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    let days = |n: u64| Duration::from_secs(n * 86_400);
+    // The test's clock runs 100 days behind the file system's, so that a
+    // folder can be dated on the test's days.
+    let real = w.sys.now.get();
+    let start = real - days(100);
+    let at = |n: u64| w.sys.now.set(start + days(n));
+    let dated = |f: &Path, n: u64| age(f, days(100 - n), real);
+    let prune = || {
+        let mut p = Prune::new(30, false);
+        prune_swiftpm(&w.ctx(), &roots, &mut p);
+        assert!(p.failed.is_empty(), "{p:?}");
+        // Then the agent's run, which makes each recorded package's folder.
+        for target in [w.paths.local_target(), volume.clone()] {
+            ensure_folders(&w.ctx(), &target, &state(true)).unwrap();
+        }
+        p
+    };
+    for f in &folders {
+        dated(f, 0);
+    }
+    at(0);
+    assert!(prune().removed.is_empty());
+    // The volume's folder was written later than the local one.
+    dated(&folders[1], 20);
+    // Missing longer than the limit, the local folder idle as long, the
+    // volume's not: neither goes, or the agent would make the local one
+    // again, young, and the two would take turns keeping the record.
+    at(40);
+    assert!(prune().removed.is_empty());
+    assert!(folders.iter().all(|f| f.join("build.db").is_file()));
+    assert_eq!(w.registry().packages, std::slice::from_ref(&away));
+    // Both idle, but one it cannot read: that one is named, and nothing
+    // goes.
+    at(50);
+    let mode = |m| {
+        fs::set_permissions(&folders[0], std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
+    };
+    mode(0o000);
+    let mut p = Prune::new(30, false);
+    prune_swiftpm(&w.ctx(), &roots, &mut p);
+    mode(0o755);
+    assert_eq!(p.failed.len(), 1, "{p:?}");
+    assert_eq!(p.failed[0].0, folders[0]);
+    assert!(p.removed.is_empty());
+    assert_eq!(w.registry().packages, std::slice::from_ref(&away));
+    // Both idle: both go, and the record with them.
+    let p = prune();
+    assert_eq!(p.removed.len(), 2);
+    assert!(p.removed.iter().all(|f| f.package_gone));
+    assert!(w.registry().packages.is_empty());
+    assert!(folders.iter().all(|f| !f.exists()));
+}
+
+#[test]
+fn a_sweep_or_a_link_forgets_that_a_package_was_missing() {
+    let w = World::new();
+    let pkg = w.package("p");
+    let missing = Registry {
+        packages: vec![pkg.clone()],
+        missing: vec![(pkg.clone(), 1)],
+        ..Default::default()
+    };
+    missing.save(&RealFs, &w.paths).unwrap();
+    assert_eq!(
+        sweep(&w.ctx(), &state(true)).linked,
+        std::slice::from_ref(&pkg)
+    );
+    assert_eq!(w.registry().missing_since(&pkg), None);
+    missing.save(&RealFs, &w.paths).unwrap();
+    link(&w.ctx(), &mut w.registry(), &pkg).unwrap();
+    assert_eq!(w.registry().missing_since(&pkg), None);
+}
+
+#[test]
+fn something_else_in_place_of_a_package_counts_as_missing() {
+    let w = World::new();
+    let file = w.dir.path().join("file");
+    fs::write(&file, "x").unwrap();
+    // A folder that became a file, and a package below it.
+    let below = file.join("p");
+    for p in [&file, &below] {
+        fs::create_dir_all(w.folder(p)).unwrap();
+    }
+    Registry {
+        packages: vec![file.clone(), below.clone()],
+        ..Default::default()
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    let mut p = Prune::new(30, false);
+    prune_swiftpm(&w.ctx(), &[w.paths.local_target().join(TOOL)], &mut p);
+    assert!(p.removed.is_empty(), "{p:?}");
+    let now = Some(crate::events::secs(w.sys.now.get()));
+    assert_eq!(w.registry().missing_since(&file), now);
+    assert_eq!(w.registry().missing_since(&below), now);
+}
+
+#[test]
 fn status_reads_nothing_behind_a_link_to_the_volume() {
     let w = World::new();
     let pkg = w.package("p");
@@ -744,6 +1136,7 @@ fn status_reads_nothing_behind_a_link_to_the_volume() {
     Registry {
         repos: Vec::new(),
         packages: vec![pkg.clone()],
+        ..Default::default()
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -770,6 +1163,7 @@ fn added(w: &World) -> (PathBuf, PathBuf) {
     Registry {
         repos: vec![repo.clone()],
         packages: Vec::new(),
+        missing: Vec::new(),
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -956,6 +1350,7 @@ fn a_worktree_in_the_quarantine_is_left_alone() {
     Registry {
         repos: vec![repo.clone()],
         packages: vec![held.clone()],
+        missing: Vec::new(),
     }
     .save(&RealFs, &w.paths)
     .unwrap();
@@ -1077,9 +1472,13 @@ fn repo_with_app(w: &World) -> PathBuf {
 }
 
 fn record(w: &World, repos: Vec<PathBuf>, packages: Vec<PathBuf>) {
-    Registry { repos, packages }
-        .save(&RealFs, &w.paths)
-        .unwrap();
+    Registry {
+        repos,
+        packages,
+        missing: Vec::new(),
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
 }
 
 #[test]

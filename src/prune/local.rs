@@ -404,9 +404,12 @@ fn units(tool: &str) -> Units {
             depth: 2,
             at: false,
         },
-        // <2 hex>/<14 hex>/[<target triple>/]<profile>/<deps, build,
-        // incremental...>/<entry>: one crate's output or state, or its parts.
-        "cargo-build" => Units {
+        // Cargo: <2 hex>/<14 hex>/[<target triple>/]<profile>/<deps, build,
+        // incremental...>/<entry>: one crate's output or state, or its
+        // parts. SwiftPM: <16 hex>/out/Intermediates.noindex/<project>.build/
+        // <config>/<target>.build: one module's intermediates, as Swift
+        // Build lays them out (Swift 6.4.2); shallower files go one by one.
+        "cargo-build" | "swiftpm" => Units {
             depth: 6,
             at: false,
         },

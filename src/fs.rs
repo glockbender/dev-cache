@@ -34,6 +34,15 @@ pub trait Fs {
     /// Any I/O error; `link` is then unchanged.
     fn replace_symlink(&self, target: &Path, link: &Path) -> io::Result<()>;
 
+    /// Creates the symlink `link` to `target`; fails with `AlreadyExists`
+    /// when anything is at `link`, which it never replaces.
+    ///
+    /// # Errors
+    /// Any I/O error.
+    fn create_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        symlink(target, link)
+    }
+
     /// Removes a file or a symlink.
     ///
     /// # Errors

@@ -9,6 +9,13 @@ label=io.github.glockbender.dev-cache
 
 # tart exec may run as root; the scenarios need the logged-in user's session.
 if [[ $(id -u) == 0 ]]; then
+    # Without the Command Line Tools, /usr/bin/git only offers to install
+    # them, for the LaunchAgent too. Pointed at the host's, shared
+    # read-only, it runs the builtins dev-cache uses (worktree list,
+    # rev-parse).
+    if ! xcode-select -p >/dev/null 2>&1 && [[ -x "$shared/clt/usr/bin/git" ]]; then
+        xcode-select --switch "$shared/clt"
+    fi
     user=$(stat -f %Su /dev/console)
     exec launchctl asuser "$(id -u "$user")" sudo -u "$user" -H /bin/bash "$0" "$@"
 fi
@@ -797,6 +804,64 @@ if ((code == 0)) && [[ $(prune_field outcome) == pruned ]] && link_is "$external
     pass "prune --local empties the local tool folders once nothing from before the flip runs"
 else
     fail "prune --local" "code $code, link $(link): $(cat "$work/prune.json"); $(ls -A "$local_target"/*)"
+fi
+
+# 7f. SwiftPM: `swiftpm add` links a repository's .build into the volume and
+#     keeps it out of git status; a worktree made later is linked by the
+#     LaunchAgent (WatchPaths on .git/worktrees, else StartInterval); the
+#     folders follow the link to the local folder on a detach; disable takes
+#     the links and the exclude lines away. No Swift in the VM: no build.
+sw="$work/swpkg"
+mkdir -p "$sw/Sources/x"
+printf '// swift-tools-version:5.9\n' >"$sw/Package.swift"
+printf '.build/\n' >"$sw/.gitignore"
+gitq() { git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -C "$@"; }
+if ! gitq "$sw" init -q -b main || ! gitq "$sw" add . || ! gitq "$sw" commit -q -m init; then
+    fail "swiftpm" "no working git in the guest: $(git --version 2>&1)"
+else
+    dc enable swiftpm >"$work/sw.log" 2>&1
+    dc swiftpm add "$sw" >>"$work/sw.log" 2>&1
+    code=$?
+    sw_target=$(readlink "$sw/.build")
+    sw_hash=${sw_target##*/}
+    if ((code == 0)) && [[ $sw_target == "$HOME/dev-cache/swiftpm/"* ]] &&
+        [[ -d $external/swiftpm/$sw_hash && -d $local_target/swiftpm/$sw_hash ]] &&
+        [[ -z $(gitq "$sw" status --porcelain) ]] &&
+        grep -q "<string>$sw/.git/worktrees</string>" "$HOME/Library/LaunchAgents/$label.plist"; then
+        pass "swiftpm add links .build onto the volume and keeps it out of git status"
+    else
+        fail "swiftpm add" "code $code, .build -> $sw_target: $(cat "$work/sw.log"); $(gitq "$sw" status --porcelain)"
+    fi
+    wt="$work/swwt"
+    gitq "$sw" worktree add -q --detach "$wt"
+    wt_linked() { [[ -L $wt/.build && -d $wt/.build ]]; }
+    if t=$(wait_for 90 wt_linked); then
+        if ((t <= 15)); then
+            pass "a new worktree is linked by the LaunchAgent within ${t}s (WatchPaths)"
+        else
+            pass "a new worktree is linked by the LaunchAgent within ${t}s (StartInterval; WatchPaths did not fire)"
+        fi
+    else
+        fail "new worktree linked" "$(ls -la "$wt"); $(tail -5 "$log_file")"
+    fi
+    detach
+    if wait_for 90 link_is "$local_target" >/dev/null && [[ -d $sw/.build && -d $wt/.build ]]; then
+        pass "linked .build folders resolve to the local folder after a detach"
+    else
+        fail "swiftpm after a detach" "link $(link); $(ls -la "$sw/.build" "$wt/.build" 2>&1)"
+    fi
+    attach "$work/main"
+    wait_for 150 link_is "$external" >/dev/null
+    dc disable swiftpm >>"$work/sw.log" 2>&1
+    code=$?
+    if ((code == 0)) && [[ ! -e $sw/.build && ! -L $sw/.build && ! -L $wt/.build ]] &&
+        ! grep -q 'dev-cache swiftpm' "$sw/.git/info/exclude" &&
+        [[ -d $external/swiftpm/$sw_hash ]] &&
+        ! grep -q "$sw/.git/worktrees" "$HOME/Library/LaunchAgents/$label.plist"; then
+        pass "disable swiftpm removes the links and the exclude lines, and keeps the folders"
+    else
+        fail "disable swiftpm" "code $code: $(tail -5 "$work/sw.log"); $(ls -la "$sw" "$wt")"
+    fi
 fi
 
 # rollback <label>: uninstall, then compare with the state before any test.

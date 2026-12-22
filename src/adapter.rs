@@ -6,7 +6,7 @@
 //! its `outcome` and `code`.
 //!
 //! `describe`, `grant-access`, `run`, `cancel`, the lifecycle commands
-//! (`setup`, `repair`, `uninstall`, `start` and `stop`, see [`lifecycle`])
+//! (`setup`, `repair`, `uninstall`, `start` and `stop`, in `adapter/lifecycle.rs`)
 //! and `status`, which is dev-cache's own: Agent Watch reads the state file
 //! ([`state`]) itself, and `status` only prints it. `describe` and `status`
 //! take no lock, run no program and never touch the volume;

@@ -144,6 +144,24 @@ pub fn is_stopped(fs: &dyn crate::fs::Fs, paths: &Paths) -> bool {
         && fs.symlink_metadata(&paths.agent_plist()).is_err()
 }
 
+/// Whether the link points at a volume.
+pub(crate) fn link_on_disk(ctx: &Ctx<'_>) -> bool {
+    ctx.fs
+        .read_link(&ctx.paths.link())
+        .is_ok_and(|t| t.starts_with(ctx.paths.volumes_dir()))
+}
+
+/// What to do before unplugging the disk, for a stopped service with the
+/// link on it: nothing moves it off.
+pub(crate) fn eject_note(ctx: &Ctx<'_>) -> Option<String> {
+    (stopped(ctx) && link_on_disk(ctx)).then(|| {
+        format!(
+            "~/dev-cache stays on the {} disk: run `dev-cache eject` before unplugging it",
+            ctx.paths.volume_name()
+        )
+    })
+}
+
 /// The program the stop record names; none when it cannot be read.
 fn stopped_program(ctx: &Ctx<'_>) -> Option<PathBuf> {
     let text = ctx.fs.read_to_string(&ctx.paths.service_stopped()).ok()?;

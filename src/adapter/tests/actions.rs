@@ -1172,3 +1172,37 @@ fn a_file_prune_local_cannot_remove_ends_it_failed_naming_how_many() {
     let action = last_action(&paths);
     assert_eq!(field(&action, "outcome"), Some("failed"));
 }
+
+#[test]
+fn switch_force_with_the_service_stopped_says_to_eject_before_unplugging() {
+    let advice = "~/dev-cache stays on the devcache disk: run `dev-cache eject` before \
+                  unplugging it";
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, external) = local_with_cargo(&paths, &sys);
+    sys.run_proc(7, 1, "/Users/me/.cargo/bin/cargo");
+    std::fs::write(paths.service_stopped(), "{\"program\":\"/a/dev-cache\"}").unwrap();
+    let _ = std::fs::remove_file(paths.agent_plist());
+    let ask = w.run_in(&SWITCH, &fs, &sys, &|_| ());
+    let token = field(result(&ask), "token").unwrap().to_owned();
+    // The caches are still on this Mac: nothing to eject.
+    assert!(!field(result(&ask), "text").unwrap().contains(advice));
+    let out = w.run_in(&confirmed_switch(&token), &fs, &sys, &|_| ());
+    assert_eq!(field(result(&out), "outcome"), Some("done"), "{out:?}");
+    assert_eq!(std::fs::read_link(paths.link()).unwrap(), external);
+    assert!(
+        field(result(&out), "text").unwrap().contains(advice),
+        "{out:?}"
+    );
+    let doc = state_doc(&paths);
+    let recorded = field(doc.get("last_action").unwrap(), "text").unwrap();
+    // First: the text is cut, and what it stopped can be long.
+    assert!(recorded.starts_with(advice), "{recorded}");
+    // Asked again, with nothing left to move.
+    let again = w.run_in(&SWITCH, &fs, &sys, &|_| ());
+    assert_eq!(field(result(&again), "outcome"), Some("done"), "{again:?}");
+    assert!(
+        field(result(&again), "text").unwrap().contains(advice),
+        "{again:?}"
+    );
+}

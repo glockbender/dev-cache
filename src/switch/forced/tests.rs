@@ -11,10 +11,12 @@ use crate::sys::{ProcInfo, Signal};
 use crate::testutil::{FakeSys, Steps, TableChange, TempDir, test_paths};
 
 struct World {
-    dir: TempDir,
+    _dir: TempDir,
     sys: FakeSys,
     paths: Paths,
     state: State,
+    /// Where the volume is mounted.
+    at: PathBuf,
 }
 
 impl World {
@@ -38,11 +40,13 @@ impl World {
                 },
             );
         }
+        let at = dir.path().join("vol");
         let w = Self {
-            dir,
+            _dir: dir,
             sys,
             paths,
             state,
+            at,
         };
         switch::apply(&w.ctx(), &w.state, Volume::Absent, Duration::ZERO).unwrap();
         std::fs::create_dir_all(w.mount()).unwrap();
@@ -56,8 +60,16 @@ impl World {
             exe: PathBuf::from("/x"),
         }
     }
+    /// [`World::new`], with the volume in the volumes folder, where it is
+    /// found on a Mac.
+    fn in_volumes() -> Self {
+        let mut w = Self::new();
+        w.at = w.paths.volumes_dir().join("devcache");
+        std::fs::create_dir_all(w.mount()).unwrap();
+        w
+    }
     fn mount(&self) -> PathBuf {
-        self.dir.path().join("vol")
+        self.at.clone()
     }
     fn ready(&self) -> Volume {
         Volume::Ready {
@@ -94,6 +106,12 @@ impl World {
             },
         ));
     }
+}
+
+/// The service stopped by `adapter stop`: its record, and no property list.
+fn stop_service(paths: &Paths) {
+    std::fs::create_dir_all(paths.state_dir()).unwrap();
+    std::fs::write(paths.service_stopped(), "{}").unwrap();
 }
 
 fn answering(answer: bool, asked: &Cell<usize>) -> impl Fn(&[Holding]) -> Result<bool> + '_ {
@@ -977,4 +995,37 @@ fn what_it_stops_is_recorded_once_the_first_signals_went_out() {
             .is_some_and(|p| !p.is_empty()),
         "{at_term}"
     );
+}
+
+#[test]
+fn with_the_service_stopped_it_says_to_eject_before_unplugging() {
+    let advice = "~/dev-cache stays on the devcache disk: run `dev-cache eject` before \
+                  unplugging it";
+    let said = |w: &World, s: &Switch| {
+        let doc = std::fs::read_to_string(w.paths.adapter_state_file()).unwrap_or_default();
+        (s.lines().iter().any(|l| l == advice), doc.contains(advice))
+    };
+    // A running service moves the link itself when the disk goes.
+    let w = World::in_volumes();
+    let s = w.force(&never).unwrap();
+    assert_eq!(s.outcome, Outcome::Flipped);
+    assert_eq!(said(&w, &s), (false, false), "{:?}", s.lines());
+    // Stopped, nothing does: said for the move, and in Agent Watch's file.
+    let w = World::in_volumes();
+    w.state.save(&RealFs, &w.paths).unwrap();
+    stop_service(&w.paths);
+    let s = w.force(&never).unwrap();
+    assert_eq!(s.outcome, Outcome::Flipped);
+    assert_eq!(said(&w, &s), (true, true), "{:?}", s.lines());
+    // Again, with the link there already.
+    let s = w.force(&never).unwrap();
+    assert_eq!(s.outcome, Outcome::Unchanged);
+    assert!(said(&w, &s).0, "{:?}", s.lines());
+    // Refused, the link is on this Mac: nothing to eject.
+    let w = World::in_volumes();
+    stop_service(&w.paths);
+    w.cargo_building();
+    let s = w.force(&answering(false, &Cell::new(0))).unwrap();
+    assert!(matches!(s.outcome, Outcome::Deferred(_)));
+    assert!(!said(&w, &s).0, "{:?}", s.lines());
 }

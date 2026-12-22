@@ -328,7 +328,7 @@ fn stop(ctx: &Ctx<'_>) -> Ran {
             } else {
                 "The service was stopped already".to_owned()
             };
-            if let Some(note) = eject_note(ctx) {
+            if let Some(note) = agent::eject_note(ctx) {
                 let _ = write!(text, "; {note}");
             }
             // Only the service sets them at login (`launchctl setenv`).
@@ -371,29 +371,11 @@ fn start(ctx: &Ctx<'_>) -> Ran {
     ran
 }
 
-/// Whether the link points at a volume.
-fn link_on_disk(ctx: &Ctx<'_>) -> bool {
-    ctx.fs
-        .read_link(&ctx.paths.link())
-        .is_ok_and(|t| t.starts_with(ctx.paths.volumes_dir()))
-}
-
-/// For a stopped service with the link on the disk: nothing moves it off.
-fn eject_note(ctx: &Ctx<'_>) -> Option<String> {
-    link_on_disk(ctx).then(|| {
-        format!(
-            "~/dev-cache stays on the {} disk: run `dev-cache eject` before unplugging it",
-            ctx.paths.volume_name()
-        )
-    })
-}
-
 /// `ran` of a `setup` or `repair` that may have moved the link, then the
 /// eject note of a stopped service: done, cancelled or failed alike.
 fn with_eject_note(ctx: &Ctx<'_>, mut ran: Ran) -> Ran {
     if matches!(ran.0, End::Done | End::Cancelled | End::Failed)
-        && agent::stopped(ctx)
-        && let Some(note) = eject_note(ctx)
+        && let Some(note) = agent::eject_note(ctx)
     {
         let _ = write!(ran.1, "; {note}");
     }
@@ -813,7 +795,9 @@ fn finished_text(ctx: &Ctx<'_>, answers: &Answers, gate: &Gate, found: &Volume) 
                  allowed{then}"
             )
         }
-        Volume::Ready { .. } if link_on_disk(ctx) => format!("Set up: {caches} on the {name} disk"),
+        Volume::Ready { .. } if agent::link_on_disk(ctx) => {
+            format!("Set up: {caches} on the {name} disk")
+        }
         // The switch waits: a build runs, or a recovery is owed.
         Volume::Ready { .. } => {
             let then = if agent::stopped(ctx) {
@@ -836,7 +820,7 @@ fn finished_text(ctx: &Ctx<'_>, answers: &Answers, gate: &Gate, found: &Volume) 
             format!("Set up: {caches} on the {name} disk")
         }
         // Rejected, and the link left where it was (`denied`, `hung`).
-        rejected if link_on_disk(ctx) => {
+        rejected if agent::link_on_disk(ctx) => {
             format!(
                 "Set up: {caches} on the {name} disk; {}",
                 rejected.describe()

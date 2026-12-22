@@ -664,48 +664,159 @@ fn a_setup_cancelled_between_its_steps_leaves_what_repair_finishes() {
     assert!(cancelled >= 5, "{cancelled}");
 }
 
+/// [`FailFs`] that sees the volume at its path as a mount point.
+struct FailMounted(std::rc::Rc<Steps>, PathBuf);
+
+impl Fs for FailMounted {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        FailFs(self.0.clone()).create_dir_all(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        FailFs(self.0.clone()).write_atomic(path, data)
+    }
+    fn replace_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        FailFs(self.0.clone()).replace_symlink(target, link)
+    }
+    fn create_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        FailFs(self.0.clone()).create_symlink(target, link)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        FailFs(self.0.clone()).remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        FailFs(self.0.clone()).remove_dir_all(path)
+    }
+    fn symlink_metadata(&self, path: &Path) -> io::Result<std::fs::Metadata> {
+        Mounted(self.1.clone()).symlink_metadata(path)
+    }
+}
+
+/// `setup` with the answers in `file`, confirming what it asks.
+fn setup_confirmed(w: &World, file: &str, fs: &dyn Fs, sys: &dyn Sys) -> Output {
+    let out = w.run(&["setup", "--answers", file], fs, sys);
+    if ended(&out).1 != "needs_confirmation" {
+        return out;
+    }
+    let token = field(result(&out), "token").unwrap().to_owned();
+    w.run(&["setup", "--answers", file, "--confirm", &token], fs, sys)
+}
+
 #[test]
-fn a_setup_that_fails_at_any_step_says_so_and_ends_done_when_run_again() {
-    let mut failed = 0;
-    let mut early = 0;
-    for at in 0..200 {
+fn a_setup_that_fails_at_any_step_is_finished_by_repair_once_it_saved() {
+    let (mut repaired, mut unsaved) = (0, 0);
+    for at in 0..400 {
         let w = World::new();
-        // Every changing step, of the files and of the system.
-        let steps = Steps::failing_at(at);
-        let fs = FailFs(steps.clone());
+        // Every changing step, of the files and of the system, of a first
+        // setup that marks the disk.
+        let steps = Steps::none();
         let sys = FakeSys::new(w.paths().home(), steps.clone());
-        let out = w.setup(&["go-build", "uv", "go-mod"], &fs, &sys);
+        let mount = w.mount(&sys, false).0;
+        let fs = FailMounted(steps.clone(), mount.clone());
+        w.access("granted");
+        let file = w.answers(&["go-build", "uv", "go-mod"], None);
+        let out = w.run(&["setup", "--answers", &file], &fs, &sys);
+        let token = field(result(&out), "token").unwrap().to_owned();
+        steps.reset(Some(at));
+        let out = w.run(
+            &["setup", "--answers", &file, "--confirm", &token],
+            &fs,
+            &sys,
+        );
         if steps.count() <= at {
             assert_eq!(ended(&out), DONE, "{at}: {:?}", out.lines);
-            break;
-        }
-        if ended(&out) != DONE {
-            failed += 1;
-            assert_eq!(ended(&out), (1, "failed", None), "{at}: {:?}", out.lines);
-            // Before the caches are recorded, Repair would set up none.
-            if w.state().is_some_and(|s| s.tools.is_empty()) {
-                early += 1;
-                assert!(text(&out).ends_with("set up again"), "{at}: {}", text(&out));
-            }
-            if w.paths().adapter_state_file().exists() && w.state().is_some() {
-                let last = at_doc(&w);
-                if field(&last, "id") == Some("setup") {
-                    assert_ne!(field(&last, "outcome"), Some("done"), "{at}");
-                }
-            }
+            assert!(repaired >= 10 && unsaved >= 1, "{repaired}, {unsaved}");
+            return;
         }
         steps.reset(None);
-        let out = w.setup(&["go-build", "uv", "go-mod"], &fs, &sys);
-        assert_eq!(ended(&out), DONE, "{at}: {:?}", out.lines);
+        if ended(&out) == DONE {
+            continue;
+        }
+        assert_eq!(ended(&out), (1, "failed", None), "{at}: {:?}", out.lines);
+        if w.state().is_none() {
+            // Nothing saved: Repair has nothing to finish, a setup does.
+            unsaved += 1;
+            assert!(text(&out).ends_with("set up again"), "{at}: {}", text(&out));
+            let out = w.run(&["repair"], &fs, &sys);
+            assert_eq!(ended(&out).2, Some("not_set_up"), "{at}: {:?}", out.lines);
+            let out = setup_confirmed(&w, &file, &fs, &sys);
+            assert_eq!(ended(&out), DONE, "{at}: {:?}", out.lines);
+        } else {
+            repaired += 1;
+            // Agent Watch offers Repair: for the setup, or for a service
+            // whose list was written and not loaded.
+            let doc = w.doc();
+            assert!(
+                field(&doc, "setup") == Some("partial")
+                    || field(&doc, "repair_reason").is_some_and(|r| r.contains("not loaded")),
+                "{at}: {doc:?}"
+            );
+            assert_ne!(field(&at_doc(&w), "outcome"), Some("done"), "{at}");
+            let out = w.run(&["repair"], &fs, &sys);
+            assert_eq!(ended(&out), DONE, "{at}: {:?}", out.lines);
+        }
+        // As a setup that ran through leaves it.
         let state = w.state().unwrap();
+        assert_eq!(state.volume_uuid.as_deref(), Some("U"), "{at}");
+        let marker = std::fs::read_to_string(mount.join(paths::MARKER_NAME)).unwrap();
+        assert!(marker.contains('U'), "{at}");
+        assert_eq!(
+            std::fs::read_link(w.paths().link()).unwrap(),
+            Paths::external_target(&mount),
+            "{at}"
+        );
         assert_eq!(state.tools.len(), 3, "{at}");
         assert!(
             state.tools.values().all(|r| r.status == Status::Enabled),
             "{at}"
         );
+        assert!(w.paths().agent_plist().exists() && sys.loaded.get(), "{at}");
         assert_eq!(field(&w.doc(), "setup"), Some("done"), "{at}");
     }
-    assert!(failed >= 10 && early >= 1, "{failed} failed, {early} early");
+    panic!("setup took more than 400 steps");
+}
+
+#[test]
+fn setup_records_the_uuid_of_the_disk_it_marks_and_forgets_another_volume_s() {
+    let w = World::new();
+    let sys = w.sys();
+    let fs = w.mount(&sys, true);
+    w.access("granted");
+    let uuid = || w.state().unwrap().volume_uuid;
+    assert_eq!(ended(&w.setup(&["go-build"], &fs, &sys)), DONE);
+    assert_eq!(uuid().as_deref(), Some("U"));
+    // Reformatted under the same name: no marker, another UUID. The disk
+    // marked now is the volume; the old UUID would make it foreign.
+    std::fs::remove_file(fs.0.join(paths::MARKER_NAME)).unwrap();
+    sys.uuids.borrow_mut().insert(fs.0.clone(), "V".to_owned());
+    let file = w.answers(&["go-build"], None);
+    let out = setup_confirmed(&w, &file, &fs, &sys);
+    assert_eq!(ended(&out), DONE, "{:?}", out.lines);
+    assert_eq!(uuid().as_deref(), Some("V"));
+    assert_eq!(
+        std::fs::read_link(w.paths().link()).unwrap(),
+        Paths::external_target(&fs.0)
+    );
+    // Another volume answered: the UUID recorded was the old one's.
+    let other = w.paths().volumes_dir().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(
+        other.join(paths::MARKER_NAME),
+        crate::volume::marker_text("W"),
+    )
+    .unwrap();
+    sys.uuids.borrow_mut().insert(other.clone(), "W".to_owned());
+    let file = w.answers(&["go-build"], Some("other"));
+    let out = setup_confirmed(&w, &file, &Mounted(other.clone()), &sys);
+    assert_eq!(ended(&out), DONE, "{:?}", out.lines);
+    let state = w.state().unwrap();
+    assert_eq!(
+        (state.volume_name.as_str(), state.volume_uuid.as_deref()),
+        ("other", Some("W"))
+    );
+    assert_eq!(
+        std::fs::read_link(w.paths().link()).unwrap(),
+        Paths::external_target(&other)
+    );
 }
 
 fn at_doc(w: &World) -> Json {

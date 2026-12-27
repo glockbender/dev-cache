@@ -14,6 +14,7 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::{BufRead as _, BufReader};
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -684,7 +685,7 @@ fn an_eject_during_a_recovery_unmounts_the_volume_and_leaves_the_recovery_owed()
         w.sandbox.join("pause-in-recovery"),
         w.sandbox.join("paused-in-recovery"),
     );
-    fs::write(&pause, "4").unwrap();
+    fs::write(&pause, "300").unwrap();
     let agent = w
         .command(env!("CARGO_BIN_EXE_dev-cache"))
         .args(["--json", "agent"])
@@ -699,14 +700,23 @@ fn an_eject_during_a_recovery_unmounts_the_volume_and_leaves_the_recovery_owed()
     let status = w.ok(&["status"]);
     assert_eq!(s(&status, &["recovering", "step"]), "clean");
 
-    let out = w
+    let mut eject = w
         .command(env!("CARGO_BIN_EXE_dev-cache"))
         .arg("eject")
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-    let told = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(out.status.success(), "{told}");
-    assert!(told.contains("Eject stops that"), "{told}");
+    // The recovery goes on once the eject told whom it waits for.
+    let mut lines = BufReader::new(eject.stderr.take().unwrap()).lines();
+    let told = lines
+        .by_ref()
+        .map(Result::unwrap)
+        .any(|line| line.contains("Eject stops that"));
+    fs::write(w.sandbox.join("release-in-recovery"), "").unwrap();
+    let rest: Vec<String> = lines.map(Result::unwrap).collect();
+    assert!(told, "{rest:?}");
+    assert!(eject.wait().unwrap().success(), "{rest:?}");
     let agent = agent.wait_with_output().unwrap();
     assert!(agent.status.success());
     let ran = Json::parse(&String::from_utf8_lossy(&agent.stdout)).unwrap();

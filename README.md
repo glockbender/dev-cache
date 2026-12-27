@@ -41,7 +41,8 @@ That check can take many minutes on a disk with millions of files. A
 notification says when it starts, and `dev-cache status` and `dev-cache
 doctor` say how far it is and, once it ran to its end before, about how long
 is left. You need not wait for it to unplug the disk: `dev-cache eject` stops
-it and unmounts, and it starts again when the disk is attached next. Only its
+it and unmounts, and it starts again when the disk is attached next (within
+about a minute if the eject did not go through). Only its
 first step, in which macOS checks the disk for damage, cannot be stopped
 halfway: eject then says so and waits for that step, up to 15 minutes. When
 eject gives up because another dev-cache command runs, it names the command

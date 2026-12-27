@@ -268,6 +268,9 @@ fn eject(ctx: &Ctx<'_>, claimed: Option<&Claimed>, progress: &dyn Fn(&Json)) -> 
         Err(ran) => return ran,
     };
     let ctx = &ctx;
+    if let Some(c) = claimed {
+        recovering::answered(ctx, c.expires_at);
+    }
     let refused = preflight(ctx, true);
     if ctx.sys.cancelled() {
         // A cancel records `cancelled`, but only from the service's own
@@ -428,7 +431,7 @@ fn ask_queued(ctx: &Ctx<'_>, progress: &dyn Fn(&Json)) -> Ran {
 /// shows.
 fn needs_confirmation(ctx: &Ctx<'_>, state: &State, holders: &[Holding]) -> Ran {
     let name = &state.volume_name;
-    confirmation(ctx, "eject-force", holders, |stopped, left| {
+    let ran = confirmation(ctx, "eject-force", holders, |stopped, left| {
         match (stopped, left) {
             (0, 0) => format!("Eject the {name} disk? Nothing holds it now."),
             (n, 0) => format!("Eject the {name} disk, stopping {}?", count(n)),
@@ -443,7 +446,11 @@ fn needs_confirmation(ctx: &Ctx<'_>, state: &State, holders: &[Holding]) -> Ran 
                 count(m)
             ),
         }
-    })
+    });
+    if let End::Confirm { expires_at, .. } = &ran.0 {
+        recovering::hold_until(ctx, *expires_at);
+    }
+    ran
 }
 
 /// `needs_confirmation` for `holders`, with a token for `command` covering

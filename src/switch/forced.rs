@@ -352,6 +352,7 @@ pub(crate) fn locked<T>(
         Ok(s) => ("refused", lines(s)),
         Err(e) => {
             let outcome = match met {
+                Met::Nothing if e.is_for_eject() => "cancelled",
                 Met::Nothing => "failed",
                 Met::Cancel => "cancelled",
                 Met::NoDisk => "refused",

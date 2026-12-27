@@ -411,7 +411,7 @@ const LOOK: Duration = Duration::from_secs(1);
 /// Who else uses the lock, as an eject tells it: what runs, for how long.
 fn in_the_way(holder: Option<&Holder>, now: i64) -> String {
     let Some(h) = holder else {
-        return "another program that holds dev-cache's lock, ~/.dev-cache.lock,".to_owned();
+        return "another program (dev-cache cannot tell which)".to_owned();
     };
     let what = if h.is_service() {
         "dev-cache's own background run".to_owned()
@@ -447,22 +447,57 @@ fn gave_up(ctx: &Ctx<'_>, holder: Option<&Holder>, r: Option<recovering::Recover
         ),
         None => "Let it finish, then run `dev-cache eject` again".to_owned(),
     };
-    // Where the link says the volume is: another disk of the same name
-    // moves its mount point.
-    let mount = switch::current_link(ctx)
+    let mut text = format!(
+        "not ejected: {} is using dev-cache, and eject has to wait for it. Do not unplug the disk \
+         yet. {stop}",
+        in_the_way(holder, now)
+    );
+    // Not under a disk check, which may go on though `ps` cannot tell who
+    // runs it.
+    let mount = mount_in_use(ctx).filter(|_| holder.is_some() || !recovering::may_check(ctx));
+    if let Some(mount) = mount {
+        let _ = write!(
+            text,
+            ". If you cannot wait, `diskutil unmount force '{}'` takes the disk away at once: \
+             builds running now may fail and have to be run again, a tart virtual machine running \
+             from the disk stops as at a power cut, and dev-cache checks the disk when it is \
+             attached next",
+            mount.display()
+        );
+    }
+    text
+}
+
+/// Where the volume is mounted, without a look at it, which could hang:
+/// where the link says, or the one folder in `/Volumes` of its name. With
+/// two (`devcache` and `devcache 1`), only a look would tell.
+fn mount_in_use(ctx: &Ctx<'_>) -> Option<PathBuf> {
+    if let Some(mount) = switch::current_link(ctx)
         .ok()
         .flatten()
         .and_then(|link| ctx.paths.mount_of(&link))
-        .unwrap_or_else(|| ctx.paths.volumes_dir().join(name));
-    format!(
-        "not ejected: {} is using dev-cache, and eject has to wait for it. Do not unplug the \
-         disk yet. {stop}. If you cannot wait, `diskutil unmount force '{}'` takes the disk away \
-         at once: builds running now may fail and have to be run again, a tart virtual machine \
-         running from the disk stops as at a power cut, and dev-cache checks the disk when it is \
-         attached next",
-        in_the_way(holder, now),
-        mount.display()
-    )
+    {
+        return Some(mount);
+    }
+    let name = ctx.paths.volume_name();
+    let mut named = ctx
+        .fs
+        .read_dir(ctx.paths.volumes_dir())
+        .ok()?
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|f| f.to_str())
+                .and_then(|f| f.strip_prefix(name))
+                .is_some_and(|rest| {
+                    rest.is_empty()
+                        || rest
+                            .strip_prefix(' ')
+                            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+                })
+        });
+    let mount = named.next()?;
+    named.next().is_none().then_some(mount)
 }
 
 /// Takes the lock for an eject. A recovery that holds it is asked to make
@@ -2994,10 +3029,10 @@ mod tests {
             let w = World::new();
             let flag = owed(&w);
             let lock = held_by_another(&w, &["agent"], Some(step));
-            let wanted = w.paths.eject_wanted_file();
+            let wanted = w.paths.eject_wanted_dir();
             *w.sys.on_sleep.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(move |_| {
                 // Asked, and answered.
-                assert!(wanted.exists());
+                assert_eq!(std::fs::read_dir(&wanted).unwrap().count(), 1);
                 drop(lock);
             })));
             let said = std::cell::RefCell::new(Vec::new());
@@ -3015,7 +3050,12 @@ mod tests {
             let e = run(&ctx, Duration::ZERO, None, &say).unwrap();
             assert!(e.succeeded(), "{e:?}");
             assert!(flag.exists(), "the next attach recovers it");
-            assert!(!w.paths.eject_wanted_file().exists());
+            assert_eq!(
+                std::fs::read_dir(w.paths.eject_wanted_dir())
+                    .unwrap()
+                    .count(),
+                0
+            );
             let said = said.into_inner();
             assert_eq!(said.len(), 1, "{said:?}");
             assert!(said[0].contains(says), "{said:?}");
@@ -3050,7 +3090,12 @@ mod tests {
                 waited >= waits && waited < waits + 3 * MIN / 2,
                 "{waited:?}"
             );
-            assert!(!w.paths.eject_wanted_file().exists());
+            assert_eq!(
+                std::fs::read_dir(w.paths.eject_wanted_dir())
+                    .unwrap()
+                    .count(),
+                0
+            );
         }
     }
 
@@ -3081,6 +3126,20 @@ mod tests {
         std::fs::remove_file(w.paths.lock_holder_file()).unwrap();
         let e = run(&w.ctx(), Duration::ZERO, None, &|_| {}).unwrap_err();
         assert!(e.message().contains("another program"), "{e}");
+        assert!(e.message().contains(&force), "{e}");
+        // Nor under a check it cannot make sure of.
+        std::fs::write(
+            w.paths.recovery_file(),
+            r#"{"pid":77,"since":1,"step":"check","step_since":1}"#,
+        )
+        .unwrap();
+        let e = run(&w.ctx(), Duration::ZERO, None, &|_| {}).unwrap_err();
+        assert!(!e.message().contains("diskutil"), "{e}");
+        std::fs::remove_file(w.paths.recovery_file()).unwrap();
+        // Nor when it may name another disk.
+        std::fs::create_dir_all(w.paths.volumes_dir().join("devcache 1")).unwrap();
+        let e = run(&w.ctx(), Duration::ZERO, None, &|_| {}).unwrap_err();
+        assert!(!e.message().contains("diskutil"), "{e}");
         drop(lock);
     }
 

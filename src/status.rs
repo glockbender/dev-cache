@@ -288,8 +288,10 @@ impl Status {
         }
         if let Some((_, text)) = &self.recovering {
             lines.push(text.clone());
+        } else {
+            // Under its check the volume is unmounted: "not attached".
+            lines.push(format!("volume: {}", self.volume.describe()));
         }
-        lines.push(format!("volume: {}", self.volume.describe()));
         if let Some(a) = &self.access {
             lines.push(format!("disk access: {}", a.text));
         }
@@ -310,7 +312,7 @@ impl Status {
         if let Some(c) = &self.cleared {
             lines.push(c.line(&waits));
         }
-        if let (Some(dirty), None) = (self.dirty, cleared_here) {
+        if let (Some(dirty), None, None) = (self.dirty, cleared_here, &self.recovering) {
             lines.push(format!(
                 "dirty flag: {}",
                 match (dirty, self.reattached) {

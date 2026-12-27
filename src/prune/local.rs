@@ -25,7 +25,7 @@ use crate::paths::Paths;
 use crate::state::State;
 use crate::switch::{self, describe_procs, procs_json};
 use crate::sys::Proc;
-use crate::tools::TOOLS;
+use crate::tools::{self, TOOLS};
 use crate::volume::{self, Volume};
 use crate::watch;
 
@@ -497,8 +497,9 @@ struct Units {
 /// whole cache or workspace.
 fn units(tool: &str) -> Units {
     match tool {
-        // <2 hex>/<entry>: one cached output.
-        "go-build" => Units {
+        // <2 hex>/<entry>: one cached output, or go-build<number>/<b001...>:
+        // one package's work folder.
+        "go-build" | tools::GO_TMP => Units {
             depth: 2,
             at: false,
         },

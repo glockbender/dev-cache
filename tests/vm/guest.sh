@@ -157,6 +157,31 @@ func main() {
 	}
 }
 EOF
+# A test that says it runs, then waits for the stop file.
+mkdir -p "$work/waits"
+printf 'module example.com/waits\n\ngo 1.21\n' >"$work/waits/go.mod"
+cat >"$work/waits/waits_test.go" <<EOF
+package waits
+
+import (
+	"os"
+	"testing"
+	"time"
+)
+
+func TestWaits(t *testing.T) {
+	if err := os.WriteFile("$work/test-runs", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3000; i++ {
+		if _, err := os.Stat("$work/stop-test"); err == nil {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatal("never stopped")
+}
+EOF
 # Linking a real binary needs a C linker the VM lacks, so a copy of sleep
 # named cargo stands in for a long Cargo build.
 mkdir -p "$work/fake"
@@ -365,6 +390,59 @@ else
     fail "the switch waits for a Cargo build" "flipped while cargo ran: $(link)"
     kill "$fake_cargo"
     wait "$fake_cargo" 2>/dev/null
+fi
+
+# 3c. go-tmp: a `go test` running while the link moves onto the volume ends
+#     well, through the bridge to its work folder; one that runs from the
+#     volume holds a plain eject. A missing folder comes back with the next
+#     agent run. The tool is disabled again for the scenarios below.
+start_test() { # start_test: sets $gotest once its test runs
+    rm -f "$work/test-runs" "$work/stop-test"
+    (cd "$work/waits" && exec go test -count=1 .) >"$work/gotest.log" 2>&1 &
+    gotest=$!
+    wait_for 60 test -e "$work/test-runs" >/dev/null
+}
+name="a go test runs on across the switch, in its bridged work folder"
+if dc enable go-tmp >"$work/gotmp.log" 2>&1 && [[ $(go env GOTMPDIR) == "$HOME/dev-cache/go-tmp" ]]; then
+    detach
+    wait_for 90 link_is "$local_target" >/dev/null
+    start_test
+    folder=$(basename "$(find "$local_target/go-tmp" -maxdepth 1 -name 'go-build*' | head -1)")
+    attach "$work/main"
+    t=$(wait_for 120 link_is "$external")
+    bridge=$(readlink "$external/go-tmp/$folder")
+    alive=$(kill -0 "$gotest" 2>/dev/null && echo yes)
+    touch "$work/stop-test"
+    wait "$gotest"
+    code=$?
+    if [[ -n $t && $alive == yes && $bridge == "$local_target/go-tmp/$folder" ]] && ((code == 0)); then
+        pass "$name (${t}s)"
+    else
+        fail "$name" "link $(link), alive ${alive:-no}, bridge ${bridge:-none} for ${folder:-no folder}, exit $code: $(cat "$work/gotest.log")"
+    fi
+    name="a go test run from the volume holds a plain eject"
+    start_test
+    out=$(dc eject --timeout 2 2>&1)
+    code=$?
+    touch "$work/stop-test"
+    wait "$gotest"
+    test_code=$?
+    if ((code == 1)) && [[ $out == *"waits.test"* ]] && link_is "$external" && ((test_code == 0)); then
+        pass "$name"
+    else
+        fail "$name" "eject exit $code, test exit $test_code, link $(link): $out; $(cat "$work/gotest.log")"
+    fi
+    name="the agent makes a missing go-tmp again"
+    rm -rf "$external/go-tmp" "$local_target/go-tmp"
+    if wait_for 90 test -d "$external/go-tmp" >/dev/null && [[ -d $local_target/go-tmp ]]; then
+        pass "$name"
+    else
+        fail "$name" "$(ls -d "$external/go-tmp" "$local_target/go-tmp" 2>&1)"
+    fi
+    dc disable go-tmp >/dev/null 2>&1
+    rm -f "$work/test-runs" "$work/stop-test"
+else
+    fail "enable go-tmp" "$(cat "$work/gotmp.log")"
 fi
 
 # 4. Forced detach during a Go build, then recovery on reattach. The detach

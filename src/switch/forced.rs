@@ -27,6 +27,7 @@ use crate::lock;
 use crate::paths::Paths;
 use crate::state::State;
 use crate::sys::{Hold, Holder, Holders, Proc, ProcInfo};
+use crate::tools;
 use crate::volume::{self, Volume};
 
 /// The command, as logs and lines name it.
@@ -172,8 +173,11 @@ impl Forced {
 /// When not set up, the lock is held too long, the volume is not attached,
 /// marked and answering, or a step fails.
 pub fn run(ctx: &Ctx<'_>, confirm: Confirm<'_>) -> Result<Switch> {
-    let state = ctx.require_state()?;
+    ctx.require_state()?;
     let _lock = lock::acquire(&ctx.paths, ctx.sys, LOCK_TIMEOUT)?;
+    // Read again: an `enable` that held the lock may have added a tool whose
+    // folder must be there before the link moves.
+    let state = ctx.require_state()?;
     match reach(ctx, &state, By::Terminal) {
         // Left and recorded as by the plain switch: builds wait on it, and
         // the next run must find the probe.
@@ -635,7 +639,10 @@ fn refuse(ctx: &Ctx<'_>, result: &mut Switch, mut procs: Vec<Proc>, recovering: 
 /// When `lsof` fails.
 fn writing_in(ctx: &Ctx<'_>, mount: &Path) -> Result<Holders> {
     let folder = Paths::external_target(mount);
-    let open = ctx.sys.open_files_under(&[], &[], &[&folder])?;
+    // No recovery touches Go's work folders (see `switch::busy`).
+    let open = ctx
+        .sys
+        .open_files_under(&[], &[&folder.join(tools::GO_TMP)], &[&folder])?;
     Ok(Holders {
         list: open
             .into_iter()

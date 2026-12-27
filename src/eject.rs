@@ -411,8 +411,11 @@ fn refused(mount: &Path, open: &[Proc]) -> String {
 /// # Errors
 /// When the volume is not attached and marked, or unmounting fails.
 pub fn run(ctx: &Ctx<'_>, timeout: Duration, force: Option<Confirm<'_>>) -> Result<Eject> {
-    let state = ctx.require_state()?;
+    ctx.require_state()?;
     let lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
+    // Read again: an `enable` that held the lock may have added a tool whose
+    // folder must be there before the link moves.
+    let state = ctx.require_state()?;
     locked(ctx, &state, &lock, timeout, force, None, |result, _| {
         (result, Record::Outcome)
     })
@@ -821,7 +824,10 @@ fn point_back(
             switch::Looked::Clear(ran) => ran,
         }
     };
-    switch::flip(ctx, &external).map_err(not_back)?;
+    // Go fails every command while its work folder's parent is missing, and
+    // the runs that started on the local folder meanwhile go on.
+    switch::ensure_target(ctx, &external, state).map_err(not_back)?;
+    crate::gotmp::flip_bridged(ctx, state, &external).map_err(not_back)?;
     if crossing.is_empty() {
         return Ok(Left::Volume(None));
     }
@@ -2518,6 +2524,35 @@ mod tests {
         assert_eq!(w.link(), Some(w.paths.local_target()));
         assert!(switch::dirty_flag(&w.mount()).exists());
         assert!(Events::load(&RealFs, &w.paths).crossed.is_none());
+    }
+
+    #[test]
+    fn pointing_back_makes_go_tmp_again_and_keeps_the_runs_started_meanwhile() {
+        let w = World::with_tools(&["go-tmp"]);
+        w.attach();
+        let external = w.mount().join("dev-cache/go-tmp");
+        let local = w.paths.local_target().join("go-tmp");
+        std::fs::remove_dir(&external).unwrap();
+        std::fs::remove_dir(&local).unwrap();
+        // The test's program holds the volume; another command starts on
+        // the local folder while eject waits for it.
+        w.sys.mapped.borrow_mut().push((
+            w.mount().join("dev-cache/go-tmp/go-build1/b001/x.test"),
+            proc(3, "x.test"),
+        ));
+        let started = local.join("go-build2");
+        let made = started.clone();
+        *w.sys.on_sleep.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(move |_| {
+            // Not `create_dir_all`: eject made the folder before the move.
+            std::fs::create_dir(made).unwrap();
+        })));
+        let e = eject_mount(&w.ctx(), &w.state, &w.mount(), "U", Duration::from_secs(3)).unwrap();
+        assert!(matches!(&e, Eject::Refused(_, open, Left::Volume(_), _) if open[0].pid == 3));
+        assert_eq!(w.link(), Some(w.mount().join("dev-cache")));
+        assert_eq!(
+            std::fs::read_link(external.join("go-build2")).unwrap(),
+            started
+        );
     }
 
     #[test]

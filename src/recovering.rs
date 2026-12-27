@@ -285,6 +285,20 @@ fn write(ctx: &Ctx<'_>, file: &Path, text: &str) {
     }
 }
 
+/// The recovery this process ran is over: the hang watcher took the process
+/// over, still with the lock.
+pub(crate) fn taken_over(ctx: &Ctx<'_>) {
+    let file = ctx.paths.recovery_file();
+    let Some(Json::Obj(mut pairs)) = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|text| Json::parse(&text).ok())
+    else {
+        return;
+    };
+    pairs.retain(|(key, _)| key.starts_with("last_"));
+    write(ctx, &file, &Json::Obj(pairs).to_line());
+}
+
 /// Removes what is kept of recoveries, for `uninstall`.
 pub(crate) fn remove(ctx: &Ctx<'_>) {
     let _ = std::fs::remove_file(ctx.paths.recovery_file());

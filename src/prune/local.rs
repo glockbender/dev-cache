@@ -42,9 +42,6 @@ pub struct Size {
     pub freed: Option<u64>,
 }
 
-/// Asks whether to delete what the listed folders hold.
-pub type Ask<'a> = &'a dyn Fn(&[Size]) -> Result<bool>;
-
 /// The tool whose folder is never emptied, and its process.
 pub(super) const VMS: &str = "tart";
 
@@ -133,6 +130,8 @@ impl Cleared {
             "dry_run"
         } else if self.declined {
             "declined"
+        } else if self.stopped.is_some() {
+            "stopped"
         } else {
             "pruned"
         };
@@ -263,30 +262,20 @@ fn int(bytes: u64) -> i64 {
     i64::try_from(bytes).unwrap_or(i64::MAX)
 }
 
-/// Empties the local folder's tool folders once `ask` agrees, under the
-/// lock taken after the answer; `probe` looks for the volume.
+/// Empties the local folder's tool folders `agreed` to, with the link at `on`
+/// then as now, on the volume `probe` finds.
 ///
 /// # Errors
 /// When the lock is held too long, the link does not point to an attached,
 /// marked and answering volume, or the folder cannot be read. Refusals and
 /// what could not be deleted are in the report.
-pub fn prune(
+pub(super) fn agreed_to(
     ctx: &Ctx<'_>,
     state: &State,
     probe: &dyn Fn() -> Volume,
-    dry_run: bool,
-    ask: Ask<'_>,
+    on: &Path,
+    agreed: &[&str],
 ) -> Result<Cleared> {
-    let on = on_volume(ctx, &probe())?;
-    let mut local = measured(ctx, state, dry_run)?;
-    if local.refused() || dry_run {
-        return Ok(local);
-    }
-    // Asked before the lock: a question left open holds up no switch.
-    if !ask(&local.sizes)? {
-        local.declined = true;
-        return Ok(local);
-    }
     let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
     // Under the lock, all again. The disk may have gone while the person
     // read the list: with the link leading nowhere, the local folder is the
@@ -294,8 +283,7 @@ pub fn prune(
     if on_volume(ctx, &probe())? != on {
         return Err(not("the volume changed meanwhile"));
     }
-    let agreed: Vec<&str> = local.sizes.iter().map(|s| s.tool).collect();
-    locked(ctx, state, &agreed)
+    locked(ctx, state, agreed)
 }
 
 /// Each tool folder's size, and what keeps them from being deleted, as

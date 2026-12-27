@@ -1883,3 +1883,44 @@ fn a_link_that_cannot_be_taken_back_reports_both_reasons() {
     assert_eq!(e.exit_code(), 2, "the check's error stays first");
     assert!(fs::symlink_metadata(pkg_build(&package)).is_ok());
 }
+
+/// While a prune waits for the lock, a build may end or a package come back.
+#[test]
+fn prune_looks_again_under_the_lock_at_a_folder_and_its_package() {
+    let w = World::new();
+    let built = w.package("built");
+    let back = w.package("back");
+    for p in [&built, &back] {
+        link_one(&w.ctx(), p).unwrap();
+        let file = w.folder(p).join("debug/a.o");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "x").unwrap();
+    }
+    w.sys
+        .now
+        .set(SystemTime::now() + Duration::from_hours(24 * 40));
+    Registry {
+        packages: vec![built.clone(), back.clone()],
+        ..Default::default()
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    fs::rename(&back, w.dir.path().join("away")).unwrap();
+    let roots = [w.paths.local_target().join(TOOL)];
+    let mut p = Prune::new(Ages::same(30), false);
+    prune_swiftpm(&w.ctx(), &roots, &mut p, &|folder| {
+        if folder == w.folder(&built) {
+            let now = w.sys.now.get();
+            File::create(folder.join("debug/b.o"))
+                .and_then(|f| f.set_modified(now))
+                .unwrap();
+        } else if folder == w.folder(&back) {
+            fs::rename(w.dir.path().join("away"), &back).unwrap();
+        }
+        Ok(None)
+    });
+    assert!(p.removed.is_empty() && p.complete(), "{p:?}");
+    assert!(w.folder(&built).join("debug/b.o").exists());
+    assert!(w.folder(&back).join("debug/a.o").exists());
+    assert_eq!(w.registry().packages.len(), 2);
+}

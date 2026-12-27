@@ -1520,7 +1520,9 @@ fn cargo_builds_into_the_volume_through_zshenv() {
     assert!(fs::read_dir(&on_volume).unwrap().next().is_none());
 
     // prune --all empties the disk in use once nothing uses it.
-    fs::create_dir_all(on_volume.join("ab/00000000000001")).unwrap();
+    let folder = on_volume.join("ab/00000000000001");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("f"), "x").unwrap();
     let all = w.ok(&["prune", "--external", "--all", "--yes"]);
     assert_eq!(files_under(&on_volume), 0, "{}", all.to_pretty());
     assert!(on_volume.is_dir());

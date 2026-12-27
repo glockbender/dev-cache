@@ -753,6 +753,8 @@ pub fn uninstall_locked(
         // Agent Watch's file first: written only while the state says set
         // up, so no run recreates it once that is gone.
         crate::adapter::state::remove(ctx);
+        // Or the same failure would go unlogged after the next setup.
+        let _ = ctx.fs.remove_file(&ctx.paths.go_tmp_failed_file());
         State::remove(ctx.fs, &ctx.paths)?;
         Events::remove(ctx.fs, &ctx.paths)
     })?;

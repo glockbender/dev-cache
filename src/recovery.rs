@@ -15,6 +15,7 @@ use crate::error::{Error, Result};
 use crate::fs::ctime;
 use crate::json::Json;
 use crate::paths::{DIRTY_NAME, Paths};
+use crate::recovering;
 use crate::tools::TOOLS;
 
 /// Files written this long before the end of the window, the newest write or
@@ -149,19 +150,25 @@ fn cut_short(files: &[(PathBuf, SystemTime)], now: SystemTime, bounds: Bounds) -
 }
 
 /// Regular files under `dir` (symlinks are not followed or returned).
-fn walk(ctx: &Ctx<'_>, dir: &Path, out: &mut Vec<(PathBuf, SystemTime)>) -> Result<()> {
+fn walk(
+    ctx: &Ctx<'_>,
+    run: &recovering::Run<'_>,
+    dir: &Path,
+    out: &mut Vec<(PathBuf, SystemTime)>,
+) -> Result<()> {
     let entries = match ctx.fs.read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(Error::io("read", dir, &e)),
     };
     for path in entries {
+        run.tick()?;
         let meta = ctx
             .fs
             .symlink_metadata(&path)
             .map_err(|e| Error::io("inspect", &path, &e))?;
         if meta.is_dir() {
-            walk(ctx, &path, out)?;
+            walk(ctx, run, &path, out)?;
         } else if meta.is_file() {
             out.push((path, written(ctx, &meta)));
         }
@@ -191,14 +198,20 @@ pub fn partial_module_dir(modcache: &Path, marker: &Path) -> Option<PathBuf> {
         .then(|| modcache.join(format!("{module}@{version}")))
 }
 
-fn remove_partial_modules(ctx: &Ctx<'_>, modcache: &Path) -> Result<usize> {
+fn remove_partial_modules(
+    ctx: &Ctx<'_>,
+    run: &recovering::Run<'_>,
+    modcache: &Path,
+) -> Result<usize> {
     let mut files = Vec::new();
-    walk(ctx, &modcache.join("cache/download"), &mut files)?;
+    walk(ctx, run, &modcache.join("cache/download"), &mut files)?;
     let mut removed = 0;
     for (marker, _) in files {
         let Some(dir) = partial_module_dir(modcache, &marker) else {
             continue;
         };
+        // Before a module, never between its folder and its marker.
+        run.look()?;
         // Folder first: a marker without its folder is harmless, a folder
         // without its marker would be trusted by Go.
         match ctx.fs.remove_dir_all(&dir) {
@@ -240,10 +253,40 @@ fn remove_flag_temporaries(ctx: &Ctx<'_>, mount: &Path) -> Result<usize> {
 /// flag: when later than the newest write, it ends the window of recent
 /// files instead. Writes after `bounds.attached` do not end it.
 ///
+/// An eject that waits ends it early (see [`crate::recovering`]), at any
+/// point but the check: whatever was deleted by then, a recovery from the
+/// start deletes all of the rest.
+///
 /// # Errors
-/// When `diskutil verifyVolume` reports a problem (nothing is deleted then)
-/// or a file cannot be removed.
+/// When `diskutil verifyVolume` reports a problem (nothing is deleted then),
+/// a file cannot be removed, or an eject waits.
 pub fn run(ctx: &Ctx<'_>, mount: &Path, bounds: Bounds) -> Result<Report> {
+    let mut progress = recovering::Run::start(ctx)?;
+    let mut report = Report::default();
+    let cleaned = check_and_clean(ctx, mount, bounds, &mut progress, &mut report);
+    match cleaned {
+        Ok(()) => {
+            progress.done();
+            ctx.log(&report.describe());
+            Ok(report)
+        }
+        Err(e) => {
+            if report != Report::default() {
+                ctx.log(&format!("{}, before it ended early", report.describe()));
+            }
+            Err(e)
+        }
+    }
+}
+
+/// [`run`], counting in `report` what is deleted as it goes.
+fn check_and_clean(
+    ctx: &Ctx<'_>,
+    mount: &Path,
+    bounds: Bounds,
+    progress: &mut recovering::Run<'_>,
+    report: &mut Report,
+) -> Result<()> {
     ctx.sys.verify_volume(mount).map_err(|e| {
         Error::new(format!(
             "{} failed verification, so dev-cache stays on the local folder; \
@@ -251,11 +294,12 @@ pub fn run(ctx: &Ctx<'_>, mount: &Path, bounds: Bounds) -> Result<Report> {
             mount.display()
         ))
     })?;
+    progress.clean()?;
+    let progress = &*progress;
     let root = Paths::external_target(mount);
-    let mut report = Report::default();
 
     for tool in TOOLS.iter().filter(|t| t.recovery.go_partial) {
-        report.partial_modules += remove_partial_modules(ctx, &root.join(tool.id))?;
+        report.partial_modules += remove_partial_modules(ctx, progress, &root.join(tool.id))?;
     }
 
     report.leftovers += remove_flag_temporaries(ctx, mount)?;
@@ -270,10 +314,16 @@ pub fn run(ctx: &Ctx<'_>, mount: &Path, bounds: Bounds) -> Result<Report> {
     let mut recent = Vec::new();
     for tool in TOOLS {
         for sub in tool.recovery.recent {
-            walk(ctx, &root.join(tool.id).join(sub), &mut recent)?;
+            walk(ctx, progress, &root.join(tool.id).join(sub), &mut recent)?;
         }
     }
+    // Newest first, for a recovery that ends halfway: the next one finds the
+    // end of its window among the files left. With the last writes gone but
+    // one before the disconnect kept, that end only moves back, and the
+    // window still holds every file this one would have deleted.
+    recent.sort_by_key(|(_, written)| std::cmp::Reverse(*written));
     for path in cut_short(&recent, now, bounds) {
+        progress.tick()?;
         if remove(ctx, path)? {
             report.recent += 1;
         }
@@ -282,7 +332,7 @@ pub fn run(ctx: &Ctx<'_>, mount: &Path, bounds: Bounds) -> Result<Report> {
     for tool in TOOLS {
         for (sub, suffix) in tool.recovery.leftovers {
             let mut files = Vec::new();
-            walk(ctx, &root.join(tool.id).join(sub), &mut files)?;
+            walk(ctx, progress, &root.join(tool.id).join(sub), &mut files)?;
             for (path, _) in files {
                 let matches = path
                     .file_name()
@@ -294,8 +344,7 @@ pub fn run(ctx: &Ctx<'_>, mount: &Path, bounds: Bounds) -> Result<Report> {
             }
         }
     }
-    ctx.log(&report.describe());
-    Ok(report)
+    Ok(())
 }
 
 #[cfg(test)]

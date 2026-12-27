@@ -13,8 +13,9 @@ use crate::error::{Error, Result};
 use crate::events::{self, Events, Kind};
 use crate::force::{self, Holding, Survey, Target, holdings_json, targets_json};
 use crate::json::Json;
-use crate::lock;
+use crate::lock::{self, Holder};
 use crate::paths::Paths;
+use crate::recovering::{self, Step};
 use crate::state::State;
 use crate::switch::{self, describe_procs, procs_json};
 use crate::sys::{Hold, Holders, Proc};
@@ -404,15 +405,127 @@ fn refused(mount: &Path, open: &[Proc]) -> String {
     )
 }
 
-/// Ejects the marked volume, waiting up to `timeout` for open files. With
-/// `force`, what still holds it then is stopped, once `force` confirms the
-/// list (see [`force`]).
+/// How often a wait for the lock asks who holds it: that runs a `ps`.
+const LOOK: Duration = Duration::from_secs(1);
+
+/// Who else uses the lock, as an eject tells it: what runs, for how long.
+fn in_the_way(holder: Option<&Holder>, now: i64) -> String {
+    let Some(h) = holder else {
+        return "another program that holds dev-cache's lock, ~/.dev-cache.lock,".to_owned();
+    };
+    let what = if h.is_service() {
+        "dev-cache's own background run".to_owned()
+    } else {
+        format!("`{}`", h.command())
+    };
+    format!(
+        "{what} (process {}, running for {})",
+        h.pid,
+        recovering::lasted(now - h.since)
+    )
+}
+
+/// Why an eject gives up on the lock, and what to do. `r`: the recovery its
+/// holder runs, if any.
+fn gave_up(ctx: &Ctx<'_>, holder: Option<&Holder>, r: Option<recovering::Recovering>) -> String {
+    let name = ctx.paths.volume_name();
+    let now = events::secs(ctx.sys.now());
+    if r.is_some_and(|r| r.step == Step::Check) {
+        return format!(
+            "not ejected: macOS is still checking {name} for damage, for over {} min now. Do not \
+             unplug the disk yet. Run `dev-cache eject` again later; `dev-cache status` tells \
+             when the check is over",
+            recovering::CHECK_WAIT.as_secs() / 60
+        );
+    }
+    let stop = match holder {
+        Some(h) if h.is_service() => "Try again in a minute".to_owned(),
+        Some(h) => format!(
+            "Let it finish, or stop it (Ctrl-C where it runs, or `kill {}`), then run \
+             `dev-cache eject` again",
+            h.pid
+        ),
+        None => "Let it finish, then run `dev-cache eject` again".to_owned(),
+    };
+    // Where the link says the volume is: another disk of the same name
+    // moves its mount point.
+    let mount = switch::current_link(ctx)
+        .ok()
+        .flatten()
+        .and_then(|link| ctx.paths.mount_of(&link))
+        .unwrap_or_else(|| ctx.paths.volumes_dir().join(name));
+    format!(
+        "not ejected: {} is using dev-cache, and eject has to wait for it. Do not unplug the \
+         disk yet. {stop}. If you cannot wait, `diskutil unmount force '{}'` takes the disk away \
+         at once: builds running now may fail and have to be run again, a tart virtual machine \
+         running from the disk stops as at a power cut, and dev-cache checks the disk when it is \
+         attached next",
+        in_the_way(holder, now),
+        mount.display()
+    )
+}
+
+/// Takes the lock for an eject. A recovery that holds it is asked to make
+/// way: it does so within moments, but for its disk check, which is waited
+/// for. `say` tells a person what goes on, each time that changes.
+///
+/// # Errors
+/// When the lock file cannot be opened, or its holder does not make way.
+fn take_lock(ctx: &Ctx<'_>, say: &dyn Fn(&str)) -> Result<lock::Lock> {
+    let _wanted = recovering::Wanted::ask(ctx);
+    let mut next = Duration::ZERO;
+    let mut limit = switch::LOCK_TIMEOUT;
+    let mut told = String::new();
+    lock::acquire_while(&ctx.paths, ctx.sys, &mut |waited, holder| {
+        if waited < next {
+            return None;
+        }
+        next = waited + LOOK;
+        let holder = holder();
+        let recovering = holder.as_ref().and_then(|h| recovering::of(ctx, h));
+        let now = events::secs(ctx.sys.now());
+        let (key, text) = match recovering {
+            Some(r) => {
+                if r.step == Step::Check && waited < recovering::CHECK_WAIT {
+                    limit = waited + switch::LOCK_TIMEOUT;
+                }
+                let text = r.told_to_eject(ctx.paths.volume_name(), now);
+                (format!("{:?}", r.step), text)
+            }
+            // Most runs end within the first second.
+            None if waited < LOOK => return None,
+            None => {
+                let who = in_the_way(holder.as_ref(), now);
+                let secs = limit.saturating_sub(waited).as_secs();
+                let text = format!("Waiting up to {secs} s for {who} to finish.");
+                (holder.as_ref().map_or(0, |h| h.pid).to_string(), text)
+            }
+        };
+        if key != told {
+            say(&text);
+            told = key;
+        }
+        (waited >= limit).then(|| gave_up(ctx, holder.as_ref(), recovering))
+    })?
+    .map_err(Error::new)
+}
+
+/// Ejects the marked volume, waiting up to `timeout` for open files.
+///
+/// With `force`, what still holds it then is stopped, once `force` confirms the
+/// list (see [`force`]). `say` tells a person why it waits for another run
+/// of dev-cache.
 ///
 /// # Errors
 /// When the volume is not attached and marked, or unmounting fails.
-pub fn run(ctx: &Ctx<'_>, timeout: Duration, force: Option<Confirm<'_>>) -> Result<Eject> {
+pub fn run(
+    ctx: &Ctx<'_>,
+    timeout: Duration,
+    force: Option<Confirm<'_>>,
+    say: &dyn Fn(&str),
+) -> Result<Eject> {
     let state = ctx.require_state()?;
-    let lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
+    let lock = take_lock(ctx, say)?;
     locked(ctx, &state, &lock, timeout, force, None, |result, _| {
         (result, Record::Outcome)
     })
@@ -2824,8 +2937,151 @@ mod tests {
     fn run_needs_a_ready_volume() {
         let w = World::new();
         w.state.save(&RealFs, &w.paths).unwrap();
-        let err = run(&w.ctx(), Duration::ZERO, None).unwrap_err();
+        let err = run(&w.ctx(), Duration::ZERO, None, &|_| {}).unwrap_err();
         assert!(err.message().contains("nothing to eject"));
+    }
+
+    const MIN: Duration = Duration::from_mins(1);
+
+    /// The lock held by another dev-cache, pid 77, that runs `args` since
+    /// now, with the recovery it is at, if any, since then as well.
+    fn held_by_another(w: &World, args: &[&str], step: Option<&str>) -> std::fs::File {
+        let lock = std::fs::File::create(w.paths.lock_file()).unwrap();
+        lock.lock().unwrap();
+        let at = events::secs(w.sys.now.get());
+        let own = w.sys.table.borrow()[0].clone();
+        w.sys.table.borrow_mut().push(crate::sys::ProcInfo {
+            pid: 77,
+            ppid: 1,
+            started_at: 5,
+            ..own
+        });
+        let args = Json::Arr(args.iter().map(|&a| Json::str(a)).collect()).to_line();
+        std::fs::write(
+            w.paths.lock_holder_file(),
+            format!(r#"{{"pid":77,"started_at":5,"command":{args},"since":{at}}}"#),
+        )
+        .unwrap();
+        if let Some(step) = step {
+            std::fs::create_dir_all(w.paths.state_dir()).unwrap();
+            std::fs::write(
+                w.paths.recovery_file(),
+                format!(
+                    r#"{{"pid":77,"since":{at},"step":"{step}","step_since":{at},"last_check_secs":130}}"#
+                ),
+            )
+            .unwrap();
+        }
+        lock
+    }
+
+    /// The volume attached, set up, with the link local and a recovery owed.
+    fn owed(w: &World) -> PathBuf {
+        w.attach();
+        w.state.save(&RealFs, &w.paths).unwrap();
+        switch::flip(&w.ctx(), &w.paths.local_target()).unwrap();
+        let flag = switch::dirty_flag(&w.mount());
+        std::fs::write(&flag, "in use since 1; seen 2; attach A; cleared by x\n").unwrap();
+        flag
+    }
+
+    #[test]
+    fn an_eject_during_a_recovery_asks_it_to_stop_and_keeps_the_flag() {
+        for (step, says) in [
+            ("check", "last time it took 2 min"),
+            ("clean", "Eject stops that"),
+        ] {
+            let w = World::new();
+            let flag = owed(&w);
+            let lock = held_by_another(&w, &["agent"], Some(step));
+            let wanted = w.paths.eject_wanted_file();
+            *w.sys.on_sleep.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(move |_| {
+                // Asked, and answered.
+                assert!(wanted.exists());
+                drop(lock);
+            })));
+            let said = std::cell::RefCell::new(Vec::new());
+            let say = |text: &str| said.borrow_mut().push(text.to_owned());
+            std::fs::write(
+                w.mount().join(crate::paths::MARKER_NAME),
+                volume::marker_text("U"),
+            )
+            .unwrap();
+            w.sys.uuids.borrow_mut().insert(w.mount(), "U".into());
+            let ctx = Ctx {
+                fs: &crate::testutil::Mounted(w.mount()),
+                ..w.ctx()
+            };
+            let e = run(&ctx, Duration::ZERO, None, &say).unwrap();
+            assert!(e.succeeded(), "{e:?}");
+            assert!(flag.exists(), "the next attach recovers it");
+            assert!(!w.paths.eject_wanted_file().exists());
+            let said = said.into_inner();
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(said[0].contains(says), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn an_eject_waits_long_for_a_disk_check_and_not_for_cleaning_that_does_not_stop() {
+        for (step, waits, says) in [
+            ("check", 15 * MIN, "still checking devcache for damage"),
+            (
+                "clean",
+                MIN / 2,
+                "dev-cache's own background run (process 77",
+            ),
+        ] {
+            let w = World::new();
+            owed(&w);
+            let _lock = held_by_another(&w, &["agent"], Some(step));
+            let start = w.sys.now.get();
+            let e = run(&w.ctx(), Duration::ZERO, None, &|_| {}).unwrap_err();
+            assert!(e.message().contains(says), "{e}");
+            assert!(e.message().contains("Do not unplug the disk yet"), "{e}");
+            // No forced unmount is offered under a disk check.
+            assert_eq!(
+                e.message().contains("diskutil unmount force"),
+                step == "clean",
+                "{e}"
+            );
+            let waited = w.sys.now.get().duration_since(start).unwrap();
+            assert!(
+                waited >= waits && waited < waits + 3 * MIN / 2,
+                "{waited:?}"
+            );
+            assert!(!w.paths.eject_wanted_file().exists());
+        }
+    }
+
+    #[test]
+    fn an_eject_that_gives_up_on_another_run_says_what_runs_and_what_to_do() {
+        let w = World::new();
+        owed(&w);
+        let lock = held_by_another(&w, &["prune", "--older-than", "30"], None);
+        let said = std::cell::RefCell::new(Vec::new());
+        let say = |text: &str| said.borrow_mut().push(text.to_owned());
+        let e = run(&w.ctx(), Duration::ZERO, None, &say).unwrap_err();
+        assert_eq!(
+            said.into_inner(),
+            ["Waiting up to 29 s for `dev-cache prune` (process 77, running for 1 s) to finish."]
+        );
+        let force = format!(
+            "`diskutil unmount force '{}'`",
+            w.paths.volumes_dir().join("devcache").display()
+        );
+        for part in [
+            "`dev-cache prune` (process 77, running for 30 s) is using dev-cache",
+            "`kill 77`",
+            &force,
+        ] {
+            assert!(e.message().contains(part), "{part}: {e}");
+        }
+        // Held by a script that says nothing of itself.
+        std::fs::remove_file(w.paths.lock_holder_file()).unwrap();
+        let e = run(&w.ctx(), Duration::ZERO, None, &|_| {}).unwrap_err();
+        assert!(e.message().contains("another program"), "{e}");
+        drop(lock);
     }
 
     /// Confirms every list, counting the lists.

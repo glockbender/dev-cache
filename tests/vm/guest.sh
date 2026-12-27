@@ -858,30 +858,30 @@ fi
 kill "$fake_cargo" 2>/dev/null
 wait "$fake_cargo" 2>/dev/null
 
-# 7e. prune --local refuses while the Go command started before the flip
+# 7e. prune --local --all refuses while the Go command started before the flip
 #     runs, then deletes what the local folder holds and keeps its tool
 #     folders.
-dc --json prune --local --yes >"$work/prune.json" 2>&1
+dc --json prune --local --all --yes >"$work/prune.json" 2>&1
 code=$?
-prune_field() { plutil -extract "$1" raw -o - "$work/prune.json" 2>/dev/null; }
+prune_field() { plutil -extract "disks.0.$1" raw -o - "$work/prune.json" 2>/dev/null; }
 if ((code == 1)) && [[ $(prune_field outcome) == refused && $(prune_field before_flip.0.name) == go ]] &&
     [[ -n $(ls -A "$local_target/cargo-build") ]]; then
-    pass "prune --local refuses while a Go command from before the flip runs"
+    pass "prune --local --all refuses while a Go command from before the flip runs"
 else
-    fail "prune --local with a Go command from before the flip" "code $code: $(cat "$work/prune.json")"
+    fail "prune --local --all with a Go command from before the flip" "code $code: $(cat "$work/prune.json")"
 fi
 touch "$work/stop-sleeper"
 wait "$go_job"
 rm -f "$work/stop-sleeper"
-dc --json prune --local --yes >"$work/prune.json" 2>&1
+dc --json prune --local --all --yes >"$work/prune.json" 2>&1
 code=$?
 if ((code == 0)) && [[ $(prune_field outcome) == pruned ]] && link_is "$external" &&
     [[ -d $local_target/cargo-build && -z $(ls -A "$local_target/cargo-build") ]] &&
     [[ -d $local_target/go-build && -z $(ls -A "$local_target/go-build") ]] &&
     [[ -n $(ls -A "$external/go-build") ]]; then
-    pass "prune --local empties the local tool folders once nothing from before the flip runs"
+    pass "prune --local --all empties the local tool folders once nothing from before the flip runs"
 else
-    fail "prune --local" "code $code, link $(link): $(cat "$work/prune.json"); $(ls -A "$local_target"/*)"
+    fail "prune --local --all" "code $code, link $(link): $(cat "$work/prune.json"); $(ls -A "$local_target"/*)"
 fi
 
 # 7f. Agent Watch's eject actions, run as Agent Watch runs them, with the

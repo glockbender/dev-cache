@@ -1,7 +1,7 @@
 //! Argument parsing and command dispatch.
 
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::adapter::state as adapter;
@@ -848,46 +848,56 @@ fn switch_force_cmd(ctx: &Ctx<'_>, confirmed: bool, prompt: &dyn Prompt) -> Resu
     })
 }
 
-/// `prune --local --all`: the deletion is confirmed through `prompt` unless
+/// `prune --all`: the deletion is confirmed through `prompt` unless
 /// `confirmed` (`--yes`).
-fn prune_local_cmd(
+fn prune_all_cmd(
     ctx: &Ctx<'_>,
+    only: Option<Disk>,
     dry_run: bool,
     confirmed: bool,
     prompt: &dyn Prompt,
 ) -> Result<Report> {
     if !dry_run && !confirmed && !prompt.interactive() {
         return Err(Error::usage(
-            "not a terminal: pass --yes or --dry-run to prune --local --all",
+            "not a terminal: pass --yes or --dry-run to prune --all",
         ));
     }
-    let ask = |sizes: &[prune::local::Size]| -> Result<bool> {
+    if !dry_run && !confirmed {
+        prompt.say("Measuring the caches; one with millions of files takes minutes.");
+    }
+    let ask = |disks: &[prune::local::Cleared]| -> Result<bool> {
         if confirmed {
             return Ok(true);
         }
-        confirm_prune_local(prompt, &ctx.paths.local_target(), sizes)
+        confirm_prune_all(prompt, disks)
     };
-    let l = prune::local::run(ctx, dry_run, &ask)?;
+    let all = prune::all::run(ctx, only, dry_run, &ask)?;
     Ok(Report {
-        lines: l.lines(),
-        json: l.to_json(),
-        exit_code: u8::from(!l.complete()),
+        lines: all.lines(),
+        json: all.to_json(),
+        exit_code: u8::from(!all.complete()),
     })
 }
 
-/// Lists what each tool's local folder takes, and asks whether to delete
-/// it for good.
-fn confirm_prune_local(
-    prompt: &dyn Prompt,
-    folder: &Path,
-    sizes: &[prune::local::Size],
-) -> Result<bool> {
-    prompt.say(&format!(
-        "prune --local --all deletes for good what these folders in {} hold; the folders stay:",
-        folder.display()
-    ));
-    for s in sizes {
-        prompt.say(&format!("  {}: {}", s.tool, prune::size(s.bytes)));
+/// Lists what each tool's folder takes on each disk, and asks whether to
+/// delete it for good.
+fn confirm_prune_all(prompt: &dyn Prompt, disks: &[prune::local::Cleared]) -> Result<bool> {
+    for d in disks {
+        if d.refused() {
+            prompt.say(&format!("{} stays as it is:", d.folder.display()));
+            for line in d.outcome_lines() {
+                prompt.say(&format!("  {line}"));
+            }
+            continue;
+        }
+        prompt.say(&format!(
+            "prune --all deletes for good what these folders in {} hold; the folders and tart \
+             VMs stay:",
+            d.folder.display()
+        ));
+        for s in &d.sizes {
+            prompt.say(&format!("  {}: {}", s.tool, prune::size(s.bytes)));
+        }
     }
     Ok(yes(&ask(
         prompt,
@@ -1052,14 +1062,9 @@ pub fn execute(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<
                 exit_code: u8::from(!p.complete()),
             })
         }
-        Command::PruneAll {
-            only: Some(Disk::Local),
-            dry_run,
-            yes,
-        } => prune_local_cmd(ctx, *dry_run, *yes, prompt),
-        Command::PruneAll { .. } => Err(Error::usage(
-            "`prune --all` empties only the local folder so far: add --local",
-        )),
+        Command::PruneAll { only, dry_run, yes } => {
+            prune_all_cmd(ctx, *only, *dry_run, *yes, prompt)
+        }
         Command::Swiftpm(sub, path) => {
             let (lines, json) = crate::swiftpm::run(ctx, *sub, path)?;
             Ok(Report::ok(lines, json))

@@ -879,7 +879,7 @@ fn prune_leaves_folders_in_use_while_a_swift_build_runs() {
             &|_| Ok(None),
         );
         assert!(p.removed.is_empty() && p.complete(), "{p:?}");
-        assert!(p.in_use[0].1.contains("swift-build (7)"), "{p:?}");
+        assert!(p.in_use[0].1 == "builds run (swift-build)", "{p:?}");
     }
     assert!(w.folder(&gone).is_dir());
     assert_eq!(w.registry().packages, [gone]);
@@ -897,7 +897,7 @@ fn a_package_gone_keeps_its_record_while_its_folder_on_the_other_disk_stays() {
     }
     Registry {
         repos: Vec::new(),
-        packages: vec![gone.clone()],
+        packages: vec![gone],
         ..Default::default()
     }
     .save(&RealFs, &w.paths)

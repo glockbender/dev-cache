@@ -1,11 +1,13 @@
-//! `prune --local`: freeing the internal disk once the caches live on the
+//! `prune --local --all`: freeing the internal disk once the caches live on the
 //! volume.
 //!
 //! What the local folder holds is used again only after a flip back to it,
 //! and every tool rebuilds or downloads what it misses. Deleting it is safe
 //! only while nothing works there: the link points to the volume, nothing
 //! has a file open under the local folder, and no process of a set-up tool
-//! that resolved the link before its last flip still runs.
+//! that resolved the link before its last flip still runs. While the link
+//! points to the local folder, [`super::all`] empties it as it does the
+//! volume. tart's VMs are never deleted: nothing rebuilds them.
 //!
 //! Agent Watch's `adapter run prune-local` asks and deletes in two runs,
 //! through `measured` and `locked`.
@@ -26,7 +28,7 @@ use crate::state::State;
 use crate::switch::{self, describe_procs, procs_json};
 use crate::sys::Proc;
 use crate::tools::TOOLS;
-use crate::volume::{self, Volume};
+use crate::volume::Volume;
 use crate::watch;
 
 /// The disk space one tool's local folder takes.
@@ -43,13 +45,17 @@ pub struct Size {
 /// Asks whether to delete what the listed folders hold.
 pub type Ask<'a> = &'a dyn Fn(&[Size]) -> Result<bool>;
 
+/// The tool whose folder is never emptied, and its process.
+pub(super) const VMS: &str = "tart";
+
 /// Agent Watch's action, as its state file records a prune.
 pub(crate) const ACTION: &str = "prune-local";
 
-/// What `prune --local` did, or would do with `dry_run`.
+/// What `prune --all` did to the caches on one disk, or would do with
+/// `dry_run`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Local {
-    /// The local folder.
+pub struct Cleared {
+    /// The folder with the tools' folders.
     pub folder: PathBuf,
     /// Nothing was deleted, nor asked.
     pub dry_run: bool,
@@ -57,7 +63,9 @@ pub struct Local {
     pub declined: bool,
     /// Each tool's folder.
     pub sizes: Vec<Size>,
-    /// What has files open under the local folder.
+    /// Processes of set-up tools that run while `~/dev-cache` points here.
+    pub used_by: Vec<Proc>,
+    /// What has files open under the folder.
     pub open_by: Vec<Proc>,
     /// Processes of set-up tools that started no later than the last flip.
     pub before_flip: Vec<Proc>,
@@ -69,19 +77,49 @@ pub struct Local {
     pub failed: Vec<(PathBuf, String)>,
     /// `adapter cancel` stopped it: what was deleted stays deleted.
     pub cancelled: bool,
+    /// Why it ended before all was deleted.
+    pub stopped: Option<String>,
 }
 
-impl Local {
+impl Cleared {
+    /// Nothing looked at yet.
+    #[must_use]
+    pub const fn new(folder: PathBuf, dry_run: bool) -> Self {
+        Self {
+            folder,
+            dry_run,
+            declined: false,
+            sizes: Vec::new(),
+            used_by: Vec::new(),
+            open_by: Vec::new(),
+            before_flip: Vec::new(),
+            lsof_failed: None,
+            skipped: Vec::new(),
+            failed: Vec::new(),
+            cancelled: false,
+            stopped: None,
+        }
+    }
+
+    /// Bytes freed so far.
+    #[must_use]
+    pub fn freed(&self) -> u64 {
+        self.sizes.iter().filter_map(|s| s.freed).sum()
+    }
+
     /// Whether something keeps the folder from being deleted.
     #[must_use]
     pub const fn refused(&self) -> bool {
-        !self.open_by.is_empty() || !self.before_flip.is_empty() || self.lsof_failed.is_some()
+        !self.used_by.is_empty()
+            || !self.open_by.is_empty()
+            || !self.before_flip.is_empty()
+            || self.lsof_failed.is_some()
     }
 
     /// Whether it deleted all it was to delete.
     #[must_use]
     pub const fn complete(&self) -> bool {
-        !self.refused() && self.failed.is_empty() && !self.cancelled
+        !self.refused() && self.failed.is_empty() && !self.cancelled && self.stopped.is_none()
     }
 
     /// The JSON form.
@@ -116,9 +154,11 @@ impl Local {
                         .collect(),
                 ),
             ),
+            ("used_by", procs_json(&self.used_by)),
             ("open_by", procs_json(&self.open_by)),
             ("before_flip", procs_json(&self.before_flip)),
             ("lsof_failed", Json::opt_str(self.lsof_failed.clone())),
+            ("stopped", Json::opt_str(self.stopped.clone())),
             (
                 "skipped",
                 Json::Arr(self.skipped.iter().map(|s| Json::str(s.clone())).collect()),
@@ -176,6 +216,12 @@ impl Local {
             ));
             return lines;
         }
+        if !self.used_by.is_empty() {
+            lines.push(format!(
+                "not pruned: {} run and use {folder}; prune again when they end",
+                describe_procs(&self.used_by)
+            ));
+        }
         if !self.open_by.is_empty() {
             lines.push(format!(
                 "not pruned: {} have files open under {folder}",
@@ -194,6 +240,7 @@ impl Local {
                 "not pruned: the files open under {folder} cannot be listed ({e})"
             ));
         }
+        lines.extend(self.stopped.clone());
         if !self.refused() {
             let total: u64 = self.sizes.iter().map(|s| s.bytes).sum();
             lines.push(if self.dry_run {
@@ -217,29 +264,19 @@ fn int(bytes: u64) -> i64 {
 }
 
 /// Empties the local folder's tool folders once `ask` agrees, under the
-/// lock taken after the answer.
+/// lock taken after the answer; `probe` looks for the volume.
 ///
 /// # Errors
-/// When not set up, the lock is held too long, the link does not point to
-/// an attached, marked and answering volume, or the folder cannot be read.
-/// Refusals and what could not be deleted are in the report.
-pub fn run(ctx: &Ctx<'_>, dry_run: bool, ask: Ask<'_>) -> Result<Local> {
-    let state = ctx.require_state()?;
-    let probe = || volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
-    prune(ctx, &state, &probe, dry_run, ask)
-}
-
-/// [`run`], `probe` looking for the volume.
-///
-/// # Errors
-/// As [`run`].
+/// When the lock is held too long, the link does not point to an attached,
+/// marked and answering volume, or the folder cannot be read. Refusals and
+/// what could not be deleted are in the report.
 pub fn prune(
     ctx: &Ctx<'_>,
     state: &State,
     probe: &dyn Fn() -> Volume,
     dry_run: bool,
     ask: Ask<'_>,
-) -> Result<Local> {
+) -> Result<Cleared> {
     let on = on_volume(ctx, &probe())?;
     let mut local = measured(ctx, state, dry_run)?;
     if local.refused() || dry_run {
@@ -267,19 +304,8 @@ pub fn prune(
 /// # Errors
 /// When the local folder is a link or a file, or cannot be read, or `ps`
 /// fails.
-pub(crate) fn measured(ctx: &Ctx<'_>, state: &State, dry_run: bool) -> Result<Local> {
-    let mut local = Local {
-        folder: ctx.paths.local_target(),
-        dry_run,
-        declined: false,
-        sizes: Vec::new(),
-        open_by: Vec::new(),
-        before_flip: Vec::new(),
-        lsof_failed: None,
-        skipped: Vec::new(),
-        failed: Vec::new(),
-        cancelled: false,
-    };
+pub(crate) fn measured(ctx: &Ctx<'_>, state: &State, dry_run: bool) -> Result<Cleared> {
+    let mut local = Cleared::new(ctx.paths.local_target(), dry_run);
     survey(ctx, &mut local)?;
     // Cancelled while it measured: no `lsof` or `ps` to wait for.
     local.cancelled = ctx.sys.cancelled();
@@ -297,7 +323,7 @@ pub(crate) fn measured(ctx: &Ctx<'_>, state: &State, dry_run: bool) -> Result<Lo
 ///
 /// # Errors
 /// As [`measured`], and when the tool folders cannot be made again.
-pub(crate) fn locked(ctx: &Ctx<'_>, state: &State, agreed: &[&str]) -> Result<Local> {
+pub(crate) fn locked(ctx: &Ctx<'_>, state: &State, agreed: &[&str]) -> Result<Cleared> {
     let started_at = events::secs(ctx.sys.now());
     let action = |ended| adapter::Update {
         action: Some(adapter::Action {
@@ -309,7 +335,7 @@ pub(crate) fn locked(ctx: &Ctx<'_>, state: &State, agreed: &[&str]) -> Result<Lo
     };
     adapter::write(ctx, &action(None));
     let result = delete_agreed(ctx, state, agreed);
-    let lines = |l: &Local| l.outcome_lines().join("; ");
+    let lines = |l: &Cleared| l.outcome_lines().join("; ");
     let (outcome, text) = match &result {
         Err(e) if ctx.sys.cancelled() => ("cancelled", e.message().to_owned()),
         Err(e) => ("failed", e.message().to_owned()),
@@ -325,7 +351,7 @@ pub(crate) fn locked(ctx: &Ctx<'_>, state: &State, agreed: &[&str]) -> Result<Lo
 }
 
 /// [`locked`], unrecorded.
-fn delete_agreed(ctx: &Ctx<'_>, state: &State, agreed: &[&str]) -> Result<Local> {
+fn delete_agreed(ctx: &Ctx<'_>, state: &State, agreed: &[&str]) -> Result<Cleared> {
     let mut local = measured(ctx, state, false)?;
     // Cancelled while it measured: nothing is deleted.
     if local.cancelled {
@@ -347,7 +373,7 @@ fn delete_agreed(ctx: &Ctx<'_>, state: &State, agreed: &[&str]) -> Result<Local>
     // As the fallback needs them, sub-folders included.
     switch::ensure_target(ctx, &local.folder, state)?;
     ctx.log(&format!(
-        "prune --local freed {} in {}",
+        "prune --local --all freed {} in {}",
         size(local.sizes.iter().filter_map(|s| s.freed).sum()),
         local.folder.display()
     ));
@@ -386,7 +412,7 @@ fn on_volume(ctx: &Ctx<'_>, volume: &Volume) -> Result<PathBuf> {
 ///
 /// # Errors
 /// When the local folder is a link or a file, or cannot be read.
-fn survey(ctx: &Ctx<'_>, local: &mut Local) -> Result<()> {
+pub(super) fn survey(ctx: &Ctx<'_>, local: &mut Cleared) -> Result<()> {
     local.sizes.clear();
     local.skipped.clear();
     let entries = match list(ctx, &local.folder) {
@@ -397,7 +423,8 @@ fn survey(ctx: &Ctx<'_>, local: &mut Local) -> Result<()> {
         }
         Err(e) => return Err(Error::io("read", &local.folder, &e)),
     };
-    for path in entries {
+    // What an earlier prune renamed out of the way goes with the next.
+    for path in entries.into_iter().filter(|p| !super::is_aside(p)) {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let Some(tool) = TOOLS.iter().find(|t| t.id == name) else {
             local
@@ -406,6 +433,10 @@ fn survey(ctx: &Ctx<'_>, local: &mut Local) -> Result<()> {
             continue;
         };
         match ctx.fs.symlink_metadata(&path) {
+            Ok(m) if m.is_dir() && tool.id == VMS => local.skipped.push(format!(
+                "{}: VMs cannot be rebuilt; `tart delete` removes one",
+                path.display()
+            )),
             Ok(m) if m.is_dir() => local.sizes.push(Size {
                 tool: tool.id,
                 bytes: allocated(ctx, &path),
@@ -444,11 +475,14 @@ fn allocated(ctx: &Ctx<'_>, path: &Path) -> u64 {
 ///
 /// # Errors
 /// When `ps` fails, or the link cannot be read.
-fn check(ctx: &Ctx<'_>, state: &State, local: &mut Local) -> Result<()> {
+fn check(ctx: &Ctx<'_>, state: &State, local: &mut Cleared) -> Result<()> {
     local.open_by.clear();
     local.before_flip.clear();
     local.lsof_failed = None;
-    match ctx.sys.open_files_under(&[&local.folder], &[], &[]) {
+    match ctx
+        .sys
+        .open_files_under(&[&local.folder], &[&local.folder.join(VMS)], &[])
+    {
         Ok(open) => local.open_by = open,
         Err(e) => local.lsof_failed = Some(e.message().to_owned()),
     }
@@ -470,9 +504,11 @@ fn check(ctx: &Ctx<'_>, state: &State, local: &mut Local) -> Result<()> {
 /// The processes whose start before the last flip keeps the folder: the
 /// set-up tools' writers, and uv. uv has no writers a switch waits for: it
 /// renames what it downloaded into place. Deleting under an install started
-/// before the flip could still take files from it.
+/// before the flip could still take files from it. Not tart, whose folder
+/// stays.
 pub(crate) fn watched(state: &State) -> Vec<&'static str> {
     let mut names = switch::writers(state);
+    names.retain(|n| *n != VMS);
     if state.tools.contains_key("uv") {
         names.push("uv");
     }
@@ -524,7 +560,7 @@ fn units(tool: &str) -> Units {
 }
 
 /// Deletes what each measured tool folder holds, links as links.
-fn delete(ctx: &Ctx<'_>, local: &mut Local) {
+fn delete(ctx: &Ctx<'_>, local: &mut Cleared) {
     let top = match id_of(ctx, &local.folder) {
         Ok(id) => vec![(local.folder.clone(), id)],
         Err(e) => {

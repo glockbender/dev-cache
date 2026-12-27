@@ -284,6 +284,7 @@ pub(crate) fn locked<T>(
     confirm: Confirm<'_>,
     finish: impl FnOnce(Result<Switch>, Met) -> (T, Record),
 ) -> T {
+    crate::recovering::moved_on(ctx);
     let started_at = events::secs(ctx.sys.now());
     let action = |ended| adapter::Action {
         id: ACTION,

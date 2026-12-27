@@ -1806,6 +1806,35 @@ impl GoTest {
         Self { child, release }
     }
 
+    /// Runs `during` while the signals dev-cache sends to this `go` and its
+    /// test are delivered: the sandbox only writes them down.
+    fn while_signalled<T>(&self, w: &World, during: impl FnOnce() -> T) -> T {
+        let go = self.child.id().to_string();
+        let children = run(Command::new("/usr/bin/pgrep").args(["-P", &go]));
+        let children = String::from_utf8(children.stdout).unwrap();
+        let own: Vec<&str> = children.lines().chain([go.as_str()]).collect();
+        let done = AtomicBool::new(false);
+        let ordering = Ordering::SeqCst;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut sent = 0;
+                while !done.load(ordering) {
+                    let all = fs::read_to_string(w.sandbox.join("signals")).unwrap_or_default();
+                    for line in all.lines().skip(sent) {
+                        let (pid, signal) = line.split_once(' ').unwrap();
+                        assert!(own.contains(&pid), "a stranger is signalled: {line}");
+                        let _ = Command::new("/bin/kill").args(["-s", signal, pid]).status();
+                        sent += 1;
+                    }
+                    sleep(Duration::from_millis(50));
+                }
+            });
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(during));
+            done.store(true, ordering);
+            out.unwrap_or_else(|e| std::panic::resume_unwind(e))
+        })
+    }
+
     fn finish(self) -> (std::process::ExitStatus, String) {
         fs::write(&self.release, "").unwrap();
         finish_within(self.child, "go test")
@@ -1882,7 +1911,16 @@ fn a_go_test_runs_on_across_the_move_onto_the_volume_and_holds_an_eject() {
     let (status, stderr) = run.finish();
     assert!(status.success(), "{stderr}");
     assert!(names_in(&external).is_empty(), "Go cleaned up after itself");
-    assert_eq!(s(&w.ok(&["eject"]), &["outcome"]), "ejected");
+
+    // By force the test is stopped, and its `go` fails.
+    let run = GoTest::start(&w, "forced");
+    let ejected = run.while_signalled(&w, || {
+        w.ok(&["eject", "--timeout", "1", "--force", "--yes"])
+    });
+    assert_eq!(s(&ejected, &["outcome"]), "ejected");
+    assert!(!mount.join(".dev-cache-volume").exists(), "unmounted");
+    let (status, _) = run.finish();
+    assert!(!status.success());
 }
 
 /// Go fails every build while its temporary folder is missing: `doctor`

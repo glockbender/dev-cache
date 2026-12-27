@@ -1294,38 +1294,47 @@ pub fn parse_process_table(output: &str) -> Vec<ProcInfo> {
 
 /// Parses `ps -o pid=,ppid=,lstart=,ucomm=,command=`. `ps` pads the name,
 /// which may hold spaces, to 16 columns; one longer than that is cut.
-#[must_use]
-pub fn parse_command_lines(output: &str) -> Vec<CommandLine> {
+///
+/// # Errors
+/// On a line it cannot read: that process may be the one asked about.
+pub fn parse_command_lines(output: &str) -> Result<Vec<CommandLine>> {
     output
         .lines()
-        .filter_map(|line| {
-            let mut rest = line;
-            let mut word = || {
-                rest = rest.trim_start();
-                let (word, after) = rest.split_once(' ')?;
-                rest = after;
-                Some(word)
-            };
-            let pid = word()?.parse().ok()?;
-            let parent = word()?.parse().ok()?;
-            let start = [word()?, word()?, word()?, word()?, word()?];
-            let started_at = lstart_secs(&start)?;
-            // `lstart` is padded too: the name starts after more spaces.
-            let rest = rest.trim_start();
-            let cut = rest
-                .char_indices()
-                .nth(UCOMM_WIDTH)
-                .map_or(rest.len(), |(i, _)| i);
-            let (name, line) = rest.split_at(cut);
-            Some(CommandLine {
-                pid,
-                ppid: parent,
-                started_at,
-                name: name.trim_end().to_owned(),
-                line: line.trim().to_owned(),
-            })
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            // Not quoted: arguments may hold a secret, and this is logged.
+            read_command_line(line)
+                .ok_or_else(|| Error::new("ps printed a line that cannot be read"))
         })
         .collect()
+}
+
+fn read_command_line(line: &str) -> Option<CommandLine> {
+    let mut rest = line;
+    let mut word = || {
+        rest = rest.trim_start();
+        let (word, after) = rest.split_once(' ')?;
+        rest = after;
+        Some(word)
+    };
+    let pid = word()?.parse().ok()?;
+    let parent = word()?.parse().ok()?;
+    let start = [word()?, word()?, word()?, word()?, word()?];
+    let started_at = lstart_secs(&start)?;
+    // `lstart` is padded too: the name starts after more spaces.
+    let rest = rest.trim_start();
+    let cut = rest
+        .char_indices()
+        .nth(UCOMM_WIDTH)
+        .map_or(rest.len(), |(i, _)| i);
+    let (name, line) = rest.split_at(cut);
+    Some(CommandLine {
+        pid,
+        ppid: parent,
+        started_at,
+        name: name.trim_end().to_owned(),
+        line: line.trim().to_owned(),
+    })
 }
 
 /// The width of `ps`'s `ucomm` column.
@@ -2076,14 +2085,10 @@ impl Sys for RealSys {
         if let Some(sandbox) = &self.sandbox
             && let Ok(text) = fs::read_to_string(sandbox.join("command-lines"))
         {
-            return Ok(parse_command_lines(&text));
+            return parse_command_lines(&text);
         }
         let args = ["-axww", "-o", "pid=,ppid=,lstart=,ucomm=,command="];
-        Ok(parse_command_lines(&succeeded(
-            "ps",
-            &args,
-            &self.ps(&args)?,
-        )?))
+        parse_command_lines(&succeeded("ps", &args, &self.ps(&args)?)?)
     }
 
     fn open_entries(&self, folders: &[&Path]) -> Result<BTreeSet<OsString>> {
@@ -2405,9 +2410,10 @@ mod tests {
 14613 44193 Sun Dec 27 01:44:35 2026     claude-sandbox   /h/go/bin/claude-sandbox exec
   300     1 Sun Dec 27 01:44:35 2026     Google Chrome He /Applications/Google Chrome.app/x --type=y
   301     1 Sun Dec 27 01:44:35 2026     zombie
-bad line
 ";
-        let found = parse_command_lines(out);
+        let found = parse_command_lines(out).unwrap();
+        let e = parse_command_lines(&format!("{out}bad line\n")).unwrap_err();
+        assert_eq!(e.message(), "ps printed a line that cannot be read");
         let names: Vec<(u32, u32, &str, &str)> = found
             .iter()
             .map(|c| (c.pid, c.ppid, c.name.as_str(), c.line.as_str()))

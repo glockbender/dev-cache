@@ -1,6 +1,6 @@
 # Proposal: automatic cleaning of build caches
 
-Status: waits for the owner's decision. Nothing here is implemented.
+Status: automatic cleaning with these ages was accepted on 2026-12-27; the commands below were changed the same day at the owner's request and wait for a yes. Nothing here is implemented.
 Measured 2026-12-27 on the author's Mac. Sizes are decimal GB unless GiB is written.
 
 ## Recommendation
@@ -33,7 +33,7 @@ This keeps the external disk from filling and removes what the local folder keep
 | `cargo-build` | no build for 7 days | no build for 1 day |
 | `swiftpm` | no build for 7 days, or its package is gone | no build for 1 day, or its package is gone |
 | `go-build` | Go's own 5 days | `go-cache-trim.py`, as now: 6 h, 3 h when space is low |
-| `go-mod`, `huggingface`, `uv`, `tart` | never automatic | never automatic; `prune --local` asks |
+| `go-mod`, `huggingface`, `uv`, `tart` | never automatic | never automatic; `prune --all` asks, and leaves `tart` alone |
 
 What each choice frees now, and what it costs:
 
@@ -53,17 +53,23 @@ The check after an unclean disconnect hardly gets faster: Cargo's files are 9 % 
 
 ## The command
 
-Extend `prune`; no new command.
+Extend `prune`; no new command. Two separate choices, which mean the same on both disks: **where** (`--local`, `--external`, or both when neither is given) and **how much** (what is stale, or `--all`).
 
-```sh
-dev-cache prune --dry-run     # what the rules would remove, per disk and tool, and what is in use
-dev-cache prune               # remove it now
-dev-cache prune --auto on     # do it once a day; `off` ends it
-```
+| | Stale only | Everything |
+|---|---|---|
+| both disks | `prune` | `prune --all` |
+| internal disk | `prune --local` | `prune --local --all` |
+| external disk | `prune --external` | `prune --external --all` |
 
-- `--older-than DAYS` still sets one age for both disks. Without it, the default changes from 30 days to the table above.
-- As now, removing old build folders asks nothing. `prune --local` keeps its question: it also deletes models, modules and local VMs.
+- **Stale only** follows the rules above and asks nothing.
+- **`--all`** empties every cache dev-cache manages there: builds, Go's cache and modules, models. It always asks first, with the size of each cache on each disk; `--yes` skips the question. It never deletes tart VMs: they cannot be rebuilt, and `tart delete` removes them.
+- **`--all` refuses while the caches are in use**, and names what uses them, on either disk. Today that check exists for the local folder only.
+- `--dry-run` works with each form: what would go, per disk and cache, and what is in use.
+- `--older-than DAYS` sets one age for both disks; not with `--all`. Without it, the default changes from 30 days to the table above.
+- `prune --auto on|off` runs plain `prune` once a day. Nothing ever runs `--all` by itself.
 - Sizes get the right label: `prune` prints GiB as "GB" today.
+
+**What changes for existing use.** `prune --local` means "everything local" today and will mean "what is stale locally", so an old habit deletes less, never more. `prune --local --yes` without `--all` ends in an error that names the new form, so a script does not quietly free less. Agent Watch's action "Clear Local Fallback Caches" keeps its name and does `prune --local --all`; like it, it no longer deletes local VMs.
 
 ## The service
 
@@ -96,14 +102,14 @@ If the Go script moves in later: stop its timer, remove its step from `disk-pres
 
 ## Steps
 
-1. After the two open branches that change eject and recovery are merged: `prune` with the ages above, the per-folder tests for Cargo, the lock per removal and the size label. Tests with a real Cargo build, a running test program, an eject and a disk pulled during a pass.
-2. The owner runs `prune --dry-run`, then `prune`, by hand.
+1. After the two open branches that change eject and recovery are merged: `prune` with the ages and the choice of disk above, the per-folder tests for Cargo, the lock per removal and the size label. Tests with a real Cargo build, a running test program, an eject and a disk pulled during a pass.
+2. `--all` for both disks, with the question, the check for use and the exception for VMs. The owner then runs `prune --dry-run` and `prune` by hand.
 3. `prune --auto on|off`, the daily child, the `status` line, notifications. A run in the test VM, where launchd is real. Record the changed decision in `DESIGN.md`.
 4. Only if the external disk really gets low: a Go trim at 48 h, in small batches.
 
 ## Not to build
 
-A general disk cleaner or free-space daemon; a second LaunchAgent; size budgets or a rules file; automatic `prune --local`; cleaning of `go-mod`, `huggingface`, `uv` or `tart`; a Go trimmer for the volume now; telling deleted Cargo workspaces apart (only 37 of 95 folders name their workspace, and 7 of those, 8.8 GB, are gone).
+A general disk cleaner or free-space daemon; a second LaunchAgent; size budgets or a rules file; automatic `prune --all`; cleaning of `go-mod`, `huggingface`, `uv` or `tart`; a Go trimmer for the volume now; telling deleted Cargo workspaces apart (only 37 of 95 folders name their workspace, and 7 of those, 8.8 GB, are gone).
 
 ## The two advisers
 
@@ -129,8 +135,9 @@ Fable's strongest argument against the plan: it frees 0.6 GB today on a half-emp
 - That the daily child gets the agent's access to the volume, and outlives the run. Both are expected from how existing children behave; step 3 tests them.
 - The growth figures are projections from 8 days that include moving in.
 
-## Decisions for the owner
+## Decisions of the owner
 
-1. **Turn on automatic cleaning of Cargo and SwiftPM folders, 7 days on the external disk and 1 day locally?** Recommended: yes. It replaces the decision of 2026-12-19 that `prune` runs only by hand, and changes its default of 30 days.
-2. **Leave `go-cache-trim.py` outside dev-cache for now?** Recommended: yes.
-3. **Retire the daily Docker timer?** Recommended: yes. It is outside dev-cache and can wait.
+1. Automatic cleaning of Cargo and SwiftPM folders, 7 days on the external disk and 1 day locally: **yes** (2026-12-27). It replaces the decision of 2026-12-19 that `prune` runs only by hand.
+2. The same commands for both disks, stale or everything: **asked for** (2026-12-27); the form above waits for a yes, with the exception of tart VMs from `--all`. Recommended: yes.
+3. Leave `go-cache-trim.py` outside dev-cache for now. Open; recommended: yes.
+4. Retire the daily Docker timer. Open; recommended: yes. It is outside dev-cache and can wait.

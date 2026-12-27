@@ -403,10 +403,15 @@ start_test() { # start_test <scenario>: sets $gotest; fails unless its test runs
     rm -f "$work/test-runs" "$work/stop-test"
     (cd "$work/waits" && exec go test -count=1 .) >"$work/gotest.log" 2>&1 &
     gotest=$!
-    wait_for 300 test -e "$work/test-runs" >/dev/null && return 0
-    kill "$gotest" 2>/dev/null
+    test_runs_or_go_ended() { [[ -e $work/test-runs ]] || ! kill -0 "$gotest" 2>/dev/null; }
+    wait_for 300 test_runs_or_go_ended >/dev/null
+    [[ -e $work/test-runs ]] && return 0
+    local why="go test ended before its test ran"
+    kill "$gotest" 2>/dev/null && why="the test did not start within 300s"
     wait "$gotest"
-    fail "$1" "the test did not start within 300s: $(cat "$work/gotest.log")"
+    # go dies at SIGTERM without its test, which could just have started.
+    pkill -KILL -x waits.test
+    fail "$1" "$why: $(cat "$work/gotest.log")"
     return 1
 }
 name="a go test runs on across the switch, in its bridged work folder"
@@ -913,11 +918,17 @@ wait_for 150 link_is "$external" >/dev/null || fail "link back after the eject u
 dc eject >/dev/null 2>&1
 detach
 rm -f "$work/stop-sleeper"
-(cd "$work/sleeper" && exec go run . 150) >/dev/null 2>&1 &
-go_job=$!
 # Compiling, go may fail when the link moves; only its running program is
 # sure to go on.
-wait_for 120 pgrep -x sleeper >/dev/null
+start_sleeper() { # start_sleeper <scenario>: sets $go_job once its program runs
+    (cd "$work/sleeper" && exec go run . 300) >"$work/gorun.log" 2>&1 &
+    go_job=$!
+    sleeper_runs_or_go_ended() { pgrep -x sleeper >/dev/null || ! kill -0 "$go_job" 2>/dev/null; }
+    wait_for 300 sleeper_runs_or_go_ended >/dev/null
+    pgrep -x sleeper >/dev/null ||
+        fail "$1" "go run did not start its program, so what follows about go says nothing: $(cat "$work/gorun.log")"
+}
+start_sleeper "a Go command to run across switch --force"
 set -m
 "$work/fake/cargo" 300 &
 fake_cargo=$!
@@ -1116,9 +1127,7 @@ fi
 dc eject >/dev/null 2>&1
 detach
 rm -f "$work/stop-sleeper"
-(cd "$work/sleeper" && exec go run . 300) >/dev/null 2>&1 &
-go_job=$!
-wait_for 120 pgrep -x sleeper >/dev/null # as in 7d
+start_sleeper "a Go command to run across adapter run switch-force"
 set -m
 "$work/fake/cargo" 300 &
 fake_cargo=$!

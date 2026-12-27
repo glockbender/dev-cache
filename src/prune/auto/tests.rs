@@ -122,3 +122,31 @@ fn passes_that_never_end_are_told_of_once() {
     pass(&ctx).unwrap();
     assert_eq!(Cleaning::load(&ctx).failures, 0);
 }
+
+#[test]
+fn without_access_a_pass_leaves_the_volume_alone_and_cleans_the_local_folder() {
+    let w = World::new();
+    let (mounted, external) = with_volume(&w);
+    let ctx = w.ctx_with(&mounted);
+    on(&ctx);
+    assert!(access::record_needed(&ctx).unwrap());
+    assert_ne!(access::gate(&ctx), Gate::Open);
+    w.sys.free.set(Some(1 << 30));
+    pass(&ctx).unwrap();
+    assert!(fs::read_dir(&external).unwrap().next().is_some());
+    let local = w.paths.local_target().join("cargo-build");
+    assert!(fs::read_dir(&local).unwrap().next().is_none());
+    assert!(w.sys.notifications.borrow().is_empty());
+}
+
+#[test]
+fn a_failure_says_why() {
+    let w = World::new();
+    let (mounted, _) = with_volume(&w);
+    let ctx = w.ctx_with(&mounted);
+    on(&ctx);
+    *w.sys.table_error.borrow_mut() = Some("ps: cannot run".into());
+    pass(&ctx).unwrap();
+    let text = Cleaning::load(&ctx).text.unwrap();
+    assert!(text.contains("ps: cannot run"), "{text}");
+}

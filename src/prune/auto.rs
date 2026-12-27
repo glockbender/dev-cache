@@ -12,7 +12,9 @@
 use std::fs::{File, OpenOptions};
 use std::time::Duration;
 
-use super::{Ages, Prune, size};
+use super::{Ages, Prune, Terms, size};
+use crate::access::{self, Gate};
+use crate::agent;
 use crate::app::Ctx;
 use crate::error::{Error, Result};
 use crate::events;
@@ -192,6 +194,18 @@ fn alone(paths: &Paths) -> Option<File> {
     file.try_lock().ok().map(|()| file)
 }
 
+/// Whether the daily cleaning is still to run: `--auto off` and `adapter
+/// stop` end a pass before its next removal.
+fn wanted(ctx: &Ctx<'_>) -> Result<()> {
+    if !Cleaning::load(ctx).on {
+        return Err(Error::new("daily cleaning was turned off"));
+    }
+    if agent::stopped(ctx) {
+        return Err(Error::new("the service was stopped"));
+    }
+    Ok(())
+}
+
 /// One pass, in the process [`start_if_due`] started. Records what it did.
 ///
 /// # Errors
@@ -200,14 +214,27 @@ pub fn pass(ctx: &Ctx<'_>) -> Result<()> {
     let Some(_alone) = alone(&ctx.paths) else {
         return Ok(());
     };
-    // Turned off or uninstalled since it was started.
-    if !Cleaning::load(ctx).on {
+    // Turned off since it was started.
+    if wanted(ctx).is_err() {
         return Ok(());
     }
-    let ran = super::run(ctx, None, Ages::default(), false);
-    let failed = !ran.as_ref().is_ok_and(Prune::complete);
+    // As a switch of the LaunchAgent: macOS would ask, maybe with nobody at
+    // the Mac. The local folder is cleaned all the same.
+    let open = access::gate(ctx) == Gate::Open;
+    let terms = Terms {
+        probe: &|state| {
+            if open {
+                volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref())
+            } else {
+                volume::untouched(ctx.fs, &ctx.paths)
+            }
+        },
+        wanted: &|| wanted(ctx),
+    };
+    let ran = super::run_on(ctx, None, Ages::default(), false, &terms);
+    let failed = !ran.as_ref().is_ok_and(Prune::complete) && wanted(ctx).is_ok();
     let text = match &ran {
-        Ok(p) => p.summary(),
+        Ok(p) => p.account(),
         Err(e) => e.message().to_owned(),
     };
     let failures = {
@@ -237,7 +264,9 @@ pub fn pass(ctx: &Ctx<'_>) -> Result<()> {
     if failures == FAILED_IN_A_ROW {
         told.push(failed_text(failures, &text));
     }
-    told.extend(low_space(ctx));
+    if open {
+        told.extend(low_space(ctx));
+    }
     if !told.is_empty() {
         tell(ctx, &told.join("\n"));
     }

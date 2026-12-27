@@ -9,6 +9,31 @@ use crate::state::{Previous, Status, ToolRecord};
 use crate::sys::ProcInfo;
 use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
 
+/// Asks whether to delete what the listed folders hold.
+type Ask<'a> = &'a dyn Fn(&[Size]) -> Result<bool>;
+
+/// The whole of a prune of the local folder: what [`super::super::all`] does
+/// for it.
+fn prune(
+    ctx: &Ctx<'_>,
+    state: &State,
+    probe: &dyn Fn() -> Volume,
+    dry_run: bool,
+    ask: Ask<'_>,
+) -> Result<Cleared> {
+    let on = on_volume(ctx, &probe())?;
+    let mut local = measured(ctx, state, dry_run)?;
+    if local.refused() || dry_run {
+        return Ok(local);
+    }
+    if !ask(&local.sizes)? {
+        local.declined = true;
+        return Ok(local);
+    }
+    let agreed: Vec<&str> = local.sizes.iter().map(|s| s.tool).collect();
+    agreed_to(ctx, state, probe, &on, &agreed)
+}
+
 struct World {
     dir: TempDir,
     sys: FakeSys,

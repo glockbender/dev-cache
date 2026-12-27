@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 
 use super::local::{self, Cleared, VMS};
-use super::{ASIDE, Disk, InUse, MOVED, STEPS, discard, size, sweep_aside, unmoved, unrecovered};
+use super::{ASIDE, Disk, InUse, MOVED, discard, size, sweep_aside, unmoved, unrecovered};
 use crate::app::Ctx;
 use crate::error::{Error, Result};
 use crate::json::Json;
@@ -94,7 +94,7 @@ pub fn run(ctx: &Ctx<'_>, only: Option<Disk>, dry_run: bool, ask: Ask<'_>) -> Re
     };
     let away = match found {
         Volume::Ready { mount, uuid } => {
-            if unrecovered(ctx, &mount)? {
+            if unrecovered(ctx, &mount, &uuid)? {
                 Some(format!(
                     "{} was not ejected cleanly and is not recovered yet; `dev-cache switch` \
                      recovers it",
@@ -169,9 +169,9 @@ fn look(ctx: &Ctx<'_>, state: &State, start: &Start, disk: Disk, dry_run: bool) 
     Ok(c)
 }
 
-/// Looks for what uses the folder.
+/// Looks for what uses the folder. Processes last: what starts while `lsof`
+/// runs, for seconds, is seen.
 fn check(ctx: &Ctx<'_>, state: &State, c: &mut Cleared) -> Result<()> {
-    c.used_by = ctx.sys.processes_named(&local::watched(state))?;
     match ctx
         .sys
         .open_files_under(&[&c.folder], &[&c.folder.join(VMS)], &[])
@@ -179,19 +179,27 @@ fn check(ctx: &Ctx<'_>, state: &State, c: &mut Cleared) -> Result<()> {
         Ok(open) => c.open_by = open,
         Err(e) => c.lsof_failed = Some(e.message().to_owned()),
     }
+    c.used_by = ctx.sys.processes_named(&local::watched(state))?;
     Ok(())
 }
 
 /// Empties what `seen` lists, agreed to.
 fn clear(ctx: &Ctx<'_>, state: &State, start: &Start, seen: &Cleared) -> Result<Cleared> {
-    if at_rest(ctx, start, &seen.folder) {
+    if let Some(on) = start
+        .link
+        .as_deref()
+        .filter(|_| at_rest(ctx, start, &seen.folder))
+    {
         let probe = || volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref());
-        let agreed = |sizes: &[local::Size]| {
-            Ok(sizes
-                .iter()
-                .all(|s| seen.sizes.iter().any(|a| a.tool == s.tool)))
-        };
-        return local::prune(ctx, state, &probe, false, &agreed);
+        let agreed: Vec<&str> = seen.sizes.iter().map(|s| s.tool).collect();
+        let mut c = local::agreed_to(ctx, state, &probe, on, &agreed)?;
+        if !c.refused() {
+            let go_on = || unmoved(ctx, Disk::Local, Some(on));
+            if !sweep_aside(ctx, &seen.folder, &mut c.failed, &go_on) {
+                c.stopped = Some(MOVED.to_owned());
+            }
+        }
+        return Ok(c);
     }
     let mut c = seen.clone();
     let disk = Disk::of(ctx, &c.folder);
@@ -216,7 +224,7 @@ fn clear(ctx: &Ctx<'_>, state: &State, start: &Start, seen: &Cleared) -> Result<
     };
     let go_on = || unmoved(ctx, disk, start.link.as_deref());
     for (tool, path) in aside {
-        match discard(ctx, &path, STEPS, &go_on) {
+        match discard(ctx, &path, &go_on) {
             // A pulled disk reads as deleted.
             Ok(true) if ctx.fs.symlink_metadata(&c.folder).is_err() => {
                 c.stopped = Some(format!(
@@ -252,25 +260,26 @@ fn clear(ctx: &Ctx<'_>, state: &State, start: &Start, seen: &Cleared) -> Result<
 /// empty; returns where each tool's went.
 fn set_aside(ctx: &Ctx<'_>, c: &mut Cleared) -> Vec<(&'static str, PathBuf)> {
     let mut aside = Vec::new();
+    let is_dir = |path: &Path| ctx.fs.symlink_metadata(path).is_ok_and(|m| m.is_dir());
     for s in &c.sizes {
         let dir = c.folder.join(s.tool);
-        // A link swapped in meanwhile leads who knows where.
-        if !ctx.fs.symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        // A link swapped in meanwhile, for the tool's folder or for the one
+        // it is in, leads who knows where.
+        if !is_dir(&c.folder) || !is_dir(&dir) {
             c.failed.push((dir, "no longer a folder".to_owned()));
             continue;
         }
         let to = c
             .folder
             .join(format!("{ASIDE}{}-{}", s.tool, ctx.sys.own_pid()));
-        let moved = ctx
-            .fs
-            .rename(&dir, &to)
-            .and_then(|()| ctx.fs.create_dir_all(&dir));
-        if let Err(e) = moved {
+        // What was there before is not this folder: it stays.
+        if let Err(e) = ctx.fs.rename(&dir, &to) {
             c.failed.push((dir, e.to_string()));
+            continue;
         }
-        if ctx.fs.symlink_metadata(&to).is_ok() {
-            aside.push((s.tool, to));
+        aside.push((s.tool, to));
+        if let Err(e) = ctx.fs.create_dir_all(&dir) {
+            c.failed.push((dir, e.to_string()));
         }
     }
     aside

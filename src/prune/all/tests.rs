@@ -187,6 +187,8 @@ fn what_starts_or_moves_while_the_question_is_open_keeps_the_disk() {
     };
     let all = run(&ctx, None, false, &ask).unwrap();
     assert!(all.disks.iter().all(|d| d.stopped.is_some()), "{all:?}");
+    let json = all.disks[0].to_json();
+    assert_eq!(json.get("outcome").and_then(Json::as_str), Some("stopped"));
     assert!(full(&external) && full(&local));
 }
 
@@ -217,26 +219,60 @@ fn a_volume_that_waits_for_its_recovery_is_left_alone() {
 }
 
 #[test]
-fn a_deletion_stops_when_the_link_moves_and_the_next_prune_ends_it() {
+fn what_an_earlier_prune_left_goes_too_on_both_disks() {
     let w = World::new();
     let (mounted, external, local) = both(&w);
-    let ctx = w.ctx_with(&mounted);
-    let looks = Cell::new(0);
-    let aside = external.join(format!("{ASIDE}go-build-1"));
-    for n in 0..5 {
-        fs::create_dir_all(aside.join(format!("0{n}/x"))).unwrap();
+    for root in [&external, &local] {
+        fs::create_dir_all(root.join(format!("{ASIDE}go-build-1/00"))).unwrap();
     }
-    let twice = || {
-        looks.set(looks.get() + 1);
-        looks.get() < 3
+    let all = run(&w.ctx_with(&mounted), None, false, &|_| Ok(true)).unwrap();
+    assert!(all.complete(), "{all:?}");
+    assert!(no_leftovers(&external) && no_leftovers(&local));
+}
+
+#[test]
+fn a_tool_folder_that_appears_during_the_question_stays_and_the_rest_goes() {
+    let w = World::new();
+    let (mounted, _, local) = both(&w);
+    let ask = |_: &[Cleared]| {
+        fs::create_dir_all(local.join("uv/x")).unwrap();
+        Ok(true)
     };
-    assert!(!discard(&ctx, &aside, STEPS, &twice).unwrap());
-    assert!(aside.exists());
-    RealFs.replace_symlink(&local, &w.paths.link()).unwrap();
-    assert!(!unmoved(&ctx, Disk::External, Some(&external)));
-    RealFs.replace_symlink(&external, &w.paths.link()).unwrap();
-    // The next stale prune, days later, with nothing else to remove.
-    let p = super::super::run(&ctx, None, super::super::Ages::same(900), false).unwrap();
-    assert!(p.complete() && p.removed.is_empty(), "{p:?}");
-    assert!(no_leftovers(&external));
+    let all = run(&w.ctx_with(&mounted), Some(Disk::Local), false, &ask).unwrap();
+    assert!(empty(&local) && local.join("uv/x").exists(), "{all:?}");
+    assert!(!all.disks[0].declined && all.disks[0].freed() > 0);
+}
+
+#[test]
+fn links_swapped_in_during_the_question_lead_nowhere() {
+    use std::os::unix::fs::symlink;
+    let w = World::new();
+    let (mounted, external, _) = both(&w);
+    let ctx = w.ctx_with(&mounted);
+    let precious = w.paths.home().join("precious");
+    for tool in ["go-build", "go-mod", "cargo-build"] {
+        fs::create_dir_all(precious.join(tool)).unwrap();
+        fs::write(precious.join(tool).join("f"), "x").unwrap();
+    }
+    let whole = || {
+        ["go-build", "go-mod", "cargo-build"]
+            .iter()
+            .all(|t| precious.join(t).join("f").exists())
+    };
+    // Where a tool's folder is to go.
+    let to = external.join(format!("{ASIDE}go-build-{}", w.sys.own_pid.get()));
+    symlink(precious.join("go-build"), &to).unwrap();
+    let all = run(&ctx, Some(Disk::External), false, &|_| Ok(true)).unwrap();
+    assert!(!all.complete() && whole(), "{all:?}");
+    assert!(external.join("go-build/00/a").exists());
+    fs::remove_file(&to).unwrap();
+    // The folder all of them are in.
+    let moved = external.with_file_name("moved");
+    let ask = |_: &[Cleared]| {
+        fs::rename(&external, &moved).unwrap();
+        symlink(&precious, &external).unwrap();
+        Ok(true)
+    };
+    let all = run(&ctx, Some(Disk::External), false, &ask).unwrap();
+    assert!(!all.complete() && whole(), "{all:?}");
 }

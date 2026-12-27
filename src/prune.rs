@@ -18,7 +18,7 @@
 //!
 //! dev-cache's own lock is taken for one folder at a time, so that a switch
 //! or an eject waits for one removal at most, and what a removal relies on
-//! is looked at again under it (see [`InUse::still`]).
+//! is looked at again under it (see `InUse::still`).
 //!
 //! SwiftPM's folders, `swiftpm/<16 hex>`, have their package recorded (see
 //! `swiftpm`), so a folder whose package is gone, or whose `.build` is no

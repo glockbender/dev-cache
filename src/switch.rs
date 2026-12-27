@@ -804,10 +804,15 @@ pub fn mark_dirty(ctx: &Ctx<'_>, mount: &Path, uuid: &str) -> Result<()> {
 /// failure only logs, and the window then goes by the attachment found at
 /// the recovery.
 pub(crate) fn record_reattached(ctx: &Ctx<'_>, mount: &Path, current: Option<&Attachment>) {
+    if let Some(current) = current {
+        record_last_write(ctx, mount, current.since);
+    }
+}
+
+/// Adds `reattached <at>` to the dirty flag on `mount`, unless it has one:
+/// no write made since `at` ends the window of a recovery.
+fn record_last_write(ctx: &Ctx<'_>, mount: &Path, at: u64) {
     let flag = dirty_flag(mount);
-    let Some(current) = current else {
-        return;
-    };
     let Ok(text) = ctx.fs.read_to_string(&flag) else {
         return;
     };
@@ -816,7 +821,7 @@ pub(crate) fn record_reattached(ctx: &Ctx<'_>, mount: &Path, current: Option<&At
     }
     if let Err(e) = ctx
         .fs
-        .write_atomic(&flag, with_reattached(&text, current.since).as_bytes())
+        .write_atomic(&flag, with_reattached(&text, at).as_bytes())
     {
         ctx.log(&format!(
             "could not record when the disk was attached again: {e}"
@@ -1279,7 +1284,11 @@ fn recorded(ctx: &Ctx<'_>, state: &State, switched: &Result<Switch>) -> adapter:
     );
     adapter::Update {
         held_by: Some(held),
-        switch_error: switched.as_ref().err().map(|e| e.message().to_owned()),
+        switch_error: switched
+            .as_ref()
+            .err()
+            .filter(|e| !e.is_for_eject())
+            .map(|e| e.message().to_owned()),
         ..adapter::Update::default()
     }
 }
@@ -1794,6 +1803,16 @@ fn onto_volume(
         ));
         let text = ctx.fs.read_to_string(&flag).unwrap_or_default();
         let bounds = bounds(ctx, &mount, &text);
+        // A recovery may end halfway (an eject, a disk pulled again), and
+        // the next one starts over. Deleting a file sets the ctime of its
+        // other hard links to now: taken for the last writes, they would end
+        // that next window after the disconnect and keep what it cut short.
+        // Nothing writes to the volume from here on, so this moment, or the
+        // attach before it, bounds the window for good.
+        let last = bounds
+            .attached
+            .map_or_else(|| secs(ctx.sys.now()).saturating_sub(1), secs);
+        record_last_write(ctx, &mount, last);
         result.recovery = Some(recovery::run(ctx, &mount, bounds)?);
         // The volume is clean now, and nothing writes to it while the link
         // is local, so the flag goes: whatever fails from here on leaves no
@@ -2741,6 +2760,104 @@ mod tests {
         let s = w.noted(t0 + 3 * MIN, w.ready());
         assert_eq!(s.outcome, Outcome::Flipped);
         assert!(s.recovery.is_none(), "nothing to recover again");
+    }
+
+    /// Leaves the wish of an eject that runs, as pid 10.
+    fn eject_waits(paths: &Paths, sys: &FakeSys) {
+        fs::create_dir_all(paths.state_dir()).unwrap();
+        let started = crate::sys::Sys::started_at(sys, 10).unwrap();
+        fs::write(paths.eject_wanted_file(), format!("10 {started}\n")).unwrap();
+    }
+
+    #[test]
+    fn a_recovery_an_eject_stops_is_owed_still_and_runs_from_the_start_next_time() {
+        let mut w = World::new();
+        let t = SystemTime::UNIX_EPOCH + Duration::from_hours(400_000);
+        w.sys.now.set(t);
+        w.attach_at("A", t - DAY);
+        // More than between two looks for a waiting eject.
+        let cut: Vec<PathBuf> = (0..600)
+            .map(|n| w.cache_file(&format!("cut-{n}"), t - HOUR - SEC))
+            .collect();
+        let old = w.cache_file("old", t - DAY);
+        flip(&w.ctx(&RealFs), &w.paths.local_target()).unwrap();
+        fs::write(
+            dirty_flag(&w.mount()),
+            flag_text(1, secs(t - HOUR), Some("B/disk9s1/1")),
+        )
+        .unwrap();
+
+        // During the check: nothing is deleted.
+        let paths = w.paths.clone();
+        *w.sys.on_verify.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(move |s| {
+            eject_waits(&paths, s);
+        })));
+        let e = w.switch_at(t, w.ready()).unwrap_err();
+        assert!(e.is_for_eject(), "{e}");
+        assert!(cut.iter().all(|f| f.exists()));
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert!(!recorded_error(&w), "no failure for Agent Watch");
+
+        // While it deletes: some are gone, and the flag bounds the next one
+        // by the attach before this one.
+        fs::remove_file(w.paths.eject_wanted_file()).unwrap();
+        let ctx = Ctx {
+            fs: &EjectAfterADelete(&w.paths, &w.sys),
+            ..w.ctx(&RealFs)
+        };
+        let e = apply(&ctx, &w.state, w.ready(), Duration::ZERO).unwrap_err();
+        assert!(e.is_for_eject(), "{e}");
+        let left = cut.iter().filter(|f| f.exists()).count();
+        assert!(left > 0 && left < cut.len(), "{left}");
+        let bound = format!("reattached {}", secs(t - DAY));
+        assert!(w.flag().contains(&bound), "{}", w.flag());
+        assert!(w.log().contains("before it ended early"), "{}", w.log());
+
+        // Not even begun while the eject still waits.
+        let e = w.switch_at(t, w.ready()).unwrap_err();
+        assert!(e.is_for_eject(), "{e}");
+
+        // Gone without a word: it asks for nothing any more.
+        w.sys.table.borrow_mut().clear();
+        let s = w.switch_at(t + MIN, w.ready()).unwrap();
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert_eq!(s.recovery.unwrap().recent, left);
+        assert!(cut.iter().all(|f| !f.exists()) && old.exists());
+        assert!(!w.paths.eject_wanted_file().exists());
+        w.state.tools.clear();
+    }
+
+    fn recorded_error(w: &World) -> bool {
+        let switched = Err(Error::for_eject("stopped"));
+        recorded(&w.ctx(&RealFs), &w.state, &switched)
+            .switch_error
+            .is_some()
+    }
+
+    /// Times as [`MtimeOnly`]; an eject comes to wait at the first file
+    /// deleted.
+    struct EjectAfterADelete<'a>(&'a Paths, &'a FakeSys);
+
+    impl Fs for EjectAfterADelete<'_> {
+        fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.create_dir_all(path)
+        }
+        fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+            RealFs.write_atomic(path, data)
+        }
+        fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+            RealFs.replace_symlink(target, link)
+        }
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            eject_waits(self.0, self.1);
+            RealFs.remove_file(path)
+        }
+        fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.remove_dir_all(path)
+        }
+        fn changed(&self, meta: &fs::Metadata) -> Option<SystemTime> {
+            MtimeOnly.changed(meta)
+        }
     }
 
     #[test]

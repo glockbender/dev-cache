@@ -31,8 +31,9 @@ use crate::eject;
 use crate::error::Result;
 use crate::force::{Holding, Mode, holdings_json};
 use crate::json::Json;
-use crate::lock::{self, Lock};
+use crate::lock::{self, Holder, Lock};
 use crate::paths::Paths;
+use crate::recovering;
 use crate::state::State;
 use crate::volume::{self, Volume};
 
@@ -259,7 +260,10 @@ fn unready(state: &State, found: &Volume, what: &str) -> Ran {
 /// `eject`, as in a terminal, once the lock is taken. A claimed
 /// confirmation allows a forced eject while it is still valid.
 fn eject(ctx: &Ctx<'_>, claimed: Option<&Claimed>, progress: &dyn Fn(&Json)) -> Ran {
-    let (lock, state, ctx) = match queued(ctx, progress) {
+    let wanted = recovering::Wanted::ask(ctx);
+    let queued = queued(ctx, progress);
+    drop(wanted);
+    let (lock, state, ctx) = match queued {
         Ok(queued) => queued,
         Err(ran) => return ran,
     };
@@ -403,7 +407,11 @@ fn queued<'a>(
 /// rewrites the volume's flags under it, and caught at that by `lsof` it
 /// is a holder no answer would let be stopped.
 fn ask_queued(ctx: &Ctx<'_>, progress: &dyn Fn(&Json)) -> Ran {
-    let (_lock, state, ctx) = match queued(ctx, progress) {
+    // The question alone ejects nothing, but whoever asks it means to.
+    let wanted = recovering::Wanted::ask(ctx);
+    let queued = queued(ctx, progress);
+    drop(wanted);
+    let (_lock, state, ctx) = match queued {
         Ok(queued) => queued,
         Err(ran) => return ran,
     };
@@ -640,13 +648,21 @@ fn wait_for_lock(ctx: &Ctx<'_>, progress: &dyn Fn(&Json)) -> std::result::Result
                 h.describe()
             )));
         }
-        let text = format!(
-            "Waiting for another dev-cache run: {}",
-            holder.map_or_else(
-                || "a process that holds ~/.dev-cache.lock".to_owned(),
-                |h| h.describe()
-            )
-        );
+        let text = holder
+            .as_ref()
+            .and_then(|h| recovering::of(ctx, h))
+            .map_or_else(
+                || {
+                    format!(
+                        "Waiting for another dev-cache run: {}",
+                        holder.as_ref().map_or_else(
+                            || "a process that holds ~/.dev-cache.lock".to_owned(),
+                            Holder::describe
+                        )
+                    )
+                },
+                |r| r.told_to_queue(ctx.paths.volume_name()),
+            );
         if text != told {
             progress(&Json::obj([
                 ("type", Json::str("progress")),

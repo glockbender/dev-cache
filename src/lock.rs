@@ -88,6 +88,15 @@ impl Holder {
         }
     }
 
+    /// The command as typed, without what it was given: `dev-cache prune`.
+    #[must_use]
+    pub fn command(&self) -> String {
+        let mut words = self.words();
+        words.truncate(if self.is_adapter() { 3 } else { 1 });
+        words.insert(0, "dev-cache");
+        words.join(" ")
+    }
+
     /// For people: `the service`, `a terminal command, pid 4242`.
     #[must_use]
     pub fn describe(&self) -> String {

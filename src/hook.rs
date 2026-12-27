@@ -562,8 +562,8 @@ const fn invisible(c: char) -> bool {
 const SEEN_LONG_AGO: i64 = 180;
 
 /// What the errors look like, for every note.
-const ERRORS: &str = "SIGBUS, `package … is not in std`, build-cache errors or files missing \
-                      under ~/dev-cache";
+const ERRORS: &str = "SIGBUS, `package … is not in std`, build-cache errors, `creating work \
+                      dir` or files missing under ~/dev-cache";
 
 fn paragraph(f: &Found, disk: &str, clock: &Clock<'_>, cwd: Option<&Path>) -> String {
     let when = clock.when(f.at);

@@ -548,6 +548,26 @@ fn with_a_recovery_owed_a_writer_there_holds_it_until_stopped() {
 }
 
 #[test]
+fn with_a_recovery_owed_a_test_writing_in_go_tmp_holds_nothing() {
+    let w = World::new();
+    owing(&w);
+    w.sys.run_proc(3, 1, "/v/go-tmp/go-build1/b001/serve.test");
+    w.sys.open.borrow_mut().push((
+        w.external().join("go-tmp/go-build1/b001/testlog.txt"),
+        Proc {
+            pid: 3,
+            name: "serve.test".into(),
+        },
+    ));
+    let asked = Cell::new(0);
+    let s = w.force(&answering(false, &asked)).unwrap();
+    assert_eq!(s.outcome, Outcome::Flipped);
+    assert!(s.recovery.is_some());
+    assert_eq!(asked.get(), 0);
+    assert!(w.sys.signals.borrow().is_empty());
+}
+
+#[test]
 fn with_a_recovery_owed_a_writer_ps_does_not_show_yet_is_looked_for_again() {
     let w = World::new();
     owing(&w);

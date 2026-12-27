@@ -1,6 +1,7 @@
 # dev-cache
 
-Keeps heavy, rebuildable developer data (Go build cache, Go modules, Cargo
+Keeps heavy, rebuildable developer data (Go build cache, Go modules, Go's
+temporary build folders, Cargo
 build artifacts, SwiftPM `.build` folders, tart VMs, model caches) on an external encrypted APFS volume,
 falls back to a local folder when that volume is absent, and survives the
 volume being pulled out mid-write. macOS only.
@@ -23,6 +24,7 @@ dev-cache doctor --fix            # check and repair the whole setup
 dev-cache switch --force          # move onto the attached volume now; stops Cargo and Swift builds and tart after asking
 dev-cache prune --dry-run         # Cargo and SwiftPM build folders with no build for 30 days, SwiftPM ones of packages gone (drop --dry-run to remove)
 dev-cache prune --local           # once on the volume: delete what ~/.dev-cache-local holds (asks; --yes skips)
+dev-cache enable go-tmp           # Go's work folders and test programs too; read "Go's temporary folders" first
 dev-cache enable swiftpm          # then: link the .build of every worktree of a Swift package repository
 dev-cache swiftpm add <repo>      #   now, and as worktrees are made (the LaunchAgent links them)
 dev-cache uninstall               # restore every previous setting; the data stays
@@ -191,6 +193,38 @@ Watch's state file, stays within the contract's 64 KB. `adapter cancel`
 stops either action between steps: a forced switch before its next round of
 stopping, a prune before its next file, keeping what it deleted. Both are
 recorded as Agent Watch's last action, also when run from the terminal.
+
+### Go's temporary folders
+
+`dev-cache enable go-tmp` sets `GOTMPDIR`, so the work folders and test
+programs of every `go build`, `go test` and `go run` are made on the disk
+instead of in `$TMPDIR`. It is off unless you enable it. What tests make with
+`t.TempDir()` stays in `$TMPDIR`: Go takes that folder from the environment
+only, which this setting does not change.
+
+Before you enable it, give sandboxed agents access. A sandbox that lets
+commands write only to the project and `$TMPDIR` (Codex's `:workspace`
+profile, for one) fails every `go build` and `go test` with `go: creating work
+dir: … operation not permitted`. Allow it to write to both real folders,
+`/Volumes/devcache/dev-cache/go-tmp` and `~/.dev-cache-local/go-tmp`, or set
+`GOTMPDIR` to `$TMPDIR` for its commands.
+
+- When `~/dev-cache` moves onto the disk, running Go commands finish where
+  they started. When it leaves the disk (an eject, a pull), a running one may
+  fail once; rerun it.
+- `dev-cache eject` waits 30 s for a test that runs from the disk, then
+  refuses and names it. `eject --force` stops it after asking.
+- Pull the disk without `eject` during a test and the test program does not
+  end: it keeps a processor core busy until `go test` kills it, a minute after
+  its timeout (11 minutes by default). To end it at once, find it with
+  `pgrep -lf go-tmp/go-build` and `kill -KILL` its number; runs started after
+  the pull are in that list too.
+- The LaunchAgent removes what killed commands leave behind: `go-build…`
+  folders that no running command uses and that nothing changed for 30 minutes. This includes
+  a folder kept with `go build -work`; copy it, or run that command with
+  another `GOTMPDIR`.
+- `GOENV=off`, or a `GOTMPDIR` in a program's environment, bypasses the
+  setting.
 
 ### Moving tart VMs
 

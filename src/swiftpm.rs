@@ -889,6 +889,7 @@ pub fn sweep(ctx: &Ctx<'_>, state: &State) -> Sweep {
 /// failures only when they differ from those the last run logged, kept in
 /// [`Paths::swiftpm_failed_file`]; once none fail, a line says so once. A
 /// `.build` left alone is never logged: `status` and `doctor` name it.
+#[must_use]
 pub fn log_lines(ctx: &Ctx<'_>, swept: &Sweep) -> Vec<String> {
     let mut lines = Sweep {
         linked: swept.linked.clone(),
@@ -901,11 +902,26 @@ pub fn log_lines(ctx: &Ctx<'_>, swept: &Sweep) -> Vec<String> {
     }
     .lines();
     let file = ctx.paths.swiftpm_failed_file();
+    lines.extend(changed_failures(ctx, "swiftpm", &file, failed));
+    lines
+}
+
+/// Of the lines `failed` that say what fails of `tool`, those to log: all
+/// when they differ from what `file` says was logged last, none otherwise,
+/// and a line that says so once nothing fails any more.
+#[must_use]
+pub fn changed_failures(
+    ctx: &Ctx<'_>,
+    tool: &str,
+    file: &Path,
+    failed: Vec<String>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
     // A record that cannot be read reads as none: the failures are then
     // logged once more.
     let logged: Vec<String> = ctx
         .fs
-        .read_to_string(&file)
+        .read_to_string(file)
         .ok()
         .and_then(|t| Json::parse(&t).ok())
         .and_then(|j| strings(&j))
@@ -914,18 +930,18 @@ pub fn log_lines(ctx: &Ctx<'_>, swept: &Sweep) -> Vec<String> {
         return lines;
     }
     let saved = if failed.is_empty() {
-        lines.push("swiftpm: nothing fails any more".to_owned());
-        remove_if_there(ctx, &file)
+        lines.push(format!("{tool}: nothing fails any more"));
+        remove_if_there(ctx, file)
     } else {
         lines.extend(failed.iter().cloned());
         let json = Json::Arr(failed.into_iter().map(Json::Str).collect());
         ctx.fs
-            .write_atomic(&file, json.to_pretty().as_bytes())
-            .map_err(|e| Error::io("write", &file, &e))
+            .write_atomic(file, json.to_pretty().as_bytes())
+            .map_err(|e| Error::io("write", file, &e))
     };
     if let Err(e) = saved {
         lines.push(format!(
-            "swiftpm: {}; what fails is logged again next run",
+            "{tool}: {}; what fails is logged again next run",
             e.message()
         ));
     }

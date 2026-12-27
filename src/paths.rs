@@ -282,6 +282,13 @@ impl Paths {
         self.state_dir().join("swiftpm-failed.json")
     }
 
+    /// What the clearing of `go-tmp` last logged as failing (see
+    /// `swiftpm::changed_failures`).
+    #[must_use]
+    pub fn go_tmp_failed_file(&self) -> PathBuf {
+        self.state_dir().join("go-tmp-failed.json")
+    }
+
     /// Which packages' folders could not be made at the last try, by
     /// target (see `swiftpm::ensure_folders`).
     #[must_use]

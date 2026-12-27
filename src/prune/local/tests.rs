@@ -216,6 +216,23 @@ fn outcome(l: &Local) -> String {
 }
 
 #[test]
+fn go_work_folders_go_one_package_at_a_time_and_their_folder_stays() {
+    let w = World::new();
+    let tmp = w.paths.local_target().join("go-tmp");
+    for package in ["b001", "b002"] {
+        fs::create_dir_all(tmp.join("go-build1").join(package).join("exe")).unwrap();
+    }
+    let seen = Recording::new(|_, _| {});
+    let ctx = w.ctx_with(&seen);
+    let l = prune(&ctx, &w.state, &|| w.ready(), false, &|_| Ok(true)).unwrap();
+    assert!(l.complete(), "{l:?}");
+    let removed = seen.paths("tree");
+    let packages = ["b001", "b002"].map(|p| tmp.join("go-build1").join(p));
+    assert!(packages.iter().all(|p| removed.contains(p)), "{removed:?}");
+    assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
+}
+
+#[test]
 fn it_empties_the_tool_folders_without_following_links_and_keeps_them() {
     use std::os::unix::fs::PermissionsExt as _;
     let w = World::new();

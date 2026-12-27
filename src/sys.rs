@@ -6,7 +6,8 @@
 //! probe inside `<dir>`, so host integration tests never reach the real
 //! session. Volume commands stay real: tests use their own disk images.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::MetadataExt as _;
@@ -246,6 +247,21 @@ impl ProcInfo {
             .and_then(|n| n.to_str())
             .unwrap_or(&self.path)
     }
+}
+
+/// One running process with its command line, as `ps` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandLine {
+    /// Process id.
+    pub pid: u32,
+    /// Its parent's.
+    pub ppid: u32,
+    /// When it started, in seconds since 1970.
+    pub started_at: i64,
+    /// The program's file name, cut at 16 bytes.
+    pub name: String,
+    /// The program and its arguments, separated by spaces.
+    pub line: String,
 }
 
 /// A signal `eject --force` sends.
@@ -576,9 +592,9 @@ pub trait Sys {
         run_git(dir, args, limit)
     }
 
-    /// Processes with a file open under any of `dirs` but not under any of
-    /// `except`, or open for writing under any of `written`, from one `lsof`
-    /// run.
+    /// Processes with a file open under any of `dirs`, or open for writing
+    /// under any of `written`, from one `lsof` run; files under any of
+    /// `except` do not count.
     ///
     /// Under `written` a working folder, a mapped file or a file open only
     /// for reading does not count.
@@ -617,6 +633,20 @@ pub trait Sys {
     /// # Errors
     /// When `ps` fails.
     fn process_table(&self) -> Result<Vec<ProcInfo>>;
+
+    /// Every running process with its command line, from one `ps` run.
+    ///
+    /// # Errors
+    /// When `ps` fails.
+    fn command_lines(&self) -> Result<Vec<CommandLine>>;
+
+    /// The names directly under any of `folders` that something is open at
+    /// or below, a working folder or a mapped file included, from one
+    /// `lsof` run.
+    ///
+    /// # Errors
+    /// When `lsof` fails.
+    fn open_entries(&self, folders: &[&Path]) -> Result<BTreeSet<OsString>>;
 
     /// Sends `signal` to the process `pid`. In a sandbox it is only
     /// recorded, in the file `signals`.
@@ -692,6 +722,11 @@ pub trait Sys {
     /// How long a silent volume is given.
     fn patience(&self) -> Patience {
         Patience::default()
+    }
+
+    /// How long an entry of `go-tmp` must be unchanged to be cleared.
+    fn go_tmp_idle(&self) -> Duration {
+        crate::gotmp::IDLE
     }
 
     /// Whether `probe` is still running and waiting for an answer.
@@ -1257,6 +1292,61 @@ pub fn parse_process_table(output: &str) -> Vec<ProcInfo> {
         .collect()
 }
 
+/// Parses `ps -o pid=,ppid=,lstart=,ucomm=,command=`. `ps` pads the name,
+/// which may hold spaces, to 16 columns; one longer than that is cut.
+#[must_use]
+pub fn parse_command_lines(output: &str) -> Vec<CommandLine> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut rest = line;
+            let mut word = || {
+                rest = rest.trim_start();
+                let (word, after) = rest.split_once(' ')?;
+                rest = after;
+                Some(word)
+            };
+            let pid = word()?.parse().ok()?;
+            let parent = word()?.parse().ok()?;
+            let start = [word()?, word()?, word()?, word()?, word()?];
+            let started_at = lstart_secs(&start)?;
+            // `lstart` is padded too: the name starts after more spaces.
+            let rest = rest.trim_start();
+            let cut = rest
+                .char_indices()
+                .nth(UCOMM_WIDTH)
+                .map_or(rest.len(), |(i, _)| i);
+            let (name, line) = rest.split_at(cut);
+            Some(CommandLine {
+                pid,
+                ppid: parent,
+                started_at,
+                name: name.trim_end().to_owned(),
+                line: line.trim().to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// The width of `ps`'s `ucomm` column.
+const UCOMM_WIDTH: usize = 16;
+
+/// Parses `lsof -F pcfan` output into the names directly under any of
+/// `folders` that something is open at or below.
+#[must_use]
+pub fn parse_open_entries(output: &str, folders: &[PathBuf]) -> BTreeSet<OsString> {
+    output
+        .lines()
+        .filter_map(|line| line.strip_prefix('n'))
+        .filter_map(|path| {
+            let below = folders
+                .iter()
+                .find_map(|f| Path::new(path).strip_prefix(f).ok())?;
+            Some(below.components().next()?.as_os_str().to_owned())
+        })
+        .collect()
+}
+
 /// What a system-wide `lsof` run printed. That always lists something
 /// (lsof itself), so any status but success means it failed, and what it
 /// printed may be only part of the list: an error, never "the rest holds
@@ -1374,8 +1464,8 @@ pub fn parse_holders(output: &str, mount: &Path) -> Holders {
 }
 
 /// Parses `lsof -F pcfan` output, keeping processes with a file under any
-/// of `dirs` and not under any of `except`, or one open for writing under
-/// any of `written`.
+/// of `dirs`, or one open for writing under any of `written`, files under
+/// any of `except` left out.
 ///
 /// A file's access is `w` (writing) or `u` (reading and writing, as a lock
 /// file is opened); a working folder, a program or a mapped file has none.
@@ -1402,8 +1492,9 @@ pub fn parse_lsof(
             Some('f') => writing = false,
             Some('a') => writing = matches!(chars.as_str(), "w" | "u"),
             Some('n')
-                if (under(dirs, chars.as_str()) && !under(except, chars.as_str()))
-                    || (writing && under(written, chars.as_str())) =>
+                if !under(except, chars.as_str())
+                    && (under(dirs, chars.as_str())
+                        || (writing && under(written, chars.as_str()))) =>
             {
                 let proc = Proc {
                     pid,
@@ -1698,6 +1789,14 @@ impl Sys for RealSys {
             .unwrap_or_default()
     }
 
+    fn go_tmp_idle(&self) -> Duration {
+        self.sandbox
+            .as_ref()
+            .and_then(|s| fs::read_to_string(s.join("go-tmp-idle")).ok())
+            .and_then(|text| text.trim().parse().ok())
+            .map_or(crate::gotmp::IDLE, Duration::from_secs)
+    }
+
     fn probe_waiting(&self, probe: Probe) -> bool {
         let Ok(Some(text)) = self.ps_field("lstart=,command", probe.pid) else {
             return false;
@@ -1969,6 +2068,31 @@ impl Sys for RealSys {
             )));
         }
         Ok(parse_process_table(&String::from_utf8_lossy(&out.stdout)))
+    }
+
+    fn command_lines(&self) -> Result<Vec<CommandLine>> {
+        // The tests' own list, so that other Go commands on this Mac do not
+        // decide what they see.
+        if let Some(sandbox) = &self.sandbox
+            && let Ok(text) = fs::read_to_string(sandbox.join("command-lines"))
+        {
+            return Ok(parse_command_lines(&text));
+        }
+        let args = ["-axww", "-o", "pid=,ppid=,lstart=,ucomm=,command="];
+        Ok(parse_command_lines(&succeeded(
+            "ps",
+            &args,
+            &self.ps(&args)?,
+        )?))
+    }
+
+    fn open_entries(&self, folders: &[&Path]) -> Result<BTreeSet<OsString>> {
+        // lsof prints real paths (`/tmp` → `/private/tmp`).
+        let real: Vec<PathBuf> = folders
+            .iter()
+            .map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()))
+            .collect();
+        Ok(parse_open_entries(&lsof_listing(&self.lsof()?)?, &real))
     }
 
     fn signal(&self, pid: u32, signal: Signal) -> Result<()> {
@@ -2273,6 +2397,58 @@ mod tests {
     }
 
     #[test]
+    fn parses_command_lines() {
+        // As `ps -axww -o pid=,ppid=,lstart=,ucomm=,command=` prints it.
+        let out = "\
+    1     0 Thu Dec  3 01:50:47 2026     launchd          /sbin/launchd
+22270 21787 Sun Dec 27 01:23:18 2026     go               go test -race ./...
+14613 44193 Sun Dec 27 01:44:35 2026     claude-sandbox   /h/go/bin/claude-sandbox exec
+  300     1 Sun Dec 27 01:44:35 2026     Google Chrome He /Applications/Google Chrome.app/x --type=y
+  301     1 Sun Dec 27 01:44:35 2026     zombie
+bad line
+";
+        let found = parse_command_lines(out);
+        let names: Vec<(u32, u32, &str, &str)> = found
+            .iter()
+            .map(|c| (c.pid, c.ppid, c.name.as_str(), c.line.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (1, 0, "launchd", "/sbin/launchd"),
+                (22270, 21787, "go", "go test -race ./..."),
+                (
+                    14613,
+                    44193,
+                    "claude-sandbox",
+                    "/h/go/bin/claude-sandbox exec"
+                ),
+                (
+                    300,
+                    1,
+                    "Google Chrome He",
+                    "/Applications/Google Chrome.app/x --type=y"
+                ),
+                (301, 1, "zombie", ""),
+            ]
+        );
+        assert_eq!(found[1].started_at, 1_798_334_598);
+        // Its own, for real.
+        let own = RealSys::new(None).command_lines().unwrap();
+        let me = own.iter().find(|c| c.pid == std::process::id()).unwrap();
+        assert!(!me.line.is_empty() && me.started_at > 1_700_000_000);
+    }
+
+    #[test]
+    fn parses_what_is_open_directly_under_a_folder() {
+        let out = "p1\ncgo\nfcwd\nn/v/go-tmp/go-build1/b001\nftxt\nn/l/go-tmp/go-build2/x.test\n\
+                   f3\naw\nn/l/go-tmp/go-build2/log\nf4\nn/v/go-tmp\nf5\nn/v/other/go-build3\n";
+        let folders = [PathBuf::from("/v/go-tmp"), PathBuf::from("/l/go-tmp")];
+        let open: Vec<OsString> = parse_open_entries(out, &folders).into_iter().collect();
+        assert_eq!(open, ["go-build1", "go-build2"]);
+    }
+
+    #[test]
     fn parses_lsof_output() {
         // As `lsof -F pcfan` prints it: a working folder and a program have
         // no access field, a file open for reading `r`, for writing `w`, for
@@ -2313,12 +2489,8 @@ mod tests {
             ),
             [11, 12, 13]
         );
-        // `except` narrows `dirs` only: a file open for writing under
-        // `written` counts wherever it is.
-        assert_eq!(
-            pids_but(&[], &["/v/dev-cache/huggingface"], &["/v/dev-cache"]),
-            [11, 12]
-        );
+        // Nor does what is open for writing there.
+        assert!(pids_but(&[], &["/v/dev-cache/huggingface"], &["/v/dev-cache"]).is_empty());
         let named = parse_lsof(out, &[], &[], &[PathBuf::from("/v/dev-cache")]);
         assert_eq!(
             named[0],

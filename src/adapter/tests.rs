@@ -388,7 +388,7 @@ fn describe_names_the_programs_it_found_by_their_files() {
             .map(|i| i.as_str().unwrap().to_owned())
             .collect()
     };
-    assert_eq!(ids(by("go")), ["go-build", "go-mod"]);
+    assert_eq!(ids(by("go")), ["go-build", "go-mod", "go-tmp"]);
     assert_eq!(ids(by("cargo")), ["cargo-build"]);
     assert!(by("rustup").get("needed_for").is_none());
     assert_eq!(ids(by("git")), ["swiftpm"]);

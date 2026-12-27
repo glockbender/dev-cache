@@ -449,6 +449,7 @@ fn repair(ctx: &Ctx<'_>) -> Ran {
             logs(&r.fixed),
         ),
         Err(e) if ctx.sys.cancelled() => cancelled(&format!("{}; repair again", e.message())),
+        Err(e) if e.is_for_eject() => cancelled(e.message()),
         Err(e) => failed(&e),
     };
     let ran = with_no_caches_note(ctx, ran);

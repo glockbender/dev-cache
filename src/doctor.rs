@@ -268,7 +268,7 @@ fn checks(ctx: &Ctx<'_>, agent_run: &Result<Option<sys::AgentRun>>) -> Vec<Check
     }));
     match agent_run {
         // Not stuck: it does what the line above says.
-        Ok(Some(r)) if r.elapsed > STUCK_AFTER && recovering.is_some() => {
+        _ if recovering.is_some() => {
             out.push(check(
                 "volume",
                 Level::Warn,
@@ -1302,7 +1302,8 @@ mod tests {
             elapsed: STUCK_AFTER + Duration::from_secs(60),
         }));
         let _lock = lock::acquire(&paths, &sys, Duration::ZERO).unwrap();
-        let _recovery = recovering::Run::start(&ctx).unwrap();
+        let _recovery =
+            recovering::Run::start(&ctx, &paths.volumes_dir().join("devcache")).unwrap();
         let d = run(&ctx, false).unwrap();
         let find = |name: &str| d.checks.iter().find(|c| c.name == name);
         let told = &find("disk check").unwrap().detail;

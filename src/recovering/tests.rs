@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use super::*;
 use crate::fs::RealFs;
 use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
@@ -49,7 +47,7 @@ fn a_recovery_is_told_of_while_it_runs_and_timed_for_the_next() {
     let ctx = w.ctx();
     let lock = crate::lock::acquire(&w.paths, &w.sys, Duration::ZERO).unwrap();
     assert_eq!(w.told(), None);
-    let mut run = Run::start(&ctx).unwrap();
+    let mut run = Run::start(&ctx, Path::new("/Volumes/devcache")).unwrap();
     w.pass(90);
     let text = w.told().unwrap();
     assert!(text.contains("step 1 of 2"), "{text}");
@@ -61,13 +59,16 @@ fn a_recovery_is_told_of_while_it_runs_and_timed_for_the_next() {
     assert!(text.contains("step 2 of 2"), "{text}");
     run.done();
     assert_eq!(w.told(), None);
-    // Of unknown length, it was announced, in the same words.
     let shown = w.sys.notifications.borrow().clone();
+    assert_eq!(
+        shown[0].1,
+        "Checking devcache, which was not ejected cleanly. This can take many minutes. To unplug \
+         it now, run `dev-cache eject` first."
+    );
     assert_eq!(shown.len(), 1);
-    assert!(shown[0].1.contains("step 1 of 2"), "{shown:?}");
 
     // The next goes by it.
-    let mut run = Run::start(&ctx).unwrap();
+    let mut run = Run::start(&ctx, Path::new("/Volumes/devcache")).unwrap();
     w.pass(90);
     assert!(w.told().unwrap().contains("about 10 min left"));
     run.clean().unwrap();
@@ -89,11 +90,11 @@ fn a_recovery_is_told_of_while_it_runs_and_timed_for_the_next() {
 fn a_short_recovery_is_not_announced() {
     let w = World::new();
     let ctx = w.ctx();
-    let mut run = Run::start(&ctx).unwrap();
+    let mut run = Run::start(&ctx, Path::new("/Volumes/devcache")).unwrap();
     run.clean().unwrap();
     run.done();
     w.sys.notifications.borrow_mut().clear();
-    drop(Run::start(&ctx).unwrap());
+    drop(Run::start(&ctx, Path::new("/Volumes/devcache")).unwrap());
     assert!(w.sys.notifications.borrow().is_empty());
 }
 
@@ -101,7 +102,7 @@ fn a_short_recovery_is_not_announced() {
 fn a_record_left_by_a_process_that_ended_tells_of_no_recovery() {
     let w = World::new();
     let ctx = w.ctx();
-    let run = Run::start(&ctx).unwrap();
+    let run = Run::start(&ctx, Path::new("/Volumes/devcache")).unwrap();
     // Nobody holds the lock.
     assert_eq!(w.told(), None);
     // Held since, by a process with the same pid.
@@ -114,10 +115,49 @@ fn a_record_left_by_a_process_that_ended_tells_of_no_recovery() {
 }
 
 #[test]
+fn a_recovery_that_begins_again_each_minute_is_announced_and_failed_once_per_attach() {
+    let w = World::new();
+    let ctx = w.ctx();
+    let mount = Path::new("/Volumes/devcache");
+    let attach = |since| {
+        *w.sys.attachment.borrow_mut() = Some(crate::sys::Attachment {
+            boot: "B".into(),
+            device: "disk9s1".into(),
+            since,
+        });
+    };
+    let shown = || w.sys.notifications.borrow().len();
+    let bad = Error::new("damaged");
+    for (since, expected) in [(1, 2), (2, 4)] {
+        attach(since);
+        for _ in 0..3 {
+            Run::start(&ctx, mount).unwrap().failed(mount, &bad);
+            assert_eq!(shown(), expected);
+        }
+    }
+    // Gone during its check: that failed for this, and is no damage.
+    attach(3);
+    let mut run = Run::start(&ctx, mount).unwrap();
+    *w.sys.attachment.borrow_mut() = None;
+    run.failed(mount, &bad);
+    assert_eq!(shown(), 5, "announced only");
+}
+
+fn wishes(w: &World) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(w.paths.eject_wanted_dir())
+        .map(|d| {
+            d.map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[test]
 fn only_an_eject_that_runs_is_made_way_for() {
     let w = World::new();
     let ctx = w.ctx();
-    let file = w.paths.eject_wanted_file();
     assert!(!wanted(&ctx));
     let asked = Wanted::ask(&ctx);
     assert!(wanted(&ctx));
@@ -125,17 +165,49 @@ fn only_an_eject_that_runs_is_made_way_for() {
     w.sys.start_of_fails.borrow_mut().push(10);
     assert!(wanted(&ctx));
     w.sys.start_of_fails.borrow_mut().clear();
-    // Another eject asked since: its wish stays.
-    std::fs::write(&file, "11 5\n").unwrap();
+    // Another eject comes and is killed: the first still waits.
+    let dir = w.paths.eject_wanted_dir();
+    std::fs::write(dir.join("11-5"), "").unwrap();
+    std::fs::write(dir.join("damaged"), "").unwrap();
+    assert_eq!(wishes(&w).len(), 3);
+    assert!(wanted(&ctx));
+    assert_eq!(wishes(&w).len(), 1);
     drop(asked);
-    assert!(file.exists());
-    // That one is gone.
     assert!(!wanted(&ctx));
-    assert!(!file.exists());
-    std::fs::write(&file, "damaged").unwrap();
+    // One whose `ps` failed as it asked is known by its pid.
+    std::fs::write(dir.join("10-0"), "").unwrap();
+    assert!(wanted(&ctx));
+    // The same pid, another process.
+    std::fs::write(dir.join("10-1"), "").unwrap();
+    std::fs::remove_file(dir.join("10-0")).unwrap();
     assert!(!wanted(&ctx));
-    drop(Wanted::ask(&ctx));
-    assert!(!file.exists());
+    assert!(wishes(&w).is_empty());
+}
+
+#[test]
+fn a_recovery_waits_for_the_answer_to_a_question_only_while_it_is_good() {
+    let w = World::new();
+    let ctx = w.ctx();
+    let until = events::secs(w.sys.now.get()) + 120;
+    hold_until(&ctx, until);
+    assert!(wanted(&ctx));
+    answered(&ctx, until);
+    assert!(!wanted(&ctx));
+    hold_until(&ctx, until);
+    w.pass(120);
+    assert!(!wanted(&ctx));
+    assert!(wishes(&w).is_empty());
+}
+
+#[test]
+fn a_recovery_that_may_not_end_early_goes_on() {
+    let w = World::new();
+    let ctx = w.ctx();
+    let mut run = Run::start(&ctx, Path::new("/Volumes/devcache")).unwrap();
+    let _asked = Wanted::ask(&ctx);
+    assert!(run.look().unwrap_err().is_for_eject());
+    run.go_to_the_end();
+    run.look().unwrap();
 }
 
 #[test]
@@ -143,20 +215,22 @@ fn what_an_action_of_agent_watch_waits_for_has_no_times() {
     let w = World::new();
     let ctx = w.ctx();
     let _lock = crate::lock::acquire(&w.paths, &w.sys, Duration::ZERO).unwrap();
-    let mut run = Run::start(&ctx).unwrap();
+    let mut run = Run::start(&ctx, Path::new("/Volumes/devcache")).unwrap();
     let text = now(&ctx).unwrap().told_to_queue("devcache");
     assert!(text.starts_with("Waiting: macOS is checking"), "{text}");
     run.clean().unwrap();
     let text = now(&ctx).unwrap().told_to_queue("devcache");
-    assert!(text.contains("deleting files"), "{text}");
+    assert!(text.contains("deleting cache files"), "{text}");
 }
 
 #[test]
 fn what_is_kept_is_removed_with_dev_cache() {
     let w = World::new();
     let ctx = w.ctx();
-    drop(Run::start(&ctx).unwrap());
+    drop(Run::start(&ctx, Path::new("/Volumes/devcache")).unwrap());
     assert!(w.paths.recovery_file().exists());
+    hold_until(&ctx, i64::MAX);
     remove(&ctx);
     assert!(!w.paths.recovery_file().exists());
+    assert!(!w.paths.eject_wanted_dir().exists());
 }

@@ -164,6 +164,7 @@ fn confirmed(ctx: &Ctx<'_>, state: &State, volume: Volume, claimed: &Claimed) ->
                 let rest = (text != e.message()).then(|| e.message().to_owned());
                 (End::Refused("no_volume"), text, logs(rest.as_slice()))
             }
+            Err(e) if e.is_for_eject() => with_eject_note(ctx, cancelled(e.message())),
             Err(e) => with_eject_note(ctx, (End::Failed, e.message().to_owned(), Vec::new())),
         };
         // A question that could not be asked again fails, in the state

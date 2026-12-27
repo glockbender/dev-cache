@@ -1360,3 +1360,113 @@ fn a_long_error_of_switch_force_and_what_to_do_before_unplugging_both_fit() {
     let recorded = field(doc.get("last_action").unwrap(), "text");
     assert_eq!(recorded, Some(text));
 }
+
+/// The volume attached, set up, with the link local and a recovery owed.
+fn owed(paths: &Paths, sys: &FakeSys) -> crate::testutil::Mounted {
+    let (fs, _) = local_with_cargo(paths, sys);
+    let mount = paths.volumes_dir().join("devcache");
+    std::fs::write(crate::switch::dirty_flag(&mount), "dirty\n").unwrap();
+    fs
+}
+
+fn switched(ctx: &Ctx<'_>) -> crate::error::Result<crate::switch::Switch> {
+    let _lock = crate::lock::acquire(&ctx.paths, ctx.sys, std::time::Duration::ZERO).unwrap();
+    let state = State::load(ctx.fs, &ctx.paths).unwrap().unwrap();
+    crate::switch::run_locked(ctx, &state, std::time::Duration::ZERO)
+}
+
+/// The line of the state file, and whether it offers an eject.
+fn line_and_eject(paths: &Paths) -> (String, bool) {
+    let doc = state_doc(paths);
+    let line = field(doc.get("status").unwrap(), "line")
+        .unwrap()
+        .to_owned();
+    let actions = doc.get("actions").unwrap().as_array().unwrap().to_vec();
+    let eject = actions
+        .iter()
+        .find(|a| field(a, "id") == Some("eject"))
+        .unwrap();
+    (line, eject.get("enabled") == Some(&Json::Bool(true)))
+}
+
+#[test]
+fn agent_watch_offers_an_eject_from_the_start_of_a_recovery() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let fs = owed(&paths, &sys);
+    let ctx = ctx_of(&paths, &fs, &sys);
+    // As the run that noticed the pull left it.
+    let mut ev = crate::events::Events::load(&RealFs, &paths);
+    ev.situation = Some("absent".into());
+    ev.save(&RealFs, &paths).unwrap();
+    state::write(&ctx, &state::Update::default());
+    assert_eq!(
+        line_and_eject(&paths),
+        ("Caches: local — disk not attached".into(), false)
+    );
+    let during = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let (seen, at) = (during.clone(), paths.clone());
+    *sys.on_verify.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(move |_| {
+        *seen.borrow_mut() = Some(line_and_eject(&at));
+        std::fs::create_dir_all(at.eject_wanted_dir()).unwrap();
+        std::fs::write(at.eject_wanted_dir().join("10-0"), "").unwrap();
+    })));
+    assert!(switched(&ctx).unwrap_err().is_for_eject());
+    assert_eq!(
+        during.borrow_mut().take(),
+        Some(("Caches: local — checking the disk".into(), true))
+    );
+    // An eject refused after that can be tried again.
+    assert_eq!(
+        line_and_eject(&paths),
+        ("Caches: local — disk to be checked".into(), true)
+    );
+}
+
+#[test]
+fn no_recovery_begins_between_the_question_of_eject_force_and_its_answer() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let fs = owed(&paths, &sys);
+    let ctx = ctx_of(&paths, &fs, &sys);
+    let ask = w.run_in(&ASK, &fs, &sys, &|_| ());
+    let token = field(result(&ask), "token").unwrap().to_owned();
+    assert!(switched(&ctx).unwrap_err().is_for_eject());
+    let confirmed = [
+        "run",
+        "eject-force",
+        "--confirm",
+        &token,
+        "--json",
+        "--contract",
+        "1",
+    ];
+    let out = w.run_in(&confirmed, &fs, &sys, &|_| ());
+    assert_eq!(field(result(&out), "outcome"), Some("done"), "{out:?}");
+    let wishes = std::fs::read_dir(paths.eject_wanted_dir()).unwrap().count();
+    assert_eq!(wishes, 0);
+    // Unanswered, the question holds a recovery up for as long as its
+    // token is good.
+    w.run_in(&ASK, &fs, &sys, &|_| ());
+    assert!(switched(&ctx).unwrap_err().is_for_eject());
+    sys.now
+        .set(sys.now.get() + std::time::Duration::from_secs(120));
+    assert!(switched(&ctx).unwrap().recovery.is_some());
+}
+
+#[test]
+fn a_switch_force_whose_recovery_an_eject_stops_is_cancelled_not_failed() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let fs = owed(&paths, &sys);
+    let ask = w.run_in(&SWITCH, &fs, &sys, &|_| ());
+    let token = field(result(&ask), "token").unwrap().to_owned();
+    let dir = paths.eject_wanted_dir();
+    *sys.on_verify.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(move |_| {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("10-0"), "").unwrap();
+    })));
+    let out = w.run_in(&confirmed_switch(&token), &fs, &sys, &|_| ());
+    assert_eq!(field(result(&out), "outcome"), Some("cancelled"), "{out:?}");
+    assert_eq!(field(&last_action(&paths), "outcome"), Some("cancelled"));
+}

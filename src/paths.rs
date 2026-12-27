@@ -233,7 +233,7 @@ impl Paths {
     /// The process that waits to eject the volume (see
     /// [`crate::recovering`]).
     #[must_use]
-    pub fn eject_wanted_file(&self) -> PathBuf {
+    pub fn eject_wanted_dir(&self) -> PathBuf {
         self.state_dir().join("eject-wanted")
     }
 

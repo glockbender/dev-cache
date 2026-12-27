@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 use crate::events::secs;
 use crate::json::Json;
 use crate::paths::Paths;
-use crate::prune::local::{self, Local};
+use crate::prune::local::{self, Cleared};
 use crate::prune::size;
 use crate::state::State;
 use crate::switch;
@@ -226,7 +226,7 @@ fn log(text: String) -> Json {
 /// How it ends when something keeps the folder: `failed` without a list
 /// of open files, else `refused` `held` with whom; `None` when nothing
 /// does. A prune stops nothing: none is stoppable.
-fn refusal(ctx: &Ctx<'_>, state: &State, local: &Local) -> Option<Ran> {
+fn refusal(ctx: &Ctx<'_>, state: &State, local: &Cleared) -> Option<Ran> {
     let text = local.outcome_lines().join("; ");
     if local.lsof_failed.is_some() {
         return Some((End::Failed, text, Vec::new()));
@@ -252,7 +252,7 @@ fn refusal(ctx: &Ctx<'_>, state: &State, local: &Local) -> Option<Ran> {
 }
 
 /// How a prune that ran ends: what it freed, each tool's in a `log` line.
-fn ended(local: &Local) -> Ran {
+fn ended(local: &Cleared) -> Ran {
     let lines: Vec<Json> = local
         .sizes
         .iter()

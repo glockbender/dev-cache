@@ -79,7 +79,7 @@ impl World {
             uuid: "U".into(),
         }
     }
-    fn prune(&self, dry_run: bool, ask: Ask<'_>) -> Result<Local> {
+    fn prune(&self, dry_run: bool, ask: Ask<'_>) -> Result<Cleared> {
         prune(&self.ctx(), &self.state, &|| self.ready(), dry_run, ask)
     }
     /// The last flip's time, in whole seconds rounded up.
@@ -207,7 +207,7 @@ fn lay_out(root: &Path, tree: &[&str]) {
     }
 }
 
-fn outcome(l: &Local) -> String {
+fn outcome(l: &Cleared) -> String {
     l.to_json()
         .get("outcome")
         .and_then(Json::as_str)

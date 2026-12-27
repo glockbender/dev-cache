@@ -2053,7 +2053,7 @@ mod tests {
         assert_eq!(
             found[0],
             format!(
-                "{} (2.9 KB, last written just now) was written since go-build was enabled \
+                "{} (2.9 KiB, last written just now) was written since go-build was enabled \
                  24 h ago, so something bypasses the setting: a process that runs Go with \
                  GOENV=off (Go then skips its env file) or with GOCACHE in its own \
                  environment, or a program started before go-build was enabled that kept the \

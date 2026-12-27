@@ -47,14 +47,14 @@ use crate::sys::Proc;
 use crate::tools;
 use crate::volume::{self, Volume};
 
+pub mod all;
 pub mod local;
 
 /// The tool whose folders are pruned.
 const TOOL: &str = "cargo-build";
 const DAY: Duration = Duration::from_hours(24);
 
-/// How a folder is named once it is on its way out, before the hex digits it
-/// had. A prune that was cut short leaves it; the next one removes it.
+/// How a folder is named once it is on its way out, before the name it had. A prune that was cut short leaves it; the next one removes it.
 const ASIDE: &str = ".pruned-";
 
 /// Cargo's lock files in a build folder, in `<profile>` or
@@ -279,6 +279,24 @@ impl Prune {
         ])
     }
 
+    /// The folders in use, those kept for the same reason in one line.
+    fn in_use_lines(&self) -> Vec<String> {
+        let mut reasons: Vec<(&str, Vec<&Path>)> = Vec::new();
+        for (path, why) in &self.in_use {
+            match reasons.iter_mut().find(|(r, _)| r == why) {
+                Some((_, paths)) => paths.push(path),
+                None => reasons.push((why, vec![path])),
+            }
+        }
+        reasons
+            .into_iter()
+            .map(|(why, paths)| match paths[..] {
+                [path] => format!("in use, kept: {}: {why}", path.display()),
+                _ => format!("in use, kept: {} folders: {why}", paths.len()),
+            })
+            .collect()
+    }
+
     /// What each tool's folders take on each disk, when more than one adds
     /// to the total.
     fn subtotals(&self) -> Vec<String> {
@@ -333,11 +351,7 @@ impl Prune {
                 )
             })
             .collect();
-        lines.extend(
-            self.in_use
-                .iter()
-                .map(|(p, why)| format!("in use, kept: {}: {why}", p.display())),
-        );
+        lines.extend(self.in_use_lines());
         lines.extend(
             self.failed
                 .iter()
@@ -389,6 +403,15 @@ pub fn size(bytes: u64) -> String {
     format!("{bytes} B")
 }
 
+/// The names of `procs`, each once: many of a kind run at a time, and come
+/// and go from one folder to the next.
+fn names(procs: &[Proc]) -> String {
+    let mut names: Vec<&str> = procs.iter().map(|p| p.name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    names.join(", ")
+}
+
 /// Processes that write into Cargo's and SwiftPM's build folders.
 fn cargo_writers() -> Vec<&'static str> {
     let mut names: Vec<&'static str> = [TOOL, swiftpm::TOOL]
@@ -412,6 +435,16 @@ struct InUse {
 }
 
 impl InUse {
+    /// The volume at `mount`, as it is now.
+    fn found(ctx: &Ctx<'_>, mount: PathBuf, uuid: String) -> Result<Self> {
+        Ok(Self {
+            link: switch::current_link(ctx)?,
+            attachment: switch::attachment(ctx, &mount).map(|a| a.id()),
+            mount,
+            uuid,
+        })
+    }
+
     /// Why the volume is no longer as the prune found it: gone, moved,
     /// attached again, waiting for its recovery, or the link flipped (an
     /// eject began, say).
@@ -488,12 +521,7 @@ pub fn run(ctx: &Ctx<'_>, only: Option<Disk>, ages: Ages, dry_run: bool) -> Resu
                 ));
             } else {
                 targets.push(Paths::external_target(&mount));
-                volume = Some(InUse {
-                    link: switch::current_link(ctx)?,
-                    attachment: switch::attachment(ctx, &mount).map(|a| a.id()),
-                    mount,
-                    uuid,
-                });
+                volume = Some(InUse::found(ctx, mount, uuid)?);
             }
         } else if only == Some(Disk::External) {
             return Err(Error::new(format!("not pruned: {}", found.describe())));
@@ -611,9 +639,10 @@ fn running_from(ctx: &Ctx<'_>, folder: &Path) -> Result<Option<String>> {
     }))
 }
 
-/// How the removal of one folder ended.
+/// What became of one folder.
 enum Removal {
-    Removed,
+    /// Renamed to this path, its locks held, to be deleted.
+    Aside(PathBuf, Vec<File>),
     /// Gone already, or its volume is: nothing was freed.
     Vanished,
     /// A build wrote there since it was measured.
@@ -640,8 +669,8 @@ fn unused(ctx: &Ctx<'_>, folder: &Path) -> Result<std::result::Result<Vec<File>,
             Ok(busy) if busy.is_empty() => {}
             Ok(busy) => {
                 return Ok(Err(Removal::InUse(format!(
-                    "it has no lock to tell whether these builds use it: {}",
-                    switch::describe_procs(&busy)
+                    "it has no lock to tell whether the builds that run use it ({})",
+                    names(&busy)
                 ))));
             }
             Err(e) => return Ok(Err(unknown(&e))),
@@ -654,11 +683,11 @@ fn unused(ctx: &Ctx<'_>, folder: &Path) -> Result<std::result::Result<Vec<File>,
     })
 }
 
-/// Removes the Cargo folder `folder` of `root` if nothing uses it and
-/// nothing was written there for `limit`, both looked at with its locks
-/// held: a build that comes meanwhile waits, and finds the folder gone.
-fn remove_cargo(ctx: &Ctx<'_>, root: &Path, folder: &Path, limit: Duration) -> Result<Removal> {
-    let _locks = match unused(ctx, folder)? {
+/// Renames the Cargo folder `folder` of `root` out of the way if nothing uses
+/// it and nothing was written there for `limit`, both looked at with its
+/// locks held: a build that comes meanwhile waits, and finds the folder gone.
+fn set_aside(ctx: &Ctx<'_>, root: &Path, folder: &Path, limit: Duration) -> Result<Removal> {
+    let locks = match unused(ctx, folder)? {
         Ok(locks) => locks,
         Err(kept) => return Ok(kept),
     };
@@ -671,42 +700,93 @@ fn remove_cargo(ctx: &Ctx<'_>, root: &Path, folder: &Path, limit: Duration) -> R
     }
     let aside = root.join(format!("{ASIDE}{}", tail(folder, 2).replace('/', "")));
     match ctx.fs.rename(folder, &aside) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Removal::Vanished),
-        Err(e) => return Err(Error::io("rename", folder, &e)),
-    }
-    match ctx.fs.remove_dir_all(&aside) {
-        Ok(()) => Ok(Removal::Removed),
+        Ok(()) => Ok(Removal::Aside(aside, locks)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Removal::Vanished),
-        Err(e) => Err(Error::io("remove", &aside, &e)),
+        Err(e) => Err(Error::io("rename", folder, &e)),
     }
 }
 
-/// Removes what prunes that were cut short left in `root`. Under dev-cache's
-/// lock no other prune is at work on them.
-fn sweep_aside(ctx: &Ctx<'_>, root: &Path, prune: &mut Prune, enter: &Enter<'_>) -> Result<()> {
-    let left: Vec<PathBuf> = dirs(ctx, root)?
-        .into_iter()
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(ASIDE))
-        })
-        .collect();
-    if left.is_empty() || prune.dry_run {
-        return Ok(());
+/// How many levels below a folder renamed out of the way are removed one
+/// entry at a time, with a look at the link before each: an eject moves the
+/// link, then waits for the files open on the volume.
+const STEPS: usize = 2;
+
+/// Deletes `path`, a folder renamed out of the way, without dev-cache's lock:
+/// it can hold millions of files. Whatever else deletes it at the same time
+/// is another prune. Returns whether it is gone; `false` once `go_on` says to
+/// stop, and the next prune removes the rest.
+fn discard(ctx: &Ctx<'_>, path: &Path, steps: usize, go_on: &dyn Fn() -> bool) -> Result<bool> {
+    let gone = |done: std::io::Result<()>| match done {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::io("remove", path, &e)),
+        _ => Ok(true),
+    };
+    if steps == 0 {
+        return gone(ctx.fs.remove_dir_all(path));
     }
-    let _lock = enter(root)?;
-    for path in left {
-        match ctx.fs.remove_dir_all(&path) {
-            Err(e) if e.kind() != ErrorKind::NotFound => {
-                let reason = Error::io("remove", &path, &e).message().to_owned();
-                prune.failed.push((path, reason));
+    let entries = match ctx
+        .fs
+        .make_writable(path)
+        .and_then(|()| ctx.fs.read_dir(path))
+    {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(Error::io("read", path, &e)),
+    };
+    for entry in entries {
+        if !go_on() {
+            return Ok(false);
+        }
+        if ctx.fs.symlink_metadata(&entry).is_ok_and(|m| m.is_dir()) {
+            if !discard(ctx, &entry, steps - 1, go_on)? {
+                return Ok(false);
             }
-            _ => {}
+        } else {
+            match ctx.fs.remove_file(&entry) {
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    return Err(Error::io("remove", &entry, &e));
+                }
+                _ => {}
+            }
         }
     }
-    Ok(())
+    gone(ctx.fs.remove_dir(path))
+}
+
+/// Whether work on `disk` may go on: on the volume, only while `~/dev-cache`
+/// points where it did at the start, at `link`.
+fn unmoved(ctx: &Ctx<'_>, disk: Disk, link: Option<&Path>) -> bool {
+    disk == Disk::Local || switch::current_link(ctx).is_ok_and(|l| l.as_deref() == link)
+}
+
+/// Why a run ends when [`unmoved`] says so.
+const MOVED: &str = "stopped: ~/dev-cache moved during the run (an eject?); what was left is \
+                     removed by the next prune";
+
+/// Removes what prunes that were cut short left in `dir`. Returns whether it
+/// got to the end (see [`discard`]).
+fn sweep_aside(
+    ctx: &Ctx<'_>,
+    dir: &Path,
+    failed: &mut Vec<(PathBuf, String)>,
+    go_on: &dyn Fn() -> bool,
+) -> bool {
+    // A folder that cannot be read is reported by the run itself.
+    let left = dirs(ctx, dir).unwrap_or_default();
+    for path in left.into_iter().filter(|p| is_aside(p)) {
+        match discard(ctx, &path, STEPS, go_on) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(e) => failed.push((path, e.message().to_owned())),
+        }
+    }
+    true
+}
+
+/// Whether `path` is a folder a prune renamed out of the way.
+fn is_aside(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(ASIDE))
 }
 
 fn stopped(why: &str) -> String {
@@ -720,6 +800,7 @@ fn stopped(why: &str) -> String {
 /// reported and skipped; `ps` failing, and `enter` refusing, stop the run.
 /// Either way the report keeps what was already removed.
 pub fn prune_roots(ctx: &Ctx<'_>, roots: &[PathBuf], prune: &mut Prune, enter: &Enter<'_>) {
+    let link = switch::current_link(ctx).ok().flatten();
     // Taken before any root is walked: a disk can be pulled while an
     // earlier root is still being pruned.
     let found: Vec<_> = roots.iter().map(|r| ctx.fs.symlink_metadata(r)).collect();
@@ -742,12 +823,16 @@ pub fn prune_roots(ctx: &Ctx<'_>, roots: &[PathBuf], prune: &mut Prune, enter: &
                 continue;
             }
         };
-        if let Err(e) = sweep_aside(ctx, root, prune, enter) {
-            prune.stopped = Some(stopped(e.message()));
-            return;
+        let go_on = || unmoved(ctx, disk, link.as_deref());
+        // `prune --all` leaves its own beside the tools' folders.
+        for dir in root.parent().into_iter().chain([root.as_path()]) {
+            if !prune.dry_run && !sweep_aside(ctx, dir, &mut prune.failed, &go_on) {
+                prune.stopped = Some(MOVED.to_owned());
+                return;
+            }
         }
         for group in groups.into_iter().filter(|g| hex_named(g, 2)) {
-            prune_group(ctx, root, &group, prune, enter);
+            prune_group(ctx, (root, &group), prune, enter, &go_on);
             if prune.stopped.is_some() {
                 return;
             }
@@ -766,7 +851,13 @@ pub fn prune_roots(ctx: &Ctx<'_>, roots: &[PathBuf], prune: &mut Prune, enter: &
 }
 
 /// [`prune_roots`] on one `<2 hex>` folder of `root`.
-fn prune_group(ctx: &Ctx<'_>, root: &Path, group: &Path, prune: &mut Prune, enter: &Enter<'_>) {
+fn prune_group(
+    ctx: &Ctx<'_>,
+    (root, group): (&Path, &Path),
+    prune: &mut Prune,
+    enter: &Enter<'_>,
+    go_on: &dyn Fn() -> bool,
+) {
     let limit = prune.ages.limit(Disk::of(ctx, root));
     let folders = match dirs(ctx, group) {
         Ok(f) => f,
@@ -779,6 +870,11 @@ fn prune_group(ctx: &Ctx<'_>, root: &Path, group: &Path, prune: &mut Prune, ente
     };
     let mut emptied = false;
     for folder in folders.into_iter().filter(|f| hex_named(f, 14)) {
+        // Before it is measured too: an eject waits for what is open there.
+        if !go_on() {
+            prune.stopped = Some(MOVED.to_owned());
+            return;
+        }
         let now = ctx.sys.now();
         let (newest, bytes) = match measure(ctx, &folder, now) {
             Ok(Some(m)) => m,
@@ -795,10 +891,13 @@ fn prune_group(ctx: &Ctx<'_>, root: &Path, group: &Path, prune: &mut Prune, ente
         }
         let ended = if prune.dry_run {
             // The locks are let go at once: a build starts as it would.
-            unused(ctx, &folder).map(|u| u.map_or_else(|kept| kept, |_| Removal::Removed))
+            unused(ctx, &folder).map(|u| match u {
+                Ok(locks) => Removal::Aside(folder.clone(), locks),
+                Err(kept) => kept,
+            })
         } else {
             match enter(&folder) {
-                Ok(_lock) => remove_cargo(ctx, root, &folder, limit),
+                Ok(_lock) => set_aside(ctx, root, &folder, limit),
                 Err(e) => {
                     prune.stopped = Some(stopped(e.message()));
                     return;
@@ -806,8 +905,23 @@ fn prune_group(ctx: &Ctx<'_>, root: &Path, group: &Path, prune: &mut Prune, ente
             }
         };
         match ended {
-            Ok(Removal::Removed) => {
-                emptied = true;
+            Ok(Removal::Aside(aside, _locks)) => {
+                if !prune.dry_run {
+                    emptied = true;
+                    match discard(ctx, &aside, STEPS, go_on) {
+                        // A pulled disk reads as deleted; the caller says so.
+                        Ok(true) if ctx.fs.symlink_metadata(root).is_err() => return,
+                        Ok(true) => {}
+                        Ok(false) => {
+                            prune.stopped = Some(MOVED.to_owned());
+                            return;
+                        }
+                        Err(e) => {
+                            prune.failed.push((folder, e.message().to_owned()));
+                            continue;
+                        }
+                    }
+                }
                 prune.removed.push(Folder {
                     path: folder,
                     disk: Disk::of(ctx, root),
@@ -828,7 +942,7 @@ fn prune_group(ctx: &Ctx<'_>, root: &Path, group: &Path, prune: &mut Prune, ente
         }
     }
     // Only an empty group goes: never what Cargo just put in it.
-    if emptied && !prune.dry_run {
+    if emptied {
         match ctx.fs.remove_dir(group) {
             Err(e) if !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty) => {
                 let reason = Error::io("remove", group, &e).message().to_owned();
@@ -1179,7 +1293,9 @@ fn swiftpm_folder(
     };
     let idle = now.duration_since(newest).unwrap_or(Duration::ZERO);
     let gone = verdict == Some(Verdict::Gone);
-    if !gone && idle < limit {
+    // dev-cache makes a linked package's folder on both disks: an empty one
+    // frees nothing, and would only be made again.
+    if !gone && (idle < limit || (verdict.is_some() && bytes == 0)) {
         prune.kept += 1;
         return Some(false);
     }
@@ -1197,10 +1313,9 @@ fn swiftpm_folder(
     match ctx.sys.processes_named(&cargo_writers()) {
         Ok(busy) if busy.is_empty() => {}
         Ok(busy) => {
-            prune.in_use.push((
-                folder,
-                format!("builds run: {}", switch::describe_procs(&busy)),
-            ));
+            prune
+                .in_use
+                .push((folder, format!("builds run ({})", names(&busy))));
             return Some(false);
         }
         Err(e) => {
@@ -1340,16 +1455,16 @@ mod tests {
         }
     }
 
-    struct World {
+    pub(super) struct World {
         dir: TempDir,
-        sys: FakeSys,
-        paths: Paths,
+        pub(super) sys: FakeSys,
+        pub(super) paths: Paths,
         local: PathBuf,
         external: PathBuf,
     }
 
     impl World {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let dir = TempDir::new();
             let paths = test_paths(&dir);
             let sys = FakeSys::new(paths.home(), Steps::none());
@@ -1364,7 +1479,7 @@ mod tests {
                 external,
             }
         }
-        fn ctx_with<'a>(&'a self, fs: &'a dyn Fs) -> Ctx<'a> {
+        pub(super) fn ctx_with<'a>(&'a self, fs: &'a dyn Fs) -> Ctx<'a> {
             Ctx {
                 paths: self.paths.clone(),
                 fs,
@@ -1503,11 +1618,12 @@ mod tests {
     /// build deletes a temporary file mid-walk.
     #[derive(Debug)]
     struct VanishingFs {
-        /// `remove_dir_all` finds the folder gone.
-        remove_finds_nothing: bool,
-        /// `remove_dir_all` takes this whole root away first, as a pulled
-        /// disk does.
+        /// `rename` finds the folder gone.
+        rename_finds_nothing: bool,
+        /// `rename` takes this whole root away first, as a pulled disk does.
         pull: Option<PathBuf>,
+        /// The first removal of a file does.
+        pull_late: Option<PathBuf>,
     }
 
     impl Fs for VanishingFs {
@@ -1521,16 +1637,22 @@ mod tests {
             RealFs.replace_symlink(target, link)
         }
         fn remove_file(&self, path: &Path) -> io::Result<()> {
+            if let Some(root) = &self.pull_late {
+                RealFs.remove_dir_all(root)?;
+            }
             RealFs.remove_file(path)
         }
         fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+            RealFs.remove_dir_all(path)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
             if let Some(root) = &self.pull {
                 RealFs.remove_dir_all(root)?;
             }
-            if self.remove_finds_nothing || self.pull.is_some() {
+            if self.rename_finds_nothing || self.pull.is_some() {
                 return Err(ErrorKind::NotFound.into());
             }
-            RealFs.remove_dir_all(path)
+            RealFs.rename(from, to)
         }
         fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
             let mut entries = RealFs.read_dir(path)?;
@@ -1559,8 +1681,9 @@ mod tests {
         );
         let roots = [w.local.clone()];
         let fs = VanishingFs {
-            remove_finds_nothing: false,
+            rename_finds_nothing: false,
             pull: None,
+            pull_late: None,
         };
         let p = roots_pruned(&w.ctx_with(&fs), &roots, Ages::same(30), false);
         assert!(p.complete(), "{:?}", p.failed);
@@ -1574,8 +1697,9 @@ mod tests {
         let now = w.now();
         file(&w.local, &format!("{OLD}/x"), days(45), now);
         let fs = VanishingFs {
-            remove_finds_nothing: true,
+            rename_finds_nothing: true,
             pull: None,
+            pull_late: None,
         };
         let p = roots_pruned(
             &w.ctx_with(&fs),
@@ -1596,8 +1720,9 @@ mod tests {
         file(&w.local, &format!("{OLD}/x"), days(45), now);
         file(&w.local, &format!("{GONE}/x"), days(45), now);
         let fs = VanishingFs {
-            remove_finds_nothing: false,
+            rename_finds_nothing: false,
             pull: Some(w.local.clone()),
+            pull_late: None,
         };
         let p = roots_pruned(
             &w.ctx_with(&fs),
@@ -1623,6 +1748,21 @@ mod tests {
     }
 
     #[test]
+    fn a_disk_pulled_during_a_deletion_frees_nothing() {
+        let w = World::new();
+        file(&w.local, &format!("{OLD}/x"), days(45), w.now());
+        let fs = VanishingFs {
+            rename_finds_nothing: false,
+            pull: None,
+            pull_late: Some(w.local.clone()),
+        };
+        let roots = std::slice::from_ref(&w.local);
+        let p = roots_pruned(&w.ctx_with(&fs), roots, Ages::same(30), false);
+        assert!(p.removed.is_empty(), "{p:?}");
+        assert!(p.stopped.as_deref().unwrap().contains("disappeared"));
+    }
+
+    #[test]
     fn a_disk_pulled_while_an_earlier_root_is_pruned_stops_it() {
         let w = World::new();
         let now = w.now();
@@ -1630,8 +1770,9 @@ mod tests {
         file(&w.external, &format!("{GONE}/x"), days(45), now);
         // Removing the local folder is when the volume goes.
         let fs = VanishingFs {
-            remove_finds_nothing: false,
+            rename_finds_nothing: false,
             pull: Some(w.external.clone()),
+            pull_late: None,
         };
         let roots = [w.local.clone(), w.external.clone()];
         let p = roots_pruned(&w.ctx_with(&fs), &roots, Ages::same(30), false);
@@ -1768,7 +1909,7 @@ mod tests {
             assert!(
                 p.lines()
                     .iter()
-                    .any(|l| l.starts_with("in use, kept: ") && l.contains("a Cargo build runs"))
+                    .any(|l| l == "in use, kept: 2 folders: a Cargo build runs in it")
             );
         }
         assert!(w.local.join(OLD).exists() && w.local.join(USED).exists());
@@ -1781,7 +1922,7 @@ mod tests {
         run_build(&w);
         let p = w.prune(false);
         assert!(p.removed.is_empty() && p.complete());
-        assert!(p.in_use[0].1.contains("cargo (5)"), "{:?}", p.in_use);
+        assert!(p.in_use[0].1.contains("(cargo)"), "{:?}", p.in_use);
         assert!(w.local.join(OLD).exists());
     }
 
@@ -1937,7 +2078,7 @@ mod tests {
     }
 
     /// The volume attached, set up and in use, one old folder on each disk.
-    fn with_volume(w: &World) -> (crate::testutil::Mounted, PathBuf) {
+    pub(super) fn with_volume(w: &World) -> (crate::testutil::Mounted, PathBuf) {
         State::new("devcache".into())
             .save(&RealFs, &w.paths)
             .unwrap();
@@ -2003,12 +2144,7 @@ mod tests {
             let (mounted, external) = with_volume(&w);
             let ctx = w.ctx_with(&mounted);
             let state = State::load(&RealFs, &w.paths).unwrap().unwrap();
-            let v = InUse {
-                mount: mounted.0.clone(),
-                uuid: "U".into(),
-                link: switch::current_link(&ctx).unwrap(),
-                attachment: switch::attachment(&ctx, &mounted.0).map(|a| a.id()),
-            };
+            let v = InUse::found(&ctx, mounted.0.clone(), "U".into()).unwrap();
             v.still(&ctx, &state).unwrap();
             change(&w, &mounted.0);
             let err = v.still(&ctx, &state).unwrap_err();

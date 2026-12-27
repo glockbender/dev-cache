@@ -428,7 +428,7 @@ fn prune_takes_where_and_how_much_separately() {
 }
 
 #[test]
-fn prune_local_needs_a_terminal_yes_or_a_dry_run() {
+fn prune_all_needs_a_terminal_yes_or_a_dry_run() {
     let w = World::new();
     let err = w
         .run("prune --local --all", &Script::new(false, &[]))
@@ -445,22 +445,30 @@ fn prune_local_needs_a_terminal_yes_or_a_dry_run() {
 }
 
 #[test]
-fn prune_local_lists_the_sizes_and_asks() {
-    let sizes = [prune::local::Size {
+fn prune_all_lists_the_sizes_on_each_disk_and_asks() {
+    let mut local = prune::local::Cleared::new("/Users/me/.dev-cache-local".into(), false);
+    local.sizes = vec![prune::local::Size {
         tool: "go-build",
         bytes: 3 << 30,
         freed: None,
     }];
-    let folder = PathBuf::from("/Users/me/.dev-cache-local");
+    let mut busy = prune::local::Cleared::new("/Volumes/devcache/dev-cache".into(), false);
+    busy.used_by = vec![crate::sys::Proc {
+        pid: 4,
+        name: "go".into(),
+    }];
+    let disks = [local, busy];
     for (answer, go) in [("y", true), ("", false)] {
         let script = Script::new(true, &[answer]);
-        assert_eq!(confirm_prune_local(&script, &folder, &sizes).unwrap(), go);
+        assert_eq!(confirm_prune_all(&script, &disks).unwrap(), go);
         let said = script.said.borrow();
         assert!(said[0].contains("/Users/me/.dev-cache-local"), "{said:?}");
         assert_eq!(said[1], "  go-build: 3.0 GiB");
+        assert_eq!(said[2], "/Volumes/devcache/dev-cache stays as it is:");
+        assert!(said[3].contains("go (4) run and use"), "{said:?}");
         assert!(script.asked.borrow()[0].contains("Trash is not used"));
     }
-    assert!(confirm_prune_local(&Script::new(true, &[]), &folder, &sizes).is_err());
+    assert!(confirm_prune_all(&Script::new(true, &[]), &disks).is_err());
 }
 
 #[test]

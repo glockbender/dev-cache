@@ -732,6 +732,7 @@ fn setup_locked(
         if let Err(e) = access::record_needed(ctx) {
             return failed(&e);
         }
+        crate::recovering::moved_on(ctx);
         let started_at = begin(ctx, "setup");
         let ran = match agent::install(ctx) {
             Ok(_) => (

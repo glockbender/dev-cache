@@ -87,6 +87,32 @@ fn a_recovery_is_told_of_while_it_runs_and_timed_for_the_next() {
 }
 
 #[test]
+fn a_recovery_whose_disk_stops_answering_is_not_told_of_any_more() {
+    let w = World::new();
+    let ctx = w.ctx();
+    let _lock = crate::lock::acquire(&w.paths, &w.sys, Duration::ZERO).unwrap();
+    let mut run = Run::start(&ctx, Path::new("/Volumes/devcache")).unwrap();
+    w.pass(90);
+    run.clean().unwrap();
+    assert!(w.told().is_some());
+    let hung = crate::volume::Volume::Hung {
+        mount: "/Volumes/devcache".into(),
+        probe: crate::sys::Probe {
+            pid: 99,
+            started: 1,
+        },
+    };
+    crate::state::State::new("devcache".into())
+        .save(&RealFs, &w.paths)
+        .unwrap();
+    crate::watch::hand_over(&ctx, hung, crate::switch::By::Agent);
+    assert_eq!(w.told(), None);
+    assert_eq!(read(&ctx).0.took.check, Some(90), "for the next one");
+    let state = std::fs::read_to_string(w.paths.adapter_state_file()).unwrap();
+    assert!(state.contains("disk not answering"), "{state}");
+}
+
+#[test]
 fn a_short_recovery_is_not_announced() {
     let w = World::new();
     let ctx = w.ctx();

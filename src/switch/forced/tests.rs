@@ -917,8 +917,8 @@ impl crate::fs::Fs for AtRecovery<'_> {
         RealFs.remove_dir_all(path)
     }
     // The test's clock dates the files: the kernel's change time is real.
-    fn changed(&self, _meta: &std::fs::Metadata) -> Option<SystemTime> {
-        None
+    fn change_time(&self) -> fn(&std::fs::Metadata) -> Option<SystemTime> {
+        |_| None
     }
 }
 

@@ -177,6 +177,14 @@ fn only_an_eject_that_runs_is_made_way_for() {
     // One whose `ps` failed as it asked is known by its pid.
     std::fs::write(dir.join("10-0"), "").unwrap();
     assert!(wanted(&ctx));
+    // That pid used again since.
+    let file = std::fs::File::options()
+        .write(true)
+        .open(dir.join("10-0"))
+        .unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    assert!(!wanted(&ctx));
+    std::fs::write(dir.join("10-0"), "").unwrap();
     // The same pid, another process.
     std::fs::write(dir.join("10-1"), "").unwrap();
     std::fs::remove_file(dir.join("10-0")).unwrap();
@@ -194,6 +202,13 @@ fn a_recovery_waits_for_the_answer_to_a_question_only_while_it_is_good() {
     answered(&ctx, until);
     assert!(!wanted(&ctx));
     hold_until(&ctx, until);
+    // A newer decision.
+    moved_on(&ctx);
+    assert!(wishes(&w).is_empty());
+    // A clock set back since.
+    hold_until(&ctx, until + 3600);
+    assert!(!wanted(&ctx));
+    hold_until(&ctx, until);
     w.pass(120);
     assert!(!wanted(&ctx));
     assert!(wishes(&w).is_empty());
@@ -208,6 +223,13 @@ fn a_recovery_that_may_not_end_early_goes_on() {
     assert!(run.look().unwrap_err().is_for_eject());
     run.go_to_the_end();
     run.look().unwrap();
+    let _lock = crate::lock::acquire(&w.paths, &w.sys, Duration::ZERO).unwrap();
+    run.clean().unwrap();
+    let r = now(&ctx).unwrap();
+    assert!(r.holds_up());
+    let text = r.told_to_eject("devcache", events::secs(w.sys.now.get()));
+    assert!(text.contains("cannot stop halfway"), "{text}");
+    assert!(!text.contains("Eject stops that"), "{text}");
 }
 
 #[test]
@@ -229,7 +251,7 @@ fn what_is_kept_is_removed_with_dev_cache() {
     let ctx = w.ctx();
     drop(Run::start(&ctx, Path::new("/Volumes/devcache")).unwrap());
     assert!(w.paths.recovery_file().exists());
-    hold_until(&ctx, i64::MAX);
+    hold_until(&ctx, 1);
     remove(&ctx);
     assert!(!w.paths.recovery_file().exists());
     assert!(!w.paths.eject_wanted_dir().exists());

@@ -52,6 +52,9 @@ pub struct Update {
     /// The last action to put back, in place of one that started and asked
     /// again having changed nothing; `null` for none.
     pub restored: Option<Json>,
+    /// Written in the middle of a command: an action without an end is
+    /// still under way.
+    pub goes_on: bool,
 }
 
 /// A LaunchAgent run.
@@ -466,7 +469,7 @@ fn actions(ctx: &Ctx<'_>, link: Option<&Path>, ev: &Events) -> Json {
     // Off for what keeps an action from the volume, a missing disk aside.
     let reached_off = if access_off.is_some() {
         access_off
-    } else if ev.hang.is_some() {
+    } else if ev.hang.is_some() && recovering::now(ctx).is_none() {
         Some("The disk does not answer")
     } else if situation == Some("denied") {
         Some("macOS denies disk access")
@@ -559,11 +562,11 @@ fn status_line(
             ("ok", format!("Caches: {name}"))
         };
     }
-    let (level, what) = if ev.hang.is_some() {
-        ("problem", "disk not answering")
-    } else if recovering::now(ctx).is_some() {
+    let (level, what) = if recovering::now(ctx).is_some() {
         // Whatever the last switch left: this one is under way.
         ("attention", "checking the disk")
+    } else if ev.hang.is_some() {
+        ("problem", "disk not answering")
     } else if let Some(failed) = failed {
         // Not "not attached": the disk may be, and the switch to it failed.
         ("problem", failed)
@@ -575,7 +578,11 @@ fn status_line(
         ("attention", "waiting to switch")
     } else if ev.situation.as_deref() == Some("unusable") {
         ("problem", "disk not usable")
-    } else if ev.situation.as_deref() == Some("attached") {
+    } else if ev
+        .situation
+        .as_deref()
+        .is_some_and(|s| s == "attached" || s.starts_with("deferred"))
+    {
         // Its recovery ended early, for an eject that was then refused.
         ("attention", "disk to be checked")
     } else {
@@ -589,6 +596,12 @@ fn status_line(
 fn last_action(last: Option<&Json>, update: &Update, now: i64) -> Json {
     update.action.as_ref().map_or_else(
         || {
+            if update.goes_on {
+                return last
+                    .and_then(|l| l.get("last_action"))
+                    .cloned()
+                    .unwrap_or(Json::Null);
+            }
             closed(
                 update
                     .restored

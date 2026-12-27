@@ -28,6 +28,7 @@ use crate::events::{self, Events, Hang, Kind};
 use crate::json::Json;
 use crate::lock;
 use crate::paths::{DIRTY_NAME, Paths};
+use crate::recovering;
 use crate::recovery;
 use crate::state::State;
 use crate::sys::{Attachment, Proc, ProcInfo};
@@ -1263,6 +1264,9 @@ pub fn run_for_agent(ctx: &Ctx<'_>, state: &State) -> Result<Switch> {
 }
 
 fn run_as(ctx: &Ctx<'_>, state: &State, wait: Duration, by: By) -> Result<Switch> {
+    if by == By::Terminal {
+        recovering::moved_on(ctx);
+    }
     let switched = reach(ctx, state, by).and_then(|volume| apply(ctx, state, volume, wait));
     record(ctx, state, &switched, by);
     switched
@@ -1811,6 +1815,14 @@ fn onto_volume(
         ));
         dirty = false;
     }
+    if dirty {
+        note_attached(ctx);
+        // Before a forced switch stops anything for a recovery that would
+        // not begin.
+        if waits && recovering::wanted(ctx) {
+            return Err(recovering::stopped(ctx));
+        }
+    }
     if waits && !idle(result, dirty.then_some(&mount))? {
         return Ok(());
     }
@@ -1833,7 +1845,6 @@ fn onto_volume(
             .attached
             .map_or_else(|| secs(ctx.sys.now()).saturating_sub(1), secs);
         bounds.recorded = record_last_write(ctx, &mount, last);
-        note_attached(ctx);
         result.recovery = Some(recovery::run(ctx, &mount, bounds)?);
         // The volume is clean now, and nothing writes to it while the link
         // is local, so the flag goes: whatever fails from here on leaves no
@@ -2789,13 +2800,12 @@ mod tests {
     }
 
     /// Times as [`MtimeOnly`], but as APFS has it, deleting a file changes
-    /// its other hard links now. An eject comes to wait at the first
+    /// its other hard links now (here their mtime). An eject comes to wait at the first
     /// deletion, once `eject` is taken.
     struct Deleting<'a> {
         w: &'a World,
-        eject: std::cell::RefCell<Option<crate::recovering::Wanted>>,
+        eject: std::cell::RefCell<Option<recovering::Wanted>>,
         eject_comes: bool,
-        touched: std::cell::RefCell<std::collections::BTreeMap<u64, SystemTime>>,
     }
 
     impl Fs for Deleting<'_> {
@@ -2809,17 +2819,16 @@ mod tests {
             RealFs.replace_symlink(target, link)
         }
         fn remove_file(&self, path: &Path) -> std::io::Result<()> {
-            use std::os::unix::fs::MetadataExt as _;
             if path.starts_with(self.w.external()) {
                 if self.eject_comes {
-                    self.eject.borrow_mut().get_or_insert_with(|| {
-                        crate::recovering::Wanted::ask(&self.w.ctx(&RealFs))
-                    });
+                    self.eject
+                        .borrow_mut()
+                        .get_or_insert_with(|| recovering::Wanted::ask(&self.w.ctx(&RealFs)));
                 }
-                let inode = fs::symlink_metadata(path)?.ino();
-                self.touched
-                    .borrow_mut()
-                    .insert(inode, self.w.sys.now.get());
+                File::options()
+                    .write(true)
+                    .open(path)?
+                    .set_modified(self.w.sys.now.get())?;
             }
             RealFs.remove_file(path)
         }
@@ -2827,8 +2836,7 @@ mod tests {
             RealFs.remove_dir_all(path)
         }
         fn changed(&self, meta: &fs::Metadata) -> Option<SystemTime> {
-            use std::os::unix::fs::MetadataExt as _;
-            self.touched.borrow().get(&meta.ino()).copied()
+            MtimeOnly.changed(meta)
         }
     }
 
@@ -2887,7 +2895,6 @@ mod tests {
             w: &w,
             eject: std::cell::RefCell::default(),
             eject_comes: true,
-            touched: std::cell::RefCell::default(),
         };
         fails(&deleting);
         assert!(gone() > 0 && gone() < cut.len(), "{}", gone());
@@ -2941,7 +2948,6 @@ mod tests {
             w: &w,
             eject: std::cell::RefCell::default(),
             eject_comes: true,
-            touched: std::cell::RefCell::default(),
         });
         let s = apply(&w.ctx(&fs), &w.state, w.ready(), Duration::ZERO).unwrap();
         assert_eq!(s.outcome, Outcome::Flipped);

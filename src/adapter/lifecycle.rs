@@ -434,6 +434,7 @@ fn repair(ctx: &Ctx<'_>) -> Ran {
     if ctx.sys.cancelled() {
         return cancelled("nothing was changed");
     }
+    crate::recovering::moved_on(ctx);
     let started_at = begin(ctx, "repair");
     let stop = || ctx.sys.cancelled();
     let ran = match doctor::repair_locked(ctx, switch::By::Agent, &stop) {
@@ -786,6 +787,7 @@ fn ended_setup(
             ran.2 = logs(&lines);
             ran
         }
+        Err(e) if e.is_for_eject() => cancelled(e.message()),
         // Stopped before its first save: nothing for Repair to finish.
         Err(e) if !saved && ctx.sys.cancelled() => {
             cancelled(&format!("{}; set up again", e.message()))

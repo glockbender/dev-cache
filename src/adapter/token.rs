@@ -14,7 +14,7 @@ use crate::fs::staging_writer;
 use crate::json::Json;
 
 /// How long a token is good for, in seconds: the contract's most.
-pub(super) const LIFE: i64 = 120;
+pub(super) const LIFE: i64 = crate::recovering::QUESTION;
 
 /// A holder as a confirmation showed it: the process, by pid and start,
 /// and whether it was to be stopped.

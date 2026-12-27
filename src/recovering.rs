@@ -75,6 +75,8 @@ pub struct Recovering {
     /// When that step began.
     step_since: i64,
     took: Took,
+    /// Whether an eject can end it.
+    makes_way: bool,
 }
 
 /// `secs` in words, for people: seconds below two minutes, then minutes.
@@ -124,6 +126,12 @@ impl Recovering {
         )
     }
 
+    /// Whether an eject has to wait until this step is over.
+    #[must_use]
+    pub fn holds_up(&self) -> bool {
+        self.step == Step::Check || !self.makes_way
+    }
+
     /// What the notification at its start says: macOS cuts a long one, so
     /// what to do comes early.
     fn announced(&self, name: &str) -> String {
@@ -150,6 +158,13 @@ impl Recovering {
                     || "how long it takes on this disk is not known yet".to_owned(),
                     |last| format!("last time it took {}", lasted(last))
                 ),
+            ),
+            Step::Clean if !self.makes_way => format!(
+                "dev-cache is deleting cache files on {name} that may be incomplete, because \
+                 {WHY}. It could not save its place on the disk, maybe because the disk is full, \
+                 so it cannot stop halfway, and eject waits for its end: running for {}. \
+                 Then eject goes on by itself. Do not unplug the disk yet; Ctrl-C stops waiting.",
+                lasted(now - self.step_since)
             ),
             Step::Clean => format!(
                 "dev-cache was deleting cache files on {name} that may be incomplete, because \
@@ -179,6 +194,7 @@ impl Recovering {
             ("since", Json::Int(self.since)),
             ("step", Json::str(self.step.as_str())),
             ("step_since", Json::Int(self.step_since)),
+            ("makes_way", Json::Bool(self.makes_way)),
             ("last_check_secs", opt(self.took.check)),
             ("last_clean_secs", opt(self.took.clean)),
         ])
@@ -222,6 +238,7 @@ fn read(ctx: &Ctx<'_>) -> (Kept, Option<Recovering>) {
             },
             step_since: int("step_since")?,
             took,
+            makes_way: json.get("makes_way").and_then(Json::as_bool) != Some(false),
         })
     };
     let kept = Kept {
@@ -232,10 +249,11 @@ fn read(ctx: &Ctx<'_>) -> (Kept, Option<Recovering>) {
     (kept, now())
 }
 
-/// Whether the disk may be under its check, for one that cannot tell who
-/// holds the lock: a record that nobody confirms counts too.
-pub(crate) fn may_check(ctx: &Ctx<'_>) -> bool {
-    read(ctx).1.is_some_and(|r| r.step == Step::Check)
+/// Whether a recovery may be under way that nothing should cut off, for one
+/// that cannot tell who holds the lock: a record that nobody confirms
+/// counts too.
+pub(crate) fn may_hold_up(ctx: &Ctx<'_>) -> bool {
+    read(ctx).1.is_some_and(|r| r.holds_up())
 }
 
 /// The recovery that `holder`, who holds the lock, runs, if any.
@@ -280,8 +298,6 @@ pub(crate) struct Run<'a> {
     kept: Kept,
     /// The attachment of the disk it recovers, when that can be told.
     attachment: Option<String>,
-    /// Whether it makes way for an eject.
-    makes_way: bool,
     handled: Cell<u32>,
 }
 
@@ -306,10 +322,10 @@ impl<'a> Run<'a> {
                 step: Step::Check,
                 step_since: since,
                 took: kept.took,
+                makes_way: true,
             },
             kept,
             attachment: ctx.sys.attachment(mount).ok().map(|a| a.id()),
-            makes_way: true,
             handled: Cell::new(0),
         };
         let long = run.now.took.both().is_none_or(|last| last >= ANNOUNCED);
@@ -339,8 +355,9 @@ impl<'a> Run<'a> {
     }
 
     /// From here on no eject ends it.
-    pub(crate) const fn go_to_the_end(&mut self) {
-        self.makes_way = false;
+    pub(crate) fn go_to_the_end(&mut self) {
+        self.now.makes_way = false;
+        self.save(true);
     }
 
     /// The check is over: the cleaning begins.
@@ -382,7 +399,7 @@ impl<'a> Run<'a> {
     /// # Errors
     /// When an eject waits.
     pub(crate) fn look(&self) -> Result<()> {
-        if self.makes_way && wanted(self.ctx) {
+        if self.now.makes_way && wanted(self.ctx) {
             return Err(stopped(self.ctx));
         }
         Ok(())
@@ -405,7 +422,13 @@ impl<'a> Run<'a> {
         if running {
             // Agent Watch shows its state file, written at the end of a
             // switch otherwise: until then it would say what was before.
-            adapter::write(self.ctx, &adapter::Update::default());
+            adapter::write(
+                self.ctx,
+                &adapter::Update {
+                    goes_on: true,
+                    ..adapter::Update::default()
+                },
+            );
         }
     }
 }
@@ -416,7 +439,8 @@ impl Drop for Run<'_> {
     }
 }
 
-fn stopped(ctx: &Ctx<'_>) -> Error {
+/// Why a recovery does not begin, or ends early, for an eject.
+pub(crate) fn stopped(ctx: &Ctx<'_>) -> Error {
     Error::for_eject(format!(
         "the check of {} was stopped, because the disk is being ejected; what else this command \
          had to do is not done: run it again once the eject is over",
@@ -428,14 +452,17 @@ fn stopped(ctx: &Ctx<'_>) -> Error {
 /// lock, or one Agent Watch asks its user about. The files of those that
 /// are over (Ctrl-C, say) are removed; each has its own, so that none
 /// removes, or stands for, the wish of another.
-fn wanted(ctx: &Ctx<'_>) -> bool {
+pub(crate) fn wanted(ctx: &Ctx<'_>) -> bool {
     let Ok(entries) = std::fs::read_dir(ctx.paths.eject_wanted_dir()) else {
         return false;
     };
     let mut any = false;
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if name.to_str().is_some_and(|name| stands(ctx, name)) {
+        if name
+            .to_str()
+            .is_some_and(|name| stands(ctx, name, &entry.path()))
+        {
             any = true;
         } else {
             let _ = std::fs::remove_file(entry.path());
@@ -445,8 +472,9 @@ fn wanted(ctx: &Ctx<'_>) -> bool {
 }
 
 /// Whether the wish in the file `name` still stands: `<pid>-<start>`, or
-/// `until-<time>`.
-fn stands(ctx: &Ctx<'_>, name: &str) -> bool {
+/// `until-<time>`. One that a clock set back, or a pid used again, would
+/// keep for long does not.
+fn stands(ctx: &Ctx<'_>, name: &str, file: &Path) -> bool {
     let Some((who, at)) = name.split_once('-') else {
         return false;
     };
@@ -454,14 +482,18 @@ fn stands(ctx: &Ctx<'_>, name: &str) -> bool {
         return false;
     };
     if who == UNTIL {
-        return events::secs(ctx.sys.now()) < at;
+        let left = at - events::secs(ctx.sys.now());
+        return left > 0 && left <= QUESTION;
     }
     let Ok(pid) = who.parse::<u32>() else {
         return false;
     };
     match ctx.sys.start_of(pid) {
-        // `ps` failed as it asked: only its pid is known.
-        Ok(Some(started)) => at == 0 || started == at,
+        // `ps` failed as it asked: it is the process that ran by then.
+        Ok(Some(started)) if at == 0 => std::fs::metadata(file)
+            .and_then(|m| m.modified())
+            .is_ok_and(|written| started <= events::secs(written)),
+        Ok(Some(started)) => started == at,
         Ok(None) => false,
         // A `ps` that fails, on a slow Mac, does not tell: the eject goes
         // first, which costs at most a recovery begun again.
@@ -470,6 +502,10 @@ fn stands(ctx: &Ctx<'_>, name: &str) -> bool {
 }
 
 const UNTIL: &str = "until";
+
+/// The longest a question holds a recovery up, in seconds: the life of its
+/// token.
+pub(crate) const QUESTION: i64 = 120;
 
 fn wish(ctx: &Ctx<'_>, name: &str) -> PathBuf {
     let dir = ctx.paths.eject_wanted_dir();
@@ -504,6 +540,19 @@ impl Drop for Wanted {
 /// longer than it is good for.
 pub(crate) fn hold_until(ctx: &Ctx<'_>, at: i64) {
     wish(ctx, &format!("{UNTIL}-{at}"));
+}
+
+/// The user, or Agent Watch for them, asked for something else since a
+/// question of [`hold_until`]: that holds nothing up any more.
+pub(crate) fn moved_on(ctx: &Ctx<'_>) {
+    let Ok(entries) = std::fs::read_dir(ctx.paths.eject_wanted_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(UNTIL) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// The answer to the question [`hold_until`] `at` came.

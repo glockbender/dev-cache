@@ -430,9 +430,13 @@ fn in_the_way(holder: Option<&Holder>, now: i64) -> String {
 fn gave_up(ctx: &Ctx<'_>, holder: Option<&Holder>, r: Option<recovering::Recovering>) -> String {
     let name = ctx.paths.volume_name();
     let now = events::secs(ctx.sys.now());
-    if r.is_some_and(|r| r.step == Step::Check) {
+    if let Some(r) = r.filter(recovering::Recovering::holds_up) {
+        let what = match r.step {
+            Step::Check => "macOS is still checking",
+            Step::Clean => "dev-cache is still checking",
+        };
         return format!(
-            "not ejected: macOS is still checking {name} for damage, for over {} min now. Do not \
+            "not ejected: {what} {name} for damage, for over {} min now. Do not \
              unplug the disk yet. Run `dev-cache eject` again later; `dev-cache status` tells \
              when the check is over",
             recovering::CHECK_WAIT.as_secs() / 60
@@ -454,7 +458,7 @@ fn gave_up(ctx: &Ctx<'_>, holder: Option<&Holder>, r: Option<recovering::Recover
     );
     // Not under a disk check, which may go on though `ps` cannot tell who
     // runs it.
-    let mount = mount_in_use(ctx).filter(|_| holder.is_some() || !recovering::may_check(ctx));
+    let mount = mount_in_use(ctx).filter(|_| holder.is_some() || !recovering::may_hold_up(ctx));
     if let Some(mount) = mount {
         let _ = write!(
             text,
@@ -521,11 +525,11 @@ fn take_lock(ctx: &Ctx<'_>, say: &dyn Fn(&str)) -> Result<lock::Lock> {
         let now = events::secs(ctx.sys.now());
         let (key, text) = match recovering {
             Some(r) => {
-                if r.step == Step::Check && waited < recovering::CHECK_WAIT {
+                if r.holds_up() && waited < recovering::CHECK_WAIT {
                     limit = waited + switch::LOCK_TIMEOUT;
                 }
                 let text = r.told_to_eject(ctx.paths.volume_name(), now);
-                (format!("{:?}", r.step), text)
+                (format!("{:?} {}", r.step, r.holds_up()), text)
             }
             // Most runs end within the first second.
             None if waited < LOOK => return None,

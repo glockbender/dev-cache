@@ -1372,7 +1372,7 @@ fn owed(paths: &Paths, sys: &FakeSys) -> crate::testutil::Mounted {
 fn switched(ctx: &Ctx<'_>) -> crate::error::Result<crate::switch::Switch> {
     let _lock = crate::lock::acquire(&ctx.paths, ctx.sys, std::time::Duration::ZERO).unwrap();
     let state = State::load(ctx.fs, &ctx.paths).unwrap().unwrap();
-    crate::switch::run_locked(ctx, &state, std::time::Duration::ZERO)
+    crate::switch::run_for_agent(ctx, &state)
 }
 
 /// The line of the state file, and whether it offers an eject.
@@ -1404,10 +1404,24 @@ fn agent_watch_offers_an_eject_from_the_start_of_a_recovery() {
         line_and_eject(&paths),
         ("Caches: local — disk not attached".into(), false)
     );
+    // A disk that did not answer since, and does now.
+    ev.hang = Some(crate::events::Hang {
+        since: 1,
+        mount: paths.volumes_dir().join("devcache"),
+        probe: crate::sys::Probe {
+            pid: 99,
+            started: 1,
+        },
+        left_volume: false,
+    });
+    ev.save(&RealFs, &paths).unwrap();
     let during = std::rc::Rc::new(std::cell::RefCell::new(None));
     let (seen, at) = (during.clone(), paths.clone());
     *sys.on_verify.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(move |_| {
         *seen.borrow_mut() = Some(line_and_eject(&at));
+        let mut ev = crate::events::Events::load(&RealFs, &at);
+        ev.hang = None;
+        ev.save(&RealFs, &at).unwrap();
         std::fs::create_dir_all(at.eject_wanted_dir()).unwrap();
         std::fs::write(at.eject_wanted_dir().join("10-0"), "").unwrap();
     })));
@@ -1462,11 +1476,33 @@ fn a_switch_force_whose_recovery_an_eject_stops_is_cancelled_not_failed() {
     let ask = w.run_in(&SWITCH, &fs, &sys, &|_| ());
     let token = field(result(&ask), "token").unwrap().to_owned();
     let dir = paths.eject_wanted_dir();
+    let at = paths.clone();
     *sys.on_verify.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(move |_| {
+        // Under way, not over.
+        assert_eq!(last_action(&at).get("ended_at"), None);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("10-0"), "").unwrap();
     })));
     let out = w.run_in(&confirmed_switch(&token), &fs, &sys, &|_| ());
     assert_eq!(field(result(&out), "outcome"), Some("cancelled"), "{out:?}");
     assert_eq!(field(&last_action(&paths), "outcome"), Some("cancelled"));
+}
+
+#[test]
+fn an_eject_that_waits_keeps_a_switch_force_from_stopping_anything_a_question_does_not() {
+    for (wish, outcome, signals) in [("10-0", "cancelled", 0), ("until", "done", 1)] {
+        let (w, paths) = set_up();
+        let sys = FakeSys::new(&w.home(), Steps::none());
+        let fs = owed(&paths, &sys);
+        sys.run_proc(7, 1, "/Users/me/.cargo/bin/cargo");
+        let ask = w.run_in(&SWITCH, &fs, &sys, &|_| ());
+        let token = field(result(&ask), "token").unwrap().to_owned();
+        let until = crate::events::secs(sys.now.get()) + 60;
+        let name = wish.replace("until", &format!("until-{until}"));
+        std::fs::create_dir_all(paths.eject_wanted_dir()).unwrap();
+        std::fs::write(paths.eject_wanted_dir().join(name), "").unwrap();
+        let out = w.run_in(&confirmed_switch(&token), &fs, &sys, &|_| ());
+        assert_eq!(field(result(&out), "outcome"), Some(outcome), "{out:?}");
+        assert_eq!(sys.signals.borrow().len(), signals, "{wish}");
+    }
 }

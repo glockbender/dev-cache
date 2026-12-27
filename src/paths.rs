@@ -217,6 +217,19 @@ impl Paths {
         self.state_dir().join("state.json")
     }
 
+    /// The setting of the daily cleaning and its last pass (see
+    /// [`crate::prune::auto`]).
+    #[must_use]
+    pub fn cleaning_file(&self) -> PathBuf {
+        self.state_dir().join("cleaning.json")
+    }
+
+    /// Locked while a pass of the daily cleaning runs.
+    #[must_use]
+    pub fn cleaning_lock(&self) -> PathBuf {
+        self.state_dir().join("cleaning.lock")
+    }
+
     /// The event file (see [`crate::events`]).
     #[must_use]
     pub fn events_file(&self) -> PathBuf {

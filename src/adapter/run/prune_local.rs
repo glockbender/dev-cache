@@ -1,8 +1,8 @@
 //! `adapter run prune-local`: empties the local folder's tool folders as
-//! `prune --local` does, asking first.
+//! `prune --local --all` does, asking first.
 //!
 //! Run without `--confirm`, it takes no lock and writes nothing, as
-//! `prune --local` asks before it takes the lock: it measures each tool's
+//! `prune --local --all` asks before it takes the lock: it measures each tool's
 //! folder, looks for what keeps them, and ends `needs_confirmation` with
 //! the total and a token naming the tools it measured. Run again with that
 //! token, it waits for the lock, checks all again, and deletes for good

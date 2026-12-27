@@ -48,6 +48,7 @@ use crate::tools;
 use crate::volume::{self, Volume};
 
 pub mod all;
+pub mod auto;
 pub mod local;
 
 /// The tool whose folders are pruned.
@@ -360,7 +361,14 @@ impl Prune {
         lines.extend(self.skipped.iter().map(|s| format!("skipped: {s}")));
         lines.extend(self.stopped.iter().cloned());
         lines.extend(self.subtotals());
-        lines.push(if self.removed.is_empty() && !self.complete() {
+        lines.push(self.summary());
+        lines
+    }
+
+    /// The line that says how much went and how much stayed.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        if self.removed.is_empty() && !self.complete() {
             format!("nothing removed; {} younger folders kept", self.kept)
         } else if self.removed.is_empty() {
             format!(
@@ -381,8 +389,7 @@ impl Prune {
                     ""
                 }
             )
-        });
-        lines
+        }
     }
 }
 
@@ -1077,7 +1084,7 @@ fn judge(
 /// recent build in one root says the package was seen lately, and a folder
 /// removed while the record stays would only be made again by the next
 /// switch. An empty folder counts as idle however young: dev-cache makes
-/// it so (`prune`, a switch, `prune --local`), and a build leaves files.
+/// it so (`prune`, a switch, `prune --all`), and a build leaves files.
 fn settle_expired(
     ctx: &Ctx<'_>,
     roots: &[PathBuf],
@@ -2075,6 +2082,11 @@ mod tests {
         assert!(err.message().starts_with("not pruned: "), "{err}");
         assert_eq!(run_all(false).unwrap().removed.len(), 1);
         assert!(!w.local.join("ab").exists());
+    }
+
+    /// An old folder with a lock on the internal disk.
+    pub(super) fn old_folders(w: &World) {
+        lock_file(&w.local, OLD, w);
     }
 
     /// The volume attached, set up and in use, one old folder on each disk.

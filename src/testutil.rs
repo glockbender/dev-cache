@@ -405,6 +405,10 @@ pub struct FakeSys {
     /// A cancel comes during the first listing of holders after the pause
     /// before the unmount: 1 asks for it, 2 arms it.
     pub cancel_in_last_listing: Cell<u8>,
+    /// Passes of the daily cleaning started.
+    pub cleanings: Cell<usize>,
+    /// What `free_bytes` answers; `None`: `df` fails.
+    pub free: Cell<Option<u64>>,
     /// This process's id.
     pub own_pid: Cell<u32>,
     /// This process's arguments.
@@ -600,6 +604,8 @@ impl FakeSys {
             reused_before_unmount: RefCell::default(),
             cancel_in_last_listing: Cell::new(0),
             open_before_unmount: RefCell::default(),
+            cleanings: Cell::new(0),
+            free: Cell::new(Some(500 << 30)),
         }
     }
 
@@ -1096,6 +1102,13 @@ impl Sys for FakeSys {
             return true;
         }
         self.cancel.borrow().as_ref().is_some_and(CancelMark::seen)
+    }
+    fn start_cleaning(&self) -> Result<()> {
+        self.cleanings.set(self.cleanings.get() + 1);
+        Ok(())
+    }
+    fn free_bytes(&self, _path: &Path) -> Result<u64> {
+        self.free.get().ok_or_else(|| Error::new("df failed"))
     }
     fn notify(&self, title: &str, text: &str) -> Result<()> {
         self.notifications

@@ -114,11 +114,12 @@ pub trait Fs {
         fs::metadata(path)
     }
 
-    /// The change time (ctime) of the file behind `meta`, if it has a
-    /// readable one. Tests replace it to age files through their mtime: a
-    /// real ctime cannot be set back.
-    fn changed(&self, meta: &fs::Metadata) -> Option<SystemTime> {
-        ctime(meta)
+    /// Reads the change time (ctime) of a file, if it has a readable one.
+    /// Tests replace it to age files through their mtime: a real ctime
+    /// cannot be set back. A plain function, so that recovery can hand it to
+    /// the threads of its walk.
+    fn change_time(&self) -> fn(&fs::Metadata) -> Option<SystemTime> {
+        ctime
     }
 
     /// Entries of a folder, sorted.

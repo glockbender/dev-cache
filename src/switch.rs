@@ -2835,8 +2835,8 @@ mod tests {
         fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
             RealFs.remove_dir_all(path)
         }
-        fn changed(&self, meta: &fs::Metadata) -> Option<SystemTime> {
-            MtimeOnly.changed(meta)
+        fn change_time(&self) -> fn(&fs::Metadata) -> Option<SystemTime> {
+            MtimeOnly.change_time()
         }
     }
 
@@ -2935,8 +2935,8 @@ mod tests {
             fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
                 RealFs.remove_dir_all(path)
             }
-            fn changed(&self, meta: &fs::Metadata) -> Option<SystemTime> {
-                self.0.changed(meta)
+            fn change_time(&self) -> fn(&fs::Metadata) -> Option<SystemTime> {
+                self.0.change_time()
             }
         }
         let w = World::new();

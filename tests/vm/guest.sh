@@ -396,48 +396,69 @@ fi
 #     well, through the bridge to its work folder; one that runs from the
 #     volume holds a plain eject. A missing folder comes back with the next
 #     agent run. The tool is disabled again for the scenarios below.
-start_test() { # start_test: sets $gotest once its test runs
+# Go first compiles the test and what it imports. A move or an eject during
+# that is another case, in which Go may fail, so nothing goes on before the
+# test itself runs.
+start_test() { # start_test <scenario>: sets $gotest; fails unless its test runs
     rm -f "$work/test-runs" "$work/stop-test"
     (cd "$work/waits" && exec go test -count=1 .) >"$work/gotest.log" 2>&1 &
     gotest=$!
-    wait_for 60 test -e "$work/test-runs" >/dev/null
+    wait_for 300 test -e "$work/test-runs" >/dev/null && return 0
+    kill "$gotest" 2>/dev/null
+    wait "$gotest"
+    fail "$1" "the test did not start within 300s: $(cat "$work/gotest.log")"
+    return 1
 }
 name="a go test runs on across the switch, in its bridged work folder"
 if dc enable go-tmp >"$work/gotmp.log" 2>&1 && [[ $(go env GOTMPDIR) == "$HOME/dev-cache/go-tmp" ]]; then
     detach
     wait_for 90 link_is "$local_target" >/dev/null
-    start_test
-    folder=$(basename "$(find "$local_target/go-tmp" -maxdepth 1 -name 'go-build*' | head -1)")
-    attach "$work/main"
-    t=$(wait_for 120 link_is "$external")
-    bridge=$(readlink "$external/go-tmp/$folder")
-    alive=$(kill -0 "$gotest" 2>/dev/null && echo yes)
-    touch "$work/stop-test"
-    wait "$gotest"
-    code=$?
-    if [[ -n $t && $alive == yes && $bridge == "$local_target/go-tmp/$folder" ]] && ((code == 0)); then
-        pass "$name (${t}s)"
+    if start_test "$name"; then
+        folder=$(basename "$(find "$local_target/go-tmp" -maxdepth 1 -name 'go-build*' | head -1)")
+        attach "$work/main"
+        t=$(wait_for 120 link_is "$external")
+        bridge=$(readlink "$external/go-tmp/$folder")
+        alive=$(kill -0 "$gotest" 2>/dev/null && echo yes)
+        touch "$work/stop-test"
+        wait "$gotest"
+        code=$?
+        if [[ -n $t && $alive == yes && $bridge == "$local_target/go-tmp/$folder" ]] && ((code == 0)); then
+            pass "$name (${t}s)"
+        else
+            fail "$name" "link $(link), alive ${alive:-no}, bridge ${bridge:-none} for ${folder:-no folder}, exit $code: $(cat "$work/gotest.log")"
+        fi
     else
-        fail "$name" "link $(link), alive ${alive:-no}, bridge ${bridge:-none} for ${folder:-no folder}, exit $code: $(cat "$work/gotest.log")"
+        attach "$work/main"
     fi
+    wait_for 150 link_is "$external" >/dev/null
     name="a go test run from the volume holds a plain eject"
-    start_test
-    out=$(dc eject --timeout 2 2>&1)
-    code=$?
-    touch "$work/stop-test"
-    wait "$gotest"
-    test_code=$?
-    if ((code == 1)) && [[ $out == *"waits.test"* ]] && link_is "$external" && ((test_code == 0)); then
-        pass "$name"
-    else
-        fail "$name" "eject exit $code, test exit $test_code, link $(link): $out; $(cat "$work/gotest.log")"
+    if ! link_is "$external"; then
+        fail "$name" "the link is not on the volume: $(link)"
+    elif start_test "$name"; then
+        out=$(dc eject --timeout 2 2>&1)
+        code=$?
+        touch "$work/stop-test"
+        wait "$gotest"
+        test_code=$?
+        if ((code == 1)) && [[ $out == *"waits.test"* ]] && link_is "$external" && ((test_code == 0)); then
+            pass "$name"
+        else
+            fail "$name" "eject exit $code, test exit $test_code, link $(link): $out; $(cat "$work/gotest.log")"
+        fi
+    fi
+    # The scenarios from here on need the disk, also after an eject that
+    # should have been refused.
+    if ! link_is "$external"; then
+        detach
+        attach "$work/main"
+        wait_for 150 link_is "$external" >/dev/null
     fi
     name="the agent makes a missing go-tmp again"
     rm -rf "$external/go-tmp" "$local_target/go-tmp"
     if wait_for 90 test -d "$external/go-tmp" >/dev/null && [[ -d $local_target/go-tmp ]]; then
         pass "$name"
     else
-        fail "$name" "$(ls -d "$external/go-tmp" "$local_target/go-tmp" 2>&1)"
+        fail "$name" "link $(link): $(ls -d "$external/go-tmp" "$local_target/go-tmp" 2>&1)"
     fi
     dc disable go-tmp >/dev/null 2>&1
     rm -f "$work/test-runs" "$work/stop-test"
@@ -894,6 +915,9 @@ detach
 rm -f "$work/stop-sleeper"
 (cd "$work/sleeper" && exec go run . 150) >/dev/null 2>&1 &
 go_job=$!
+# Compiling, go may fail when the link moves; only its running program is
+# sure to go on.
+wait_for 120 pgrep -x sleeper >/dev/null
 set -m
 "$work/fake/cargo" 300 &
 fake_cargo=$!
@@ -1094,6 +1118,7 @@ detach
 rm -f "$work/stop-sleeper"
 (cd "$work/sleeper" && exec go run . 300) >/dev/null 2>&1 &
 go_job=$!
+wait_for 120 pgrep -x sleeper >/dev/null # as in 7d
 set -m
 "$work/fake/cargo" 300 &
 fake_cargo=$!

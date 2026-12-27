@@ -209,9 +209,10 @@ dir: … operation not permitted`. Allow it to write to both real folders,
 `/Volumes/devcache/dev-cache/go-tmp` and `~/.dev-cache-local/go-tmp`, or set
 `GOTMPDIR` to `$TMPDIR` for its commands.
 
-- When `~/dev-cache` moves onto the disk, running Go commands finish where
-  they started. When it leaves the disk (an eject, a pull), a running one may
-  fail once; rerun it.
+- When `~/dev-cache` moves onto the disk, running tests and programs finish
+  where they started. A Go command that is still compiling then may fail once,
+  because its build cache moves; so may any running one when `~/dev-cache`
+  leaves the disk (an eject, a pull). Rerun it.
 - `dev-cache eject` waits 30 s for a test that runs from the disk, then
   refuses and names it. `eject --force` stops it after asking.
 - Pull the disk without `eject` during a test and the test program does not

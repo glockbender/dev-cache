@@ -1,0 +1,134 @@
+# Proposal: automatic cleaning of build caches
+
+Status: waits for the owner's decision. Nothing here is implemented.
+Measured 2026-12-27 on the author's Mac. Sizes are decimal GB unless GiB is written.
+
+## Recommendation
+
+Extend `dev-cache prune` and let the existing LaunchAgent run it once a day, for Cargo and SwiftPM build folders only, on both disks. Leave the scripts that watch the whole internal disk where they are.
+
+The boundary: **dev-cache cleans only the build folders under its own two roots, `/Volumes/devcache/dev-cache` and `~/.dev-cache-local`; whatever watches or cleans the rest of the Mac stays outside it.**
+
+This keeps the external disk from filling and removes what the local folder keeps after the disk was away. It does not stop the internal disk from filling in general. That disk was down to 6 GB on 2026-12-27 with almost no dev-cache data on it: swap held 47.6 GiB, tart VMs about 38 GB of their own blocks (since moved to the external disk), worktrees 32 GiB, `/private/tmp` 15 GB.
+
+## What the measurements say
+
+| Cache on the external disk | Size | Who limits it today |
+|---|---|---|
+| `go-build` | 279 GB, 2.87 million files (sample of 8 of 256 folders; agrees with a full walk) | Go: removes what was unused for 5 days; 3 % is older |
+| `cargo-build` | 127 GB, 95 folders, 275,000 files | **nobody** |
+| `swiftpm` | 8 GB, 27 folders | nobody, but small |
+| `huggingface` | 2.5 GB | the user |
+| `go-mod`, `tart` | not measured (`du` timed out; it counts tart clones in full) | the user |
+
+- **Cargo is the cache without a limit.** It took 127 GB in 8 days, about 16 GB a day. Projected, today's 30-day rule lets it reach about 480 GB, a 7-day rule about 110-130 GB. With 496 GiB free there is no hurry.
+- **`prune` has never removed a build folder here.** At 30 days nothing is old enough yet, and it refuses while any Cargo or Swift build runs anywhere. There were 4 to 12 build processes in each of ten looks over 50 s. A daily run under that rule would rarely get a turn.
+- **The local folder does fill the internal disk while the external one is away.** `prune --local`, run by hand, freed 12.6, 69.5 and 40.7 GiB on 21, 22 and 23 December. The Go script does not touch Cargo folders, which had reached 44 GiB there.
+- **The Go script has had nothing to do since 24 December**, because the Go cache moved to the external disk. Before that it removed about 52 GB in four days. The decision to trim Go on the volume at 14 days can never take effect: Go does it at 5.
+
+## Rules
+
+| Cache | External disk | Local folder on the internal disk |
+|---|---|---|
+| `cargo-build` | no build for 7 days | no build for 1 day |
+| `swiftpm` | no build for 7 days, or its package is gone | no build for 1 day, or its package is gone |
+| `go-build` | Go's own 5 days | `go-cache-trim.py`, as now: 6 h, 3 h when space is low |
+| `go-mod`, `huggingface`, `uv`, `tart` | never automatic | never automatic; `prune --local` asks |
+
+What each choice frees now, and what it costs:
+
+| Rule | Frees now | Cost |
+|---|---|---|
+| Cargo, 7 days | 0.6 GB; its value is the limit | one full rebuild of a project that comes back after a week |
+| Cargo, 5 days | 31 GB | the same, for projects idle over a long weekend |
+| Cargo, 3 days | 59 GB | the same, more often |
+| Go on the volume, 72 h / 48 h / 24 h (not proposed) | 108 / 141 / 178 GB | at 48 h about 2-4 % of entries were used again later than that (one snapshot), plus a walk of 2.87 million files, 2-10 minutes |
+| Local folder, 1 day | at most 2 GiB (all it holds) | one rebuild per project, only while the disk is away |
+
+A fresh build of a mid-size project is 1-1.5 GB; the largest folders are 6.5 GB. Rebuild time was not measured. The local limit is short because that folder grew by about 22 GiB of Cargo data a day, and once the link is back on the volume nothing there is used.
+
+No size budget: age alone holds the size, and a budget needs the same walk. If less than 150 GB is free on the external disk, the daily pass says so; it does not delete more by itself. That is about two days of the fastest growth seen.
+
+The check after an unclean disconnect hardly gets faster: Cargo's files are 9 % of what it reads.
+
+## The command
+
+Extend `prune`; no new command.
+
+```sh
+dev-cache prune --dry-run     # what the rules would remove, per disk and tool, and what is in use
+dev-cache prune               # remove it now
+dev-cache prune --auto on     # do it once a day; `off` ends it
+```
+
+- `--older-than DAYS` still sets one age for both disks. Without it, the default changes from 30 days to the table above.
+- As now, removing old build folders asks nothing. `prune --local` keeps its question: it also deletes models, modules and local VMs.
+- Sizes get the right label: `prune` prints GiB as "GB" today.
+
+## The service
+
+- **The same LaunchAgent, no second one.** Only the signed `dev-cache` may read the volume without a macOS question; an unanswered one hung builds for almost two hours on 2026-12-19. `adapter stop` and `uninstall` must also stop everything.
+- **A separate child process, once a day.** After a switch that ended normally, the agent starts a hidden `dev-cache` child, as it already does for notifications. The walk takes about 26 s; inside the minute run it would hold the lock and delay a switch.
+- **During builds.** For Cargo it tests each folder instead of the whole Mac: it takes the folder's own lock without waiting, looks at the age again, renames the folder aside, then deletes it. Tried on a throwaway project with Cargo 1.98.1: Cargo held `debug/.cargo-build-lock` through the whole build, and a build waiting for that lock succeeded after the folder was removed under it. A folder without a lock file is skipped while Cargo runs.
+- **SwiftPM differs.** Its `.lock` was never seen held during a build (55 looks, Swift 6.4), so it cannot tell whether a folder is in use. SwiftPM folders keep today's check and wait for a pass with no Cargo or Swift build running.
+- **Recovery, eject, disk gone.** It takes the dev-cache lock for each removal, not for the whole pass, and skips the pass if the lock is taken. Under the lock it checks again that the volume is the right one, that the link has not moved and that no recovery is owed. It stops when an eject waits, also between folders while it only reads, since eject waits for open files.
+- **Telling the owner.** A line in the log and in `dev-cache status` (when, how much, what was skipped); one notification a day at most, when a pass freed 10 GB or more, when passes keep failing, or when the external disk is low.
+- **Off by default**, because the repository is public. The setting and the last result live in a file of their own, so an older dev-cache still reads its state and events.
+
+## Existing scripts and timers
+
+| Item | Decision | Why |
+|---|---|---|
+| `disk-guard.sh`, `disk-triage.py`, `disk-census.py` | stay | they watch the whole internal disk and delete nothing |
+| `disk-pressure-clean.py` | stays | leftover Go work folders in the temporary folder (26.6 GB since 20 December) and Docker's build cache are not dev-cache's |
+| `go-cache-trim.py` | stays for now | it works, it matters only while the disk is away, and low space triggers it |
+| `docker-builder-prune` timer | retire | 2.3 GB in 25 days; the low-space cleaner does the same |
+| `worktree-cleanup` skill | stays, by hand | it owns worktrees; its code skips a `.build` that is a link, so it does not clean dev-cache's folders |
+
+Docker, the Trash, swap, worktrees and VM images are never cleaned by dev-cache. Disk Guard, planned for Agent Watch and not built, should show dev-cache's result rather than clean these folders itself.
+
+## Moving over
+
+Each cache has one cleaner on each disk from the first day, so nothing needs handing over: no script touches Cargo or SwiftPM folders, and dev-cache does not touch Go's. No script starts `dev-cache`: whether macOS would then ask about python or about dev-cache was not tested.
+
+If the Go script moves in later: stop its timer, remove its step from `disk-pressure-clean.py`, wait for a running pass to end, then turn the new rule on.
+
+## Steps
+
+1. After the two open branches that change eject and recovery are merged: `prune` with the ages above, the per-folder test for Cargo, the lock per removal and the size label. Tests with a real Cargo build, an eject and a disk pulled during a pass.
+2. The owner runs `prune --dry-run`, then `prune`, by hand.
+3. `prune --auto on|off`, the daily child, the `status` line, notifications. A run in the test VM, where launchd is real. Record the changed decision in `DESIGN.md`.
+4. Only if the external disk really gets low: a Go trim at 48 h, in small batches.
+
+## Not to build
+
+A general disk cleaner or free-space daemon; a second LaunchAgent; size budgets or a rules file; automatic `prune --local`; cleaning of `go-mod`, `huggingface`, `uv` or `tart`; a Go trimmer for the volume now; telling deleted Cargo workspaces apart (only 37 of 95 folders name their workspace, and 7 of those, 8.8 GB, are gone).
+
+## The two advisers
+
+Both got the same text and did not see each other's answer: `gpt-6.3-astra` on `codex-primary` and Fable on `claude-primary`, both at effort high, read-only.
+
+**Both said:** extend `prune`; use the existing LaunchAgent; keep whole-disk scripts outside; retire the Docker timer; never clean modules, models or VMs automatically; the 14-day Go rule is pointless; today's incident was not caused by these caches.
+
+| Question | `gpt-6.3-astra` | Fable | Taken |
+|---|---|---|---|
+| What to automate first | Go, when under 200 GiB is free, at 72 h; Cargo by hand at 5 days | Cargo and SwiftPM at 7 days; Go never | Fable: Go already has a limit, Cargo has none |
+| `go-cache-trim.py` | move in, then retire | stays | Fable for now: a rewrite frees nothing more |
+| Where it runs | batches of 2-3 s inside the agent run | a daily child process | Fable: the lock stays free |
+| Builds | wait for Go builds to end; Cargo by hand until exclusion is proven | each folder's own lock | Fable for Cargo, now tested; its assumption about SwiftPM was wrong |
+| Local Cargo folders | by hand at 5 days | 2 days | 1 day: neither was told how much `prune --local` had freed |
+
+Fable's strongest argument against the plan: it frees 0.6 GB today on a half-empty disk and adds a process that touches the volume. Step 1 alone is the smaller alternative; it relies on someone remembering to run it.
+
+## Not checked
+
+- Rebuild time, and how often a project comes back after 7 days: the disk is 8 days old.
+- Cargo's lock with other versions, profiles and target platforms; the test covered `debug` only.
+- That the daily child gets the agent's access to the volume, and outlives the run. Both are expected from how existing children behave; step 3 tests them.
+- The growth figures are projections from 8 days that include moving in.
+
+## Decisions for the owner
+
+1. **Turn on automatic cleaning of Cargo and SwiftPM folders, 7 days on the external disk and 1 day locally?** Recommended: yes. It replaces the decision of 2026-12-19 that `prune` runs only by hand, and changes its default of 30 days.
+2. **Leave `go-cache-trim.py` outside dev-cache for now?** Recommended: yes.
+3. **Retire the daily Docker timer?** Recommended: yes. It is outside dev-cache and can wait.

@@ -58,6 +58,8 @@ Commands:
   prune --all [--local|--external] [--dry-run] [--yes]
                      delete for good everything the caches hold there, except
                      tart VMs (after a confirmation, or with --yes)
+  prune --auto on|off
+                     run `prune` once a day by itself (off unless turned on)
   swiftpm add|remove <repo>
                      link .build in every worktree of a Swift package
                      repository, now and as worktrees are made (or stop)
@@ -117,6 +119,10 @@ pub enum Command {
         /// `--dry-run`.
         dry_run: bool,
     },
+    /// `prune --auto on|off`.
+    PruneAuto(bool),
+    /// One pass of the daily cleaning, which the LaunchAgent's run starts.
+    Clean,
     /// `prune --all`.
     PruneAll {
         /// `--local` or `--external`; `None`: both disks.
@@ -193,7 +199,7 @@ impl<'a> Args<'a> {
                 .map_or((flag, None), |(k, v)| (k, Some(v.to_owned())));
             let takes_value = matches!(
                 key,
-                "enable" | "disable" | "volume" | "wait" | "timeout" | "older-than"
+                "enable" | "disable" | "volume" | "wait" | "timeout" | "older-than" | "auto"
             );
             let value = match (takes_value, inline) {
                 (true, Some(v)) => Some(v),
@@ -250,6 +256,16 @@ impl<'a> Args<'a> {
 /// `prune`: where (`--local`, `--external`, or both disks) and how much
 /// (what is stale, or `--all`) are separate choices.
 fn prune_command(a: &Args<'_>) -> Result<Command> {
+    if let Some(value) = a.value("auto") {
+        a.only(&["auto"], false)?;
+        return match value.as_str() {
+            "on" => Ok(Command::PruneAuto(true)),
+            "off" => Ok(Command::PruneAuto(false)),
+            _ => Err(Error::usage(format!(
+                "`prune --auto` takes on or off, not `{value}`"
+            ))),
+        };
+    }
     a.only(
         &["local", "external", "all", "older-than", "dry-run", "yes"],
         false,
@@ -345,6 +361,10 @@ fn command(a: &Args<'_>) -> Result<Command> {
             }
         }
         "prune" => prune_command(a)?,
+        name if name == crate::sys::CLEAN_ARG => {
+            a.only(&[], false)?;
+            Command::Clean
+        }
         "eject" => {
             a.only(&["timeout", "force", "yes"], false)?;
             if a.flag("yes") && !a.flag("force") {
@@ -988,6 +1008,11 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
     for line in &swept_lines {
         ctx.log(&format!("agent: {line}"));
     }
+    // Last: a pass waits for the lock this run holds. Not while the link
+    // waits to move: what holds it are builds.
+    if !matches!(s.outcome, switch::Outcome::Deferred(_)) {
+        prune::auto::start_if_due(ctx);
+    }
     let mut lines = s.lines();
     lines.extend(swept_lines);
     if !set.is_empty() {
@@ -1061,6 +1086,26 @@ pub fn execute(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<
                 json: p.to_json(),
                 exit_code: u8::from(!p.complete()),
             })
+        }
+        Command::PruneAuto(on) => {
+            let cleaning = prune::auto::set(ctx, *on)?;
+            let line = cleaning.line(events::secs(ctx.sys.now()));
+            Ok(Report::ok(
+                vec![
+                    line.unwrap_or_else(|| "daily cleaning of stale build folders: off".to_owned()),
+                ],
+                cleaning.to_json(),
+            ))
+        }
+        Command::Clean => {
+            // A read of a disk that hangs cannot be interrupted: the process
+            // ends. A folder half-deleted by then goes with the next pass.
+            std::thread::spawn(|| {
+                std::thread::sleep(prune::auto::LIMIT);
+                std::process::exit(1);
+            });
+            prune::auto::pass(ctx)?;
+            Ok(Report::ok(Vec::new(), Json::Null))
         }
         Command::PruneAll { only, dry_run, yes } => {
             prune_all_cmd(ctx, *only, *dry_run, *yes, prompt)

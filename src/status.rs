@@ -11,6 +11,7 @@ use crate::events::{Event, Events, Kind};
 use crate::json::Json;
 use crate::ops::{self, ToolView};
 use crate::paths::Paths;
+use crate::prune::auto::Cleaning;
 use crate::recovering::{self, Recovering};
 use crate::state::State;
 use crate::switch;
@@ -58,6 +59,8 @@ pub struct Status {
     /// The flip that put the link where it is now, onto the volume, while
     /// the record of the Go commands that ran across it stands.
     pub moved: Option<switch::Crossed>,
+    /// The daily cleaning, and what its last pass did.
+    pub cleaning: Cleaning,
     /// The time of this status, in seconds since 1970.
     pub now: i64,
 }
@@ -249,6 +252,7 @@ impl Status {
                 self.last_detach.as_ref().map_or(Json::Null, Event::to_json),
             ),
             ("hung_since", self.hung_since.map_or(Json::Null, Json::Int)),
+            ("cleaning", self.cleaning.to_json()),
             (
                 "crossed",
                 self.moved
@@ -334,6 +338,7 @@ impl Status {
                 None => "unknown",
             }
         ));
+        lines.extend(self.cleaning.line(self.now));
         lines.push("tools:".to_owned());
         for v in &self.tools {
             let mark = v.status.map_or("-", crate::state::Status::as_str);
@@ -444,6 +449,7 @@ pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
             let now = crate::events::secs(ctx.sys.now());
             (r, r.describe(ctx.paths.volume_name(), now))
         }),
+        cleaning: Cleaning::load(ctx),
         // Before `init` no LaunchAgent waits for it.
         access: state.as_ref().and_then(|_| access::missing(ctx)),
         last_detach: ev.last(Kind::Detached).cloned(),
@@ -681,6 +687,7 @@ mod tests {
     #[test]
     fn dirty_flag_shows_for_a_ready_volume() {
         let s = Status {
+            cleaning: Cleaning::default(),
             access: None,
             set_up: true,
             link: None,
@@ -787,6 +794,7 @@ mod tests {
         assert!(!paths.log_file().exists(), "status writes no log");
 
         let with = |c: Cleared| Status {
+            cleaning: Cleaning::default(),
             access: None,
             set_up: true,
             link: Some(paths.local_target()),
@@ -879,6 +887,7 @@ mod tests {
         assert!(!paths.log_file().exists(), "status writes no log");
 
         let s = Status {
+            cleaning: Cleaning::default(),
             access: None,
             set_up: true,
             link: Some(Paths::external_target(&mount)),
@@ -927,6 +936,7 @@ mod tests {
     fn a_switch_held_by_a_failed_lsof_says_so() {
         let mount = PathBuf::from("/Volumes/devcache");
         let held = Status {
+            cleaning: Cleaning::default(),
             access: None,
             set_up: true,
             link: Some(PathBuf::from("/local")),

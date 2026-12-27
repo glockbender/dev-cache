@@ -884,6 +884,27 @@ else
     fail "prune --local --all" "code $code, link $(link): $(cat "$work/prune.json"); $(ls -A "$local_target"/*)"
 fi
 
+# 7e2. prune --auto on: the LaunchAgent's next run starts a pass of its own,
+#      which outlives that run, may read the volume, and removes a build
+#      folder of last month but not a new one.
+stale="$external/cargo-build/ab/00000000000001"
+young="$external/cargo-build/ab/00000000000002"
+for d in "$stale" "$young"; do
+    mkdir -p "$d/debug"
+    touch "$d/debug/.cargo-build-lock"
+done
+find "$stale" -exec touch -h -t "$(date -v-30d +%Y%m%d%H%M)" {} +
+auto_out=$(dc prune --auto on 2>&1)
+pass_ended() { [[ $(plutil -extract ended_at raw -o - "$state_dir/cleaning.json" 2>/dev/null) == [0-9]* ]]; }
+if wait_for 150 pass_ended && [[ ! -e $stale && -e $young ]] &&
+    dc status 2>&1 | grep -q 'daily cleaning of stale build folders: on; last pass'; then
+    pass "prune --auto on: the LaunchAgent starts a pass, which removes the stale folder on the volume"
+else
+    fail "prune --auto on" "$auto_out; stale $([[ -e $stale ]] && echo kept || echo gone), young $([[ -e $young ]] && echo kept || echo gone); $(cat "$state_dir/cleaning.json" 2>&1); $(tail -5 "$log_file")"
+fi
+dc prune --auto off >/dev/null 2>&1
+rm -rf "$stale" "$young"
+
 # 7f. Agent Watch's eject actions, run as Agent Watch runs them, with the
 #     access 2e granted. `run eject` names a writer in a `holders` line and
 #     ends `refused` `held`; `adapter cancel` stops one waiting for the

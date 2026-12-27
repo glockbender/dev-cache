@@ -428,6 +428,30 @@ fn prune_takes_where_and_how_much_separately() {
 }
 
 #[test]
+fn prune_auto_takes_on_or_off_alone() {
+    let of = |words: &[&str]| {
+        parse(&words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>()).map(|p| p.command)
+    };
+    assert_eq!(
+        of(&["prune", "--auto", "on"]).unwrap(),
+        Command::PruneAuto(true)
+    );
+    assert_eq!(
+        of(&["prune", "--auto=off"]).unwrap(),
+        Command::PruneAuto(false)
+    );
+    for bad in [
+        &["prune", "--auto", "maybe"][..],
+        &["prune", "--auto"],
+        &["prune", "--auto", "on", "--all"],
+        &["prune", "--auto", "on", "--local"],
+    ] {
+        assert!(of(bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(of(&["__clean"]).unwrap(), Command::Clean);
+}
+
+#[test]
 fn prune_all_needs_a_terminal_yes_or_a_dry_run() {
     let w = World::new();
     let err = w

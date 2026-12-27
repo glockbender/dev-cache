@@ -751,6 +751,7 @@ pub fn uninstall_locked(
         // up, so no run recreates it once that is gone.
         crate::adapter::state::remove(ctx);
         crate::recovering::remove(ctx);
+        let _ = ctx.fs.remove_file(&ctx.paths.cleaning_file());
         State::remove(ctx.fs, &ctx.paths)?;
         Events::remove(ctx.fs, &ctx.paths)
     })?;

@@ -16,7 +16,7 @@ use crate::json::Json;
 use crate::lock;
 use crate::ops::{self, Adopt, InitOptions, LeftUnmarked};
 use crate::output::{Prompt, Report};
-use crate::prune;
+use crate::prune::{self, Disk};
 use crate::state::State;
 use crate::status;
 use crate::switch;
@@ -50,12 +50,14 @@ Commands:
                      JSON on stdin, tells the agent once when errors come
                      from the cache disk, always exits 0
   doctor [--fix]     check (and repair) the whole setup
-  prune [--older-than DAYS] [--dry-run]
-                     remove Cargo and SwiftPM build folders with no build for
-                     DAYS (30), and SwiftPM ones of packages gone
-  prune --local [--dry-run] [--yes]
-                     with ~/dev-cache on the volume, delete for good what the
-                     local folder holds (after a confirmation, or with --yes)
+  prune [--local|--external] [--older-than DAYS] [--dry-run]
+                     remove Cargo and SwiftPM build folders that nothing uses
+                     and that had no build for 7 days on the volume, 1 day in
+                     the local folder (or DAYS), and SwiftPM ones of packages
+                     gone; on one disk only with --local or --external
+  prune --all [--local|--external] [--dry-run] [--yes]
+                     delete for good everything the caches hold there, except
+                     tart VMs (after a confirmation, or with --yes)
   swiftpm add|remove <repo>
                      link .build in every worktree of a Swift package
                      repository, now and as worktrees are made (or stop)
@@ -108,13 +110,17 @@ pub enum Command {
     Doctor(bool),
     /// `prune`.
     Prune {
-        /// `--older-than`, in days.
-        older_than_days: u64,
+        /// `--local` or `--external`; `None`: both disks.
+        only: Option<Disk>,
+        /// `--older-than`.
+        older_than_days: Option<u64>,
         /// `--dry-run`.
         dry_run: bool,
     },
-    /// `prune --local`.
-    PruneLocal {
+    /// `prune --all`.
+    PruneAll {
+        /// `--local` or `--external`; `None`: both disks.
+        only: Option<Disk>,
         /// `--dry-run`.
         dry_run: bool,
         /// `--yes`.
@@ -241,6 +247,56 @@ impl<'a> Args<'a> {
     }
 }
 
+/// `prune`: where (`--local`, `--external`, or both disks) and how much
+/// (what is stale, or `--all`) are separate choices.
+fn prune_command(a: &Args<'_>) -> Result<Command> {
+    a.only(
+        &["local", "external", "all", "older-than", "dry-run", "yes"],
+        false,
+    )?;
+    let only = match (a.flag("local"), a.flag("external")) {
+        (true, true) => {
+            return Err(Error::usage(
+                "`prune` takes --local or --external; without either it prunes both disks",
+            ));
+        }
+        (true, false) => Some(Disk::Local),
+        (false, true) => Some(Disk::External),
+        (false, false) => None,
+    };
+    let dry_run = a.flag("dry-run");
+    if a.flag("all") {
+        if a.value("older-than").is_some() {
+            return Err(Error::usage("`prune --all` takes no --older-than"));
+        }
+        return Ok(Command::PruneAll {
+            only,
+            dry_run,
+            yes: a.flag("yes"),
+        });
+    }
+    // `prune --local --yes` emptied the local folder once: a script that
+    // still says so must not pass for having done it.
+    if a.flag("yes") {
+        return Err(Error::usage(
+            "`prune` takes --yes only with --all: without it only stale build folders go, \
+             unasked. To empty the local folder: `dev-cache prune --local --all --yes`",
+        ));
+    }
+    let older_than_days = a
+        .value("older-than")
+        .map(|v| {
+            v.parse::<u64>()
+                .map_err(|_| Error::usage(format!("not a number of days: {v}")))
+        })
+        .transpose()?;
+    Ok(Command::Prune {
+        only,
+        older_than_days,
+        dry_run,
+    })
+}
+
 fn command(a: &Args<'_>) -> Result<Command> {
     Ok(match a.name {
         "init" => {
@@ -288,24 +344,7 @@ fn command(a: &Args<'_>) -> Result<Command> {
                 Command::Switch(a.secs("wait", Duration::ZERO)?)
             }
         }
-        "prune" if a.flag("local") => {
-            a.only(&["local", "dry-run", "yes"], false)?;
-            Command::PruneLocal {
-                dry_run: a.flag("dry-run"),
-                yes: a.flag("yes"),
-            }
-        }
-        "prune" => {
-            a.only(&["older-than", "dry-run"], false)?;
-            let days = a.value("older-than").map_or(Ok(30), |v| {
-                v.parse::<u64>()
-                    .map_err(|_| Error::usage(format!("not a number of days: {v}")))
-            })?;
-            Command::Prune {
-                older_than_days: days,
-                dry_run: a.flag("dry-run"),
-            }
-        }
+        "prune" => prune_command(a)?,
         "eject" => {
             a.only(&["timeout", "force", "yes"], false)?;
             if a.flag("yes") && !a.flag("force") {
@@ -386,14 +425,17 @@ pub fn parse(args: &[String]) -> Result<Cli> {
         return Err(Error::usage("`switch --force --json` needs --yes"));
     }
     if json
-        && command
-            == (Command::PruneLocal {
+        && matches!(
+            command,
+            Command::PruneAll {
                 dry_run: false,
                 yes: false,
-            })
+                ..
+            }
+        )
     {
         return Err(Error::usage(
-            "`prune --local --json` needs --yes or --dry-run",
+            "`prune --all --json` needs --yes or --dry-run",
         ));
     }
     Ok(Cli { json, command })
@@ -806,7 +848,7 @@ fn switch_force_cmd(ctx: &Ctx<'_>, confirmed: bool, prompt: &dyn Prompt) -> Resu
     })
 }
 
-/// `prune --local`: the deletion is confirmed through `prompt` unless
+/// `prune --local --all`: the deletion is confirmed through `prompt` unless
 /// `confirmed` (`--yes`).
 fn prune_local_cmd(
     ctx: &Ctx<'_>,
@@ -816,7 +858,7 @@ fn prune_local_cmd(
 ) -> Result<Report> {
     if !dry_run && !confirmed && !prompt.interactive() {
         return Err(Error::usage(
-            "not a terminal: pass --yes or --dry-run to prune --local",
+            "not a terminal: pass --yes or --dry-run to prune --local --all",
         ));
     }
     let ask = |sizes: &[prune::local::Size]| -> Result<bool> {
@@ -841,7 +883,7 @@ fn confirm_prune_local(
     sizes: &[prune::local::Size],
 ) -> Result<bool> {
     prompt.say(&format!(
-        "prune --local deletes for good what these folders in {} hold; the folders stay:",
+        "prune --local --all deletes for good what these folders in {} hold; the folders stay:",
         folder.display()
     ));
     for s in sizes {
@@ -998,17 +1040,26 @@ pub fn execute(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<
             })
         }
         Command::Prune {
+            only,
             older_than_days,
             dry_run,
         } => {
-            let p = prune::run(ctx, *older_than_days, *dry_run)?;
+            let ages = older_than_days.map_or_else(prune::Ages::default, prune::Ages::same);
+            let p = prune::run(ctx, *only, ages, *dry_run)?;
             Ok(Report {
                 lines: p.lines(),
                 json: p.to_json(),
                 exit_code: u8::from(!p.complete()),
             })
         }
-        Command::PruneLocal { dry_run, yes } => prune_local_cmd(ctx, *dry_run, *yes, prompt),
+        Command::PruneAll {
+            only: Some(Disk::Local),
+            dry_run,
+            yes,
+        } => prune_local_cmd(ctx, *dry_run, *yes, prompt),
+        Command::PruneAll { .. } => Err(Error::usage(
+            "`prune --all` empties only the local folder so far: add --local",
+        )),
         Command::Swiftpm(sub, path) => {
             let (lines, json) = crate::swiftpm::run(ctx, *sub, path)?;
             Ok(Report::ok(lines, json))

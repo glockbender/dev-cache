@@ -487,7 +487,7 @@ fn check(ctx: &Ctx<'_>, state: &State, local: &mut Cleared) -> Result<()> {
         Err(e) => local.lsof_failed = Some(e.message().to_owned()),
     }
     let flipped = switch::flipped_at(ctx)?;
-    let names = watched(state);
+    let names = watched(ctx, state, &local.folder);
     local.before_flip = ctx
         .sys
         .process_table()?
@@ -506,9 +506,15 @@ fn check(ctx: &Ctx<'_>, state: &State, local: &mut Cleared) -> Result<()> {
 /// renames what it downloaded into place. Deleting under an install started
 /// before the flip could still take files from it. Not tart, whose folder
 /// stays.
-pub(crate) fn watched(state: &State) -> Vec<&'static str> {
+///
+/// And Go wherever `folder` has a `go-tmp`, set up or not: a command that
+/// started before `disable go-tmp` still works there.
+pub(crate) fn watched(ctx: &Ctx<'_>, state: &State, folder: &Path) -> Vec<&'static str> {
     let mut names = switch::writers(state);
     names.retain(|n| *n != VMS);
+    if !names.contains(&"go") && ctx.fs.symlink_metadata(&folder.join(tools::GO_TMP)).is_ok() {
+        names.push("go");
+    }
     if state.tools.contains_key("uv") {
         names.push("uv");
     }

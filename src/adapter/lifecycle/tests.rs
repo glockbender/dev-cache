@@ -859,6 +859,27 @@ fn setup_whose_switch_waits_says_the_caches_stay_on_this_mac_for_now() {
 }
 
 #[test]
+fn a_setup_is_not_held_up_by_an_unanswered_question_to_eject() {
+    let w = World::new();
+    let sys = w.sys();
+    w.access("granted");
+    assert_eq!(ended(&w.setup(&["go-build"], &RealFs, &sys)), DONE);
+    let fs = w.mount(&sys, true);
+    let mount = w.paths().volumes_dir().join("devcache");
+    std::fs::write(crate::switch::dirty_flag(&mount), "dirty\n").unwrap();
+    let dir = w.paths().eject_wanted_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let until = crate::events::secs(sys.now.get()) + 60;
+    std::fs::write(dir.join(format!("until-{until}")), "").unwrap();
+    let out = w.setup(&["go-build"], &fs, &sys);
+    assert_eq!(ended(&out), DONE, "{:?}", out.lines);
+    assert_eq!(
+        std::fs::read_link(w.paths().link()).unwrap(),
+        Paths::external_target(&mount)
+    );
+}
+
+#[test]
 fn setup_and_repair_say_to_eject_when_cut_off_with_a_stopped_service_on_the_disk() {
     let mut said = 0;
     for at in 0..60 {

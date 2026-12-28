@@ -424,6 +424,122 @@ else
     fail "forced detach during a build" "link $(link)"
 fi
 
+# 4b. Eject while the LaunchAgent's run recovers the volume, once in the disk
+#     check of macOS and once while files are deleted: many, written right
+#     before the pull, keep it busy. Each time the agent logs that it stopped
+#     for the eject, the volume is unmounted and the recovery stays owed: the
+#     attach after both deletes the rest. An eject that came too late for
+#     the step proves nothing, and is tried again.
+step_is() { # step_is <step>: whether a recovery is at it
+    [[ $(plutil -extract step raw -o - "$HOME/Library/Application Support/dev-cache/recovery.json" 2>/dev/null) == "$1" ]]
+}
+many="$external/go-build/vmtest"
+files() { find "$many" -type f 2>/dev/null | wc -l; }
+# away: the pull, once the image is detached and the link left it.
+image_gone() { ((! $(hdiutil info | grep -c "$work/main.sparseimage"))); }
+away() {
+    detach -force
+    wait_for 30 image_gone >/dev/null && wait_for 90 link_is "$local_target" >/dev/null
+}
+# fill: many new files on the volume, then the pull.
+fill() {
+    link_is "$external" || attach "$work/main"
+    wait_for 300 link_is "$external" >/dev/null || return 1
+    mkdir -p "$many"
+    perl -e 'for (1 .. 100000) { open(my $f, ">", "$ARGV[0]/$_") or die $! }' "$many" || return 1
+    sync
+    away
+}
+at_step() { # at_step <step>: waits for it; for clean, for the first deletions
+    local first=
+    for _ in $(seq 1 1500); do
+        if step_is "$1"; then
+            [[ $1 == check ]] && return 0
+            [[ -z $first ]] && first=$(files)
+            (($(files) < first)) && return 0
+        fi
+        link_is "$external" && return 1 # recovered already
+        sleep 0.05
+    done
+    return 1
+}
+fresh() { tail -n +$((logged + 1)) "$log_file"; } # the log since $logged lines
+# Counted, not grep -q: that may end before tail, which pipefail calls failed.
+stopped_for_eject() { (($(fresh | grep -c 'agent: the check of devcache was stopped, because the disk is being ejected') > 0)); }
+# deleted <pattern>: the recent files deleted, of the last fresh line that
+# ends as the pattern says.
+deleted() { fresh | sed -n "s/.*\] recovery: deleted \([0-9]*\) recently written files.*$1\$/\1/p" | tail -1; }
+# late: 1, for an eject that came too late, if the recovery owed at the
+# attach did run to its end; else 2, for a flag that was lost.
+late() {
+    [[ -n $(deleted 'Go modules') ]] && return 1
+    saw="no recovery ran, though one was owed: $saw"
+    return 2
+}
+# eject_at <step>, with a recovery owed: 0 when the eject stopped it at that
+# step, 1 when it came too late, 2 when something is wrong. Says what it saw
+# in $saw.
+eject_at() {
+    local out code cut
+    logged=$(wc -l <"$log_file")
+    attach "$work/main"
+    if ! at_step "$1"; then
+        saw="step $1 not seen, link $(link): $(fresh | tail -5)"
+        late
+        return
+    fi
+    out=$(dc eject 2>&1)
+    code=$?
+    if ((code != 0)) || [[ -e /Volumes/devcache/.dev-cache-volume ]] || ! link_is "$local_target"; then
+        saw="exit $code, link $(link): $out; $(fresh | tail -5)"
+        return 2
+    fi
+    wait_for 20 stopped_for_eject >/dev/null
+    cut=$(deleted ', before it ended early')
+    saw="$((${cut:-0})) files deleted before it stopped: $out; $(fresh | tail -5)"
+    if ! stopped_for_eject; then
+        late
+        return
+    fi
+    if [[ $1 == check ]]; then
+        [[ -z $cut ]] && grep -q 'cannot stop this check halfway' <<<"$out"
+    else
+        ((${cut:-0} > 0))
+    fi
+}
+owed=no
+for step in check clean; do
+    for try in 1 2 3; do
+        if [[ $owed == no ]] && ! fill; then
+            fail "eject during a recovery, at its step $step" "not set up: $(files) files, link $(link)"
+            break 2
+        fi
+        eject_at "$step"
+        code=$?
+        owed=no
+        stopped_for_eject && owed=yes
+        if ! away; then
+            fail "eject during a recovery, at its step $step" "the image did not go, link $(link): $saw"
+            break 2
+        fi
+        if ((code == 0)); then
+            pass "eject during a recovery, at its step $step, stops it and unmounts the volume (try $try; ${saw%%:*})"
+            break
+        elif ((code == 2 || try == 3)); then
+            fail "eject during a recovery, at its step $step" "try $try: $saw"
+            break
+        fi
+    done
+done
+logged=$(wc -l <"$log_file")
+image_gone && attach "$work/main"
+if wait_for 300 link_is "$external" >/dev/null && [[ $owed == yes ]] && rest=$(deleted 'Go modules') &&
+    ((${rest:-0} > 0 && $(files) == 0)) && (cd "$work/hello" && go build -a -o /dev/null std); then
+    pass "the attach after an eject during a recovery recovers the rest ($rest files)"
+else
+    fail "recovery after an eject during one" "owed: $owed, link $(link), $(files) files left: $(fresh | tail -5)"
+fi
+
 # 5. Forced detach during module download, then recovery and go mod verify.
 mkdir -p "$work/mods" && printf 'module example.com/mods\n\ngo 1.21\n' >"$work/mods/go.mod"
 (cd "$work/mods" && GOFLAGS=-modcacherw go mod download golang.org/x/tools@v0.30.0 >/dev/null 2>&1) &

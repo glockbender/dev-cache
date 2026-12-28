@@ -60,11 +60,12 @@ pub struct Cleared {
     pub declined: bool,
     /// Each tool's folder.
     pub sizes: Vec<Size>,
-    /// Processes of set-up tools that run while `~/dev-cache` points here.
+    /// Processes of set-up tools, and of Go where a `go-tmp` is, that run
+    /// while `~/dev-cache` points here.
     pub used_by: Vec<Proc>,
     /// What has files open under the folder.
     pub open_by: Vec<Proc>,
-    /// Processes of set-up tools that started no later than the last flip.
+    /// Those that started no later than the last flip.
     pub before_flip: Vec<Proc>,
     /// Why open files could not be listed.
     pub lsof_failed: Option<String>,
@@ -512,7 +513,8 @@ fn check(ctx: &Ctx<'_>, state: &State, local: &mut Cleared) -> Result<()> {
 pub(crate) fn watched(ctx: &Ctx<'_>, state: &State, folder: &Path) -> Vec<&'static str> {
     let mut names = switch::writers(state);
     names.retain(|n| *n != VMS);
-    if !names.contains(&"go") && ctx.fs.symlink_metadata(&folder.join(tools::GO_TMP)).is_ok() {
+    let go_tmp = ctx.fs.symlink_metadata(&folder.join(tools::GO_TMP));
+    if !names.contains(&"go") && go_tmp.is_ok_and(|m| m.is_dir()) {
         names.push("go");
     }
     if state.tools.contains_key("uv") {

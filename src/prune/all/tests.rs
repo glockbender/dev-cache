@@ -454,6 +454,20 @@ fn the_work_folders_of_a_running_go_command_stay() {
 }
 
 #[test]
+fn a_file_named_go_tmp_makes_no_go_command_count() {
+    let w = World::new();
+    let (mounted, external, _) = both(&w);
+    let mut state = State::load(&RealFs, &w.paths).unwrap().unwrap();
+    state.tools.retain(|id, _| !id.starts_with("go-"));
+    state.save(&RealFs, &w.paths).unwrap();
+    fs::write(external.join("go-tmp"), "x").unwrap();
+    run_go(&w);
+    let ctx = w.ctx_with(&mounted);
+    let all = run(&ctx, Some(Disk::External), false, &|_| Ok(true)).unwrap();
+    assert!(all.complete() && empty(&external), "{all:?}");
+}
+
+#[test]
 fn a_stale_prune_leaves_go_tmp_alone() {
     let w = World::new();
     let (mounted, external, local) = with_go_tmp(&w);

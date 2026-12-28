@@ -548,9 +548,10 @@ fi
 #     for the eject, the volume is unmounted and the recovery stays owed: the
 #     attach after both deletes the rest. An eject that came too late for
 #     the step proves nothing, and is tried again.
-step_is() { # step_is <step>: whether a recovery is at it
-    [[ $(plutil -extract step raw -o - "$HOME/Library/Application Support/dev-cache/recovery.json" 2>/dev/null) == "$1" ]]
+under_way() { # under_way <field>: of the recovery that runs
+    plutil -extract "$1" raw -o - "$HOME/Library/Application Support/dev-cache/recovery.json" 2>/dev/null
 }
+step_is() { [[ $(under_way step) == "$1" ]]; } # step_is <step>: whether a recovery is at it
 many="$external/go-build/vmtest"
 files() { find "$many" -type f 2>/dev/null | wc -l; }
 image_gone() {
@@ -588,12 +589,15 @@ fill() {
     sync
     away
 }
-# at_step <step>: waits for it; for clean, for the first deletions. 1 when
-# the recovery ended before, 2 when neither came in time.
+# at_step <step>: waits for it; for clean, for the first deletions. The process
+# that is at it is then $checker. 1 when the recovery ended before, 2 when
+# neither came in time.
+checker=
 at_step() {
     local first=
+    checker=
     for _ in $(seq 1 1500); do
-        if step_is "$1"; then
+        if step_is "$1" && checker=$(under_way pid); then
             [[ $1 == check ]] && return 0
             [[ -z $first ]] && first=$(files)
             (($(files) < first)) && return 0
@@ -604,13 +608,14 @@ at_step() {
     return 2
 }
 fresh() { tail -n +$((logged + 1)) "$log_file"; } # the log since $logged lines
-# cut_for_eject: the recent files deleted by the last fresh run that stopped
-# for an eject, 0 if none; nothing when no run did. Both lines are of one
-# process: another recovery may have deleted some and failed.
+# cut_for_eject: the recent files $checker deleted before it stopped for an
+# eject, 0 if none; nothing when it did not stop for one. Only its lines count:
+# it may have failed, and another run have stopped before it began a recovery.
 cut_for_eject() {
-    fresh | awk '
-        $3 == "recovery:" && $4 == "deleted" && /before it ended early$/ { cut[$2] = $5 }
-        $3 == "agent:" && /was stopped, because the disk is being ejected/ { last = cut[$2] + 0 }
+    fresh | awk -v run="[$checker]" '
+        $2 != run { next }
+        $3 == "recovery:" && $4 == "deleted" && /before it ended early$/ { cut = $5 }
+        $3 == "agent:" && /was stopped, because the disk is being ejected/ { last = cut + 0 }
         END { if (last != "") print last }'
 }
 stopped_for_eject() { [[ -n $(cut_for_eject) ]]; }
@@ -964,23 +969,26 @@ attach "$work/main"
 wait_for 90 link_is "$external" >/dev/null
 
 # 7. Eject with an open file is refused and names the process.
-(exec 3>"$external/go-build/held"; exec sleep 30) &
+# Both ejects may first wait for the agent's own run.
+held_from=$(date +%s)
+(exec 3>"$external/go-build/held"; exec sleep 180) &
 holder=$!
 sleep 1
 out=$(dc eject --timeout 2 2>&1)
 code=$?
 if ((code == 1)) && [[ $out == *"sleep"* ]] && link_is "$external"; then pass "eject refused with an open file"; else fail "eject refused" "code $code: $out"; fi
 # The same refusal in JSON, as AgentWatch's adapter contract gives holders.
-dc --json eject --timeout 0 >"$work/held.json" 2>&1
+# What it tells a person meanwhile goes to stderr, beside the document.
+dc --json eject --timeout 0 >"$work/held.json" 2>"$work/held.err"
 held_field() { plutil -extract "$1" raw -o - "$work/held.json" 2>/dev/null; }
 now=$(date +%s)
 started=$(held_field holders.0.started_at)
 if [[ $(held_field code) == held && $(held_field holders.0.pid) == "$holder" &&
     $(held_field holders.0.mode) == write && $(held_field holders.0.stoppable) == true &&
-    $started =~ ^[0-9]+$ ]] && ((now - 60 < started && started <= now)); then
+    $started =~ ^[0-9]+$ ]] && ((held_from - 1 <= started && started <= now)); then
     pass "a refusal names its holders for AgentWatch"
 else
-    fail "a refusal names its holders for AgentWatch" "$(cat "$work/held.json")"
+    fail "a refusal names its holders for AgentWatch" "started between $held_from and $now: $(cat "$work/held.err" "$work/held.json")"
 fi
 kill "$holder" 2>/dev/null
 wait "$holder" 2>/dev/null

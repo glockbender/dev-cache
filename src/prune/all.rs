@@ -201,15 +201,15 @@ fn clear(ctx: &Ctx<'_>, state: &State, start: &Start, seen: &Cleared) -> Result<
     }
     let mut c = seen.clone();
     let disk = Disk::of(ctx, &c.folder);
+    let same = || match &start.volume {
+        Some(v) if disk == Disk::External => v.still(ctx, state),
+        _ if switch::current_link(ctx)? != start.link => {
+            Err(Error::new("not pruned: ~/dev-cache moved meanwhile"))
+        }
+        _ => Ok(()),
+    };
     let aside = {
         let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
-        let same = || match &start.volume {
-            Some(v) if disk == Disk::External => v.still(ctx, state),
-            _ if switch::current_link(ctx)? != start.link => {
-                Err(Error::new("not pruned: ~/dev-cache moved meanwhile"))
-            }
-            _ => Ok(()),
-        };
         same()?;
         // Something may have started while the person read the list.
         check(ctx, state, &mut c)?;
@@ -247,7 +247,7 @@ fn clear(ctx: &Ctx<'_>, state: &State, start: &Start, seen: &Cleared) -> Result<
         }
     }
     if c.stopped.is_none() {
-        c.stopped = sweep_aside(ctx, &c.folder, &mut c.failed, &|_| Ok(()), &go_on).err();
+        c.stopped = sweep_aside(ctx, &c.folder, &mut c.failed, &|_| same(), &go_on).err();
     }
     ctx.log(&format!(
         "prune --all freed {} in {}",
@@ -268,6 +268,11 @@ fn set_aside(ctx: &Ctx<'_>, c: &mut Cleared) -> Vec<(&'static str, PathBuf)> {
         // it is in, leads who knows where.
         if !is_dir(&c.folder) || !is_dir(&dir) {
             c.failed.push((dir, "no longer a folder".to_owned()));
+            continue;
+        }
+        // Linked meanwhile.
+        if local::holds_vms(&c.folder, &dir) {
+            c.failed.push((dir, local::HOLDS_VMS.to_owned()));
             continue;
         }
         let to = c

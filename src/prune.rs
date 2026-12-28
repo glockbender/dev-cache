@@ -765,7 +765,8 @@ fn unused(ctx: &Ctx<'_>, folder: &Path) -> Result<std::result::Result<Vec<File>,
 /// it and nothing was written there since its newest write, `newest`, both
 /// looked at with its locks held: a build that comes meanwhile waits, and
 /// finds the folder gone. One for a profile the folder did not have takes a
-/// lock not held here, but writes its folder first.
+/// lock not held here, but makes its folder first: looked for once more at the
+/// end, since the walk through a large folder takes seconds.
 fn set_aside(ctx: &Ctx<'_>, root: &Path, folder: &Path, newest: SystemTime) -> Result<Removal> {
     let locks = match unused(ctx, folder)? {
         Ok(locks) => locks,
@@ -775,6 +776,15 @@ fn set_aside(ctx: &Ctx<'_>, root: &Path, folder: &Path, newest: SystemTime) -> R
         None => return Ok(Removal::Vanished),
         Some((now, _)) if now > newest => return Ok(Removal::Young),
         Some(_) => {}
+    }
+    for dir in std::iter::once(folder.to_path_buf()).chain(dirs(ctx, folder)?) {
+        let made = ctx
+            .fs
+            .symlink_metadata(&dir)
+            .is_ok_and(|m| compiled(&m, ctx.sys.now()) > newest);
+        if made {
+            return Ok(Removal::Young);
+        }
     }
     let aside = root.join(format!("{ASIDE}{}", tail(folder, 2).replace('/', "")));
     match ctx.fs.rename(folder, &aside) {

@@ -396,11 +396,10 @@ fn on_volume(ctx: &Ctx<'_>, volume: &Volume) -> Result<PathBuf> {
 }
 
 /// Measures each known tool's folder, and names what is left alone: a
-/// tool folder that is a link, and what is not a tool's folder.
+/// tool folder that is a link or holds VMs, and what is not a tool's folder.
 ///
 /// # Errors
-/// When the local folder is a link or a file, or cannot be read, or tart's is
-/// a link into it: the VMs then lie in what would be emptied.
+/// When the local folder is a link or a file, or cannot be read.
 pub(super) fn survey(ctx: &Ctx<'_>, local: &mut Cleared) -> Result<()> {
     local.sizes.clear();
     local.skipped.clear();
@@ -426,17 +425,16 @@ pub(super) fn survey(ctx: &Ctx<'_>, local: &mut Cleared) -> Result<()> {
                 "{}: VMs cannot be rebuilt; `tart delete` removes one",
                 path.display()
             )),
+            Ok(m) if m.is_dir() && holds_vms(&local.folder, &path) => {
+                local
+                    .skipped
+                    .push(format!("{}: {HOLDS_VMS}", path.display()));
+            }
             Ok(m) if m.is_dir() => local.sizes.push(Size {
                 tool: tool.id,
                 bytes: allocated(ctx, &path),
                 freed: None,
             }),
-            Ok(_) if tool.id == VMS && leads_into(&path, &local.folder) => {
-                return Err(not(&format!(
-                    "{} is a link to a folder beside it, so its VMs would go too",
-                    path.display()
-                )));
-            }
             Ok(_) => local.skipped.push(format!(
                 "{}: a link or a file, not followed",
                 path.display()
@@ -447,10 +445,21 @@ pub(super) fn survey(ctx: &Ctx<'_>, local: &mut Cleared) -> Result<()> {
     Ok(())
 }
 
-fn leads_into(link: &Path, folder: &Path) -> bool {
-    std::fs::canonicalize(link)
-        .and_then(|to| Ok(to.starts_with(std::fs::canonicalize(folder)?)))
-        .unwrap_or(false)
+/// Why a cache stays that [`holds_vms`].
+pub(super) const HOLDS_VMS: &str = "links in tart's folder lead there, so it may hold VMs";
+
+/// Whether tart's folder beside `dir` in `folder`, its `vms` or a VM is a
+/// link into `dir`: the VMs would go with that cache.
+pub(super) fn holds_vms(folder: &Path, dir: &Path) -> bool {
+    let vms = folder.join(VMS).join("vms");
+    let each = std::fs::read_dir(&vms).into_iter().flatten().flatten();
+    let Ok(dir) = std::fs::canonicalize(dir) else {
+        return false;
+    };
+    each.map(|e| e.path())
+        .chain([folder.join(VMS), vms])
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .any(|p| p.starts_with(&dir))
 }
 
 /// Bytes allocated under `path`, links not followed; what cannot be read

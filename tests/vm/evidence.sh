@@ -130,16 +130,37 @@ answer() {
     fi
 }
 
+# moved <target>: notes that the link moved, and whether dev-cache's log has
+# that move. Without this, a link moved by anything else reads like a move of
+# dev-cache's own.
+moved() {
+    local at
+    at=$(stat -f %m "$HOME/dev-cache" 2>/dev/null || date +%s)
+    # The program logs right after the move, the test may move it by hand.
+    sleep 1
+    if awk -v at="$at" -v to="$1" '$3 == "flipped" && $NF == to && $1 >= at - 2 && $1 <= at + 5 { found = 1 } END { exit !found }' "$HOME/Library/Logs/dev-cache.log" 2>/dev/null; then
+        note "link moved at $at to $1, by dev-cache"
+    else
+        note "link moved at $at to ${1:-nothing}; dev-cache's log has no such move"
+    fi
+}
+
 # sample: a line every few seconds until guest.sh ends. It asks the volume
 # only while the link is on it: an eject moves the link first, and must then
 # find nothing open there.
 sample() {
-    local link volume
+    local link volume last
+    last=$(readlink "$HOME/dev-cache" 2>/dev/null)
     while kill -0 $$ 2>/dev/null; do
         link=$(readlink "$HOME/dev-cache" 2>/dev/null)
         volume=off
         [[ $link != /Volumes/* ]] || volume=$(answer volume /Volumes/devcache/.dev-cache-volume)
         echo "$(date '+%s %T') load $(sysctl -n vm.loadavg | awk '{print $2}'); link ${link:-none}; volume $volume; internal $(answer internal "$evidence/.written"); $(busiest 3)"
-        sleep 6
+        for _ in 1 2 3 4 5 6; do
+            link=$(readlink "$HOME/dev-cache" 2>/dev/null)
+            [[ $link == "$last" ]] || moved "$link"
+            last=$link
+            sleep 1
+        done
     done >>"$evidence/samples.log" 2>&1
 }

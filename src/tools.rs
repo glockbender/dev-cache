@@ -130,6 +130,10 @@ pub struct Needs {
     pub per_toolchain: bool,
 }
 
+/// The tool whose folder holds the work folders of running Go commands:
+/// every one fails while it is missing (see [`crate::gotmp`]).
+pub const GO_TMP: &str = "go-tmp";
+
 /// Every supported tool, in display order.
 pub const TOOLS: &[Tool] = &[
     Tool {
@@ -180,6 +184,28 @@ pub const TOOLS: &[Tool] = &[
             recent: &["cache/download"],
             leftovers: &[("cache/download", ".lock"), ("cache/download", ".tmp")],
             go_partial: true,
+        },
+        needs: None,
+    },
+    Tool {
+        id: GO_TMP,
+        what: "Go work folders and test programs (GOTMPDIR)",
+        mechanism: Mechanism::GoEnv("GOTMPDIR"),
+        default_location: "$TMPDIR",
+        // Everything writes to $TMPDIR: a write there tells nothing.
+        old_default: None,
+        value_suffix: "",
+        writers: &["go"],
+        unsafe_to_mix: false,
+        // A work folder is not content-addressed: the move onto the volume
+        // bridges those in use (see `gotmp::flip_bridged`).
+        crosses_flip: true,
+        switch_waits: false,
+        // No later command reads a work folder; `gotmp::sweep` clears them.
+        recovery: Recovery {
+            recent: &[],
+            leftovers: &[],
+            go_partial: false,
         },
         needs: None,
     },
@@ -351,7 +377,7 @@ mod tests {
         assert!(find("cargo").is_none());
         assert_eq!(
             ids(),
-            "go-build, go-mod, cargo-build, tart, huggingface, uv, swiftpm"
+            "go-build, go-mod, go-tmp, cargo-build, tart, huggingface, uv, swiftpm"
         );
     }
 
@@ -384,7 +410,7 @@ mod tests {
             .filter(|t| !t.switch_waits)
             .map(|t| t.id)
             .collect();
-        assert_eq!(free, ["go-build", "go-mod"]);
+        assert_eq!(free, ["go-build", "go-mod", "go-tmp"]);
         // What the waiting switch lets through, a forced one does too.
         assert!(TOOLS.iter().all(|t| t.switch_waits || t.crosses_flip));
     }

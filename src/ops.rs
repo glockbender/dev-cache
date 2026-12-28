@@ -18,7 +18,7 @@ use crate::paths::MARKER_NAME;
 use crate::state::{Previous, State, Status, ToolRecord};
 use crate::swiftpm;
 use crate::switch::{self, Switch};
-use crate::tools::{Mechanism, TOOLS, Tool};
+use crate::tools::{self, Mechanism, TOOLS, Tool};
 use crate::volume::{self, Volume, marker_text};
 use crate::zshenv;
 
@@ -475,7 +475,7 @@ pub fn change_lines(changes: &[(&str, Change)]) -> Vec<String> {
     changes
         .iter()
         .map(|(id, c)| {
-            let note = match (c, crate::tools::find(id).map(|t| t.mechanism)) {
+            let note = match (c, tools::find(id).map(|t| t.mechanism)) {
                 (Change::Enabled, Some(Mechanism::EnvVar(_))) => "; open a new shell, restart apps",
                 (Change::Enabled, Some(Mechanism::Link(_))) => {
                     "; link packages with `dev-cache swiftpm add <repo>` or `swiftpm link <package>`"
@@ -488,10 +488,13 @@ pub fn change_lines(changes: &[(&str, Change)]) -> Vec<String> {
                 }
                 _ => "",
             };
-            let extra = if *id == "tart" && *c == Change::Enabled {
-                "; existing VMs stay in ~/.tart until moved by hand"
-            } else {
-                ""
+            let extra = match (*id, c) {
+                ("tart", Change::Enabled) => "; existing VMs stay in ~/.tart until moved by hand",
+                (tools::GO_TMP, Change::Enabled) => {
+                    "; an agent's sandbox needs write access to go-tmp in both cache folders, or \
+                     every go build there fails (see README)"
+                }
+                _ => "",
             };
             format!("{id}: {}{note}{extra}", c.as_str())
         })
@@ -727,7 +730,7 @@ pub fn uninstall_locked(
                 });
             }
             let change = disable(ctx, &mut state, &id)?;
-            let id = crate::tools::find(&id).map_or("unknown", |t| t.id);
+            let id = tools::find(&id).map_or("unknown", |t| t.id);
             changes.push((id, change));
         }
     }
@@ -750,6 +753,8 @@ pub fn uninstall_locked(
         // Agent Watch's file first: written only while the state says set
         // up, so no run recreates it once that is gone.
         crate::adapter::state::remove(ctx);
+        // Or the same failure would go unlogged after the next setup.
+        let _ = ctx.fs.remove_file(&ctx.paths.go_tmp_failed_file());
         crate::recovering::remove(ctx);
         State::remove(ctx.fs, &ctx.paths)?;
         Events::remove(ctx.fs, &ctx.paths)

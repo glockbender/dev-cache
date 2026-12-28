@@ -936,8 +936,21 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
     for line in &swept_lines {
         ctx.log(&format!("agent: {line}"));
     }
+    let cleared = crate::gotmp::sweep(ctx, &state, &s.volume);
+    let mut cleared_lines = cleared.lines();
+    let failed_file = ctx.paths.go_tmp_failed_file();
+    cleared_lines.extend(crate::swiftpm::changed_failures(
+        ctx,
+        tools::GO_TMP,
+        &failed_file,
+        cleared.failures(),
+    ));
+    for line in &cleared_lines {
+        ctx.log(&format!("agent: {line}"));
+    }
     let mut lines = s.lines();
     lines.extend(swept_lines);
+    lines.extend(cleared_lines);
     if !set.is_empty() {
         lines.insert(0, format!("re-applied for apps: {}", set.join(", ")));
     }
@@ -948,6 +961,7 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
         ),
         ("switch", s.to_json()),
         ("swiftpm", swept.to_json()),
+        ("go_tmp", cleared.to_json()),
     ]);
     Ok(Report::ok(lines, json))
 }

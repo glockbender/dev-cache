@@ -2,7 +2,8 @@
 //! one step counter, so a test can fail "the N-th change" across both.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -13,8 +14,8 @@ use crate::error::{Error, Result};
 use crate::fs::{Fs, RealFs};
 use crate::paths::Paths;
 use crate::sys::{
-    AgentRun, Attachment, CancelMark, Designated, Hold, Holder, Holders, JobInfo, Probe, Proc,
-    ProcInfo, Signal, Signature, Sys, Toolchain,
+    AgentRun, Attachment, CancelMark, CommandLine, Designated, Hold, Holder, Holders, JobInfo,
+    Probe, Proc, ProcInfo, Signal, Signature, Sys, Toolchain,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -353,6 +354,8 @@ pub struct FakeSys {
     /// Running processes, for `process_table`, this one (pid 10) among
     /// them; `signal` ends them.
     pub table: RefCell<Vec<ProcInfo>>,
+    /// What `ps` shows with command lines.
+    pub commands: RefCell<Vec<CommandLine>>,
     /// Error of `process_table` (`ps` failing to run).
     pub table_error: RefCell<Option<String>>,
     /// Changes to `table` that happen just before its read with this
@@ -537,6 +540,7 @@ impl FakeSys {
             unmounted: RefCell::default(),
             forced: RefCell::default(),
             table: RefCell::new(vec![own_process()]),
+            commands: RefCell::default(),
             table_error: RefCell::default(),
             table_changes: RefCell::default(),
             table_reads: Cell::new(0),
@@ -846,13 +850,14 @@ impl Sys for FakeSys {
         self.open_for_calls.set(left.saturating_sub(1));
         let under = |p: &Path, list: &[&Path]| list.iter().any(|d| p.starts_with(d));
         let looked = |p: &Path| under(p, dirs) && !under(p, except);
+        let recovered = |p: &Path| under(p, written) && !under(p, except);
         let writing = self.open.borrow();
         let reading = self.open_reading.borrow();
         let working = self.working.borrow();
         let mapped = self.mapped.borrow();
         let mut found: Vec<Proc> = writing
             .iter()
-            .filter(|(p, _)| looked(p) || under(p, written))
+            .filter(|(p, _)| looked(p) || recovered(p))
             .chain(reading.iter().filter(|(p, _)| looked(p)))
             .chain(working.iter().filter(|(p, _)| looked(p)))
             .chain(mapped.iter().filter(|(p, _)| looked(p)))
@@ -963,6 +968,27 @@ impl Sys for FakeSys {
             return Err(Error::new("ps failed"));
         }
         Ok(self.table.borrow().clone())
+    }
+    fn command_lines(&self) -> Result<Vec<CommandLine>> {
+        self.table_error.borrow().clone().map_or_else(
+            || Ok(self.commands.borrow().clone()),
+            |e| Err(Error::new(e)),
+        )
+    }
+    fn open_entries(&self, folders: &[&Path]) -> Result<BTreeSet<OsString>> {
+        self.lsof_runs.set(self.lsof_runs.get() + 1);
+        if let Some(e) = self.open_error.borrow().clone() {
+            return Err(Error::new(e));
+        }
+        let kinds = [&self.open, &self.open_reading, &self.working, &self.mapped];
+        Ok(kinds
+            .iter()
+            .flat_map(|files| files.borrow().clone())
+            .filter_map(|(path, _)| {
+                let below = folders.iter().find_map(|f| path.strip_prefix(f).ok())?;
+                Some(below.components().next()?.as_os_str().to_owned())
+            })
+            .collect())
     }
     fn signal(&self, pid: u32, signal: Signal) -> Result<()> {
         self.signals.borrow_mut().push((pid, signal));

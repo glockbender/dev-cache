@@ -239,7 +239,7 @@ fn interactive_init_uses_the_checklist() {
     let w = World::new();
     // Defaults: go-build and go-mod. Toggle go-mod off and uv on, a bad
     // answer in between, accept, confirm.
-    let script = Script::new(true, &["2 6", "9", "", "", "y"]);
+    let script = Script::new(true, &["2 7", "9", "", "", "y"]);
     let r = w.run("init", &script).unwrap();
     let tools_json = r.json.get("tools").unwrap();
     assert_eq!(
@@ -302,7 +302,7 @@ fn commands_report_lines_and_json() {
             .get("version")
             .is_some()
     );
-    assert_eq!(w.run("tools", &quiet).unwrap().lines.len(), 7);
+    assert_eq!(w.run("tools", &quiet).unwrap().lines.len(), 8);
     assert_eq!(
         w.run("agent", &quiet)
             .unwrap()
@@ -336,6 +336,32 @@ fn commands_report_lines_and_json() {
     w.sys.launchctl.borrow_mut().clear();
     let r = w.run("agent", &quiet).unwrap();
     assert!(r.lines[0].contains("re-applied for apps: TART_HOME"));
+    // What a killed Go command left goes with the run after the switch.
+    w.run("enable go-tmp", &quiet).unwrap();
+    let left = w.paths.local_target().join("go-tmp/go-build1");
+    std::fs::create_dir(&left).unwrap();
+    let clock = w.sys.now.get();
+    w.sys
+        .now
+        .set(std::time::SystemTime::now() + Duration::from_hours(1));
+    let r = w.run("agent", &quiet).unwrap();
+    assert!(r.lines.iter().any(|l| l.starts_with("go-tmp: removed 1 ")));
+    let cleared = r.json.get("go_tmp").unwrap();
+    assert_eq!(cleared.get("removed").unwrap().as_i64(), Some(1));
+    assert!(!left.exists());
+    // What fails is logged once, not every minute.
+    let folder = left.parent().unwrap();
+    let elsewhere = w.paths.home().join("elsewhere");
+    std::fs::rename(folder, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, folder).unwrap();
+    let said = |w: &World| {
+        let r = w.run("agent", &quiet).unwrap();
+        let failed = r.json.get("go_tmp").unwrap().get("failed").unwrap();
+        assert_eq!(failed.as_array().unwrap().len(), 1);
+        r.lines.iter().filter(|l| l.starts_with("go-tmp")).count()
+    };
+    assert_eq!((said(&w), said(&w)), (1, 0));
+    w.sys.now.set(clock);
     w.sys.loaded.set(false);
     assert_eq!(w.run("doctor", &quiet).unwrap().exit_code, 1);
     let r = w.run("disable tart", &quiet).unwrap();

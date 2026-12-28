@@ -1691,7 +1691,8 @@ fn left_only_hung(ctx: &Ctx<'_>, mount: &Path) -> bool {
 /// Switches for an already probed `volume`, with the lock held.
 ///
 /// # Errors
-/// When a step fails; recovery failure leaves the link where it was.
+/// When a step fails. A recovery that fails leaves the link local, or
+/// missing where there was none.
 pub fn apply(ctx: &Ctx<'_>, state: &State, volume: Volume, wait: Duration) -> Result<Switch> {
     // From the first wait on: a disk attached again unnoticed may first
     // wait for builds before the link leaves the volume.
@@ -1771,6 +1772,18 @@ fn apply_with(
         if departure.is_none() {
             return Ok(result);
         }
+        from = Some(local.clone());
+    } else if from.as_ref().is_some_and(|at| *at != local)
+        && ctx.fs.symlink_metadata(&dirty_flag(&mount)).is_ok()
+    {
+        // The disk is back under another name before any run saw it gone:
+        // the link leads to its old name, where there is nothing, a folder
+        // left behind or another disk. As for any disk that is gone, it goes
+        // local at once, or builds would have no working folder during the
+        // recovery, and after one that fails.
+        result.reattached =
+            reattached_since_flag(ctx, &mount, attachment(ctx, &mount).as_ref()) == Some(true);
+        flip(ctx, &local)?;
         from = Some(local.clone());
     }
 
@@ -4501,6 +4514,97 @@ mod tests {
         *w.sys.verify_error.borrow_mut() = Some("bad".into());
         assert!(w.switch(w.ready(), Duration::ZERO).is_err());
         assert_eq!(w.link(), Some(w.paths.local_target()));
+    }
+
+    /// The disk pulled and attached again under another name before any run
+    /// noticed: the link still leads to the old one.
+    fn back_under_another_name(w: &World) -> Volume {
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.noted(t0, w.ready());
+        w.cache_file("cut-d", t0 + MIN);
+        let moved = w.dir.path().join("vol 1");
+        fs::rename(w.mount(), &moved).unwrap();
+        w.attach_at("B-1", t0 + 2 * MIN);
+        w.sys.now.set(t0 + 3 * MIN);
+        Volume::Ready {
+            mount: moved,
+            uuid: "U".into(),
+        }
+    }
+
+    #[test]
+    fn a_disk_back_under_another_name_leaves_the_link_local_when_its_recovery_fails() {
+        let w = World::new();
+        let back = back_under_another_name(&w);
+        *w.sys.verify_error.borrow_mut() = Some("bad".into());
+        assert!(w.switch(back, Duration::ZERO).is_err());
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+    }
+
+    #[test]
+    fn a_disk_back_under_another_name_is_recovered_and_taken_with_its_detach_told() {
+        let w = World::new();
+        let back = back_under_another_name(&w);
+        let to = w.dir.path().join("vol 1/dev-cache");
+        let s = w.noted(w.sys.now.get(), back);
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert_eq!(s.from, Some(w.external()));
+        assert_eq!(s.recovery.as_ref().unwrap().recent, 1, "{}", w.log());
+        assert!(!to.join("go-build/00/cut-d").exists());
+        assert_eq!(w.link(), Some(to));
+        assert!(s.reattached);
+        assert_eq!(
+            w.kinds(),
+            [
+                Kind::Attached,
+                Kind::Detached,
+                Kind::Recovered,
+                Kind::Attached
+            ]
+        );
+    }
+
+    #[test]
+    fn a_disk_back_under_another_name_waits_for_builds_with_the_link_local() {
+        // With the link on the old name, a build has no folder at all.
+        let w = World::new().with_cargo();
+        let back = back_under_another_name(&w);
+        let cut = w.dir.path().join("vol 1/dev-cache/go-build/00/cut-d");
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 6,
+            name: "cargo".into(),
+        });
+        let s = w.noted(w.sys.now.get(), back.clone());
+        assert!(matches!(s.outcome, Outcome::Deferred(_)), "{s:?}");
+        assert_eq!(s.to, w.paths.local_target());
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        assert!(cut.exists());
+        w.sys.procs.borrow_mut().clear();
+        let s = w.noted(w.sys.now.get() + MIN, back);
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert!(!cut.exists());
+        // The detach is told once.
+        let told = w.kinds();
+        assert_eq!(
+            told.iter().filter(|k| **k == Kind::Detached).count(),
+            1,
+            "{told:?}"
+        );
+    }
+
+    #[test]
+    fn a_clean_disk_under_another_name_is_taken_without_a_move_to_local() {
+        let w = World::new().with_cargo();
+        let back = back_under_another_name(&w);
+        fs::remove_file(dirty_flag(&w.dir.path().join("vol 1"))).unwrap();
+        w.sys.procs.borrow_mut().push(Proc {
+            pid: 6,
+            name: "cargo".into(),
+        });
+        let s = w.noted(w.sys.now.get(), back);
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert!(!s.reattached && s.recovery.is_none());
     }
 
     #[test]

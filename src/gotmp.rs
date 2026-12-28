@@ -392,7 +392,7 @@ fn is_old(ctx: &Ctx<'_>, meta: &std::fs::Metadata, now: SystemTime, idle: Durati
     [
         meta.created().ok(),
         meta.modified().ok(),
-        ctx.fs.changed(meta),
+        ctx.fs.change_time()(meta),
     ]
     .into_iter()
     .flatten()

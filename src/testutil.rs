@@ -167,8 +167,8 @@ impl Fs for MtimeOnly {
     fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
         RealFs.remove_dir_all(path)
     }
-    fn changed(&self, _: &std::fs::Metadata) -> Option<SystemTime> {
-        None
+    fn change_time(&self) -> fn(&std::fs::Metadata) -> Option<SystemTime> {
+        |_| None
     }
 }
 

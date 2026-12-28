@@ -169,6 +169,31 @@ func main() {
 	}
 }
 EOF
+# A test that says it runs, then waits for the stop file.
+mkdir -p "$work/waits"
+printf 'module example.com/waits\n\ngo 1.21\n' >"$work/waits/go.mod"
+cat >"$work/waits/waits_test.go" <<EOF
+package waits
+
+import (
+	"os"
+	"testing"
+	"time"
+)
+
+func TestWaits(t *testing.T) {
+	if err := os.WriteFile("$work/test-runs", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3000; i++ {
+		if _, err := os.Stat("$work/stop-test"); err == nil {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatal("never stopped")
+}
+EOF
 # Linking a real binary needs a C linker the VM lacks, so a copy of sleep
 # named cargo stands in for a long Cargo build.
 mkdir -p "$work/fake"
@@ -379,6 +404,90 @@ else
     wait "$fake_cargo" 2>/dev/null
 fi
 
+# 3c. go-tmp: a `go test` running while the link moves onto the volume ends
+#     well, through the bridge to its work folder; one that runs from the
+#     volume holds a plain eject. A missing folder comes back with the next
+#     agent run. The tool is disabled again for the scenarios below.
+# Go first compiles the test and what it imports. A move or an eject during
+# that is another case, in which Go may fail, so nothing goes on before the
+# test itself runs.
+start_test() { # start_test <scenario>: sets $gotest; fails unless its test runs
+    rm -f "$work/test-runs" "$work/stop-test"
+    (cd "$work/waits" && exec go test -count=1 .) >"$work/gotest.log" 2>&1 &
+    gotest=$!
+    test_runs_or_go_ended() { [[ -e $work/test-runs ]] || ! kill -0 "$gotest" 2>/dev/null; }
+    wait_for 300 test_runs_or_go_ended >/dev/null
+    [[ -e $work/test-runs ]] && return 0
+    local why="go test ended before its test ran"
+    kill "$gotest" 2>/dev/null && why="the test did not start within 300s"
+    wait "$gotest"
+    # go dies at SIGTERM without its test, which could just have started.
+    pkill -KILL -x waits.test
+    fail "$1" "$why: $(cat "$work/gotest.log")"
+    return 1
+}
+name="a go test runs on across the switch, in its bridged work folder"
+if dc enable go-tmp >"$work/gotmp.log" 2>&1 && [[ $(go env GOTMPDIR) == "$HOME/dev-cache/go-tmp" ]]; then
+    detach
+    wait_for 90 link_is "$local_target" >/dev/null
+    if start_test "$name"; then
+        folder=$(basename "$(find "$local_target/go-tmp" -maxdepth 1 -name 'go-build*' | head -1)")
+        attach "$work/main"
+        t=$(wait_for 120 link_is "$external")
+        bridge=$(readlink "$external/go-tmp/$folder")
+        alive=$(kill -0 "$gotest" 2>/dev/null && echo yes)
+        touch "$work/stop-test"
+        wait "$gotest"
+        code=$?
+        if [[ -n $t && $alive == yes && $bridge == "$local_target/go-tmp/$folder" ]] && ((code == 0)); then
+            pass "$name (${t}s)"
+        else
+            fail "$name" "link $(link), alive ${alive:-no}, bridge ${bridge:-none} for ${folder:-no folder}, exit $code: $(cat "$work/gotest.log")"
+        fi
+    else
+        attach "$work/main"
+    fi
+    wait_for 150 link_is "$external" >/dev/null
+    name="a go test run from the volume holds a plain eject"
+    if ! link_is "$external"; then
+        fail "$name" "the link is not on the volume: $(link)"
+    elif start_test "$name"; then
+        out=$(dc eject --timeout 2 2>&1)
+        code=$?
+        touch "$work/stop-test"
+        wait "$gotest"
+        test_code=$?
+        if ((code == 1)) && [[ $out == *"waits.test"* ]] && link_is "$external" && ((test_code == 0)); then
+            pass "$name"
+        else
+            fail "$name" "eject exit $code, test exit $test_code, link $(link): $out; $(cat "$work/gotest.log")"
+        fi
+    fi
+    # The scenarios from here on need the disk, also after an eject that
+    # should have been refused.
+    if ! link_is "$external"; then
+        detach
+        attach "$work/main"
+        wait_for 150 link_is "$external" >/dev/null
+    fi
+    name="the agent makes a missing go-tmp again"
+    # A run under way may have looked at the local folder already, and make
+    # only the other: the next run, within a minute, makes both.
+    both_there() { [[ -d $external/go-tmp && -d $local_target/go-tmp ]]; }
+    rm -rf "$external/go-tmp" "$local_target/go-tmp"
+    if wait_for 150 both_there >/dev/null; then
+        pass "$name"
+    else
+        fail "$name" "link $(link): $(ls -d "$external/go-tmp" "$local_target/go-tmp" 2>&1)"
+    fi
+    if ! dc disable go-tmp >"$work/gotmp.log" 2>&1 || [[ $(go env GOTMPDIR) == "$HOME/dev-cache/go-tmp" ]]; then
+        fail "disable go-tmp" "GOTMPDIR $(go env GOTMPDIR): $(cat "$work/gotmp.log")"
+    fi
+    rm -f "$work/test-runs" "$work/stop-test"
+else
+    fail "enable go-tmp" "$(cat "$work/gotmp.log")"
+fi
+
 # 4. Forced detach during a Go build, then recovery on reattach. The detach
 #    has to hit go while it compiles and writes its cache on the volume, and
 #    a fixed delay does not ensure that. For about its first second go loads
@@ -405,10 +514,13 @@ exec "\$@"
 EOF
 chmod +x "$work/hold"
 touch "$gate/start"
-(cd "$work/hello" && go build -a -toolexec "$work/hold" -o /dev/null std >/dev/null 2>&1) &
+(cd "$work/hello" && go build -a -toolexec "$work/hold" -o /dev/null std >"$work/build.log" 2>&1) &
 builder=$!
 held=no written=0
-if wait_for 120 test -e "$gate/reached" >/dev/null; then
+logged=$(wc -l <"$log_file")
+held_or_ended() { [[ -e $gate/reached ]] || ! kill -0 "$builder" 2>/dev/null; }
+took=$(wait_for 300 held_or_ended) || took="over 300"
+if [[ -e $gate/reached ]]; then
     written=$(find "$external/go-build" -type f -newer "$gate/start" | wc -l)
     kill -0 "$builder" 2>/dev/null && held=yes
 fi
@@ -417,7 +529,7 @@ touch "$gate/release"
 wait "$builder"
 build_exit=$?
 if [[ $held != yes ]] || ((written == 0)); then
-    fail "forced detach during a build" "the build was not held compiling at the detach (held: $held; $((written)) cache files written on the volume)"
+    fail "forced detach during a build" "the build was not held compiling at the detach (held: $held; $((written)) cache files written on the volume; waited ${took}s; build exit $build_exit): $(tail -5 "$work/build.log"); $(tail -n +$((logged + 1)) "$log_file" | tail -5)"
     wait_for 90 link_is "$local_target" >/dev/null
     attach "$work/main"
     wait_for 150 link_is "$external" >/dev/null
@@ -428,7 +540,7 @@ elif wait_for 90 link_is "$local_target" >/dev/null && (cd "$work/hello" && go b
         (($(recoveries) > seen)) &&
         left=$(find "$external/go-build" -type f -newer "$gate/start" | wc -l) && ((left == 0)) &&
         (cd "$work/hello" && go build -a -o /dev/null std); then
-        pass "forced detach during a build recovers (build exit $build_exit; $((written)) cache files written before the detach, all deleted)"
+        pass "forced detach during a build recovers (build held after ${took}s, exit $build_exit; $((written)) cache files written before the detach, all deleted)"
     else
         fail "recovery after forced detach during a build" "left ${left:-?}; $(tail -5 "$log_file")"
     fi
@@ -993,8 +1105,17 @@ wait_for 150 link_is "$external" >/dev/null || fail "link back after the eject u
 dc eject >/dev/null 2>&1
 detach
 rm -f "$work/stop-sleeper"
-(cd "$work/sleeper" && exec go run . 150) >/dev/null 2>&1 &
-go_job=$!
+# Compiling, go may fail when the link moves; only its running program is
+# sure to go on.
+start_sleeper() { # start_sleeper <scenario>: sets $go_job once its program runs
+    (cd "$work/sleeper" && exec go run . 300) >"$work/gorun.log" 2>&1 &
+    go_job=$!
+    sleeper_runs_or_go_ended() { pgrep -x sleeper >/dev/null || ! kill -0 "$go_job" 2>/dev/null; }
+    wait_for 300 sleeper_runs_or_go_ended >/dev/null
+    pgrep -x sleeper >/dev/null ||
+        fail "$1" "go run did not start its program, so what follows about go says nothing: $(cat "$work/gorun.log")"
+}
+start_sleeper "a Go command to run across switch --force"
 set -m
 "$work/fake/cargo" 300 &
 fake_cargo=$!
@@ -1193,8 +1314,7 @@ fi
 dc eject >/dev/null 2>&1
 detach
 rm -f "$work/stop-sleeper"
-(cd "$work/sleeper" && exec go run . 300) >/dev/null 2>&1 &
-go_job=$!
+start_sleeper "a Go command to run across adapter run switch-force"
 set -m
 "$work/fake/cargo" 300 &
 fake_cargo=$!

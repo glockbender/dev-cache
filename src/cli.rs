@@ -747,6 +747,9 @@ fn toggle_cmd(ctx: &Ctx<'_>, list: &[&'static Tool], on: bool) -> Result<Report>
         changes.push((tool.id, change));
     }
     let mut lines = ops::change_lines(&changes);
+    if list.iter().any(|t| t.id == tools::GO_TMP) {
+        lines.extend(crate::codex::follow(ctx, &mut state)?);
+    }
     // The LaunchAgent watches added repositories; disabling forgets them.
     if list.iter().any(|t| t.id == crate::swiftpm::TOOL)
         && let Some(note) = agent::rewatch_note(ctx, false)
@@ -766,8 +769,10 @@ fn uninstall_cmd(ctx: &Ctx<'_>, confirmed: bool, prompt: &dyn Prompt) -> Result<
             return Ok(nothing_changed());
         }
     }
-    let changes = ops::uninstall(ctx)?;
+    let done = ops::uninstall(ctx)?;
+    let changes = done.changes;
     let mut lines = ops::change_lines(&changes);
+    lines.extend(done.sandbox);
     lines.push(format!(
         "uninstalled; data stays in {} and on the volume",
         ctx.paths.local_target().display()

@@ -10,6 +10,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use crate::agent;
 use crate::app::Ctx;
+use crate::codex;
 use crate::error::{Error, Result};
 use crate::events::{self, Events};
 use crate::json::Json;
@@ -94,6 +95,10 @@ pub fn tool_views(ctx: &Ctx<'_>, state: Option<&State>) -> Vec<ToolView> {
                 Mechanism::Link(_) => link_view(ctx, tool),
             };
             let status = state.and_then(|s| s.tools.get(tool.id)).map(|r| r.status);
+            let sandbox = (tool.id == tools::GO_TMP && status.is_some())
+                .then(|| codex::setting(ctx, state).describe())
+                .flatten();
+            let current = sandbox.map_or_else(|| current.clone(), |s| format!("{current}; {s}"));
             ToolView {
                 tool,
                 status,
@@ -423,6 +428,8 @@ pub struct InitReport {
     pub switch: Switch,
     /// Per-tool changes.
     pub changes: Vec<(&'static str, Change)>,
+    /// What was done about Codex's sandbox.
+    pub sandbox: Vec<String>,
     /// Whether the LaunchAgent was written or loaded now.
     pub agent_changed: bool,
 }
@@ -449,6 +456,7 @@ impl InitReport {
         }
         lines.extend(self.switch.lines());
         lines.extend(change_lines(&self.changes));
+        lines.extend(self.sandbox.iter().cloned());
         lines.push(if self.agent_changed {
             "LaunchAgent installed and loaded".to_owned()
         } else {
@@ -491,8 +499,7 @@ pub fn change_lines(changes: &[(&str, Change)]) -> Vec<String> {
             let extra = match (*id, c) {
                 ("tart", Change::Enabled) => "; existing VMs stay in ~/.tart until moved by hand",
                 (tools::GO_TMP, Change::Enabled) => {
-                    "; an agent's sandbox needs write access to go-tmp in both cache folders, or \
-                     every go build there fails (see README)"
+                    "; an agent's sandbox may not be able to write there (see README)"
                 }
                 _ => "",
             };
@@ -645,6 +652,7 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
     for tool in &options.disable {
         changes.push((tool.id, disable(ctx, &mut state, tool.id)?));
     }
+    let sandbox = codex::follow(ctx, &mut state)?;
     if matches!(volume, Volume::Ready { .. }) {
         // Under the lock, so that the run that loading the agent starts,
         // which waits for it, sees the question.
@@ -665,6 +673,7 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
         left_unmarked,
         switch: switched,
         changes,
+        sandbox,
         agent_changed,
     })
 }
@@ -673,7 +682,7 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
 ///
 /// # Errors
 /// When a step fails; re-running finishes the job.
-pub fn uninstall(ctx: &Ctx<'_>) -> Result<Vec<(&'static str, Change)>> {
+pub fn uninstall(ctx: &Ctx<'_>) -> Result<Uninstalled> {
     uninstall_with(ctx, |expected| {
         volume::probe(ctx.fs, ctx.sys, &ctx.paths, expected)
     })
@@ -684,9 +693,9 @@ pub fn uninstall(ctx: &Ctx<'_>) -> Result<Vec<(&'static str, Change)>> {
 fn uninstall_with(
     ctx: &Ctx<'_>,
     probe: impl FnOnce(Option<&str>) -> Volume,
-) -> Result<Vec<(&'static str, Change)>> {
+) -> Result<Uninstalled> {
     let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
-    uninstall_locked(ctx, probe, &|| false).map(|u| u.changes)
+    uninstall_locked(ctx, probe, &|| false)
 }
 
 /// What an uninstall did.
@@ -694,6 +703,8 @@ fn uninstall_with(
 pub struct Uninstalled {
     /// Per-tool changes.
     pub changes: Vec<(&'static str, Change)>,
+    /// What was done about Codex's sandbox.
+    pub sandbox: Vec<String>,
     /// Whether it got to its end; otherwise it was stopped before
     /// removing the service, and running it again finishes.
     pub done: bool,
@@ -710,6 +721,7 @@ pub fn uninstall_locked(
     stop: &dyn Fn() -> bool,
 ) -> Result<Uninstalled> {
     let mut changes = Vec::new();
+    let mut sandbox = Vec::new();
     let state = State::load(ctx.fs, &ctx.paths)?;
     // The flag an eject cut off before its unmount cleared goes back on its
     // volume, if ready. Otherwise it stays saved: it names its volume, which
@@ -726,6 +738,7 @@ pub fn uninstall_locked(
             if stop() {
                 return Ok(Uninstalled {
                     changes,
+                    sandbox,
                     done: false,
                 });
             }
@@ -733,10 +746,12 @@ pub fn uninstall_locked(
             let id = tools::find(&id).map_or("unknown", |t| t.id);
             changes.push((id, change));
         }
+        sandbox = codex::follow(ctx, &mut state)?;
     }
     if stop() {
         return Ok(Uninstalled {
             changes,
+            sandbox,
             done: false,
         });
     }
@@ -770,6 +785,7 @@ pub fn uninstall_locked(
     ctx.log("uninstalled; data left in place");
     Ok(Uninstalled {
         changes,
+        sandbox,
         done: true,
     })
 }

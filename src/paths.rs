@@ -93,6 +93,7 @@ pub struct Paths {
     home: PathBuf,
     volumes_dir: PathBuf,
     volume_name: String,
+    codex_dir: Option<PathBuf>,
 }
 
 impl Paths {
@@ -103,6 +104,7 @@ impl Paths {
             home,
             volumes_dir,
             volume_name,
+            codex_dir: None,
         }
     }
 
@@ -125,7 +127,15 @@ impl Paths {
             },
             |sandbox| sandbox.join("Volumes"),
         );
-        Ok(Self::new(home, volumes, DEFAULT_VOLUME_NAME.to_owned()))
+        let mut paths = Self::new(home, volumes, DEFAULT_VOLUME_NAME.to_owned());
+        // A test copy has its own HOME; this would lead out of it.
+        let sandboxed = [ADAPTER_SANDBOX_ENV, crate::sys::SANDBOX_ENV]
+            .iter()
+            .any(|key| get(key).is_some());
+        paths.codex_dir = get("CODEX_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute() && !sandboxed);
+        Ok(paths)
     }
 
     /// The same paths with another volume name.
@@ -151,6 +161,14 @@ impl Paths {
     #[must_use]
     pub fn volume_name(&self) -> &str {
         &self.volume_name
+    }
+
+    /// Codex's folder: `CODEX_HOME`, else `~/.codex`.
+    #[must_use]
+    pub fn codex_dir(&self) -> PathBuf {
+        self.codex_dir
+            .clone()
+            .unwrap_or_else(|| self.home.join(".codex"))
     }
 
     /// The stable symlink, `~/dev-cache`.

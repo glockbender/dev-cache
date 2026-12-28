@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 
+use crate::codex;
 use crate::error::{Error, Result};
 use crate::fs::Fs;
 use crate::json::Json;
@@ -95,6 +96,8 @@ pub struct State {
     pub zshenv_created: bool,
     /// Managed tools by id.
     pub tools: BTreeMap<String, ToolRecord>,
+    /// What was added to Codex's settings for `go-tmp`.
+    pub codex: Option<codex::Added>,
 }
 
 impl State {
@@ -106,6 +109,7 @@ impl State {
             volume_uuid: None,
             zshenv_created: false,
             tools: BTreeMap::new(),
+            codex: None,
         }
     }
 
@@ -151,6 +155,12 @@ impl State {
             ("volume_uuid", Json::opt_str(self.volume_uuid.clone())),
             ("zshenv_created", Json::Bool(self.zshenv_created)),
             ("tools", Json::Obj(tools)),
+            (
+                "codex",
+                self.codex
+                    .as_ref()
+                    .map_or(Json::Null, codex::Added::to_json),
+            ),
         ])
     }
 
@@ -222,6 +232,9 @@ impl State {
                 .and_then(Json::as_bool)
                 .unwrap_or(false),
             tools,
+            // Missing in a file from before this was kept. The line in
+            // Codex's settings says itself whose it is.
+            codex: json.get("codex").and_then(codex::Added::from_json),
         })
     }
 
@@ -279,6 +292,11 @@ mod tests {
     fn sample() -> State {
         let mut s = State::new("devcache".into());
         s.volume_uuid = Some("U-1".into());
+        s.codex = Some(codex::Added {
+            file: "/h/.codex/config.toml".into(),
+            table: true,
+            created: false,
+        });
         s.tools.insert(
             "go-build".into(),
             ToolRecord {

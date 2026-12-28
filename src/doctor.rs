@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::access;
 use crate::agent;
 use crate::app::Ctx;
+use crate::codex;
 use crate::error::Result;
 use crate::events::Events;
 use crate::json::Json;
@@ -213,6 +214,7 @@ pub fn repair_locked(ctx: &Ctx<'_>, by: switch::By, stop: &dyn Fn() -> bool) -> 
             fixed.push(format!("{id}: settings re-applied"));
         }
     }
+    fixed.extend(codex::follow(ctx, &mut state)?);
     if stop() {
         return Ok(Repaired { fixed, done: false });
     }
@@ -306,6 +308,7 @@ fn checks(ctx: &Ctx<'_>, agent_run: &Result<Option<sys::AgentRun>>) -> Vec<Check
         )
     });
     out.extend(go_tmp_check(ctx, &state, &local));
+    out.extend(sandbox_checks(ctx, &state));
     out.extend(agent_checks(ctx));
     if stuck {
         // `go env` may download a toolchain into GOMODCACHE, on the volume.
@@ -636,6 +639,70 @@ fn go_tmp_check(ctx: &Ctx<'_>, state: &State, target: &Path) -> Option<Check> {
             ),
         )
     })
+}
+
+/// Whether Go can work in the sandboxes of coding agents, which let it
+/// write to `/tmp` but not to `go-tmp`.
+fn sandbox_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
+    const NAME: &str = "sandbox";
+    if !state.tools.contains_key(tools::GO_TMP) {
+        return state
+            .codex
+            .iter()
+            .map(|added| {
+                check(
+                    NAME,
+                    Level::Warn,
+                    format!(
+                        "Codex: {} still has the line dev-cache added for go-tmp; `dev-cache \
+                         doctor --fix` removes it",
+                        added.file.display()
+                    ),
+                )
+            })
+            .collect();
+    }
+    let codex = codex::setting(ctx, Some(state));
+    let level = match codex {
+        codex::Setting::Missing(_) | codex::Setting::Unclear(..) => Level::Warn,
+        _ => Level::Ok,
+    };
+    let fix = if matches!(codex, codex::Setting::Missing(_)) {
+        "; `dev-cache doctor --fix` sets it"
+    } else {
+        ""
+    };
+    let mut out: Vec<Check> = codex
+        .describe()
+        .map(|text| check(NAME, level, format!("{text}{fix}")))
+        .into_iter()
+        .collect();
+    let settings = codex::claude_settings(ctx);
+    match codex::claude_gap(ctx) {
+        Ok(gap) if gap.is_empty() => {}
+        Ok(gap) => out.push(check(
+            NAME,
+            Level::Warn,
+            format!(
+                "Claude Code: its sandbox is on, and every `go build` in it fails; add {} to \
+                 `sandbox.filesystem.allowWrite` in {}",
+                gap.iter()
+                    .map(|p| format!("\"{}\"", p.display()))
+                    .collect::<Vec<_>>()
+                    .join(" and "),
+                settings.display()
+            ),
+        )),
+        Err(e) => out.push(check(
+            NAME,
+            Level::Warn,
+            format!(
+                "Claude Code: cannot tell whether its sandbox is on: {}",
+                e.message()
+            ),
+        )),
+    }
+    out
 }
 
 /// The `.build` links: each recorded package's and each added

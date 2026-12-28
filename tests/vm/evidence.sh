@@ -132,13 +132,13 @@ answer() {
 
 # moved <target>: notes that the link moved, and whether dev-cache's log has
 # that move. Without this, a link moved by anything else reads like a move of
-# dev-cache's own.
+# dev-cache's own. A move back within a second is not seen.
 moved() {
     local at
     at=$(stat -f %m "$HOME/dev-cache" 2>/dev/null || date +%s)
     # The program logs right after the move, the test may move it by hand.
     sleep 1
-    if awk -v at="$at" -v to="$1" '$3 == "flipped" && $NF == to && $1 >= at - 2 && $1 <= at + 5 { found = 1 } END { exit !found }' "$HOME/Library/Logs/dev-cache.log" 2>/dev/null; then
+    if awk -v at="$at" -v to="$1" '$3 == "flipped" && $NF == to && $1 >= at && $1 <= at + 5 { found = 1 } END { exit !found }' "$HOME/Library/Logs/dev-cache.log" 2>/dev/null; then
         note "link moved at $at to $1, by dev-cache"
     else
         note "link moved at $at to ${1:-nothing}; dev-cache's log has no such move"

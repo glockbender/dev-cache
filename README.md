@@ -366,8 +366,9 @@ and `brew install shellcheck`.
   A failed run leaves a folder `target/vm-test-<name of the VM>/`: `host.log`
   and `vmtest-evidence/samples.log` have the load, the busiest processes, the
   link and how fast the disks answered, every few seconds;
-  `vmtest-evidence/steps.log` has each wait and build with its time, and each
-  move of the link, with whether dev-cache made it;
+  `vmtest-evidence/steps.log` has the waits and most builds with their time,
+  and the moves of the link, looked at once a second, with whether dev-cache
+  made them;
   `vmtest-evidence/fail-<n>/` the state at each failure. The logs and state
   files of dev-cache and the output of the scenarios are there too.
 

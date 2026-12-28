@@ -95,7 +95,7 @@ impl Setting {
             ),
             Self::Unclear(file, why) => format!(
                 "Codex: {} was left as it is ({why}); every `go build` in its sandbox \
-                 fails until `{VAR} = \"/tmp\"` is under `[{}]` there",
+                 fails unless `[{}]` there has `{VAR} = \"/tmp\"`",
                 file.display(),
                 TABLE.join(".")
             ),
@@ -218,6 +218,14 @@ fn read(ctx: &Ctx<'_>, file: &Path) -> Result<Option<(PathBuf, String, bool)>> {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(Error::io("read", dir, &e)),
         _ => return Ok(None),
     }
+    let (real, text) = settings_text(ctx, file)?;
+    let exists = text.is_some();
+    Ok(Some((real, text.unwrap_or_default(), exists)))
+}
+
+/// The real file behind an agent's settings file, and its text, `None` when
+/// it is missing.
+fn settings_text(ctx: &Ctx<'_>, file: &Path) -> Result<(PathBuf, Option<String>)> {
     let real = match ctx.fs.symlink_metadata(file) {
         // A write beside the link would replace it.
         Ok(m) if m.file_type().is_symlink() => {
@@ -225,12 +233,16 @@ fn read(ctx: &Ctx<'_>, file: &Path) -> Result<Option<(PathBuf, String, bool)>> {
         }
         _ => file.to_path_buf(),
     };
-    if !ctx.paths.may_change(&real) {
-        return Err(Error::new("a test copy changes nothing outside its HOME"));
+    if !ctx.paths.may_reach(&real) {
+        return Err(Error::new("a test copy reaches no file outside its HOME"));
+    }
+    // A read of a pipe could wait forever, with the lock held.
+    if ctx.fs.metadata(&real).is_ok_and(|m| !m.is_file()) {
+        return Err(Error::new(format!("{} is not a file", real.display())));
     }
     match ctx.fs.read_to_string(&real) {
-        Ok(text) => Ok(Some((real, text, true))),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Some((real, String::new(), false))),
+        Ok(text) => Ok((real, Some(text))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok((real, None)),
         Err(e) => Err(Error::io("read", &real, &e)),
     }
 }
@@ -304,6 +316,7 @@ fn find(text: &str) -> std::result::Result<Found, String> {
     let mut under: Option<(&Statement, bool)> = None;
     // Why no header can be added; the variable may still follow.
     let mut clash: Option<String> = None;
+    let mut dotted = None;
     for (i, s) in all.iter().enumerate() {
         let path: Vec<&str> = match s.kind {
             Kind::Key => table.iter().chain(&s.keys).map(String::as_str).collect(),
@@ -323,8 +336,8 @@ fn find(text: &str) -> std::result::Result<Found, String> {
                     return Err("its tables cannot be told apart".to_owned());
                 };
                 if path.get(2) == Some(&VAR) {
-                    if let Some(why) = clash {
-                        return Err(why);
+                    if matches!(found, Found::Var { .. }) {
+                        return Err(format!("it sets {VAR} twice"));
                     }
                     let next = all.get(i + 1);
                     let after = &text[s.end..next.map_or(text.len(), |n| n.start)];
@@ -333,18 +346,19 @@ fn find(text: &str) -> std::result::Result<Found, String> {
                         && text[header.end..s.start].trim().is_empty()
                         // A comment up to the next header may be about its table.
                         && after.trim().is_empty();
-                    return Ok(Found::Var {
+                    // Read on: what follows may make it no TOML.
+                    found = Found::Var {
                         start: s.start,
                         end: s.end,
                         ours: is_line(s, LINE),
                         table: (alone && is_line(header, HEADER)).then_some(header.start),
-                    });
+                    };
                 }
                 under = Some((header, true));
             }
             // Set all the same, so nothing is missing.
             Kind::Key if inside && path.get(2) == Some(&VAR) => {
-                return Ok(Found::Var {
+                dotted = Some(Found::Var {
                     start: s.start,
                     end: s.end,
                     ours: false,
@@ -365,7 +379,11 @@ fn find(text: &str) -> std::result::Result<Found, String> {
             table.clone_from(&s.keys);
         }
     }
-    clash.map_or(Ok(found), Err)
+    match (dotted, clash) {
+        (Some(var), _) => Ok(var),
+        (None, Some(why)) => Err(why),
+        (None, None) => Ok(found),
+    }
 }
 
 /// `text` with [`LINE`], under a [`HEADER`] where the table is missing.
@@ -378,7 +396,10 @@ fn with_line(text: &str) -> std::result::Result<String, String> {
     };
     let (before, after) = text.split_at(at);
     let mut out = before.to_owned();
-    if !out.is_empty() && !out.ends_with('\n') {
+    // A text without a last newline gets none after the line either, which
+    // tells `without_line` that the one before it was added.
+    let open = !out.is_empty() && !out.ends_with('\n');
+    if open {
         out.push_str(newline);
     }
     if table {
@@ -389,7 +410,9 @@ fn with_line(text: &str) -> std::result::Result<String, String> {
         out.push_str(newline);
     }
     out.push_str(LINE);
-    out.push_str(newline);
+    if !open {
+        out.push_str(newline);
+    }
     out.push_str(after);
     // What Codex would make of it: exactly one such line, in its table.
     match find(&out) {
@@ -422,6 +445,10 @@ fn without_line(text: &str) -> std::result::Result<Option<String>, String> {
                 break;
             }
         }
+    }
+    if !text[start..end].ends_with('\n') {
+        before = before.strip_suffix('\n').unwrap_or(before);
+        before = before.strip_suffix('\r').unwrap_or(before);
     }
     Ok(Some(format!("{before}{}", &text[end..])))
 }
@@ -640,10 +667,8 @@ impl Scan<'_> {
 /// When the settings cannot be read.
 pub fn claude_gap(ctx: &Ctx<'_>) -> Result<Vec<PathBuf>> {
     let file = claude_settings(ctx);
-    let text = match ctx.fs.read_to_string(&file) {
-        Ok(text) => text,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(Error::io("read", &file, &e)),
+    let (_, Some(text)) = settings_text(ctx, &file)? else {
+        return Ok(Vec::new());
     };
     let json = Json::parse(&text).map_err(|e| Error::new(format!("{}: {e}", file.display())))?;
     let sandbox = json.get("sandbox");

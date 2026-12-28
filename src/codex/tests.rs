@@ -165,6 +165,15 @@ fn what_a_person_changed_since_stays() {
         format!("a = 1\n\n{HEADER}\nMINE = \"1\"\n")
     );
 
+    // A second table makes it no TOML: nothing is touched.
+    let w = World::new(None);
+    w.init();
+    let twice = w.text().unwrap() + THEIRS;
+    fs::write(w.config(), &twice).unwrap();
+    assert!(w.disable()[0].contains("twice"));
+    assert_eq!(w.text().unwrap(), twice);
+    assert!(w.state().codex.is_some());
+
     // A comment of theirs at the header stays, and the header with it.
     let w = World::new(None);
     w.init();
@@ -232,6 +241,7 @@ fn a_file_it_cannot_place_the_line_in_stays_as_it_is() {
         "[shell_environment_policy]\nset.A = \"1\"\n",
         "[shell_environment_policy.set.deeper]\n",
         "[[shell_environment_policy]]\n",
+        "[shell_environment_policy.set]\nGOTMPDIR = \"/a\"\nGOTMPDIR = \"/b\"\n",
         "[[shell_environment_policy]]\n[shell_environment_policy.set]\nGOTMPDIR = \"/tmp\" # dev-cache: its sandbox cannot write to go-tmp\n",
         "[shell_environment_policy.set]\n[a]\n[shell_environment_policy.set]\n",
         "\"shell\\u005Fenvironment_policy\".set.A = 1\n",
@@ -239,7 +249,9 @@ fn a_file_it_cannot_place_the_line_in_stays_as_it_is() {
         let w = World::new(Some(bad));
         let said = w.init();
         assert!(said[0].contains("was left as it is"), "{bad}: {said:?}");
-        assert!(said[0].contains("fails until `GOTMPDIR = \"/tmp\"` is under"));
+        assert!(
+            said[0].contains("fails unless `[shell_environment_policy.set]` there has `GOTMPDIR")
+        );
         assert_eq!(w.text().unwrap(), bad);
         assert_eq!(w.state().codex, None, "{bad}");
         assert!(w.doctor(false)[0].starts_with("Warn: Codex"));
@@ -349,7 +361,17 @@ fn a_folder_that_cannot_be_read_keeps_the_record() {
 }
 
 #[test]
-fn a_test_copy_changes_no_file_outside_its_home() {
+fn a_pipe_in_place_of_the_settings_is_not_waited_for() {
+    let w = World::new(None);
+    let made = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(w.config())
+        .status();
+    assert!(made.unwrap().success());
+    assert!(w.init()[0].contains("is not a file"));
+}
+
+#[test]
+fn a_test_copy_reaches_no_file_outside_its_home() {
     let w = World::new(None);
     let outside = w.paths.volumes_dir().join("config.toml");
     fs::write(&outside, "a = 1\n").unwrap();
@@ -366,6 +388,10 @@ fn a_test_copy_changes_no_file_outside_its_home() {
         panic!("it was read");
     };
     assert!(why.contains("test copy"));
+    fs::create_dir(w.paths.home().join(".claude")).unwrap();
+    symlink(&outside, claude_settings(&ctx)).unwrap();
+    let e = claude_gap(&ctx).unwrap_err();
+    assert!(e.message().contains("test copy"), "{}", e.message());
     fs::remove_file(w.config()).unwrap();
     assert_eq!(setting(&ctx, None), Setting::Missing(w.config()));
 }
@@ -513,12 +539,16 @@ proptest! {
             "[t]\n", "[[u]]\n", "[shell_environment_policy]\n", "  i = { a = \"}\" }\n", "[\"q.r\".s]\n",
         ]), 0..12),
         ours in prop::option::of(0_usize..12),
+        open in any::<bool>(),
     ) {
         let mut pieces = pieces;
         if let Some(at) = ours {
             pieces.insert(at.min(pieces.len()), THEIRS);
         }
-        let text = pieces.concat();
+        let mut text = pieces.concat();
+        if open && text.ends_with('\n') {
+            text.pop();
+        }
         let with = with_line(&text).unwrap();
         prop_assert_eq!(with.contains(HEADER), ours.is_none());
         prop_assert_eq!(without_line(&with).unwrap(), Some(text));

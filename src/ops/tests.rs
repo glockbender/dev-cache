@@ -417,6 +417,23 @@ fn an_agent_watch_file_that_cannot_be_removed_does_not_stop_uninstall() {
 }
 
 #[test]
+fn uninstall_does_not_leave_the_daily_cleaning_on_for_the_next_setup() {
+    let w = World::new();
+    w.init();
+    let ctx = w.ctx(&RealFs);
+    let file = w.paths.cleaning_file();
+    // Removing it as a file fails.
+    fs::create_dir_all(file.join("x")).unwrap();
+    let err = uninstall(&ctx).unwrap_err();
+    assert!(err.message().contains("cleaning.json"), "{err}");
+    assert!(w.paths.state_file().exists(), "to be run again");
+    fs::remove_dir_all(&file).unwrap();
+    fs::write(&file, "{\"on\": true}").unwrap();
+    uninstall(&ctx).unwrap();
+    assert!(!file.exists() && !w.paths.state_file().exists());
+}
+
+#[test]
 fn uninstall_puts_a_cleared_flag_back_on_its_ready_volume() {
     let w = World::new();
     w.init();

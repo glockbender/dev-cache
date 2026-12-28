@@ -150,3 +150,19 @@ fn a_failure_says_why() {
     let text = Cleaning::load(&ctx).text.unwrap();
     assert!(text.contains("ps: cannot run"), "{text}");
 }
+
+#[test]
+fn off_is_written_also_over_a_file_that_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let w = World::new();
+    let (mounted, _) = with_volume(&w);
+    let ctx = w.ctx_with(&mounted);
+    on(&ctx);
+    let file = w.paths.cleaning_file();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(!set(&ctx, false).unwrap().on);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!Cleaning::load(&ctx).on);
+    start_if_due(&ctx);
+    assert_eq!(w.sys.cleanings.get(), 0);
+}

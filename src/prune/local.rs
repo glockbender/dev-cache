@@ -399,7 +399,8 @@ fn on_volume(ctx: &Ctx<'_>, volume: &Volume) -> Result<PathBuf> {
 /// tool folder that is a link, and what is not a tool's folder.
 ///
 /// # Errors
-/// When the local folder is a link or a file, or cannot be read.
+/// When the local folder is a link or a file, or cannot be read, or tart's is
+/// a link into it: the VMs then lie in what would be emptied.
 pub(super) fn survey(ctx: &Ctx<'_>, local: &mut Cleared) -> Result<()> {
     local.sizes.clear();
     local.skipped.clear();
@@ -430,6 +431,12 @@ pub(super) fn survey(ctx: &Ctx<'_>, local: &mut Cleared) -> Result<()> {
                 bytes: allocated(ctx, &path),
                 freed: None,
             }),
+            Ok(_) if tool.id == VMS && leads_into(&path, &local.folder) => {
+                return Err(not(&format!(
+                    "{} is a link to a folder beside it, so its VMs would go too",
+                    path.display()
+                )));
+            }
             Ok(_) => local.skipped.push(format!(
                 "{}: a link or a file, not followed",
                 path.display()
@@ -438,6 +445,12 @@ pub(super) fn survey(ctx: &Ctx<'_>, local: &mut Cleared) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn leads_into(link: &Path, folder: &Path) -> bool {
+    std::fs::canonicalize(link)
+        .and_then(|to| Ok(to.starts_with(std::fs::canonicalize(folder)?)))
+        .unwrap_or(false)
 }
 
 /// Bytes allocated under `path`, links not followed; what cannot be read

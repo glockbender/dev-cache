@@ -23,6 +23,7 @@ use crate::lock;
 use crate::paths::Paths;
 use crate::switch;
 use crate::volume::{self, Volume};
+use crate::watch::WATCH;
 
 /// How long after a pass began the next one is due, in seconds.
 const EVERY: i64 = 24 * 60 * 60;
@@ -139,9 +140,11 @@ pub fn set(ctx: &Ctx<'_>, on: bool) -> Result<Cleaning> {
     ctx.require_state()?;
     let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
     let mut c = Cleaning::load(ctx);
-    if c.on != on {
-        c.on = on;
-        c.save(ctx)?;
+    let was = std::mem::replace(&mut c.on, on);
+    // Written also when it reads as so already: a file that cannot be read
+    // now counts as off, and may say on once it can.
+    c.save(ctx)?;
+    if was != on {
         ctx.log(&format!(
             "daily cleaning turned {}",
             if on { "on" } else { "off" }
@@ -221,15 +224,25 @@ pub fn pass(ctx: &Ctx<'_>) -> Result<()> {
     // As a switch of the LaunchAgent: macOS would ask, maybe with nobody at
     // the Mac. The local folder is cleaned all the same.
     let open = access::gate(ctx) == Gate::Open;
+    // As it says to the watcher, each time the lock is taken.
+    let reach = || {
+        if open {
+            WATCH.may_reach();
+        }
+    };
     let terms = Terms {
         probe: &|state| {
             if open {
+                reach();
                 volume::probe(ctx.fs, ctx.sys, &ctx.paths, state.volume_uuid.as_deref())
             } else {
                 volume::untouched(ctx.fs, &ctx.paths)
             }
         },
-        wanted: &|| wanted(ctx),
+        wanted: &|| {
+            reach();
+            wanted(ctx)
+        },
     };
     let ran = super::run_on(ctx, None, Ages::default(), false, &terms);
     let failed = !ran.as_ref().is_ok_and(Prune::complete) && wanted(ctx).is_ok();

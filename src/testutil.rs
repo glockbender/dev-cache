@@ -342,6 +342,8 @@ pub struct FakeSys {
     pub lsof_runs: Cell<usize>,
     /// Runs once, during `verify_volume`.
     pub on_verify: RefCell<Option<OnSleep>>,
+    /// Runs at the next `lsof`.
+    pub on_lsof: RefCell<Option<OnSleep>>,
     /// Result of `verify_volume`.
     pub verify_error: RefCell<Option<String>>,
     /// Result of `unmount_volume`.
@@ -536,6 +538,7 @@ impl FakeSys {
             procs_start_after: Cell::new(0),
             procs_error: RefCell::default(),
             on_verify: RefCell::default(),
+            on_lsof: RefCell::default(),
             verify_error: RefCell::default(),
             unmount_error: RefCell::default(),
             unmounted: RefCell::default(),
@@ -842,6 +845,10 @@ impl Sys for FakeSys {
         written: &[&Path],
     ) -> Result<Vec<Proc>> {
         self.lsof_runs.set(self.lsof_runs.get() + 1);
+        let hook = self.on_lsof.borrow_mut().take();
+        if let Some(OnSleep(hook)) = hook {
+            hook(self);
+        }
         if let Some(e) = self.open_error.borrow().clone() {
             return Err(Error::new(e));
         }

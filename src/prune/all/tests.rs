@@ -254,10 +254,13 @@ fn links_swapped_in_during_the_question_lead_nowhere() {
         fs::create_dir_all(precious.join(tool)).unwrap();
         fs::write(precious.join(tool).join("f"), "x").unwrap();
     }
+    let named_so = precious.join(format!("{ASIDE}go-build-1/f"));
+    fs::create_dir_all(&named_so).unwrap();
     let whole = || {
         ["go-build", "go-mod", "cargo-build"]
             .iter()
             .all(|t| precious.join(t).join("f").exists())
+            && named_so.exists()
     };
     // Where a tool's folder is to go.
     let to = external.join(format!("{ASIDE}go-build-{}", w.sys.own_pid.get()));
@@ -275,4 +278,36 @@ fn links_swapped_in_during_the_question_lead_nowhere() {
     };
     let all = run(&ctx, Some(Disk::External), false, &ask).unwrap();
     assert!(!all.complete() && whole(), "{all:?}");
+}
+
+#[test]
+fn a_disk_that_takes_the_place_during_the_last_look_loses_nothing() {
+    let w = World::new();
+    let (mounted, external, _) = both(&w);
+    let mount = mounted.0.clone();
+    let ask = |_: &[Cleared]| {
+        let mount = mount.clone();
+        let swap = move |sys: &crate::testutil::FakeSys| {
+            sys.uuids.borrow_mut().insert(mount, "V".into());
+        };
+        *w.sys.on_lsof.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(swap)));
+        Ok(true)
+    };
+    let all = run(&w.ctx_with(&mounted), Some(Disk::External), false, &ask).unwrap();
+    let why = all.disks[0].stopped.as_ref().unwrap();
+    assert!(why.contains("no longer attached"), "{why}");
+    assert!(full(&external));
+}
+
+#[test]
+fn vms_behind_a_link_into_another_cache_keep_both_disks_whole() {
+    let w = World::new();
+    let (mounted, external, local) = both(&w);
+    for (root, disk) in [(&external, Disk::External), (&local, Disk::Local)] {
+        fs::rename(root.join("tart"), root.join("go-build/vm")).unwrap();
+        std::os::unix::fs::symlink("go-build/vm", root.join("tart")).unwrap();
+        let err = run(&w.ctx_with(&mounted), Some(disk), false, &never).unwrap_err();
+        assert!(err.message().contains("its VMs would go too"), "{err}");
+        assert!(root.join("tart/vms/base/disk.img").exists());
+    }
 }

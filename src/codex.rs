@@ -380,6 +380,7 @@ fn find(text: &str) -> std::result::Result<Found, String> {
         }
     }
     match (dotted, clash) {
+        (Some(_), _) if found != Found::Nothing => Err("it sets its table twice".to_owned()),
         (Some(var), _) => Ok(var),
         (None, Some(why)) => Err(why),
         (None, None) => Ok(found),

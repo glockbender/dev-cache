@@ -22,6 +22,7 @@ use crate::error::{Error, Result};
 use crate::events;
 use crate::json::Json;
 use crate::lock::Holder;
+use crate::watch;
 
 /// How many files a recovery handles between two looks for a waiting eject:
 /// a look is a `stat` on the internal disk, and a volume holds millions.
@@ -273,16 +274,20 @@ pub fn now(ctx: &Ctx<'_>) -> Option<Recovering> {
     of(ctx, &crate::lock::holder(&ctx.paths, ctx.sys)?)
 }
 
-/// Writes `text` to `file` in the state folder, atomically.
+/// Writes `text` to `file` in the state folder, atomically. Once the hang
+/// watcher took the process over, only from its thread: a check that ends
+/// then would tell again of the recovery [`taken_over`] ended.
 fn write(ctx: &Ctx<'_>, file: &Path, text: &str) {
-    let temp = file.with_extension(format!("tmp-{}", ctx.sys.own_pid()));
-    let written = std::fs::create_dir_all(ctx.paths.state_dir())
-        .and_then(|()| std::fs::write(&temp, text))
-        .and_then(|()| std::fs::rename(&temp, file));
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&temp);
-        ctx.log(&format!("could not write {}: {e}", file.display()));
-    }
+    watch::guarded(|| {
+        let temp = file.with_extension(format!("tmp-{}", ctx.sys.own_pid()));
+        let written = std::fs::create_dir_all(ctx.paths.state_dir())
+            .and_then(|()| std::fs::write(&temp, text))
+            .and_then(|()| std::fs::rename(&temp, file));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&temp);
+            ctx.log(&format!("could not write {}: {e}", file.display()));
+        }
+    });
 }
 
 /// The recovery this process ran is over: the hang watcher took the process

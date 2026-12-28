@@ -571,14 +571,20 @@ away() {
     why="the link stayed on the volume after the detach"
     return 1
 }
-# fill: many new files on the volume, then the pull.
+# fill: many new files on the volume, then the pull. A recovery keeps files
+# older than ten minutes at the pull, and a loaded Mac can take longer than
+# that for all of them: it gets as many as it makes in four.
 fill() {
     why="the volume was not taken into use"
     link_is "$external" || attach "$work/main"
     wait_for 300 link_is "$external" >/dev/null || return 1
     why="the files were not made"
     mkdir -p "$many"
-    perl -e 'for (1 .. 100000) { open(my $f, ">", "$ARGV[0]/$_") or die $! }' "$many" || return 1
+    perl -e 'my $end = time + 240;
+        for (1 .. 100000) { last if time > $end; open(my $f, ">", "$ARGV[0]/$_") or die $! }' "$many" || return 1
+    made=$(files)
+    why="only $((made)) files were made in time"
+    ((made >= 5000)) || return 1
     sync
     away
 }
@@ -680,9 +686,9 @@ logged=$(wc -l <"$log_file")
 image_gone && attach "$work/main"
 if wait_for 300 link_is "$external" >/dev/null && [[ $owed == yes ]] && rest=$(recovered_files) &&
     ((${rest:-0} > 0 && $(files) == 0)) && (cd "$work/hello" && go build -a -o /dev/null std); then
-    pass "the attach after an eject during a recovery recovers the rest ($rest files)"
+    pass "the attach after an eject during a recovery recovers the rest ($rest of $((made)) files)"
 else
-    fail "recovery after an eject during one" "owed: $owed, link $(link), $(files) files left: $(fresh | tail -5)"
+    fail "recovery after an eject during one" "owed: $owed, link $(link), $(files) of $((${made:-0})) files left, changed at $(find "$many" -type f -exec stat -f %c {} + 2>/dev/null | sort -n | sed -n '1p;$p' | paste -sd - -): $(fresh | tail -5)"
 fi
 if ! link_is "$external" || image_gone; then
     # The scenarios after this one would test the local folder.

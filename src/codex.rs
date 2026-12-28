@@ -302,6 +302,8 @@ fn find(text: &str) -> std::result::Result<Found, String> {
     let mut found = Found::Nothing;
     // The table's header, and whether a setting came after it.
     let mut under: Option<(&Statement, bool)> = None;
+    // Why no header can be added; the variable may still follow.
+    let mut clash: Option<String> = None;
     for (i, s) in all.iter().enumerate() {
         let path: Vec<&str> = match s.kind {
             Kind::Key => table.iter().chain(&s.keys).map(String::as_str).collect(),
@@ -351,7 +353,8 @@ fn find(text: &str) -> std::result::Result<Found, String> {
             _ if inside
                 || (s.kind != Kind::Header && !path.is_empty() && TABLE.starts_with(&path)) =>
             {
-                return Err(format!("it sets `{}` in another form", path.join(".")));
+                clash
+                    .get_or_insert_with(|| format!("it sets `{}` in another form", path.join(".")));
             }
             _ => {}
         }
@@ -359,7 +362,7 @@ fn find(text: &str) -> std::result::Result<Found, String> {
             table.clone_from(&s.keys);
         }
     }
-    Ok(found)
+    clash.map_or(Ok(found), Err)
 }
 
 /// `text` with [`LINE`], under a [`HEADER`] where the table is missing.

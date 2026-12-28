@@ -33,6 +33,7 @@ ln -sfn "$shared/rust" "$work/rust"
 export PATH="$work/bin:$work/go/bin:$work/rust/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export GOTOOLCHAIN=local GOFLAGS=-modcacherw CGO_ENABLED=0
 log_file="$HOME/Library/Logs/dev-cache.log"
+state_dir="$HOME/Library/Application Support/dev-cache"
 # Recoveries made: the line each logs. The agent's closing line repeats it,
 # later, after the link is back, so it is not counted.
 recoveries() { grep -c '] recovery: deleted' "$log_file" 2>/dev/null || true; }
@@ -44,6 +45,7 @@ fail() { failed+=("$1: $2"); echo "FAIL $1: $2"; }
 # The VM goes with its log: whether a slow host held a probe up, and what
 # dev-cache made of it.
 summary() {
+    unit_ends
     echo
     echo "looks at a silent volume and tools that ran out of time (none is best):"
     grep -E 'has not answered|did not answer|answered after all|stopped answering|does not answer|did not end within' "$log_file" || echo "  none"
@@ -51,7 +53,30 @@ summary() {
     echo "${#passed[@]} passed, ${#failed[@]} failed"
     # macOS bash 3.2 treats an empty array as unset under set -u.
     for f in ${failed[@]+"${failed[@]}"}; do echo "  FAIL $f"; done
+    partial && echo "only a part ran:$only"
     ((${#failed[@]} == 0))
+}
+# The scenarios asked for by number (all without any), between spaces.
+only=" $* "
+# 5e looks for a file that 5b wrote and waited for to grow old.
+[[ $only != *" 5e "* ]] || only+="5b "
+partial() { [[ $only != "  " ]]; }
+unit="" unit_from=0
+unit_ends() {
+    [[ -z $unit ]] || echo "scenario $unit took $((SECONDS - unit_from))s"
+    unit=""
+}
+# want <number>: whether that scenario is to run. Each begins with the disk in
+# use, as the one before it leaves it; for a chosen one this sees to it.
+want() {
+    unit_ends
+    partial && [[ $only != *" $1 "* ]] && return 1
+    unit=$1 unit_from=$SECONDS
+    if partial && ! link_is "$external"; then
+        attach "$work/main"
+        wait_for 300 link_is "$external" >/dev/null || fail "before scenario $1" "link $(link)"
+    fi
+    return 0
 }
 link() { readlink "$HOME/dev-cache" 2>/dev/null || echo "(none)"; }
 local_target="$HOME/.dev-cache-local"
@@ -199,6 +224,63 @@ EOF
 mkdir -p "$work/fake"
 cp /bin/sleep "$work/fake/cargo"
 
+# What several scenarios use. One that is skipped must leave nothing out for
+# another, so a function or file used by two belongs here.
+hook_in='{"session_id": "vm-hook", "hook_event_name": "PostToolUseFailure", "cwd": "/tmp"}'
+# Agent Watch's state file.
+aw_file="$HOME/Library/Application Support/dev-cache/agentwatch-state.json"
+aw() { plutil -extract "$1" raw -o - "$aw_file" 2>/dev/null; }
+aw_run() { dc adapter run "$@" --json --contract 1; }
+deferred() { [[ $(event_field situation) == deferred* ]]; }
+rs_gate="$work/rs-gate"
+rm -rf "$rs_gate" && mkdir -p "$rs_gate"
+cat >"$work/rs-hold" <<EOF
+#!/bin/bash
+# Holds the compile of crate a for up to two minutes, until released.
+prev=
+for a; do
+    if [[ \$prev == --crate-name && \$a == a ]]; then
+        touch "$rs_gate/reached"
+        for _ in \$(seq 1 1200); do [[ -e "$rs_gate/release" ]] && break; sleep 0.1; done
+        kill -0 "\$PPID" 2>/dev/null || exit 130
+    fi
+    prev=\$a
+done
+exec "\$@"
+EOF
+chmod +x "$work/rs-hold"
+# The Cargo build, held at crate a. Clear the gate before starting it, in
+# the foreground, so that no wait finds the last build's files.
+zcargo_held() { (cd "$work/rs" && RUSTC_WRAPPER="$work/rs-hold" zsh -c 'cargo build -q'); }
+# Compiling, go may fail when the link moves; only its running program is
+# sure to go on.
+start_sleeper() { # start_sleeper <scenario>: sets $go_job once its program runs
+    (cd "$work/sleeper" && exec go run . 300) >"$work/gorun.log" 2>&1 &
+    go_job=$!
+    sleeper_runs_or_go_ended() { pgrep -x sleeper >/dev/null || ! kill -0 "$go_job" 2>/dev/null; }
+    wait_for 300 sleeper_runs_or_go_ended >/dev/null
+    pgrep -x sleeper >/dev/null ||
+        fail "$1" "go run did not start its program, so what follows about go says nothing: $(cat "$work/gorun.log")"
+}
+# rollback <label>: uninstall, then compare with the state before any test.
+# A leftover here is recorded as "previous" by the next init, so check every
+# uninstall, not only the last one.
+rollback() {
+    local out code after
+    out=$(dc uninstall --yes 2>&1)
+    code=$?
+    after=$(snapshot)
+    if ((code == 0)) && [[ $before == "$after" && ! -e $aw_file ]]; then
+        pass "rollback $1"
+    else
+        fail "rollback $1" "uninstall exit $code: $out
+$(diff <(echo "$before") <(echo "$after"))
+Agent Watch's state file: $(ls "$aw_file" 2>&1)
+log:
+$(tail -15 "$log_file")"
+    fi
+}
+
 before=$(snapshot)
 
 # 1. Clean first run: init on an attached volume, real session effects. Init
@@ -239,6 +321,13 @@ fi
 sleep 2
 started=$(date '+%Y-%m-%d %H:%M:%S')
 
+# The body of each `if want` is not indented: they are the script's chapters.
+# Without 2, which grants access, those that act for Agent Watch lack it.
+if partial && [[ $only != *" 2 "* ]]; then
+    dc adapter grant-access --json --contract 1 >"$work/grant.jsonl" 2>&1 || fail "grant-access" "$(cat "$work/grant.jsonl")"
+fi
+
+if want 2; then
 # 2. WatchPaths fires on unmount and on mount. StartInterval is 60 s, so a
 #    flip within 15 s can only come from WatchPaths. The mount is timed after
 #    a clean eject, so no recovery runs before the flip.
@@ -277,7 +366,6 @@ else
 fi
 # 2c'. The agent hook tells a session of that detach without eject once, as
 #      one JSON line, within its 5 s, and says nothing the next time.
-hook_in='{"session_id": "vm-hook", "hook_event_name": "PostToolUseFailure", "cwd": "/tmp"}'
 t0=$(date +%s)
 said=$(printf '%s' "$hook_in" | dc hook 2>&1; echo "exit $?")
 again=$(printf '%s' "$hook_in" | dc hook 2>&1; echo "exit $?")
@@ -291,8 +379,6 @@ fi
 # 2d. The LaunchAgent's runs leave Agent Watch's state file, which tells the
 #     detach and its recovery; `adapter describe` answers at once and finds
 #     Go by its file. A run may be writing its start: wait for its end.
-aw_file="$HOME/Library/Application Support/dev-cache/agentwatch-state.json"
-aw() { plutil -extract "$1" raw -o - "$aw_file" 2>/dev/null; }
 aw_ran() { [[ $(aw service.last_run.exit) == 0 ]]; }
 wait_for 10 aw_ran >/dev/null
 # This guest's go is the host's, behind a link into /Volumes: describe
@@ -319,7 +405,6 @@ fi
 #     running this binary, then removes the job and its files. This VM
 #     raises no question, so access is granted at once.
 probe_job="gui/$(id -u)/$label.access-probe"
-state_dir="$HOME/Library/Application Support/dev-cache"
 dc adapter grant-access --json --contract 1 >"$work/grant.jsonl" 2>&1
 grant_code=$?
 # The job's property list and result go; its lock (access-probe.lock) stays.
@@ -350,7 +435,9 @@ if t=$(wait_for 90 link_is "$external"); then
 else
     fail "agent flips on mount" "link still $(link)"
 fi
+fi
 
+if want 3; then
 # 3. Volume appears while a build runs: the switch does not wait for Go, and
 #    names the go command that ran across the move; it waits for Cargo. The
 #    first `go run` caches the program in the local build cache, so the
@@ -403,7 +490,9 @@ else
     kill "$fake_cargo"
     wait "$fake_cargo" 2>/dev/null
 fi
+fi
 
+if want 3c; then
 # 3c. go-tmp: a `go test` running while the link moves onto the volume ends
 #     well, through the bridge to its work folder; one that runs from the
 #     volume holds a plain eject. A missing folder comes back with the next
@@ -487,7 +576,9 @@ if dc enable go-tmp >"$work/gotmp.log" 2>&1 && [[ $(go env GOTMPDIR) == "$HOME/d
 else
     fail "enable go-tmp" "$(cat "$work/gotmp.log")"
 fi
+fi
 
+if want 4; then
 # 4. Forced detach during a Go build, then recovery on reattach. The detach
 #    has to hit go while it compiles and writes its cache on the volume, and
 #    a fixed delay does not ensure that. For about its first second go loads
@@ -547,7 +638,9 @@ elif wait_for 90 link_is "$local_target" >/dev/null && (cd "$work/hello" && go b
 else
     fail "forced detach during a build" "link $(link)"
 fi
+fi
 
+if want 4b; then
 # 4b. Eject while the LaunchAgent's run recovers the volume, once in the disk
 #     check of macOS and once while files are deleted: many, written right
 #     before the pull, keep it busy. Each time the agent logs that it stopped
@@ -707,7 +800,9 @@ if ! link_is "$external" || image_gone; then
     summary
     exit 1
 fi
+fi
 
+if want 5; then
 # 5. Forced detach during module download, then recovery and go mod verify.
 mkdir -p "$work/mods" && printf 'module example.com/mods\n\ngo 1.21\n' >"$work/mods/go.mod"
 (cd "$work/mods" && GOFLAGS=-modcacherw go mod download golang.org/x/tools@v0.30.0 >/dev/null 2>&1) &
@@ -725,7 +820,9 @@ if wait_for 150 link_is "$external" >/dev/null &&
 else
     fail "forced detach during module download" "link $(link)"
 fi
+fi
 
+if want 5b; then
 # 5b. Forced detach during a cargo rebuild over an older build. Recovery
 #     must keep the old units and delete the recent ones, and Cargo must then
 #     rebuild b against the new a, not link the stale one. Recovery judges a
@@ -764,7 +861,9 @@ elif wait_for 150 link_is "$external" >/dev/null && (($(recoveries) > seen)) &&
 else
     fail "recovery after forced detach during a cargo build" "link $(link); kept ${kept:-?}; recent left ${left:-?}; ${out:-}; $(tail -3 "$log_file")"
 fi
+fi
 
+if want 5c; then
 # 5c. Eject waits for a running Cargo build and refuses when it outlasts the
 #     timeout, leaving the link on the volume; after the build it ejects.
 #     The rebuild takes about two seconds, and eject may first wait for the
@@ -772,26 +871,6 @@ fi
 #     by about ten seconds): the build could end before eject looks. A
 #     RUSTC_WRAPPER therefore holds the compile of crate a until the
 #     refusal is in. Released after cargo was stopped, it compiles nothing.
-rs_gate="$work/rs-gate"
-rm -rf "$rs_gate" && mkdir -p "$rs_gate"
-cat >"$work/rs-hold" <<EOF
-#!/bin/bash
-# Holds the compile of crate a for up to two minutes, until released.
-prev=
-for a; do
-    if [[ \$prev == --crate-name && \$a == a ]]; then
-        touch "$rs_gate/reached"
-        for _ in \$(seq 1 1200); do [[ -e "$rs_gate/release" ]] && break; sleep 0.1; done
-        kill -0 "\$PPID" 2>/dev/null || exit 130
-    fi
-    prev=\$a
-done
-exec "\$@"
-EOF
-chmod +x "$work/rs-hold"
-# The Cargo build, held at crate a. Clear the gate before starting it, in
-# the foreground, so that no wait finds the last build's files.
-zcargo_held() { (cd "$work/rs" && RUSTC_WRAPPER="$work/rs-hold" zsh -c 'cargo build -q'); }
 rs_value 3
 zcargo_held >/dev/null 2>&1 &
 cargo_job=$!
@@ -816,7 +895,9 @@ fi
 detach
 attach "$work/main"
 wait_for 150 link_is "$external" >/dev/null
+fi
 
+if want 5d; then
 # 5d. A Cargo build that starts in the local folder while eject waits for an
 #     open file keeps the link there: eject is refused, the flag stays (the
 #     volume was in use), and the LaunchAgent recovers the volume and moves
@@ -847,7 +928,9 @@ if wait_for 90 link_is "$external" >/dev/null && (($(recoveries) > seen)); then
 else
     fail "link back after the build" "link $(link), recoveries $(recoveries) (was $seen)"
 fi
+fi
 
+if want 5e; then
 # 5e. A forced detach and attach that no agent run sees: the agent is booted
 #     out meanwhile. Its first run once it is back finds the flag naming
 #     another attachment of the disk and recovers before the link is used
@@ -962,7 +1045,9 @@ else
     fail "$name" "with the file open: link $(link): $out; doctor: $doctor"
 fi
 agent_in "$name"
+fi
 
+if want 6; then
 # 6. Another disk named devcache without the marker is ignored.
 detach
 wait_for 90 link_is "$local_target" >/dev/null
@@ -973,7 +1058,9 @@ if link_is "$local_target" && dc --json status | grep -q '"unmarked"'; then pass
 detach
 attach "$work/main"
 wait_for 90 link_is "$external" >/dev/null
+fi
 
+if want 7; then
 # 7. Eject with an open file is refused and names the process.
 # Both ejects may first wait for the agent's own run.
 held_from=$(date +%s)
@@ -1006,7 +1093,9 @@ if dc eject >/dev/null && ! [[ -e /Volumes/devcache ]] && link_is "$local_target
 detach
 attach "$work/main"
 wait_for 150 link_is "$external" >/dev/null
+fi
 
+if want 7b; then
 # 7b. eject --force stops a running Cargo build, its compiler with it, and
 #     keeps the dirty flag: the next attach recovers, and the build then
 #     succeeds. Job control gives the build SIGINT at its default, as in a
@@ -1040,7 +1129,9 @@ if wait_for 150 link_is "$external" >/dev/null && (($(recoveries) > seen)) && ou
 else
     fail "recovery after eject --force" "link $(link), recoveries $(recoveries) (was $seen): ${out:-}"
 fi
+fi
 
+if want 7c; then
 # 7c. eject --force leaves a shell working in the volume running and
 #     unmounts under it; a reader that ignores SIGINT and SIGTERM gets
 #     SIGKILL. No writer was stopped, so the flag is cleared.
@@ -1095,7 +1186,9 @@ wait "$fake_go" 2>/dev/null
 detach
 attach "$work/main"
 wait_for 150 link_is "$external" >/dev/null || fail "link back after the eject under a Go command" "link $(link)"
+fi
 
+if want 7d; then
 # 7d. switch --force moves the link onto the volume over Cargo builds that
 #     the LaunchAgent's switch waits for, stops them, and leaves a Go
 #     command running, naming it. The fake cargo and the Go command start in
@@ -1105,16 +1198,6 @@ wait_for 150 link_is "$external" >/dev/null || fail "link back after the eject u
 dc eject >/dev/null 2>&1
 detach
 rm -f "$work/stop-sleeper"
-# Compiling, go may fail when the link moves; only its running program is
-# sure to go on.
-start_sleeper() { # start_sleeper <scenario>: sets $go_job once its program runs
-    (cd "$work/sleeper" && exec go run . 300) >"$work/gorun.log" 2>&1 &
-    go_job=$!
-    sleeper_runs_or_go_ended() { pgrep -x sleeper >/dev/null || ! kill -0 "$go_job" 2>/dev/null; }
-    wait_for 300 sleeper_runs_or_go_ended >/dev/null
-    pgrep -x sleeper >/dev/null ||
-        fail "$1" "go run did not start its program, so what follows about go says nothing: $(cat "$work/gorun.log")"
-}
 start_sleeper "a Go command to run across switch --force"
 set -m
 "$work/fake/cargo" 300 &
@@ -1122,7 +1205,6 @@ fake_cargo=$!
 set +m
 sleep 1
 attach "$work/main"
-deferred() { [[ $(event_field situation) == deferred* ]]; }
 wait_for 30 deferred >/dev/null
 rs_value 6
 set -m
@@ -1183,7 +1265,9 @@ if ((code == 0)) && [[ $(prune_field outcome) == pruned ]] && link_is "$external
 else
     fail "prune --local --all" "code $code, link $(link): $(cat "$work/prune.json"); $(ls -A "$local_target"/*)"
 fi
+fi
 
+if want 7e2; then
 # 7e2. prune --auto on: the LaunchAgent's next run starts a pass of its own,
 #      which outlives that run, may read the volume, and removes a build
 #      folder of last month but not a new one.
@@ -1196,21 +1280,28 @@ done
 find "$stale" -exec touch -h -t "$(date -v-30d +%Y%m%d%H%M)" {} +
 auto_out=$(dc prune --auto on 2>&1)
 pass_ended() { [[ $(plutil -extract ended_at raw -o - "$state_dir/cleaning.json" 2>/dev/null) == [0-9]* ]]; }
-if wait_for 150 pass_ended && [[ ! -e $stale && -e $young ]] &&
-    dc status 2>&1 | grep -q 'daily cleaning of stale build folders: on; last pass'; then
-    pass "prune --auto on: the LaunchAgent starts a pass, which removes the stale folder on the volume"
+# The run comes within a minute; the rest is for a slow Mac.
+t=$(wait_for 600 pass_ended) || t="no end in 600"
+auto_status=$(dc status 2>&1)
+if [[ $t != no* && ! -e $stale && -e $young ]] &&
+    [[ $auto_status == *"daily cleaning of stale build folders: on; last pass"* ]]; then
+    pass "prune --auto on: the LaunchAgent starts a pass, which removes the stale folder on the volume (${t}s)"
 else
-    fail "prune --auto on" "$auto_out; stale $([[ -e $stale ]] && echo kept || echo gone), young $([[ -e $young ]] && echo kept || echo gone); $(cat "$state_dir/cleaning.json" 2>&1); $(tail -5 "$log_file")"
+    fail "prune --auto on" "pass ended after: ${t}s; $auto_out; stale $([[ -e $stale ]] && echo kept || echo gone), young $([[ -e $young ]] && echo kept || echo gone); $(cat "$state_dir/cleaning.json" 2>&1)
+status: $auto_status
+log:
+$(tail -30 "$log_file")"
 fi
 dc prune --auto off >/dev/null 2>&1
 rm -rf "$stale" "$young"
+fi
 
+if want 7f; then
 # 7f. Agent Watch's eject actions, run as Agent Watch runs them, with the
 #     access 2e granted. `run eject` names a writer in a `holders` line and
 #     ends `refused` `held`; `adapter cancel` stops one waiting for the
 #     writer within 10 s and points the link back; `eject-force` asks
 #     first, changing nothing, then stops the writer its token covers.
-aw_run() { dc adapter run "$@" --json --contract 1; }
 (exec 3>"$external/go-build/held"; exec sleep 300) &
 holder=$!
 sleep 1
@@ -1271,6 +1362,9 @@ if wait_for 150 link_is "$external" >/dev/null && (($(recoveries) > seen)); then
 else
     fail "recovery after adapter eject-force" "link $(link), recoveries $(recoveries) (was $seen)"
 fi
+fi
+
+if want 7g; then
 # 7g. SwiftPM: `swiftpm add` links a repository's .build into the volume and
 #     keeps it out of git status; a worktree made later is linked by the
 #     LaunchAgent (WatchPaths on .git/worktrees, else StartInterval); the
@@ -1328,7 +1422,9 @@ else
         fail "disable swiftpm" "code $code: $(tail -5 "$work/sw.log"); $(ls -la "$sw" "$wt")"
     fi
 fi
+fi
 
+if want 7h; then
 # 7h. Agent Watch's switch-force over a Cargo build, set up as 7d: the
 #     question names the build and changes nothing; with the token the build
 #     is stopped and the link moves, the Go command left running and named.
@@ -1380,7 +1476,9 @@ wait "$fake_cargo" 2>/dev/null
 touch "$work/stop-sleeper"
 wait "$go_job"
 rm -f "$work/stop-sleeper"
+fi
 
+if want 7i; then
 # 7i. Agent Watch's prune-local, the link on the volume: a file open in the
 #     local folder refuses it, naming its holder and stopping none; then it
 #     asks with each tool's size, changing nothing, and with the token
@@ -1422,7 +1520,9 @@ if ((code == 0)) && grep '"type":"result"' "$work/prune-done.jsonl" | grep -q '"
 else
     fail "adapter run prune-local, confirmed" "code $code, link $(link), last action $(aw last_action.id) $(aw last_action.outcome): $(cat "$work/prune-done.jsonl"); $(ls -A "$local_target"/*)"
 fi
+fi
 
+if want 7j; then
 # 7j. Agent Watch's lifecycle commands. `adapter stop` unloads the job and
 #     removes its property list: after an eject the link stays local when
 #     the disk comes back (a loaded job moves it within seconds), doctor
@@ -1500,26 +1600,9 @@ if ((code == 0)) && grep -q '"outcome":"done"' "$work/setup.jsonl" && job_loaded
 else
     fail "adapter setup" "code $code, link $(link), GOCACHE $(go env GOCACHE): $(cat "$work/setup.jsonl")"
 fi
+fi
 
-# rollback <label>: uninstall, then compare with the state before any test.
-# A leftover here is recorded as "previous" by the next init, so check every
-# uninstall, not only the last one.
-rollback() {
-    local out code after
-    out=$(dc uninstall --yes 2>&1)
-    code=$?
-    after=$(snapshot)
-    if ((code == 0)) && [[ $before == "$after" && ! -e $aw_file ]]; then
-        pass "rollback $1"
-    else
-        fail "rollback $1" "uninstall exit $code: $out
-$(diff <(echo "$before") <(echo "$after"))
-Agent Watch's state file: $(ls "$aw_file" 2>&1)
-log:
-$(tail -15 "$log_file")"
-    fi
-}
-
+if want 8; then
 # 8. Interrupted init, resumed: kill -9 at several points, then re-run.
 for delay in 0.02 0.05 0.1 0.2 0.4; do
     rollback "before init killed after ${delay}s"
@@ -1542,5 +1625,6 @@ done
 # 9. Full rollback restores unset as unset.
 detach
 rollback "at the end"
+fi
 
 summary

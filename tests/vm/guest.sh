@@ -435,11 +435,17 @@ step_is() { # step_is <step>: whether a recovery is at it
 }
 many="$external/go-build/vmtest"
 files() { find "$many" -type f 2>/dev/null | wc -l; }
-# away: the pull, once the image is detached and the link left it.
-image_gone() { ((! $(hdiutil info | grep -c "$work/main.sparseimage"))); }
+image_gone() {
+    local images
+    images=$(hdiutil info) && [[ $images != *"$work/main.sparseimage"* ]]
+}
+# away: the pull; 0 once the image is detached and the link left it. $dev
+# stays set while the image does, for the next detach.
 away() {
+    local was=$dev
     detach -force
-    wait_for 30 image_gone >/dev/null && wait_for 90 link_is "$local_target" >/dev/null
+    wait_for 30 image_gone >/dev/null || { dev=$was; return 1; }
+    wait_for 90 link_is "$local_target" >/dev/null
 }
 # fill: many new files on the volume, then the pull.
 fill() {
@@ -450,7 +456,9 @@ fill() {
     sync
     away
 }
-at_step() { # at_step <step>: waits for it; for clean, for the first deletions
+# at_step <step>: waits for it; for clean, for the first deletions. 1 when
+# the recovery ended before, 2 when neither came in time.
+at_step() {
     local first=
     for _ in $(seq 1 1500); do
         if step_is "$1"; then
@@ -461,7 +469,7 @@ at_step() { # at_step <step>: waits for it; for clean, for the first deletions
         link_is "$external" && return 1 # recovered already
         sleep 0.05
     done
-    return 1
+    return 2
 }
 fresh() { tail -n +$((logged + 1)) "$log_file"; } # the log since $logged lines
 # Counted, not grep -q: that may end before tail, which pipefail calls failed.
@@ -483,8 +491,11 @@ eject_at() {
     local out code cut
     logged=$(wc -l <"$log_file")
     attach "$work/main"
-    if ! at_step "$1"; then
+    at_step "$1"
+    code=$?
+    if ((code != 0)); then
         saw="step $1 not seen, link $(link): $(fresh | tail -5)"
+        ((code == 1)) || return 2
         late
         return
     fi

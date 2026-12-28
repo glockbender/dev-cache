@@ -9,6 +9,7 @@ use std::fs::{self, Metadata};
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -191,6 +192,10 @@ impl Start {
             dev,
         })
     }
+
+    fn check_unmoved(&self) -> Result<()> {
+        check_unmoved(slice::from_ref(self), &self.path)
+    }
 }
 
 impl Walked {
@@ -204,17 +209,27 @@ impl Walked {
 }
 
 /// Adds the regular files under `dir` (symlinks in it are not followed or
-/// returned) to `out`. A missing `dir` holds none; a folder in it that is
-/// gone by the time it is read fails the walk, since the whole disk may be.
+/// returned) to `out`. A missing `dir` holds none, while `volume`, the mount
+/// point, is as it was; a folder in it that is gone by the time it is read
+/// fails the walk, since the whole disk may be.
 ///
 /// The tree is read level by level, up to [`WALKERS`] folders at once: a
 /// volume holds millions of files, and one after another they take minutes.
 /// The threads go through `std`, since `ctx` cannot be shared between them,
 /// and all have ended when this returns, also for an eject that waits: it
 /// unmounts the volume next.
-fn walk(ctx: &Ctx<'_>, run: &recovering::Run<'_>, dir: &Path, out: &mut Walked) -> Result<()> {
+fn walk(
+    ctx: &Ctx<'_>,
+    run: &recovering::Run<'_>,
+    volume: &Start,
+    dir: &Path,
+    out: &mut Walked,
+) -> Result<()> {
     let change_time = ctx.fs.change_time();
-    match Start::at(dir) {
+    let start = Start::at(dir);
+    // After the look at `dir`: what was found there was on the volume.
+    volume.check_unmoved()?;
+    match start {
         Ok(start) => out.starts.push(start),
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(Error::io("read", dir, &e)),
@@ -357,14 +372,22 @@ pub fn partial_module_dir(modcache: &Path, marker: &Path) -> Option<PathBuf> {
 fn remove_partial_modules(
     ctx: &Ctx<'_>,
     run: &recovering::Run<'_>,
+    volume: &Start,
     modcache: &Path,
 ) -> Result<usize> {
+    let cache = match Start::at(modcache) {
+        Ok(cache) => cache,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(Error::io("read", modcache, &e)),
+    };
     let mut found = Walked::default();
-    walk(ctx, run, &modcache.join("cache/download"), &mut found)?;
-    if found.files.is_empty() {
-        return Ok(0);
-    }
-    let cache = [Start::at(modcache).map_err(|e| Error::io("read", modcache, &e))?];
+    walk(
+        ctx,
+        run,
+        volume,
+        &modcache.join("cache/download"),
+        &mut found,
+    )?;
     let mut removed = 0;
     for (marker, _) in &found.files {
         let Some(dir) = partial_module_dir(modcache, marker) else {
@@ -376,7 +399,7 @@ fn remove_partial_modules(
         // elsewhere. With its marker kept, Go extracts the module anew.
         let above = dir.parent().unwrap_or(modcache);
         if above.exists()
-            && let Err(e) = check_unmoved(&cache, above)
+            && let Err(e) = check_unmoved(slice::from_ref(&cache), above)
         {
             ctx.log(&format!("recovery: kept {}: {e}", dir.display()));
             continue;
@@ -467,7 +490,7 @@ fn check_and_clean(
     }
     progress.clean()?;
     // After the check, which may mount the volume anew.
-    let volume = [Start::at(mount).map_err(|e| Error::io("read", mount, &e))?];
+    let volume = Start::at(mount).map_err(|e| Error::io("read", mount, &e))?;
     if !bounds.recorded {
         progress.go_to_the_end();
     }
@@ -475,9 +498,11 @@ fn check_and_clean(
     let root = Paths::external_target(mount);
 
     for tool in TOOLS.iter().filter(|t| t.recovery.go_partial) {
-        report.partial_modules += remove_partial_modules(ctx, progress, &root.join(tool.id))?;
+        report.partial_modules +=
+            remove_partial_modules(ctx, progress, &volume, &root.join(tool.id))?;
     }
 
+    volume.check_unmoved()?;
     report.leftovers += remove_flag_temporaries(ctx, mount)?;
 
     let now = ctx.sys.now();
@@ -490,7 +515,13 @@ fn check_and_clean(
     let mut recent = Walked::default();
     for tool in TOOLS {
         for sub in tool.recovery.recent {
-            walk(ctx, progress, &root.join(tool.id).join(sub), &mut recent)?;
+            walk(
+                ctx,
+                progress,
+                &volume,
+                &root.join(tool.id).join(sub),
+                &mut recent,
+            )?;
         }
     }
     // Newest first, for a recovery that ends halfway: the next one finds the
@@ -503,8 +534,19 @@ fn check_and_clean(
         .sort_unstable_by(|(a, a_written), (b, b_written)| {
             b_written.cmp(a_written).then_with(|| a.cmp(b))
         });
+    // A marker still there is one whose module was kept (see
+    // `remove_partial_modules`): Go would trust the module without it.
+    let kept = |path: &Path| {
+        TOOLS
+            .iter()
+            .filter(|t| t.recovery.go_partial)
+            .any(|t| partial_module_dir(&root.join(t.id), path).is_some())
+    };
     for path in cut_short(&recent.files, now, bounds) {
         progress.tick()?;
+        if kept(path) {
+            continue;
+        }
         if recent.remove(ctx, path)? {
             report.recent += 1;
         }
@@ -513,7 +555,13 @@ fn check_and_clean(
     for tool in TOOLS {
         for (sub, suffix) in tool.recovery.leftovers {
             let mut found = Walked::default();
-            walk(ctx, progress, &root.join(tool.id).join(sub), &mut found)?;
+            walk(
+                ctx,
+                progress,
+                &volume,
+                &root.join(tool.id).join(sub),
+                &mut found,
+            )?;
             for (path, _) in &found.files {
                 progress.tick()?;
                 let matches = path
@@ -526,8 +574,7 @@ fn check_and_clean(
             }
         }
     }
-    // A cache folder that was missing may have gone with the disk.
-    check_unmoved(&volume, mount)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -743,7 +790,14 @@ mod tests {
         };
         let run = recovering::Run::start(&ctx, dir.path()).unwrap();
         let mut walked = Walked::default();
-        walk(&ctx, &run, &root, &mut walked).unwrap();
+        walk(
+            &ctx,
+            &run,
+            &Start::at(dir.path()).unwrap(),
+            &root,
+            &mut walked,
+        )
+        .unwrap();
         let mut found = walked.files;
         found.sort();
         expected.sort();
@@ -755,7 +809,14 @@ mod tests {
         assert!(found.iter().all(|(_, t)| *t == newest));
         // A folder that is not there holds nothing.
         let mut walked = Walked::default();
-        walk(&ctx, &run, &root.join("gone"), &mut walked).unwrap();
+        walk(
+            &ctx,
+            &run,
+            &Start::at(dir.path()).unwrap(),
+            &root.join("gone"),
+            &mut walked,
+        )
+        .unwrap();
         assert!(walked.files.is_empty());
     }
 
@@ -848,14 +909,14 @@ mod tests {
         let mount = dir.path().join("vol");
         let modcache = Paths::external_target(&mount).join("go-mod");
         let old = Duration::from_hours(2);
-        // Something written later, so that the marker is not a recent file.
-        touch(&modcache.join("cache/download/last"), Duration::ZERO, now);
         let elsewhere = dir.path().join("documents");
         let kept = elsewhere.join("m@v1/letter");
         touch(&kept, old, now);
+        fs::create_dir_all(&modcache).unwrap();
         std::os::unix::fs::symlink(&elsewhere, modcache.join("example.com")).unwrap();
+        // As recent as can be: the deletion of recent files spares it too.
         let marker = modcache.join("cache/download/example.com/m/@v/v1.partial");
-        touch(&marker, old, now);
+        touch(&marker, Duration::ZERO, now);
         // One that was never extracted: only its marker goes.
         let alone = modcache.join("cache/download/example.org/m/@v/v1.partial");
         touch(&alone, old, now);
@@ -895,7 +956,14 @@ mod tests {
         touch(&kept, Duration::ZERO, now);
         let progress = recovering::Run::start(&ctx, &mount).unwrap();
         let mut walked = Walked::default();
-        walk(&ctx, &progress, &download, &mut walked).unwrap();
+        walk(
+            &ctx,
+            &progress,
+            &Start::at(&mount).unwrap(),
+            &download,
+            &mut walked,
+        )
+        .unwrap();
         let found = download.join("x/@v/v2.zip");
         assert_eq!(walked.files, [(found.clone(), now)]);
         fs::remove_file(&download).unwrap();
@@ -944,6 +1012,7 @@ mod tests {
         let err = walk(
             &ctx,
             &run,
+            &Start::at(dir.path()).unwrap(),
             &dir.path().join("cache"),
             &mut Walked::default(),
         )
@@ -1009,7 +1078,14 @@ mod tests {
         };
         let run = recovering::Run::start(&ctx, dir.path()).unwrap();
         let mut walked = Walked::default();
-        walk(&ctx, &run, &dir.path().join("cache"), &mut walked).unwrap();
+        walk(
+            &ctx,
+            &run,
+            &Start::at(dir.path()).unwrap(),
+            &dir.path().join("cache"),
+            &mut walked,
+        )
+        .unwrap();
         let found = walked.files;
         assert_eq!(found.len(), 2);
         assert!(found.iter().all(|(_, t)| *t == SystemTime::UNIX_EPOCH));

@@ -94,6 +94,7 @@ pub struct Paths {
     volumes_dir: PathBuf,
     volume_name: String,
     codex_dir: Option<PathBuf>,
+    test_copy: bool,
 }
 
 impl Paths {
@@ -105,6 +106,7 @@ impl Paths {
             volumes_dir,
             volume_name,
             codex_dir: None,
+            test_copy: false,
         }
     }
 
@@ -129,12 +131,12 @@ impl Paths {
         );
         let mut paths = Self::new(home, volumes, DEFAULT_VOLUME_NAME.to_owned());
         // A test copy has its own HOME; this would lead out of it.
-        let sandboxed = [ADAPTER_SANDBOX_ENV, crate::sys::SANDBOX_ENV]
+        paths.test_copy = [ADAPTER_SANDBOX_ENV, crate::sys::SANDBOX_ENV]
             .iter()
             .any(|key| get(key).is_some());
         paths.codex_dir = get("CODEX_HOME")
             .map(PathBuf::from)
-            .filter(|dir| dir.is_absolute() && !sandboxed);
+            .filter(|dir| dir.is_absolute() && !paths.test_copy);
         Ok(paths)
     }
 
@@ -169,6 +171,17 @@ impl Paths {
         self.codex_dir
             .clone()
             .unwrap_or_else(|| self.home.join(".codex"))
+    }
+
+    /// Whether this process may change `file`, links followed: a test copy
+    /// only what is in its own `HOME`, wherever a state file or a link
+    /// copied into it leads.
+    #[must_use]
+    pub fn may_change(&self, file: &Path) -> bool {
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        // The file itself may not exist yet.
+        let dir = file.parent().unwrap_or(file);
+        !self.test_copy || real(dir).starts_with(real(&self.home))
     }
 
     /// The stable symlink, `~/dev-cache`.

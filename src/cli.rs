@@ -747,8 +747,15 @@ fn toggle_cmd(ctx: &Ctx<'_>, list: &[&'static Tool], on: bool) -> Result<Report>
         changes.push((tool.id, change));
     }
     let mut lines = ops::change_lines(&changes);
+    let mut json = ops::changes_json(&changes);
     if list.iter().any(|t| t.id == tools::GO_TMP) {
-        lines.extend(crate::codex::follow(ctx, &mut state)?);
+        let notes = crate::codex::follow(ctx, &mut state)?;
+        if let Json::Obj(pairs) = &mut json
+            && !notes.is_empty()
+        {
+            pairs.push(("sandbox".to_owned(), ops::notes_json(&notes)));
+        }
+        lines.extend(notes);
     }
     // The LaunchAgent watches added repositories; disabling forgets them.
     if list.iter().any(|t| t.id == crate::swiftpm::TOOL)
@@ -756,7 +763,7 @@ fn toggle_cmd(ctx: &Ctx<'_>, list: &[&'static Tool], on: bool) -> Result<Report>
     {
         lines.push(note);
     }
-    Ok(Report::ok(lines, ops::changes_json(&changes)))
+    Ok(Report::ok(lines, json))
 }
 
 fn uninstall_cmd(ctx: &Ctx<'_>, confirmed: bool, prompt: &dyn Prompt) -> Result<Report> {
@@ -772,7 +779,7 @@ fn uninstall_cmd(ctx: &Ctx<'_>, confirmed: bool, prompt: &dyn Prompt) -> Result<
     let done = ops::uninstall(ctx)?;
     let changes = done.changes;
     let mut lines = ops::change_lines(&changes);
-    lines.extend(done.sandbox);
+    lines.extend(done.sandbox.iter().cloned());
     lines.push(format!(
         "uninstalled; data stays in {} and on the volume",
         ctx.paths.local_target().display()
@@ -781,6 +788,7 @@ fn uninstall_cmd(ctx: &Ctx<'_>, confirmed: bool, prompt: &dyn Prompt) -> Result<
         lines,
         Json::obj([
             ("tools", ops::changes_json(&changes)),
+            ("sandbox", ops::notes_json(&done.sandbox)),
             ("applied", Json::Bool(true)),
         ]),
     ))

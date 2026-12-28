@@ -443,6 +443,7 @@ impl InitReport {
             ("marked", Json::Bool(self.marked)),
             ("switch", self.switch.to_json()),
             ("tools", changes_json(&self.changes)),
+            ("sandbox", notes_json(&self.sandbox)),
             ("agent_changed", Json::Bool(self.agent_changed)),
         ])
     }
@@ -475,6 +476,12 @@ pub fn changes_json(changes: &[(&str, Change)]) -> Json {
             .map(|(id, c)| ((*id).to_owned(), Json::str(c.as_str())))
             .collect(),
     )
+}
+
+/// What was done about Codex's sandbox, as JSON.
+#[must_use]
+pub fn notes_json(notes: &[String]) -> Json {
+    Json::Arr(notes.iter().cloned().map(Json::str).collect())
 }
 
 /// Changes for people.

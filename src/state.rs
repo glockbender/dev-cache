@@ -294,7 +294,6 @@ mod tests {
         s.volume_uuid = Some("U-1".into());
         s.codex = Some(codex::Added {
             file: "/h/.codex/config.toml".into(),
-            table: true,
             created: false,
         });
         s.tools.insert(

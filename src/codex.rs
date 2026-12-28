@@ -326,8 +326,8 @@ fn find(text: &str) -> std::result::Result<Found, String> {
                     let alone = !others
                         && next.is_none_or(|n| n.kind != Kind::Key)
                         && text[header.end..s.start].trim().is_empty()
-                        // A comment right after it belongs to it or its table.
-                        && after.lines().next().is_none_or(|l| l.trim().is_empty());
+                        // A comment up to the next header may be about its table.
+                        && after.trim().is_empty();
                     return Ok(Found::Var {
                         start: s.start,
                         end: s.end,
@@ -336,6 +336,15 @@ fn find(text: &str) -> std::result::Result<Found, String> {
                     });
                 }
                 under = Some((header, true));
+            }
+            // Set all the same, so nothing is missing.
+            Kind::Key if inside && path.get(2) == Some(&VAR) => {
+                return Ok(Found::Var {
+                    start: s.start,
+                    end: s.end,
+                    ours: false,
+                    table: None,
+                });
             }
             // `set.X = …`, `set = {…}`, an inline table above it, or an
             // array of tables: a header of its own would clash with it.

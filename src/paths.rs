@@ -47,13 +47,15 @@ pub const VOLUMES_DIR_ENV: &str = "DEV_CACHE_VOLUMES_DIR";
 pub const ADAPTER_SANDBOX_ENV: &str = "AGENT_WATCH_ADAPTER_SANDBOX";
 
 /// A variable of this process's environment. A value that is not UTF-8
-/// is none, except [`ADAPTER_SANDBOX_ENV`]'s: that one comes with the
-/// bytes replaced, to be refused, not ignored.
+/// is none, except in the two that name a test copy: those come with the
+/// bytes replaced, to be refused or heeded, not ignored.
 #[must_use]
 pub fn env_var(key: &str) -> Option<String> {
     match std::env::var_os(key)?.into_string() {
         Ok(value) => Some(value),
-        Err(value) if key == ADAPTER_SANDBOX_ENV => Some(value.to_string_lossy().into_owned()),
+        Err(value) if key == ADAPTER_SANDBOX_ENV || key == crate::sys::SANDBOX_ENV => {
+            Some(value.to_string_lossy().into_owned())
+        }
         Err(_) => None,
     }
 }

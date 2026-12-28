@@ -1193,6 +1193,51 @@ fn adapter_commands_answer_in_json_lines_with_the_contracts_exit_codes() {
 }
 
 #[test]
+fn go_tmp_goes_into_codexs_settings_of_this_home_and_out_of_them() {
+    let w = World::new();
+    let codex = w.home.join(".codex");
+    let outside = w.root.join("outside");
+    fs::create_dir(&codex).unwrap();
+    fs::create_dir(&outside).unwrap();
+    let (config, other) = (codex.join("config.toml"), outside.join("config.toml"));
+    let own = "# mine\nmodel = \"x\"\n";
+    fs::write(&config, own).unwrap();
+    fs::write(&other, own).unwrap();
+    w.ok(&["init", "--yes"]);
+    assert_eq!(fs::read_to_string(&config).unwrap(), own);
+
+    // A sandbox whose name is not UTF-8 is one all the same. It
+    // comes first, while nothing is recorded yet.
+    let mut bytes = w.sandbox.clone().into_os_string().into_vec();
+    bytes.push(0xff);
+    for sandbox in [
+        OsString::from_vec(bytes),
+        w.sandbox.clone().into_os_string(),
+    ] {
+        let mut enable = w.command(env!("CARGO_BIN_EXE_dev-cache"));
+        enable
+            .env("DEV_CACHE_SANDBOX", sandbox)
+            .env("CODEX_HOME", &outside)
+            .args(["enable", "go-tmp"])
+            .output()
+            .unwrap();
+        assert_eq!(fs::read_to_string(&other).unwrap(), own);
+    }
+    let text = fs::read_to_string(&config).unwrap();
+    assert!(text.contains("GOTMPDIR = \"/tmp\""), "{text}");
+
+    let done = w.ok(&["disable", "go-tmp"]);
+    let Some(Json::Arr(notes)) = done.get("sandbox") else {
+        panic!("{}", done.to_pretty());
+    };
+    assert_eq!(notes.len(), 1);
+    assert_eq!(fs::read_to_string(&config).unwrap(), own);
+    w.ok(&["enable", "go-tmp"]);
+    w.ok(&["uninstall", "--yes"]);
+    assert_eq!(fs::read_to_string(&config).unwrap(), own);
+}
+
+#[test]
 fn agent_watchs_sandbox_takes_the_session_and_the_volumes_away_from_any_other() {
     let mut w = World::new();
     let aw = w.root.join("aw");

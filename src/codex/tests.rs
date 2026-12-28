@@ -141,6 +141,8 @@ fn a_persons_value_stays() {
     for own in [
         "[shell_environment_policy.set]\nA = \"1\"\nGOTMPDIR = \"/tmp\" # by hand\n",
         "[shell_environment_policy . \"set\"]\n\"GOTMPDIR\" = '/x'\n",
+        "shell_environment_policy.set.GOTMPDIR = \"/tmp\"\n",
+        "[shell_environment_policy]\nset.GOTMPDIR = \"/tmp\"\n",
     ] {
         let w = World::new(Some(own));
         assert!(w.init()[0].contains("left as it is"));
@@ -170,6 +172,16 @@ fn what_a_person_changed_since_stays() {
     fs::write(w.config(), format!("{kept}{LINE}\n")).unwrap();
     w.disable();
     assert_eq!(w.text().unwrap(), kept);
+
+    // So does one further down, which may be about the table.
+    let w = World::new(None);
+    w.init();
+    fs::write(w.config(), w.text().unwrap() + "\n# keep this table\n").unwrap();
+    w.disable();
+    assert_eq!(
+        w.text().unwrap(),
+        format!("{HEADER}\n\n# keep this table\n")
+    );
 
     // The line itself changed: it is theirs now.
     for theirs in [

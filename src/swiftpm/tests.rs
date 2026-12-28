@@ -1,6 +1,6 @@
 use super::*;
 use crate::fs::RealFs;
-use crate::prune::{Prune, prune_swiftpm};
+use crate::prune::{Ages, Disk, Prune, prune_swiftpm};
 use crate::state::{Previous, ToolRecord};
 use crate::testutil::{FailFs, FakeSys, Steps, TempDir, test_paths};
 use std::fs::{self, File, FileTimes};
@@ -817,14 +817,14 @@ fn prune_removes_folders_of_packages_gone_and_empties_idle_ones() {
     .unwrap();
     let roots = [w.paths.local_target().join(TOOL)];
 
-    let mut dry = Prune::new(30, true);
-    prune_swiftpm(&w.ctx(), &roots, &mut dry);
+    let mut dry = Prune::new(Ages::same(30), true);
+    prune_swiftpm(&w.ctx(), &roots, &mut dry, &|_| Ok(None));
     assert_eq!(dry.removed.len(), 4, "{dry:?}");
     assert_eq!(w.registry().packages.len(), 4, "a dry run forgets nothing");
     assert!(w.folder(&gone).is_dir());
 
-    let mut p = Prune::new(30, false);
-    prune_swiftpm(&w.ctx(), &roots, &mut p);
+    let mut p = Prune::new(Ages::same(30), false);
+    prune_swiftpm(&w.ctx(), &roots, &mut p, &|_| Ok(None));
     assert!(p.complete(), "{p:?}");
     let mut removed: Vec<(PathBuf, bool)> = p
         .removed
@@ -855,7 +855,7 @@ fn prune_removes_folders_of_packages_gone_and_empties_idle_ones() {
 }
 
 #[test]
-fn prune_stops_while_a_swift_build_runs() {
+fn prune_leaves_folders_in_use_while_a_swift_build_runs_or_a_file_is_open() {
     let w = World::new();
     let gone = w.dir.path().join("gone");
     fs::create_dir_all(w.folder(&gone)).unwrap();
@@ -870,15 +870,65 @@ fn prune_stops_while_a_swift_build_runs() {
         pid: 7,
         name: "swift-build".into(),
     });
-    let mut p = Prune::new(30, false);
-    prune_swiftpm(&w.ctx(), &[w.paths.local_target().join(TOOL)], &mut p);
-    assert!(
-        p.stopped
-            .as_deref()
-            .is_some_and(|s| s.contains("swift-build")),
-        "{p:?}"
-    );
+    for dry_run in [true, false] {
+        let mut p = Prune::new(Ages::same(30), dry_run);
+        prune_swiftpm(
+            &w.ctx(),
+            &[w.paths.local_target().join(TOOL)],
+            &mut p,
+            &|_| Ok(None),
+        );
+        assert!(p.removed.is_empty() && p.complete(), "{p:?}");
+        assert!(p.in_use[0].1 == "builds run (swift-build)", "{p:?}");
+    }
+    // An editor's language server keeps its index open and is no build.
+    w.sys.procs.borrow_mut().clear();
+    w.sys.open_reading.borrow_mut().push((
+        w.folder(&gone).join("index/data.mdb"),
+        crate::sys::Proc {
+            pid: 8,
+            name: "sourcekit-lsp".into(),
+        },
+    ));
+    w.sys.open_for_calls.set(usize::MAX);
+    for dry_run in [true, false] {
+        let mut p = Prune::new(Ages::same(30), dry_run);
+        let root = w.paths.local_target().join(TOOL);
+        prune_swiftpm(&w.ctx(), &[root], &mut p, &|_| Ok(None));
+        assert!(p.removed.is_empty() && p.complete(), "{p:?}");
+        assert!(p.in_use[0].1 == "files open in it (sourcekit-lsp)", "{p:?}");
+    }
     assert!(w.folder(&gone).is_dir());
+    assert_eq!(w.registry().packages, [gone]);
+}
+
+#[test]
+fn a_package_gone_keeps_its_record_while_its_folder_on_the_other_disk_stays() {
+    let w = World::new();
+    let gone = w.dir.path().join("gone");
+    let local = w.folder(&gone);
+    let volume = w.dir.path().join("vol/dev-cache").join(TOOL);
+    let there = volume.join(folder_name(&gone));
+    for f in [&local, &there] {
+        fs::create_dir_all(f).unwrap();
+    }
+    Registry {
+        repos: Vec::new(),
+        packages: vec![gone],
+        ..Default::default()
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    let roots = [w.paths.local_target().join(TOOL), volume];
+    for (only, left) in [(Disk::Local, 1), (Disk::External, 0)] {
+        let mut p = Prune::new(Ages::same(30), false);
+        p.only = Some(only);
+        prune_swiftpm(&w.ctx(), &roots, &mut p, &|_| Ok(None));
+        assert_eq!(p.removed.len(), 1, "{p:?}");
+        assert!(!local.exists());
+        assert_eq!(there.exists(), left == 1);
+        assert_eq!(w.registry().packages.len(), left);
+    }
 }
 
 /// The real file system, with a build that starts between a look at
@@ -1068,8 +1118,13 @@ fn prune_keeps_a_package_whose_disk_is_away() {
     }
     .save(&RealFs, &w.paths)
     .unwrap();
-    let mut p = Prune::new(30, false);
-    prune_swiftpm(&w.ctx(), &[w.paths.local_target().join(TOOL)], &mut p);
+    let mut p = Prune::new(Ages::same(30), false);
+    prune_swiftpm(
+        &w.ctx(),
+        &[w.paths.local_target().join(TOOL)],
+        &mut p,
+        &|_| Ok(None),
+    );
     assert!(p.removed.is_empty(), "{p:?}");
     assert!(w.folder(&away).is_dir());
     assert_eq!(w.registry().packages, vec![away]);
@@ -1092,8 +1147,13 @@ fn prune_with_few_days_does_not_forget_a_package_whose_disk_is_away() {
         w.sys
             .now
             .set(start + Duration::from_secs(days * 86_400 + 1));
-        let mut p = Prune::new(0, false);
-        prune_swiftpm(&w.ctx(), &[w.paths.local_target().join(TOOL)], &mut p);
+        let mut p = Prune::new(Ages::same(0), false);
+        prune_swiftpm(
+            &w.ctx(),
+            &[w.paths.local_target().join(TOOL)],
+            &mut p,
+            &|_| Ok(None),
+        );
         assert!(p.failed.is_empty(), "{p:?}");
         p
     };
@@ -1134,8 +1194,13 @@ fn a_package_missing_longer_than_the_age_limit_counts_as_deleted() {
     age(&w.folder(&away), days(100), real);
     let at = |n: u64| w.sys.now.set(start + days(n));
     let prune = |dry_run: bool| {
-        let mut p = Prune::new(30, dry_run);
-        prune_swiftpm(&w.ctx(), &[w.paths.local_target().join(TOOL)], &mut p);
+        let mut p = Prune::new(Ages::same(30), dry_run);
+        prune_swiftpm(
+            &w.ctx(),
+            &[w.paths.local_target().join(TOOL)],
+            &mut p,
+            &|_| Ok(None),
+        );
         assert!(p.failed.is_empty(), "{p:?}");
         p
     };
@@ -1207,8 +1272,8 @@ fn a_missing_package_with_folders_in_two_roots_goes_once_both_are_idle() {
     let at = |n: u64| w.sys.now.set(start + days(n));
     let dated = |f: &Path, n: u64| age(f, days(100 - n), real);
     let prune = || {
-        let mut p = Prune::new(30, false);
-        prune_swiftpm(&w.ctx(), &roots, &mut p);
+        let mut p = Prune::new(Ages::same(30), false);
+        prune_swiftpm(&w.ctx(), &roots, &mut p, &|_| Ok(None));
         assert!(p.failed.is_empty(), "{p:?}");
         // Then the agent's run, which makes each recorded package's folder.
         for target in [w.paths.local_target(), volume.clone()] {
@@ -1237,8 +1302,8 @@ fn a_missing_package_with_folders_in_two_roots_goes_once_both_are_idle() {
         fs::set_permissions(&folders[0], std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
     };
     mode(0o000);
-    let mut p = Prune::new(30, false);
-    prune_swiftpm(&w.ctx(), &roots, &mut p);
+    let mut p = Prune::new(Ages::same(30), false);
+    prune_swiftpm(&w.ctx(), &roots, &mut p, &|_| Ok(None));
     mode(0o755);
     assert_eq!(p.failed.len(), 1, "{p:?}");
     assert_eq!(p.failed[0].0, folders[0]);
@@ -1288,8 +1353,13 @@ fn something_else_in_place_of_a_package_counts_as_missing() {
     }
     .save(&RealFs, &w.paths)
     .unwrap();
-    let mut p = Prune::new(30, false);
-    prune_swiftpm(&w.ctx(), &[w.paths.local_target().join(TOOL)], &mut p);
+    let mut p = Prune::new(Ages::same(30), false);
+    prune_swiftpm(
+        &w.ctx(),
+        &[w.paths.local_target().join(TOOL)],
+        &mut p,
+        &|_| Ok(None),
+    );
     assert!(p.removed.is_empty(), "{p:?}");
     let now = Some(crate::events::secs(w.sys.now.get()));
     assert_eq!(w.registry().missing_since(&file), now);
@@ -1439,8 +1509,13 @@ fn a_link_made_while_git_removes_the_worktree_is_taken_back() {
         );
         assert_eq!(w.registry().packages, vec![repo.clone()], "{name}");
         // Its folder was made before the link; unrecorded, it goes by age.
-        let mut p = Prune::new(30, false);
-        prune_swiftpm(&w.ctx(), &[w.paths.local_target().join(TOOL)], &mut p);
+        let mut p = Prune::new(Ages::same(30), false);
+        prune_swiftpm(
+            &w.ctx(),
+            &[w.paths.local_target().join(TOOL)],
+            &mut p,
+            &|_| Ok(None),
+        );
         assert!(w.folder(&wt).is_dir(), "{name}: {p:?}");
     }
 }
@@ -1824,4 +1899,45 @@ fn a_link_that_cannot_be_taken_back_reports_both_reasons() {
     );
     assert_eq!(e.exit_code(), 2, "the check's error stays first");
     assert!(fs::symlink_metadata(pkg_build(&package)).is_ok());
+}
+
+/// While a prune waits for the lock, a build may end or a package come back.
+#[test]
+fn prune_looks_again_under_the_lock_at_a_folder_and_its_package() {
+    let w = World::new();
+    let built = w.package("built");
+    let back = w.package("back");
+    for p in [&built, &back] {
+        link_one(&w.ctx(), p).unwrap();
+        let file = w.folder(p).join("debug/a.o");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "x").unwrap();
+    }
+    w.sys
+        .now
+        .set(SystemTime::now() + Duration::from_hours(24 * 40));
+    Registry {
+        packages: vec![built.clone(), back.clone()],
+        ..Default::default()
+    }
+    .save(&RealFs, &w.paths)
+    .unwrap();
+    fs::rename(&back, w.dir.path().join("away")).unwrap();
+    let roots = [w.paths.local_target().join(TOOL)];
+    let mut p = Prune::new(Ages::same(30), false);
+    prune_swiftpm(&w.ctx(), &roots, &mut p, &|folder| {
+        if folder == w.folder(&built) {
+            let now = w.sys.now.get();
+            File::create(folder.join("debug/b.o"))
+                .and_then(|f| f.set_modified(now))
+                .unwrap();
+        } else if folder == w.folder(&back) {
+            fs::rename(w.dir.path().join("away"), &back).unwrap();
+        }
+        Ok(None)
+    });
+    assert!(p.removed.is_empty() && p.complete(), "{p:?}");
+    assert!(w.folder(&built).join("debug/b.o").exists());
+    assert!(w.folder(&back).join("debug/a.o").exists());
+    assert_eq!(w.registry().packages.len(), 2);
 }

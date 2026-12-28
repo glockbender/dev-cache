@@ -154,7 +154,7 @@ pub fn run(args: &[String], prompt: &dyn output::Prompt) -> error::Result<output
         ctx.paths.clone(),
         sys.clone(),
         ctx.exe.clone(),
-        if matches!(cli.command, cli::Command::Agent) {
+        if matches!(cli.command, cli::Command::Agent | cli::Command::Clean) {
             watch::Told::Agent
         } else {
             watch::Told::Terminal {

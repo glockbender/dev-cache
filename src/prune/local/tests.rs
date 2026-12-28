@@ -9,6 +9,31 @@ use crate::state::{Previous, Status, ToolRecord};
 use crate::sys::ProcInfo;
 use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
 
+/// Asks whether to delete what the listed folders hold.
+type Ask<'a> = &'a dyn Fn(&[Size]) -> Result<bool>;
+
+/// The whole of a prune of the local folder: what [`super::super::all`] does
+/// for it.
+fn prune(
+    ctx: &Ctx<'_>,
+    state: &State,
+    probe: &dyn Fn() -> Volume,
+    dry_run: bool,
+    ask: Ask<'_>,
+) -> Result<Cleared> {
+    let on = on_volume(ctx, &probe())?;
+    let mut local = measured(ctx, state, dry_run)?;
+    if local.refused() || dry_run {
+        return Ok(local);
+    }
+    if !ask(&local.sizes)? {
+        local.declined = true;
+        return Ok(local);
+    }
+    let agreed: Vec<&str> = local.sizes.iter().map(|s| s.tool).collect();
+    agreed_to(ctx, state, probe, &on, &agreed)
+}
+
 struct World {
     dir: TempDir,
     sys: FakeSys,
@@ -79,7 +104,7 @@ impl World {
             uuid: "U".into(),
         }
     }
-    fn prune(&self, dry_run: bool, ask: Ask<'_>) -> Result<Local> {
+    fn prune(&self, dry_run: bool, ask: Ask<'_>) -> Result<Cleared> {
         prune(&self.ctx(), &self.state, &|| self.ready(), dry_run, ask)
     }
     /// The last flip's time, in whole seconds rounded up.
@@ -207,7 +232,7 @@ fn lay_out(root: &Path, tree: &[&str]) {
     }
 }
 
-fn outcome(l: &Local) -> String {
+fn outcome(l: &Cleared) -> String {
     l.to_json()
         .get("outcome")
         .and_then(Json::as_str)
@@ -972,4 +997,27 @@ fn a_cancel_during_the_size_walk_reads_no_more_folders_and_deletes_nothing() {
         "{:?}",
         l.lines()
     );
+}
+
+#[test]
+fn a_cancel_during_the_look_for_a_vm_keeps_the_part_not_read_to_its_end() {
+    let w = World::new();
+    // Below what is removed whole, and there only since the survey.
+    let vm = w.paths.local_target().join("go-build/00/unit/vm");
+    let disk = vm.join("disk.img");
+    let to = disk.clone();
+    let hook = move |_: &FakeSys| {
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::write(&to, "x").unwrap();
+    };
+    *w.sys.on_lsof.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(hook)));
+    let fs = Recording::new(|what, path| {
+        if what == "look" && path == vm {
+            w.sys.cancel_from.set(Some(w.sys.cancel_looks.get() + 1));
+        }
+    });
+    let l = locked(&w.ctx_with(&fs), &w.state, &["go-build", "cargo-build"]).unwrap();
+    assert!(w.sys.cancel_from.get().is_some(), "looked into the part");
+    assert!(l.cancelled && l.failed.is_empty(), "{l:?}");
+    assert!(disk.exists());
 }

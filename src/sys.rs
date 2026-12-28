@@ -88,6 +88,10 @@ const AGENT_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// The hidden subcommand that shows a notification (see [`Sys::notify`]).
 pub const NOTIFY_ARG: &str = "__notify";
 
+/// The hidden command the LaunchAgent's run starts for a pass of the daily
+/// cleaning (see [`Sys::start_cleaning`]).
+pub const CLEAN_ARG: &str = "__clean";
+
 /// How long a notification may take to post before it is given up.
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -745,6 +749,19 @@ pub trait Sys {
     /// [`Self::local_clock`], given up after `limit`.
     fn local_clock_within(&self, secs: i64, limit: Duration) -> Option<String>;
 
+    /// Starts a pass of the daily cleaning as a process of its own, which
+    /// outlives this one.
+    ///
+    /// # Errors
+    /// When it cannot be started.
+    fn start_cleaning(&self) -> Result<()>;
+
+    /// Bytes free to this user on the disk `path` is on (`df`).
+    ///
+    /// # Errors
+    /// When `df` fails or prints what cannot be read.
+    fn free_bytes(&self, path: &Path) -> Result<u64>;
+
     /// Shows a macOS notification and does not wait for it.
     ///
     /// # Errors
@@ -1015,6 +1032,21 @@ fn go() -> String {
 
 fn run_ok(program: &str, args: &[&str]) -> Result<String> {
     succeeded(program, args, &run(program, args)?)
+}
+
+/// How long `df` gets: it asks the file system once.
+const DF_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The bytes `df -Pk` calls available: its fourth column, after a device
+/// name that may hold spaces, so counted from the capacity column's `%`.
+fn parse_free(text: &str) -> Option<u64> {
+    let words: Vec<&str> = text.lines().nth(1)?.split_whitespace().collect();
+    let capacity = words.iter().position(|w| {
+        w.strip_suffix('%')
+            .is_some_and(|n| n.parse::<u64>().is_ok())
+    })?;
+    let kib: u64 = words.get(capacity.checked_sub(1)?)?.parse().ok()?;
+    kib.checked_mul(1024)
 }
 
 /// The output of `program`, run with `args`, if it succeeded.
@@ -1879,6 +1911,32 @@ impl Sys for RealSys {
             .map_err(|e| Error::new(format!("cannot post a notification: {e}")))
     }
 
+    fn start_cleaning(&self) -> Result<()> {
+        let exe = std::env::current_exe()
+            .map_err(|e| Error::new(format!("cannot find this program: {e}")))?;
+        // In its own process group: launchd ends a job's group with it.
+        Command::new(exe)
+            .arg(CLEAN_ARG)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map(drop)
+            .map_err(|e| Error::new(format!("cannot start: {e}")))
+    }
+
+    fn free_bytes(&self, path: &Path) -> Result<u64> {
+        let args = ["-Pk", path_arg(path)?];
+        let out = run_within(Path::new("/bin/df"), &args, DF_TIMEOUT)?;
+        parse_free(&succeeded("df", &args, &out)?).ok_or_else(|| {
+            Error::new(format!(
+                "df did not tell what is free on {}",
+                path.display()
+            ))
+        })
+    }
+
     fn test_pause(&self, point: &str) {
         let Some(sandbox) = &self.sandbox else {
             return;
@@ -2151,6 +2209,21 @@ impl Sys for RealSys {
 mod tests {
     use super::*;
     use crate::testutil::TempDir;
+
+    #[test]
+    fn free_space_is_read_whatever_the_names() {
+        let head = "Filesystem 1024-blocks Used Available Capacity  Mounted on\n";
+        let line = "/dev/disk5s1 1000 600 400 60%    /Volumes/dev cache\n";
+        assert_eq!(parse_free(&format!("{head}{line}")), Some(400 * 1024));
+        assert_eq!(parse_free(head), None);
+        assert_eq!(parse_free(&format!("{head}garbage\n")), None);
+        assert!(RealSys::default().free_bytes(Path::new("/")).unwrap() > 0);
+        assert!(
+            RealSys::default()
+                .free_bytes(Path::new("/no/such"))
+                .is_err()
+        );
+    }
 
     #[test]
     fn parses_diskutil_info() {

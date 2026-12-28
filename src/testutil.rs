@@ -343,6 +343,8 @@ pub struct FakeSys {
     pub lsof_runs: Cell<usize>,
     /// Runs once, during `verify_volume`.
     pub on_verify: RefCell<Option<OnSleep>>,
+    /// Runs at the next `lsof`.
+    pub on_lsof: RefCell<Option<OnSleep>>,
     /// Result of `verify_volume`.
     pub verify_error: RefCell<Option<String>>,
     /// Result of `unmount_volume`.
@@ -408,6 +410,10 @@ pub struct FakeSys {
     /// A cancel comes during the first listing of holders after the pause
     /// before the unmount: 1 asks for it, 2 arms it.
     pub cancel_in_last_listing: Cell<u8>,
+    /// Passes of the daily cleaning started.
+    pub cleanings: Cell<usize>,
+    /// What `free_bytes` answers; `None`: `df` fails.
+    pub free: Cell<Option<u64>>,
     /// This process's id.
     pub own_pid: Cell<u32>,
     /// This process's arguments.
@@ -535,6 +541,7 @@ impl FakeSys {
             procs_start_after: Cell::new(0),
             procs_error: RefCell::default(),
             on_verify: RefCell::default(),
+            on_lsof: RefCell::default(),
             verify_error: RefCell::default(),
             unmount_error: RefCell::default(),
             unmounted: RefCell::default(),
@@ -604,6 +611,8 @@ impl FakeSys {
             reused_before_unmount: RefCell::default(),
             cancel_in_last_listing: Cell::new(0),
             open_before_unmount: RefCell::default(),
+            cleanings: Cell::new(0),
+            free: Cell::new(Some(500 << 30)),
         }
     }
 
@@ -840,6 +849,10 @@ impl Sys for FakeSys {
         written: &[&Path],
     ) -> Result<Vec<Proc>> {
         self.lsof_runs.set(self.lsof_runs.get() + 1);
+        let hook = self.on_lsof.borrow_mut().take();
+        if let Some(OnSleep(hook)) = hook {
+            hook(self);
+        }
         if let Some(e) = self.open_error.borrow().clone() {
             return Err(Error::new(e));
         }
@@ -1122,6 +1135,13 @@ impl Sys for FakeSys {
             return true;
         }
         self.cancel.borrow().as_ref().is_some_and(CancelMark::seen)
+    }
+    fn start_cleaning(&self) -> Result<()> {
+        self.cleanings.set(self.cleanings.get() + 1);
+        Ok(())
+    }
+    fn free_bytes(&self, _path: &Path) -> Result<u64> {
+        self.free.get().ok_or_else(|| Error::new("df failed"))
     }
     fn notify(&self, title: &str, text: &str) -> Result<()> {
         self.notifications

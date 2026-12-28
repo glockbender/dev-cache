@@ -452,12 +452,12 @@ pub(super) fn survey(ctx: &Ctx<'_>, local: &mut Cleared) -> Result<()> {
 /// counts as nothing, and so does what a cancel leaves unread. A VM's disk
 /// image on the way is put into `vm`.
 fn allocated(ctx: &Ctx<'_>, path: &Path, vm: &mut Option<PathBuf>) -> u64 {
+    if super::is_vm_disk(path) {
+        *vm = Some(path.to_path_buf());
+    }
     let Ok(meta) = ctx.fs.symlink_metadata(path) else {
         return 0;
     };
-    if super::is_vm_disk(ctx, path) {
-        *vm = Some(path.to_path_buf());
-    }
     let mut bytes = meta.blocks().saturating_mul(512);
     // Cancelled, no folder more is read: the count is cut short.
     if meta.is_dir()
@@ -608,6 +608,12 @@ fn empty(
         failed.push((dir.to_path_buf(), e.to_string()));
         return;
     }
+    // Moved there since the survey, minutes ago maybe, as may be one in a
+    // unit below.
+    if let Some(disk) = entries.iter().find(|e| super::is_vm_disk(e)) {
+        failed.push((dir.to_path_buf(), super::vm_kept(dir, disk)));
+        return;
+    }
     for entry in entries {
         // Before each unit: what was deleted stays deleted.
         if ctx.sys.cancelled() {
@@ -631,6 +637,12 @@ fn empty(
             }
             step(ctx, &chain, || ctx.fs.remove_dir(&entry))
         } else {
+            let mut vm = None;
+            allocated(ctx, &entry, &mut vm);
+            if let Some(disk) = vm {
+                failed.push((entry.clone(), super::vm_kept(&entry, &disk)));
+                continue;
+            }
             step(ctx, &chain, || match ctx.fs.symlink_metadata(&entry) {
                 Ok(m) if m.is_dir() => ctx.fs.remove_dir_all(&entry),
                 Ok(_) => ctx.fs.remove_file(&entry),

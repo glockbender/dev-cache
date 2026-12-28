@@ -29,13 +29,14 @@ const TABLE: [&str; 2] = ["shell_environment_policy", "set"];
 /// `$TMPDIR`: a value is taken as it stands, no variable in it is replaced.
 const LINE: &str = "GOTMPDIR = \"/tmp\" # dev-cache: its sandbox cannot write to go-tmp";
 
+/// The table's header where it was missing. Its comment tells it, too.
+const HEADER: &str = "[shell_environment_policy.set] # added by dev-cache";
+
 /// What dev-cache added to Codex's settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Added {
     /// The settings file, links not followed.
     pub file: PathBuf,
-    /// Whether the table's header was added too.
-    pub table: bool,
     /// Whether the file did not exist.
     pub created: bool,
 }
@@ -46,7 +47,6 @@ impl Added {
     pub fn to_json(&self) -> Json {
         Json::obj([
             ("file", Json::str(self.file.to_string_lossy().into_owned())),
-            ("table", Json::Bool(self.table)),
             ("created", Json::Bool(self.created)),
         ])
     }
@@ -56,7 +56,6 @@ impl Added {
     pub fn from_json(json: &Json) -> Option<Self> {
         Some(Self {
             file: PathBuf::from(json.get("file")?.as_str()?),
-            table: json.get("table")?.as_bool()?,
             created: json.get("created")?.as_bool()?,
         })
     }
@@ -95,8 +94,8 @@ impl Setting {
                 file.display()
             ),
             Self::Unclear(file, why) => format!(
-                "Codex: {} was left as it is ({why}); Go in its sandbox needs `{VAR} = \"/tmp\"` \
-                 under `[{}]` there",
+                "Codex: {} was left as it is ({why}); every `go build` in its sandbox \
+                 fails until `{VAR} = \"/tmp\"` is under `[{}]` there",
                 file.display(),
                 TABLE.join(".")
             ),
@@ -142,7 +141,10 @@ fn add(ctx: &Ctx<'_>, state: &mut State) -> Vec<String> {
         && state.codex.is_none()
     {
         // Left by an uninstall that could not write the file.
-        state.codex = adopted(ctx, file);
+        state.codex = Some(Added {
+            file: file.clone(),
+            created: false,
+        });
         if let Err(e) = ctx.save(state) {
             return vec![e.message().to_owned()];
         }
@@ -151,13 +153,12 @@ fn add(ctx: &Ctx<'_>, state: &mut State) -> Vec<String> {
         let tell = matches!(now, Setting::Theirs(_) | Setting::Unclear(..));
         return now.describe().filter(|_| tell).into_iter().collect();
     };
-    let changed = change(ctx, file, |text, exists| {
-        let (text, table) = with_line(text)?;
+    let changed = change(ctx, file, false, |text, exists| {
+        let text = with_line(text)?;
         // Before the file changes, so that an interruption leaves a record
         // of a line that may not be there, not a line without a record.
         state.codex = Some(Added {
             file: file.clone(),
-            table,
             created: !exists,
         });
         ctx.save(state).map_err(|e| e.message().to_owned())?;
@@ -175,33 +176,17 @@ fn add(ctx: &Ctx<'_>, state: &mut State) -> Vec<String> {
     }]
 }
 
-/// The record for a line of dev-cache's that has none.
-fn adopted(ctx: &Ctx<'_>, file: &Path) -> Option<Added> {
-    let (_, text, _) = read(ctx, file).ok()??;
-    let Ok(Found::Var { alone, .. }) = find(&text) else {
-        return None;
-    };
-    Some(Added {
-        file: file.to_path_buf(),
-        table: alone,
-        created: false,
-    })
-}
-
 fn remove(ctx: &Ctx<'_>, state: &mut State) -> Result<Vec<String>> {
     let Some(added) = state.codex.clone() else {
         return Ok(Vec::new());
     };
     let file = added.file.display();
-    let changed = change(ctx, &added.file, |text, _| without_line(text, added.table));
+    let changed = change(ctx, &added.file, added.created, |text, _| {
+        without_line(text)
+    });
     let line = match changed {
-        Ok(Some((real, text))) => {
-            if added.created && text.trim().is_empty() {
-                let _ = ctx.fs.remove_file(&real);
-            }
-            format!("Codex: removed {VAR} from {file}; restart open Codex sessions")
-        }
-        Ok(None) => format!("Codex: {file} no longer has the line dev-cache added; left as it is"),
+        Ok(true) => format!("Codex: removed {VAR} from {file}; restart open Codex sessions"),
+        Ok(false) => format!("Codex: {file} no longer has the line dev-cache added; left as it is"),
         // The record stays, so that repeating it finishes. An uninstall
         // drops it all the same: the line harms no build.
         Err(why) => {
@@ -227,11 +212,11 @@ fn file(ctx: &Ctx<'_>, state: Option<&State>) -> PathBuf {
 /// The real file behind `file`, its text, and whether it exists; `None`
 /// when there is no Codex: its folder is missing.
 fn read(ctx: &Ctx<'_>, file: &Path) -> Result<Option<(PathBuf, String, bool)>> {
-    if !file
-        .parent()
-        .is_some_and(|dir| ctx.fs.metadata(dir).is_ok_and(|m| m.is_dir()))
-    {
-        return Ok(None);
+    let dir = file.parent().unwrap_or(file);
+    match ctx.fs.metadata(dir) {
+        Ok(m) if m.is_dir() => {}
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(Error::io("read", dir, &e)),
+        _ => return Ok(None),
     }
     let real = match ctx.fs.symlink_metadata(file) {
         // A write beside the link would replace it.
@@ -240,6 +225,9 @@ fn read(ctx: &Ctx<'_>, file: &Path) -> Result<Option<(PathBuf, String, bool)>> {
         }
         _ => file.to_path_buf(),
     };
+    if !ctx.paths.may_change(&real) {
+        return Err(Error::new("a test copy changes nothing outside its HOME"));
+    }
     match ctx.fs.read_to_string(&real) {
         Ok(text) => Ok(Some((real, text, true))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Some((real, String::new(), false))),
@@ -247,35 +235,40 @@ fn read(ctx: &Ctx<'_>, file: &Path) -> Result<Option<(PathBuf, String, bool)>> {
     }
 }
 
-/// Writes what `edit` makes of the text; `None` from it writes nothing.
-/// Returns the real file and its new text.
+/// Writes what `edit` makes of the text; `None` from it writes nothing. With
+/// `ours`, dev-cache made the file: it goes when nothing is left in it.
+/// Returns whether it changed.
 ///
 /// Codex writes this file as well, so it is read again right before the
 /// write, and edited anew when it changed.
 fn change(
     ctx: &Ctx<'_>,
     file: &Path,
+    ours: bool,
     mut edit: impl FnMut(&str, bool) -> std::result::Result<Option<String>, String>,
-) -> std::result::Result<Option<(PathBuf, String)>, String> {
+) -> std::result::Result<bool, String> {
     let get = || read(ctx, file).map_err(|e| e.message().to_owned());
     let mut before = get()?;
     for _ in 0..5 {
         let Some((real, text, exists)) = &before else {
-            return Ok(None);
+            return Ok(false);
         };
         let Some(new) = edit(text, *exists)? else {
-            return Ok(None);
+            return Ok(false);
         };
         let now = get()?;
         if now != before {
             before = now;
             continue;
         }
-        ctx.fs
-            .write_atomic(real, new.as_bytes())
-            .map_err(|e| Error::io("write", real, &e).message().to_owned())?;
-        ctx.log(&format!("updated {}", real.display()));
-        return Ok(Some((real.clone(), new)));
+        let (done, what) = if ours && new.trim().is_empty() {
+            (ctx.fs.remove_file(real), "remove")
+        } else {
+            (ctx.fs.write_atomic(real, new.as_bytes()), "write")
+        };
+        done.map_err(|e| Error::io(what, real, &e).message().to_owned())?;
+        ctx.log(&format!("{what} {}: {VAR} for Codex", real.display()));
+        return Ok(true);
     }
     Err("another program keeps changing it".to_owned())
 }
@@ -288,10 +281,8 @@ enum Found {
         start: usize,
         end: usize,
         ours: bool,
-        /// The header of its table.
-        header: usize,
-        /// Whether nothing else but blank lines is in its table.
-        alone: bool,
+        /// Where its table starts, when that is all dev-cache's.
+        table: Option<usize>,
     },
     /// Its table without it; `end` is that of the header's line.
     Table { end: usize },
@@ -306,6 +297,7 @@ enum Found {
 /// table in another form than under its own header.
 fn find(text: &str) -> std::result::Result<Found, String> {
     let all = statements(text)?;
+    let is_line = |s: &Statement, line| text[s.start..s.end].trim_end_matches(['\r', '\n']) == line;
     let mut table: Vec<String> = Vec::new();
     let mut found = Found::Nothing;
     // The table's header, and whether a setting came after it.
@@ -339,9 +331,8 @@ fn find(text: &str) -> std::result::Result<Found, String> {
                     return Ok(Found::Var {
                         start: s.start,
                         end: s.end,
-                        ours: text[s.start..s.end].trim() == LINE,
-                        header: header.start,
-                        alone,
+                        ours: is_line(s, LINE),
+                        table: (alone && is_line(header, HEADER)).then_some(header.start),
                     });
                 }
                 under = Some((header, true));
@@ -362,8 +353,8 @@ fn find(text: &str) -> std::result::Result<Found, String> {
     Ok(found)
 }
 
-/// `text` with [`LINE`], and whether the table's header was added for it.
-fn with_line(text: &str) -> std::result::Result<(String, bool), String> {
+/// `text` with [`LINE`], under a [`HEADER`] where the table is missing.
+fn with_line(text: &str) -> std::result::Result<String, String> {
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let (at, table) = match find(text)? {
         Found::Table { end } => (end, false),
@@ -379,9 +370,7 @@ fn with_line(text: &str) -> std::result::Result<(String, bool), String> {
         if !out.is_empty() {
             out.push_str(newline);
         }
-        out.push('[');
-        out.push_str(&TABLE.join("."));
-        out.push(']');
+        out.push_str(HEADER);
         out.push_str(newline);
     }
     out.push_str(LINE);
@@ -389,27 +378,25 @@ fn with_line(text: &str) -> std::result::Result<(String, bool), String> {
     out.push_str(after);
     // What Codex would make of it: exactly one such line, in its table.
     match find(&out) {
-        Ok(Found::Var { ours: true, .. }) => Ok((out, table)),
+        Ok(Found::Var { ours: true, .. }) => Ok(out),
         _ => Err("the line could not be placed".to_owned()),
     }
 }
 
-/// `text` without [`LINE`], and without the header added for it (`table`)
-/// when nothing else is under it; `None` when the line is not there as it
-/// was added.
-fn without_line(text: &str, table: bool) -> std::result::Result<Option<String>, String> {
+/// `text` without [`LINE`], and without [`HEADER`] when nothing else is
+/// under it; `None` when the line is not there as it was added.
+fn without_line(text: &str) -> std::result::Result<Option<String>, String> {
     let Found::Var {
         start,
         end,
         ours: true,
-        header,
-        alone,
+        table,
     } = find(text)?
     else {
         return Ok(None);
     };
     let mut before = &text[..start];
-    if table && alone {
+    if let Some(header) = table {
         before = &text[..header];
         // The blank line added above the header.
         for blank in ["\r\n", "\n"] {

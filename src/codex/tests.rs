@@ -8,7 +8,8 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::rc::Rc;
 
-const HEADER: &str = "[shell_environment_policy.set]\n";
+/// The table as a person writes it.
+const THEIRS: &str = "[shell_environment_policy.set]\n";
 
 struct World {
     _dir: TempDir,
@@ -93,7 +94,7 @@ fn the_line_goes_into_the_settings_and_out_again() {
     let said = w.init();
     assert_eq!(said.len(), 1);
     assert!(said[0].contains("restart open Codex sessions"), "{said:?}");
-    assert_eq!(w.text().unwrap(), format!("{own}\n{HEADER}{LINE}\n"));
+    assert_eq!(w.text().unwrap(), format!("{own}\n{HEADER}\n{LINE}\n"));
     let mode = fs::metadata(w.config()).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
     assert_eq!(setting(&w.ctx(&RealFs), None), Setting::Ours(w.config()));
@@ -114,7 +115,7 @@ fn the_line_goes_into_the_settings_and_out_again() {
 fn a_file_dev_cache_made_goes_away_with_its_line() {
     let w = World::new(None);
     w.init();
-    assert_eq!(w.text().unwrap(), format!("{HEADER}{LINE}\n"));
+    assert_eq!(w.text().unwrap(), format!("{HEADER}\n{LINE}\n"));
     let done = ops::uninstall(&w.ctx(&RealFs)).unwrap();
     assert_eq!(done.sandbox.len(), 1);
     assert_eq!(w.text(), None);
@@ -159,14 +160,30 @@ fn what_a_person_changed_since_stays() {
     w.disable();
     assert_eq!(
         w.text().unwrap(),
-        format!("a = 1\n\n{HEADER}MINE = \"1\"\n")
+        format!("a = 1\n\n{HEADER}\nMINE = \"1\"\n")
     );
 
-    // The line itself changed: it is theirs now.
+    // A comment of theirs at the header stays, and the header with it.
     let w = World::new(None);
     w.init();
-    let theirs = format!("{HEADER}GOTMPDIR = \"/elsewhere\"\n");
-    fs::write(w.config(), &theirs).unwrap();
+    let kept = format!("{HEADER}, keep\n");
+    fs::write(w.config(), format!("{kept}{LINE}\n")).unwrap();
+    w.disable();
+    assert_eq!(w.text().unwrap(), kept);
+
+    // The line itself changed: it is theirs now.
+    for theirs in [
+        format!("{THEIRS}GOTMPDIR = \"/elsewhere\"\n"),
+        format!("{HEADER}\n  {LINE}\n"),
+    ] {
+        changed_line(&theirs);
+    }
+}
+
+fn changed_line(theirs: &str) {
+    let w = World::new(None);
+    w.init();
+    fs::write(w.config(), theirs).unwrap();
     assert!(w.disable()[0].contains("no longer has the line"));
     assert_eq!(w.text().unwrap(), theirs);
     assert_eq!(w.state().codex, None);
@@ -209,7 +226,7 @@ fn a_file_it_cannot_place_the_line_in_stays_as_it_is() {
         let w = World::new(Some(bad));
         let said = w.init();
         assert!(said[0].contains("was left as it is"), "{bad}: {said:?}");
-        assert!(said[0].contains("needs `GOTMPDIR = \"/tmp\"`"));
+        assert!(said[0].contains("fails until `GOTMPDIR = \"/tmp\"` is under"));
         assert_eq!(w.text().unwrap(), bad);
         assert_eq!(w.state().codex, None, "{bad}");
         assert!(w.doctor(false)[0].starts_with("Warn: Codex"));
@@ -236,18 +253,18 @@ fn a_change_by_codex_meanwhile_is_kept() {
     let w = World::new(Some("a = 1\n"));
     let ctx = w.ctx(&RealFs);
     let mut calls = 0;
-    let made = change(&ctx, &w.config(), |text, _| {
+    let made = change(&ctx, &w.config(), false, |text, _| {
         calls += 1;
         if calls == 1 {
             fs::write(w.config(), "a = 2\n").unwrap();
         }
-        with_line(text).map(|(t, _)| Some(t))
+        with_line(text).map(Some)
     });
-    assert!(made.unwrap().is_some());
+    assert!(made.unwrap());
     assert_eq!(calls, 2);
     assert!(w.text().unwrap().starts_with("a = 2\n"));
 
-    let busy = change(&ctx, &w.config(), |text, _| {
+    let busy = change(&ctx, &w.config(), false, |text, _| {
         fs::write(w.config(), format!("{text}#\n")).unwrap();
         Ok(Some(String::new()))
     });
@@ -280,6 +297,64 @@ fn an_interruption_at_any_step_can_be_repeated() {
             return;
         }
     }
+}
+
+/// Codex wrote its first settings while the line was taken out.
+#[test]
+fn a_file_dev_cache_made_stays_once_codex_writes_to_it() {
+    let w = World::new(None);
+    w.init();
+    let mut calls = 0;
+    let done = change(&w.ctx(&RealFs), &w.config(), true, |text, _| {
+        calls += 1;
+        if calls == 1 {
+            fs::write(w.config(), format!("model = \"x\"\n{text}")).unwrap();
+        }
+        without_line(text)
+    });
+    assert!(done.unwrap());
+    assert_eq!(w.text().unwrap(), "model = \"x\"\n");
+}
+
+#[test]
+fn a_folder_that_cannot_be_read_keeps_the_record() {
+    let w = World::new(None);
+    w.init();
+    let above = w.paths.home().join("closed");
+    fs::create_dir(&above).unwrap();
+    let mut state = w.state();
+    state.codex = Some(Added {
+        file: above.join(".codex/config.toml"),
+        created: false,
+    });
+    w.ctx(&RealFs).save(&state).unwrap();
+    fs::set_permissions(&above, fs::Permissions::from_mode(0o000)).unwrap();
+    let said = w.disable();
+    fs::set_permissions(&above, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(said[0].contains("by hand"), "{said:?}");
+    assert!(w.state().codex.is_some());
+}
+
+#[test]
+fn a_test_copy_changes_no_file_outside_its_home() {
+    let w = World::new(None);
+    let outside = w.paths.volumes_dir().join("config.toml");
+    fs::write(&outside, "a = 1\n").unwrap();
+    symlink(&outside, w.config()).unwrap();
+    let home = w.paths.home().to_str().unwrap().to_owned();
+    let mut ctx = w.ctx(&RealFs);
+    ctx.paths = Paths::from_env(|key| match key {
+        "HOME" => Some(home.clone()),
+        "DEV_CACHE_SANDBOX" => Some("/s".into()),
+        _ => None,
+    })
+    .unwrap();
+    let Setting::Unclear(_, why) = setting(&ctx, None) else {
+        panic!("it was read");
+    };
+    assert!(why.contains("test copy"));
+    fs::remove_file(w.config()).unwrap();
+    assert_eq!(setting(&ctx, None), Setting::Missing(w.config()));
 }
 
 #[test]
@@ -347,13 +422,73 @@ fn codex_home_is_used_except_in_a_test_copy() {
 #[test]
 fn strings_brackets_and_comments_hide_no_table() {
     let text = "a = \"\"\"\n[shell_environment_policy.set]\n\\\"\"\"\"\"\nb = '''\n[x\n'''\nc = [ # ]\n  \"]\", { d = '#' },\n]\ne = \"\\\"[\" # [shell_environment_policy.set]\r\n  [shell_environment_policy.set] # here\r\nA = 1\r\n";
-    let (with, table) = with_line(text).unwrap();
-    assert!(!table);
+    let with = with_line(text).unwrap();
+    assert!(!with.contains(HEADER));
     assert_eq!(
         with,
         text.replace("# here\r\n", &format!("# here\r\n{LINE}\r\n"))
     );
-    assert_eq!(without_line(&with, false).unwrap().unwrap(), text);
+    assert_eq!(without_line(&with).unwrap().unwrap(), text);
+}
+
+/// Each text with the line, read by a real TOML parser: only the one key
+/// differs. Python has one from 3.11 on; an older one cannot judge.
+#[test]
+fn a_toml_parser_sees_only_the_one_key_added() {
+    const JUDGE: &str = r#"
+import sys
+try:
+    import tomllib
+except ImportError:
+    sys.exit(3)
+for i in range(int(sys.argv[2])):
+    before, after = (
+        tomllib.loads(open(f"{sys.argv[1]}/{i}.{when}", newline="").read())
+        for when in ("before", "after")
+    )
+    policy = after["shell_environment_policy"]
+    assert policy["set"].pop("GOTMPDIR") == "/tmp", i
+    # Tables that only hold it came with it.
+    was = before.setdefault("shell_environment_policy", {})
+    was.setdefault("set", {})
+    assert before == after, i
+"#;
+    let dir = TempDir::new();
+    let texts = [
+        "",
+        "a = 1",
+        "# only a comment",
+        "a = 1\r\n[b]\r\nc = \"\"\"\r\n[shell_environment_policy.set]\r\n\"\"\"\r\n",
+        "a = '''\n[shell_environment_policy.set]\nGOTMPDIR = \"no\"\n'''",
+        "[shell_environment_policy.set] # why\nA = \"1\"\n\n[z]\nGOTMPDIR = \"no\"\n",
+        "[shell_environment_policy.set]# close by",
+        "[shell_environment_policy]\r\ninherit = \"core\"\r\nexclude = [\r\n \"[x]\", # ]\r\n]\r\n",
+        "[ 'shell_environment_policy' . set ]\n\n# theirs\nB = 'x'\n",
+        "[shell_environment_policy.set]\n[shell_environment_policy]\ninherit = \"all\"\n",
+        "[projects.\"/a.b\"]\nt = { a = [1, 2], b = \"}\\\"\" }\nd = 1979-05-27T07:32:00Z\n",
+        "[[u]]\n[[u]]\nq = \"\"\"\"two\"\"\"\"\"\n",
+    ];
+    for (i, text) in texts.iter().enumerate() {
+        let with = with_line(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        fs::write(dir.path().join(format!("{i}.before")), text).unwrap();
+        fs::write(dir.path().join(format!("{i}.after")), with).unwrap();
+    }
+    let judged = std::process::Command::new("python3")
+        .args(["-c", JUDGE])
+        .arg(dir.path())
+        .arg(texts.len().to_string())
+        .output();
+    match judged {
+        Ok(out) if out.status.code() == Some(3) => {
+            eprintln!("not judged: this python3 has no tomllib");
+        }
+        Ok(out) => assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        Err(e) => eprintln!("not judged: no python3: {e}"),
+    }
 }
 
 proptest! {
@@ -368,11 +503,11 @@ proptest! {
     ) {
         let mut pieces = pieces;
         if let Some(at) = ours {
-            pieces.insert(at.min(pieces.len()), HEADER);
+            pieces.insert(at.min(pieces.len()), THEIRS);
         }
         let text = pieces.concat();
-        let (with, table) = with_line(&text).unwrap();
-        prop_assert_eq!(table, ours.is_none());
-        prop_assert_eq!(without_line(&with, table).unwrap(), Some(text));
+        let with = with_line(&text).unwrap();
+        prop_assert_eq!(with.contains(HEADER), ours.is_none());
+        prop_assert_eq!(without_line(&with).unwrap(), Some(text));
     }
 }

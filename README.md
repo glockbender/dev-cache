@@ -235,8 +235,10 @@ The sandbox of a coding agent may let commands write only to the project,
 
 A sandbox that cannot write to Go's build cache still fails some commands, with
 or without dev-cache: those that need an entry the cache does not have yet, such
-as a first `go vet` or `go test -race`. Run such a command once outside the
-sandbox, or allow it when the agent asks.
+as a first `go vet` or `go test -race`. Give such a command a cache of its own,
+`env GOCACHE=/tmp/codex-go-cache go vet ./...`, or allow it outside the sandbox
+when the agent asks. dev-cache does not set this: a second cache for every
+session would take gigabytes of the internal disk.
 
 - When `~/dev-cache` moves onto the disk, running tests and programs finish
   where they started. A Go command that is still compiling then may fail once,

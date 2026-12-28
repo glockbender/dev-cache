@@ -279,6 +279,19 @@ fn s<'a>(j: &'a Json, path: &[&str]) -> &'a str {
         .unwrap()
 }
 
+/// The files called `name` under `dir`.
+fn find_named(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap().flatten() {
+        if entry.file_type().unwrap().is_dir() {
+            found.extend(find_named(&entry.path(), name));
+        } else if entry.file_name() == name {
+            found.push(entry.path());
+        }
+    }
+    found
+}
+
 fn files_under(dir: &Path) -> usize {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
@@ -1489,9 +1502,30 @@ fn cargo_builds_into_the_volume_through_zshenv() {
     let listed = dry.get("removed").unwrap().to_pretty();
     assert!(listed.contains("dev-cache/cargo-build/"), "{listed}");
     assert!(files_under(&on_volume) > 3);
+    // Built a moment ago: not stale. A build that holds its lock keeps it
+    // whatever its age.
+    w.ok(&["prune"]);
+    assert!(files_under(&on_volume) > 3);
+    let locks = find_named(&on_volume, ".cargo-build-lock");
+    assert!(!locks.is_empty(), "Cargo keeps its lock elsewhere now");
+    let held = fs::File::open(&locks[0]).unwrap();
+    held.lock().unwrap();
+    let kept = w.ok(&["prune", "--older-than", "0"]);
+    let by = kept.get("in_use").unwrap().to_pretty();
+    assert!(by.contains("a Cargo build runs in it"), "{by}");
+    assert!(files_under(&on_volume) > 3);
+    drop(held);
     w.ok(&["prune", "--older-than", "0"]);
     assert_eq!(files_under(&on_volume), 0);
     assert!(fs::read_dir(&on_volume).unwrap().next().is_none());
+
+    // prune --all empties the disk in use once nothing uses it.
+    let folder = on_volume.join("ab/00000000000001");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("f"), "x").unwrap();
+    let all = w.ok(&["prune", "--external", "--all", "--yes"]);
+    assert_eq!(files_under(&on_volume), 0, "{}", all.to_pretty());
+    assert!(on_volume.is_dir());
 }
 
 #[test]

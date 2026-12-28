@@ -730,35 +730,31 @@ enum Removal {
     Unknown(String),
 }
 
-/// What uses the Cargo folder `folder`: its locks, held, when nothing does.
-fn unused(ctx: &Ctx<'_>, folder: &Path) -> Result<std::result::Result<Vec<File>, Removal>> {
+/// The processes that use the Cargo folder `folder`, if any do: programs
+/// started from it, and any build when it has no lock (`locked`) to tell.
+fn cargo_used(ctx: &Ctx<'_>, folder: &Path, locked: bool) -> Option<Removal> {
     let unknown = |e: &Error| {
-        Removal::Unknown(format!(
+        Some(Removal::Unknown(format!(
             "cannot tell whether builds run ({}); prune again",
             e.message()
-        ))
+        )))
     };
-    let locks = match cargo_locks(ctx, folder)? {
-        Ok(locks) => locks,
-        Err(by) => return Ok(Err(Removal::InUse(by))),
-    };
-    if locks.is_empty() {
+    if !locked {
         match ctx.sys.processes_named(&cargo_writers()) {
             Ok(busy) if busy.is_empty() => {}
             Ok(busy) => {
-                return Ok(Err(Removal::InUse(format!(
+                return Some(Removal::InUse(format!(
                     "it has no lock to tell whether the builds that run use it ({})",
                     names(&busy)
-                ))));
+                )));
             }
-            Err(e) => return Ok(Err(unknown(&e))),
+            Err(e) => return unknown(&e),
         }
     }
-    Ok(match running_from(ctx, folder) {
-        Ok(None) => Ok(locks),
-        Ok(Some(by)) => Err(Removal::InUse(by)),
-        Err(e) => Err(unknown(&e)),
-    })
+    match running_from(ctx, folder) {
+        Ok(by) => by.map(Removal::InUse),
+        Err(e) => unknown(&e),
+    }
 }
 
 /// Renames the Cargo folder `folder` of `root` out of the way if nothing uses
@@ -768,13 +764,13 @@ fn unused(ctx: &Ctx<'_>, folder: &Path) -> Result<std::result::Result<Vec<File>,
 /// lock not held here, but makes its folder first: looked for once more at the
 /// end, since the walk through a large folder takes seconds.
 fn set_aside(ctx: &Ctx<'_>, root: &Path, folder: &Path, newest: SystemTime) -> Result<Removal> {
-    let locks = match unused(ctx, folder)? {
+    let locks = match cargo_locks(ctx, folder)? {
         Ok(locks) => locks,
-        Err(kept) => return Ok(kept),
+        Err(by) => return Ok(Removal::InUse(by)),
     };
     match measure(ctx, folder, ctx.sys.now())? {
         None => return Ok(Removal::Vanished),
-        Some((now, _)) if now > newest => return Ok(Removal::Young),
+        Some(now) if now.newest > newest => return Ok(Removal::Young),
         Some(_) => {}
     }
     for dir in std::iter::once(folder.to_path_buf()).chain(dirs(ctx, folder)?) {
@@ -785,6 +781,10 @@ fn set_aside(ctx: &Ctx<'_>, root: &Path, folder: &Path, newest: SystemTime) -> R
         if made {
             return Ok(Removal::Young);
         }
+    }
+    // After the walk: a program needs no lock to start from the folder.
+    if let Some(kept) = cargo_used(ctx, folder, !locks.is_empty()) {
+        return Ok(kept);
     }
     let aside = root.join(format!("{ASIDE}{}", tail(folder, 2).replace('/', "")));
     match ctx.fs.rename(folder, &aside) {
@@ -811,6 +811,11 @@ fn discard(ctx: &Ctx<'_>, path: &Path, go_on: &dyn Fn() -> bool) -> Result<bool>
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
         Err(e) => return Err(Error::io("read", path, &e)),
     };
+    // Moved there since the folder was measured, or into a leftover: its
+    // folder stays whole.
+    if let Some(disk) = entries.iter().find(|e| is_vm_disk(ctx, e)) {
+        return Err(Error::new(vm_kept(path, disk)));
+    }
     for entry in entries {
         if !go_on() {
             return Ok(false);
@@ -992,7 +997,7 @@ fn prune_group(
             return;
         }
         let now = ctx.sys.now();
-        let (newest, bytes) = match measure(ctx, &folder, now) {
+        let Walked { newest, bytes, vm } = match measure(ctx, &folder, now) {
             Ok(Some(m)) => m,
             Ok(None) => continue,
             Err(e) => {
@@ -1005,11 +1010,16 @@ fn prune_group(
             prune.kept += 1;
             continue;
         }
+        if let Some(disk) = vm {
+            prune.skipped.push(vm_kept(&folder, &disk));
+            continue;
+        }
         let ended = if prune.dry_run {
             // The locks are let go at once: a build starts as it would.
-            unused(ctx, &folder).map(|u| match u {
-                Ok(locks) => Removal::Aside(folder.clone(), locks),
-                Err(kept) => kept,
+            cargo_locks(ctx, &folder).map(|found| match found {
+                Ok(locks) => cargo_used(ctx, &folder, !locks.is_empty())
+                    .unwrap_or_else(|| Removal::Aside(folder.clone(), locks)),
+                Err(by) => Removal::InUse(by),
             })
         } else {
             match enter(&folder) {
@@ -1217,8 +1227,8 @@ fn settle_expired(
         }) {
             let folder = root.join(&name);
             match measure(ctx, &folder, now) {
-                Ok(None | Some((_, 0))) => {}
-                Ok(Some((newest, _))) => {
+                Ok(None | Some(Walked { bytes: 0, .. })) => {}
+                Ok(Some(Walked { newest, .. })) => {
                     idle &= now.duration_since(newest).unwrap_or(Duration::ZERO)
                         >= ages.limit(Disk::of(ctx, root));
                 }
@@ -1438,7 +1448,7 @@ fn set_package_aside(
         });
     match measure(ctx, folder, ctx.sys.now())? {
         None => return Ok(Removal::Vanished),
-        Some((now, _)) if !same || now > newest => return Ok(Removal::Young),
+        Some(now) if !same || now.newest > newest => return Ok(Removal::Young),
         Some(_) => {}
     }
     // Last: a build may have started while the folder was measured.
@@ -1473,7 +1483,7 @@ fn swiftpm_folder(
         return Some(false);
     }
     let now = ctx.sys.now();
-    let (newest, bytes) = match measure(ctx, &folder, now) {
+    let Walked { newest, bytes, vm } = match measure(ctx, &folder, now) {
         Ok(Some(m)) => m,
         Ok(None) => return Some(verdict == Some(Verdict::Gone)),
         Err(e) => {
@@ -1487,6 +1497,10 @@ fn swiftpm_folder(
     // frees nothing, and would only be made again.
     if !gone && (idle < limit || (verdict.is_some() && bytes == 0)) {
         prune.kept += 1;
+        return Some(false);
+    }
+    if let Some(disk) = vm {
+        prune.skipped.push(vm_kept(&folder, &disk));
         return Some(false);
     }
     let lock = if prune.dry_run {
@@ -1601,18 +1615,48 @@ fn dirs(ctx: &Ctx<'_>, dir: &Path) -> Result<Vec<PathBuf>> {
         .collect())
 }
 
-/// The newest write under `dir` (the folder itself included) and the bytes
-/// of its files; `None` when `dir` is gone. Entries a running build deletes
+/// What [`measure`] found under a folder.
+#[derive(Debug)]
+struct Walked {
+    /// The newest write, to the folder itself included.
+    newest: SystemTime,
+    /// The bytes of its files.
+    bytes: u64,
+    /// A VM's disk image.
+    vm: Option<PathBuf>,
+}
+
+/// Whether `path` is the disk image of a tart VM, by the name tart gives it.
+/// Nothing rebuilds one, so a cache with one in it, moved there by hand and
+/// maybe linked from tart's folder, stays.
+fn is_vm_disk(ctx: &Ctx<'_>, path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == "disk.img")
+        && ctx.fs.symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// Says that `folder` stays for the VM's disk image `disk`.
+fn vm_kept(folder: &Path, disk: &Path) -> String {
+    format!(
+        "{}: kept, it holds a VM's disk image, {}",
+        folder.display(),
+        disk.display()
+    )
+}
+
+/// Walks `dir`; `None` when it is gone. Entries a running build deletes
 /// meanwhile are skipped.
-fn measure(ctx: &Ctx<'_>, dir: &Path, now: SystemTime) -> Result<Option<(SystemTime, u64)>> {
+fn measure(ctx: &Ctx<'_>, dir: &Path, now: SystemTime) -> Result<Option<Walked>> {
     let gone = |e: &std::io::Error| e.kind() == ErrorKind::NotFound;
     let meta = match ctx.fs.symlink_metadata(dir) {
         Ok(m) => m,
         Err(e) if gone(&e) => return Ok(None),
         Err(e) => return Err(Error::io("inspect", dir, &e)),
     };
-    let mut newest = compiled(&meta, now);
-    let mut bytes = 0u64;
+    let mut found = Walked {
+        newest: compiled(&meta, now),
+        bytes: 0,
+        vm: None,
+    };
     let entries = match ctx.fs.read_dir(dir) {
         Ok(e) => e,
         Err(e) if gone(&e) => return Ok(None),
@@ -1625,16 +1669,20 @@ fn measure(ctx: &Ctx<'_>, dir: &Path, now: SystemTime) -> Result<Option<(SystemT
             Err(e) => return Err(Error::io("inspect", &path, &e)),
         };
         if meta.is_dir() {
-            if let Some((n, b)) = measure(ctx, &path, now)? {
-                newest = newest.max(n);
-                bytes = bytes.saturating_add(b);
+            if let Some(below) = measure(ctx, &path, now)? {
+                found.newest = found.newest.max(below.newest);
+                found.bytes = found.bytes.saturating_add(below.bytes);
+                found.vm = found.vm.or(below.vm);
             }
         } else {
-            newest = newest.max(compiled(&meta, now));
-            bytes = bytes.saturating_add(meta.len());
+            found.newest = found.newest.max(compiled(&meta, now));
+            found.bytes = found.bytes.saturating_add(meta.len());
+            if is_vm_disk(ctx, &path) {
+                found.vm = Some(path);
+            }
         }
     }
-    Ok(Some((newest, bytes)))
+    Ok(Some(found))
 }
 
 #[cfg(test)]
@@ -2514,11 +2562,82 @@ mod tests {
         lock_file(&w.local, OLD, &w);
         let folder = w.local.join(OLD);
         let ctx = w.ctx();
-        let (newest, _) = measure(&ctx, &folder, w.now()).unwrap().unwrap();
+        let newest = measure(&ctx, &folder, w.now()).unwrap().unwrap().newest;
         file(&folder, "release/deps/a", days(0), w.now());
         let kept = set_aside(&ctx, &w.local, &folder, newest).unwrap();
         assert!(matches!(kept, Removal::Young));
         assert!(folder.join("release/deps/a").exists());
+    }
+
+    #[test]
+    fn a_program_started_while_the_folder_is_walked_keeps_it() {
+        /// Starts a test program from the folder once its `debug` is listed.
+        struct Starts<'a>(&'a World, PathBuf);
+        impl Fs for Starts<'_> {
+            fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+                RealFs.create_dir_all(path)
+            }
+            fn write_atomic(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+                RealFs.write_atomic(path, data)
+            }
+            fn replace_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+                RealFs.replace_symlink(target, link)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                RealFs.remove_file(path)
+            }
+            fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+                RealFs.remove_dir_all(path)
+            }
+            fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+                if path.ends_with("debug") {
+                    let path = self.1.join("debug/deps/tests-1").display().to_string();
+                    let mut table = self.0.sys.table.borrow_mut();
+                    let own = table[0].clone();
+                    table.push(crate::sys::ProcInfo {
+                        pid: 77,
+                        path,
+                        ..own
+                    });
+                }
+                RealFs.read_dir(path)
+            }
+        }
+        let w = World::new();
+        lock_file(&w.local, OLD, &w);
+        let folder = w.local.join(OLD);
+        let newest = measure(&w.ctx(), &folder, w.now()).unwrap().unwrap().newest;
+        let fs = Starts(&w, folder.clone());
+        let kept = set_aside(&w.ctx_with(&fs), &w.local, &folder, newest).unwrap();
+        assert!(matches!(kept, Removal::InUse(by) if by.contains("tests-1 (77)")));
+        assert!(folder.exists());
+    }
+
+    #[test]
+    fn a_stale_folder_with_a_vms_disk_stays_and_is_named() {
+        let w = World::new();
+        let (mounted, external) = with_volume(&w);
+        let disk = format!("{OLD}/vm/disk.img");
+        file(&external, &disk, days(45), w.now());
+        let left = external.join(".pruned-0123456789abcdef/vm/disk.img");
+        fs::create_dir_all(left.parent().unwrap()).unwrap();
+        fs::write(&left, "x").unwrap();
+        let swiftpm = external.with_file_name("swiftpm");
+        let package = swiftpm.join("0123456789abcdef/vm/disk.img");
+        file(&swiftpm, "0123456789abcdef/vm/disk.img", days(45), w.now());
+        let only = Some(Disk::External);
+        for dry_run in [true, false] {
+            let p = run(&w.ctx_with(&mounted), only, Ages::default(), dry_run).unwrap();
+            assert!(p.removed.is_empty(), "{p:?}");
+            let told = p.lines().join("\n");
+            assert!(
+                told.contains(&external.join(&disk).display().to_string()),
+                "{told}"
+            );
+            assert!(told.contains(&package.display().to_string()), "{told}");
+        }
+        assert!(external.join(&disk).exists() && left.exists());
+        assert!(package.exists());
     }
 
     #[test]

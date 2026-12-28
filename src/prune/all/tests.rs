@@ -300,33 +300,51 @@ fn a_disk_that_takes_the_place_during_the_last_look_loses_nothing() {
 }
 
 #[test]
-fn a_cache_that_links_in_tarts_folder_lead_to_stays_and_the_rest_goes() {
-    // What moves into the Go cache, with a link left in its place.
-    for moved in ["tart", "tart/vms", "tart/vms/base"] {
-        for while_asked in [false, true] {
-            let w = World::new();
-            let (mounted, external, local) = both(&w);
-            let link = || {
-                for root in [&external, &local] {
-                    fs::rename(root.join(moved), root.join("go-build/vm")).unwrap();
-                    std::os::unix::fs::symlink(root.join("go-build/vm"), root.join(moved)).unwrap();
-                }
-            };
-            if !while_asked {
-                link();
-            }
-            let ask = |_: &[Cleared]| {
-                if while_asked {
-                    link();
-                }
-                Ok(true)
-            };
-            let all = run(&w.ctx_with(&mounted), None, false, &ask).unwrap();
-            for root in [&external, &local] {
-                assert!(root.join("tart/vms/base/disk.img").exists(), "{all:?}");
-                assert!(root.join("go-build/00/a").exists(), "{all:?}");
-                assert!(!root.join("go-mod/x@v1").exists(), "{all:?}");
-            }
+fn a_cache_that_holds_a_vms_disk_stays_and_the_rest_goes() {
+    // What moves into the other disk's Go cache, with a link left behind.
+    for moved in [
+        "tart",
+        "tart/vms",
+        "tart/vms/base",
+        "tart/vms/base/disk.img",
+    ] {
+        let w = World::new();
+        let (mounted, external, local) = both(&w);
+        let name = Path::new(moved).file_name().unwrap();
+        for (from, to) in [(&external, &local), (&local, &external)] {
+            fs::create_dir_all(to.join("go-build/vm")).unwrap();
+            let to = to.join("go-build/vm").join(name);
+            fs::rename(from.join(moved), &to).unwrap();
+            std::os::unix::fs::symlink(&to, from.join(moved)).unwrap();
+        }
+        let all = run(&w.ctx_with(&mounted), None, false, &|_| Ok(true)).unwrap();
+        let told = all.lines().join("\n");
+        assert_eq!(told.matches("holds a VM's disk image").count(), 2, "{told}");
+        for root in [&external, &local] {
+            assert!(root.join("tart/vms/base/disk.img").exists(), "{told}");
+            assert!(root.join("go-build/00/a").exists(), "{told}");
+            assert!(!root.join("go-mod/x@v1").exists(), "{told}");
         }
     }
+}
+
+#[test]
+fn a_vm_moved_into_a_cache_while_asked_is_not_deleted() {
+    let w = World::new();
+    let (mounted, external, _) = both(&w);
+    let ask = |_: &[Cleared]| {
+        let vm = external.join("go-build/vm");
+        fs::rename(external.join("tart/vms/base"), vm).unwrap();
+        Ok(true)
+    };
+    let all = run(&w.ctx_with(&mounted), Some(Disk::External), false, &ask).unwrap();
+    let (kept, why) = &all.disks[0].failed[0];
+    assert!(why.contains("holds a VM's disk image"), "{why}");
+    assert!(kept.join("vm/disk.img").exists(), "{all:?}");
+    // It stays there for the next prune too.
+    let all = run(&w.ctx_with(&mounted), Some(Disk::External), false, &|_| {
+        Ok(true)
+    })
+    .unwrap();
+    assert!(!all.complete() && kept.join("vm/disk.img").exists());
 }

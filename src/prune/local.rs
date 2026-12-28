@@ -425,16 +425,19 @@ pub(super) fn survey(ctx: &Ctx<'_>, local: &mut Cleared) -> Result<()> {
                 "{}: VMs cannot be rebuilt; `tart delete` removes one",
                 path.display()
             )),
-            Ok(m) if m.is_dir() && holds_vms(&local.folder, &path) => {
-                local
-                    .skipped
-                    .push(format!("{}: {HOLDS_VMS}", path.display()));
+            Ok(m) if m.is_dir() => {
+                let mut vm = None;
+                let bytes = allocated(ctx, &path, &mut vm);
+                if let Some(disk) = vm {
+                    local.skipped.push(super::vm_kept(&path, &disk));
+                    continue;
+                }
+                local.sizes.push(Size {
+                    tool: tool.id,
+                    bytes,
+                    freed: None,
+                });
             }
-            Ok(m) if m.is_dir() => local.sizes.push(Size {
-                tool: tool.id,
-                bytes: allocated(ctx, &path),
-                freed: None,
-            }),
             Ok(_) => local.skipped.push(format!(
                 "{}: a link or a file, not followed",
                 path.display()
@@ -445,29 +448,16 @@ pub(super) fn survey(ctx: &Ctx<'_>, local: &mut Cleared) -> Result<()> {
     Ok(())
 }
 
-/// Why a cache stays that [`holds_vms`].
-pub(super) const HOLDS_VMS: &str = "links in tart's folder lead there, so it may hold VMs";
-
-/// Whether tart's folder beside `dir` in `folder`, its `vms` or a VM is a
-/// link into `dir`: the VMs would go with that cache.
-pub(super) fn holds_vms(folder: &Path, dir: &Path) -> bool {
-    let vms = folder.join(VMS).join("vms");
-    let each = std::fs::read_dir(&vms).into_iter().flatten().flatten();
-    let Ok(dir) = std::fs::canonicalize(dir) else {
-        return false;
-    };
-    each.map(|e| e.path())
-        .chain([folder.join(VMS), vms])
-        .filter_map(|p| std::fs::canonicalize(p).ok())
-        .any(|p| p.starts_with(&dir))
-}
-
 /// Bytes allocated under `path`, links not followed; what cannot be read
-/// counts as nothing, and so does what a cancel leaves unread.
-fn allocated(ctx: &Ctx<'_>, path: &Path) -> u64 {
+/// counts as nothing, and so does what a cancel leaves unread. A VM's disk
+/// image on the way is put into `vm`.
+fn allocated(ctx: &Ctx<'_>, path: &Path, vm: &mut Option<PathBuf>) -> u64 {
     let Ok(meta) = ctx.fs.symlink_metadata(path) else {
         return 0;
     };
+    if super::is_vm_disk(ctx, path) {
+        *vm = Some(path.to_path_buf());
+    }
     let mut bytes = meta.blocks().saturating_mul(512);
     // Cancelled, no folder more is read: the count is cut short.
     if meta.is_dir()
@@ -475,7 +465,7 @@ fn allocated(ctx: &Ctx<'_>, path: &Path) -> u64 {
         && let Ok(entries) = ctx.fs.read_dir(path)
     {
         for entry in entries {
-            bytes = bytes.saturating_add(allocated(ctx, &entry));
+            bytes = bytes.saturating_add(allocated(ctx, &entry, vm));
         }
     }
     bytes
@@ -581,7 +571,7 @@ fn delete(ctx: &Ctx<'_>, local: &mut Cleared) {
     for s in &mut local.sizes {
         let dir = local.folder.join(s.tool);
         empty(ctx, &top, &dir, units(s.tool), &mut local.failed);
-        let left = allocated(ctx, &dir);
+        let left = allocated(ctx, &dir, &mut None);
         // Cancelled halfway, or while it measured: what was freed is not
         // known, and no walk of what is left holds the answer up.
         if ctx.sys.cancelled() {

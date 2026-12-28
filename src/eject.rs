@@ -565,10 +565,8 @@ pub fn run(
 ) -> Result<Eject> {
     ctx.require_state()?;
     let lock = take_lock(ctx, say)?;
-    // Read again: an `enable` that held the lock may have added a tool whose
-    // folder must be there before the link moves.
-    let state = ctx.require_state()?;
-    locked(ctx, &state, &lock, timeout, force, None, |result, _| {
+    let (state, ctx) = &ctx.reloaded()?;
+    locked(ctx, state, &lock, timeout, force, None, |result, _| {
         (result, Record::Outcome)
     })
     .map_err(|found| Error::new(format!("nothing to eject: {}", found.describe())))?
@@ -1589,6 +1587,30 @@ mod tests {
         fn link(&self) -> Option<PathBuf> {
             switch::current_link(&self.ctx()).unwrap()
         }
+    }
+
+    #[test]
+    fn an_eject_looks_for_the_volume_named_once_it_has_the_lock() {
+        let w = World::new();
+        w.attach();
+        let mark = volume::marker_text("U");
+        std::fs::write(w.mount().join(crate::paths::MARKER_NAME), mark).unwrap();
+        w.sys.uuids.borrow_mut().insert(w.mount(), "U".to_owned());
+        w.state.save(&RealFs, &w.paths).unwrap();
+        // `init --volume other` holds the lock, and ends as eject waits.
+        let mut other = w.state.clone();
+        other.volume_name = "other".to_owned();
+        let held = lock::acquire(&w.paths, &w.sys, switch::LOCK_TIMEOUT).unwrap();
+        let paths = w.paths.clone();
+        *w.sys.on_sleep.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(move |_| {
+            other.save(&RealFs, &paths).unwrap();
+            drop(held);
+        })));
+        let fs = crate::testutil::Mounted(w.mount());
+        let ctx = Ctx { fs: &fs, ..w.ctx() };
+        let e = run(&ctx, Duration::ZERO, None, &|_| {}).unwrap_err();
+        assert!(e.message().contains("nothing to eject"), "{e}");
+        assert!(w.sys.unmounted.borrow().is_empty());
     }
 
     #[test]

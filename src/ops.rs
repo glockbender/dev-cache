@@ -756,6 +756,14 @@ pub fn uninstall_locked(
         // Or the same failure would go unlogged after the next setup.
         let _ = ctx.fs.remove_file(&ctx.paths.go_tmp_failed_file());
         crate::recovering::remove(ctx);
+        // Left behind, it would turn the daily cleaning on in the next setup.
+        let cleaning = ctx.paths.cleaning_file();
+        match ctx.fs.remove_file(&cleaning) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                return Err(Error::io("remove", &cleaning, &e));
+            }
+            _ => {}
+        }
         State::remove(ctx.fs, &ctx.paths)?;
         Events::remove(ctx.fs, &ctx.paths)
     })?;

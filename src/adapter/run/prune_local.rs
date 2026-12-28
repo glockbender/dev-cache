@@ -244,7 +244,7 @@ fn refusal(ctx: &Ctx<'_>, state: &State, local: &Cleared) -> Option<Ran> {
     );
     let holders = holdings(
         ctx,
-        &local::watched(state),
+        &local::watched(ctx, state, &local.folder),
         &procs,
         std::slice::from_ref(&local.folder),
     );

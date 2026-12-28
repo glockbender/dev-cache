@@ -179,7 +179,9 @@ fn check(ctx: &Ctx<'_>, state: &State, c: &mut Cleared) -> Result<()> {
         Ok(open) => c.open_by = open,
         Err(e) => c.lsof_failed = Some(e.message().to_owned()),
     }
-    c.used_by = ctx.sys.processes_named(&local::watched(state))?;
+    c.used_by = ctx
+        .sys
+        .processes_named(&local::watched(ctx, state, &c.folder))?;
     Ok(())
 }
 

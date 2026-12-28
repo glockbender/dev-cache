@@ -437,8 +437,16 @@ fn the_work_folders_of_a_running_go_command_stay() {
         started_at: 1,
         path: "/usr/local/go/bin/go".into(),
     });
-    let all = run(&ctx, None, false, &never).unwrap();
-    assert!(all.disks.iter().all(Cleared::refused), "{all:?}");
+    // Nor once no Go tool is set up any more: the command keeps its path.
+    for disabled in [false, true] {
+        let mut state = State::load(&RealFs, &w.paths).unwrap().unwrap();
+        state
+            .tools
+            .retain(|id, _| !disabled || !id.starts_with("go-"));
+        state.save(&RealFs, &w.paths).unwrap();
+        let all = run(&ctx, None, false, &never).unwrap();
+        assert!(all.disks.iter().all(Cleared::refused), "{all:?}");
+    }
     for root in [&external, &local] {
         assert!(root.join("go-tmp/go-build1/b001/x.test").exists());
     }
@@ -450,7 +458,9 @@ fn a_stale_prune_leaves_go_tmp_alone() {
     let w = World::new();
     let (mounted, external, local) = with_go_tmp(&w);
     let ages = crate::prune::Ages::same(0);
-    crate::prune::run(&w.ctx_with(&mounted), None, ages, false).unwrap();
+    let p = crate::prune::run(&w.ctx_with(&mounted), None, ages, false).unwrap();
+    // It did run on both: the Cargo folder on each went.
+    assert!(p.complete() && p.removed.len() == 2, "{p:?}");
     for root in [&external, &local] {
         assert!(root.join("go-tmp/go-build1/b001/x.test").exists());
     }

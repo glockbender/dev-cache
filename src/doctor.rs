@@ -305,6 +305,7 @@ fn checks(ctx: &Ctx<'_>, agent_run: &Result<Option<sys::AgentRun>>) -> Vec<Check
             format!("{} is missing", local.display()),
         )
     });
+    out.extend(go_tmp_check(ctx, &state, &local));
     out.extend(agent_checks(ctx));
     if stuck {
         // `go env` may download a toolchain into GOMODCACHE, on the volume.
@@ -424,6 +425,9 @@ fn volume_checks(ctx: &Ctx<'_>, state: &State, missing: Option<&access::Missing>
     });
     if let Some(text) = status::last_detach_text(ctx.sys.now(), &Events::load(ctx.fs, &ctx.paths)) {
         out.push(check("detach", Level::Ok, text));
+    }
+    if matches!(volume, Volume::Ready { .. }) && matches!(&link, Ok(Some(p)) if *p == desired) {
+        out.extend(go_tmp_check(ctx, state, &desired));
     }
     if let (Volume::Ready { mount, .. }, Ok(link)) = (&volume, &link) {
         out.extend(recovery_check(ctx, state, mount, link.as_deref()));
@@ -613,6 +617,25 @@ fn tool_checks(ctx: &Ctx<'_>, id: &str, record: &ToolRecord) -> Vec<Check> {
         ));
     }
     out
+}
+
+/// A failure when `go-tmp` is set up and its folder in `target` is missing:
+/// Go makes no `GOTMPDIR`, so every build and test then fails.
+fn go_tmp_check(ctx: &Ctx<'_>, state: &State, target: &Path) -> Option<Check> {
+    let folder = target.join(tools::GO_TMP);
+    let missing = state.tools.contains_key(tools::GO_TMP)
+        && !ctx.fs.metadata(&folder).is_ok_and(|m| m.is_dir());
+    missing.then(|| {
+        check(
+            tools::GO_TMP,
+            Level::Fail,
+            format!(
+                "{} is missing, so every `go build` and `go test` fails while ~/dev-cache \
+                 points there; `dev-cache doctor --fix` makes it",
+                folder.display()
+            ),
+        )
+    })
 }
 
 /// The `.build` links: each recorded package's and each added
@@ -1108,6 +1131,41 @@ mod tests {
         let paths = test_paths(&dir);
         let sys = FakeSys::new(paths.home(), Steps::none());
         (dir, paths, sys)
+    }
+
+    #[test]
+    fn a_missing_go_tmp_folder_fails_and_is_made_again() {
+        let (_dir, paths, sys) = setup();
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/a/dev-cache"),
+        };
+        let options = InitOptions {
+            enable: vec![tools::find("go-tmp").unwrap()],
+            ..InitOptions::default()
+        };
+        init(&ctx, &options).unwrap();
+        let failing = || -> Vec<String> {
+            let d = run(&ctx, false).unwrap();
+            d.checks
+                .iter()
+                .filter(|c| c.name == "go-tmp" && c.level == Level::Fail)
+                .map(|c| c.detail.clone())
+                .collect()
+        };
+        assert_eq!(failing(), [""; 0]);
+        let folder = paths.local_target().join("go-tmp");
+        fs::remove_dir(&folder).unwrap();
+        let found = failing();
+        assert!(
+            found.len() == 1 && found[0].contains("go-tmp is missing"),
+            "{found:?}"
+        );
+        run(&ctx, true).unwrap();
+        assert!(folder.is_dir());
+        assert_eq!(failing(), [""; 0]);
     }
 
     #[test]

@@ -16,6 +16,7 @@ pub mod events;
 pub mod force;
 pub mod fs;
 pub mod goenv;
+pub mod gotmp;
 pub mod hook;
 pub mod json;
 pub mod lock;

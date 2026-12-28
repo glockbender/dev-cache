@@ -390,6 +390,22 @@ pub fn hand_over(ctx: &Ctx<'_>, hung: Volume, by: switch::By) {
             return;
         }
     };
+    // The settings may name another volume since this process began. But an
+    // `init --volume` that did not save its own yet goes by that.
+    let named = match &hung {
+        Volume::Hung { mount, .. } => mount
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n != state.volume_name && ctx.paths.is_candidate_mount_name(n)),
+        _ => true,
+    };
+    let renamed = Ctx {
+        paths: ctx.paths.clone().with_volume_name(&state.volume_name),
+        fs: ctx.fs,
+        sys: ctx.sys,
+        exe: ctx.exe.clone(),
+    };
+    let ctx = if named { ctx } else { &renamed };
     let (held, switch_error) = match switch::apply(ctx, &state, hung, Duration::ZERO) {
         Ok(s) => {
             ctx.log(&format!("left the volume: {}", s.lines().join("; ")));
@@ -691,6 +707,38 @@ mod tests {
         assert_eq!(sys.notifications.borrow().len(), 1);
         let log = std::fs::read_to_string(paths.log_file()).unwrap();
         assert!(log.contains("while a command held the lock"), "{log}");
+    }
+
+    #[test]
+    fn a_takeover_tells_of_the_volume_that_hangs_not_of_the_one_named_before() {
+        use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
+        // An `init --volume` that ended before this process had the lock,
+        // one that hangs before it saved its settings, and a new name that
+        // macOS could also give to a second volume of the old one.
+        for (began, saved, name) in [
+            ("before", "new", "new"),
+            ("new", "before", "new"),
+            ("new", "new 1", "new 1"),
+        ] {
+            let dir = TempDir::new();
+            let paths = test_paths(&dir).with_volume_name(began);
+            let sys = FakeSys::new(paths.home(), Steps::none());
+            let ctx = Ctx {
+                paths: paths.clone(),
+                fs: &RealFs,
+                sys: &sys,
+                exe: PathBuf::from("/a/dev-cache"),
+            };
+            State::new(saved.into()).save(&RealFs, &paths).unwrap();
+            let hung = Volume::Hung {
+                mount: paths.volumes_dir().join(name),
+                probe: sys.hung_probe(),
+            };
+            hand_over(&ctx, hung, switch::By::Terminal);
+            let shown = sys.notifications.borrow();
+            let told = format!("{name} does not answer");
+            assert!(shown[0].1.starts_with(&told), "{shown:?}");
+        }
     }
 
     #[test]

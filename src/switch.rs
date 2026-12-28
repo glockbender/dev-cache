@@ -1191,9 +1191,11 @@ impl Busy {
 /// caches and, when the volume at `recovering` is about to be recovered,
 /// files open for writing in its `dev-cache` folder, which the recovery
 /// could delete while they are written (a disk attached again before any
-/// run noticed may have them). Those count whoever holds them, Go included:
-/// with the link local, as it is throughout a recovery, a Go command reaches
-/// the volume only through a file it already holds open. A reader there is
+/// run noticed may have them). Not those in `go-tmp`: it deletes nothing
+/// there, and a test that serves for hours keeps its log open. The others
+/// count whoever holds them, Go included: with the link local, as it is
+/// throughout a recovery, a Go command reaches the volume only through a
+/// file it already holds open. A reader there is
 /// no harm: it keeps a deleted file it holds. The dirty flag's temporary
 /// files at the volume root are written only by dev-cache itself, under the
 /// lock that this switch holds.
@@ -1206,7 +1208,8 @@ pub fn busy(ctx: &Ctx<'_>, state: &State, local: &Path, recovering: Option<&Path
     let mut procs = ctx.sys.processes_named(&awaited_writers(state))?;
     let written = recovering.map(Paths::external_target);
     let written: Vec<&Path> = written.iter().map(PathBuf::as_path).collect();
-    let crossing = crossing_folders(local);
+    let mut crossing = crossing_folders(local);
+    crossing.extend(written.first().map(|w| w.join(tools::GO_TMP)));
     let crossing: Vec<&Path> = crossing.iter().map(PathBuf::as_path).collect();
     let lsof_failed = match ctx.sys.open_files_under(&[local], &crossing, &written) {
         Ok(open) => {
@@ -1228,9 +1231,10 @@ pub fn busy(ctx: &Ctx<'_>, state: &State, local: &Path, recovering: Option<&Path
 /// # Errors
 /// When not set up, the lock is held too long, or a step fails.
 pub fn run(ctx: &Ctx<'_>, wait: Duration) -> Result<Switch> {
-    let state = ctx.require_state()?;
+    ctx.require_state()?;
     let _lock = lock::acquire(&ctx.paths, ctx.sys, LOCK_TIMEOUT)?;
-    run_locked(ctx, &state, wait)
+    let (state, ctx) = &ctx.reloaded()?;
+    run_locked(ctx, state, wait)
 }
 
 /// Who switches.
@@ -1883,9 +1887,13 @@ fn onto_volume(
         }
         Looked::Clear(ran) => ran,
     };
-    ensure_target(ctx, &desired, state)
-        .and_then(|()| mark_dirty(ctx, &mount, &uuid))
-        .and_then(|()| flip(ctx, &desired))?;
+    ensure_target(ctx, &desired, state).and_then(|()| mark_dirty(ctx, &mount, &uuid))?;
+    // Off the local folder only: elsewhere no command has a work folder.
+    if waits {
+        crate::gotmp::flip_bridged(ctx, state, &desired)?;
+    } else {
+        flip(ctx, &desired)?;
+    }
     result.outcome = Outcome::Flipped;
     if !names.is_empty() {
         result.crossed = Some(crossed(ctx, &names, departure.cloned(), before));
@@ -3452,6 +3460,77 @@ mod tests {
         let s = w.switch_at(seen + 2 * MIN, w.ready()).unwrap();
         assert_eq!(s.outcome, Outcome::Flipped);
         assert_eq!(s.recovery.unwrap().recent, 2);
+    }
+
+    #[test]
+    fn a_test_that_serves_from_go_tmp_holds_neither_the_flip_nor_the_recovery() {
+        let mut w = World::new();
+        let record = w.state.tools["go-build"].clone();
+        w.state.tools.insert(tools::GO_TMP.into(), record);
+        let t0 = w.sys.now.get();
+        w.attach_at("B-1", t0);
+        w.switch_at(t0, w.ready()).unwrap();
+        // Its log on the volume, attached again unnoticed, and another
+        // test's in the local folder.
+        w.attach_at("B-1", t0 + 40 * SEC);
+        for (pid, side) in [(8, w.external()), (9, w.paths.local_target())] {
+            let dir = side.join(format!("go-tmp/go-build{pid}"));
+            fs::create_dir_all(&dir).unwrap();
+            let name = "serve.test".into();
+            w.sys
+                .open
+                .borrow_mut()
+                .push((dir.join("testlog.txt"), Proc { pid, name }));
+        }
+        let s = w.switch_at(t0 + MIN, w.ready()).unwrap();
+        assert!(s.reattached && s.recovery.is_some());
+        assert_eq!(s.outcome, Outcome::Flipped);
+        // Both runs go on: one on the volume, one through its bridge.
+        for pid in [8, 9] {
+            let through = w.paths.link().join(format!("go-tmp/go-build{pid}"));
+            assert!(through.is_dir(), "{pid}");
+        }
+    }
+
+    #[test]
+    fn a_tool_enabled_while_a_switch_waits_for_the_lock_gets_its_folder() {
+        let w = World::new();
+        w.state.save(&RealFs, &w.paths).unwrap();
+        let record = w.state.tools["go-build"].clone();
+        let mut enabled = w.state.clone();
+        enabled.tools.insert(tools::GO_TMP.into(), record);
+        // `enable` holds the lock, and ends as the switch waits for it.
+        let held = lock::acquire(&w.paths, &w.sys, LOCK_TIMEOUT).unwrap();
+        let paths = w.paths.clone();
+        *w.sys.on_sleep.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(move |_| {
+            enabled.save(&RealFs, &paths).unwrap();
+            drop(held);
+        })));
+        let s = run(&w.ctx(&RealFs), Duration::ZERO).unwrap();
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert!(w.paths.local_target().join(tools::GO_TMP).is_dir());
+    }
+
+    #[test]
+    fn the_go_tmp_folders_are_made_again_before_the_link_moves() {
+        let mut w = World::new();
+        let record = w.state.tools["go-build"].clone();
+        w.state.tools.insert(tools::GO_TMP.into(), record);
+        let (local, external) = (
+            w.paths.local_target().join("go-tmp"),
+            w.external().join("go-tmp"),
+        );
+        for volume in [w.ready(), Volume::Absent, w.ready(), w.hung(), w.ready()] {
+            let _ = fs::remove_dir(&local);
+            let _ = fs::remove_dir(&external);
+            w.switch(volume.clone(), Duration::ZERO).unwrap();
+            assert!(w.paths.link().join("go-tmp").is_dir(), "{volume:?}");
+            assert!(local.is_dir());
+        }
+        // With the link staying where it is too.
+        fs::remove_dir(&external).unwrap();
+        w.switch(w.ready(), Duration::ZERO).unwrap();
+        assert!(external.is_dir());
     }
 
     /// A world whose disk, seen in use a day in, was cut short 20 s later

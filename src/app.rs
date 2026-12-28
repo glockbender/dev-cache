@@ -24,6 +24,23 @@ pub struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    /// The settings as they are now, and the context for the volume they name:
+    /// for a command that waited for the lock, whose holder may have changed
+    /// them (`enable` adds a tool, `init --volume` names another volume).
+    ///
+    /// # Errors
+    /// As [`Self::require_state`].
+    pub fn reloaded(&self) -> Result<(State, Self)> {
+        let state = self.require_state()?;
+        let ctx = Self {
+            paths: self.paths.clone().with_volume_name(&state.volume_name),
+            fs: self.fs,
+            sys: self.sys,
+            exe: self.exe.clone(),
+        };
+        Ok((state, ctx))
+    }
+
     /// Appends a line to the step log. Logging never fails a command.
     pub fn log(&self, message: &str) {
         let file = self.paths.log_file();

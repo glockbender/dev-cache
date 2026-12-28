@@ -33,6 +33,7 @@ ln -sfn "$shared/rust" "$work/rust"
 export PATH="$work/bin:$work/go/bin:$work/rust/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export GOTOOLCHAIN=local GOFLAGS=-modcacherw CGO_ENABLED=0
 log_file="$HOME/Library/Logs/dev-cache.log"
+state_dir="$HOME/Library/Application Support/dev-cache"
 # Recoveries made: the line each logs. The agent's closing line repeats it,
 # later, after the link is back, so it is not counted.
 recoveries() { grep -c '] recovery: deleted' "$log_file" 2>/dev/null || true; }
@@ -404,7 +405,6 @@ fi
 #     running this binary, then removes the job and its files. This VM
 #     raises no question, so access is granted at once.
 probe_job="gui/$(id -u)/$label.access-probe"
-state_dir="$HOME/Library/Application Support/dev-cache"
 dc adapter grant-access --json --contract 1 >"$work/grant.jsonl" 2>&1
 grant_code=$?
 # The job's property list and result go; its lock (access-probe.lock) stays.
@@ -1240,31 +1240,63 @@ fi
 kill "$fake_cargo" 2>/dev/null
 wait "$fake_cargo" 2>/dev/null
 
-# 7e. prune --local refuses while the Go command started before the flip
+# 7e. prune --local --all refuses while the Go command started before the flip
 #     runs, then deletes what the local folder holds and keeps its tool
 #     folders.
-dc --json prune --local --yes >"$work/prune.json" 2>&1
+dc --json prune --local --all --yes >"$work/prune.json" 2>&1
 code=$?
-prune_field() { plutil -extract "$1" raw -o - "$work/prune.json" 2>/dev/null; }
+prune_field() { plutil -extract "disks.0.$1" raw -o - "$work/prune.json" 2>/dev/null; }
 if ((code == 1)) && [[ $(prune_field outcome) == refused && $(prune_field before_flip.0.name) == go ]] &&
     [[ -n $(ls -A "$local_target/cargo-build") ]]; then
-    pass "prune --local refuses while a Go command from before the flip runs"
+    pass "prune --local --all refuses while a Go command from before the flip runs"
 else
-    fail "prune --local with a Go command from before the flip" "code $code: $(cat "$work/prune.json")"
+    fail "prune --local --all with a Go command from before the flip" "code $code: $(cat "$work/prune.json")"
 fi
 touch "$work/stop-sleeper"
 wait "$go_job"
 rm -f "$work/stop-sleeper"
-dc --json prune --local --yes >"$work/prune.json" 2>&1
+dc --json prune --local --all --yes >"$work/prune.json" 2>&1
 code=$?
 if ((code == 0)) && [[ $(prune_field outcome) == pruned ]] && link_is "$external" &&
     [[ -d $local_target/cargo-build && -z $(ls -A "$local_target/cargo-build") ]] &&
     [[ -d $local_target/go-build && -z $(ls -A "$local_target/go-build") ]] &&
     [[ -n $(ls -A "$external/go-build") ]]; then
-    pass "prune --local empties the local tool folders once nothing from before the flip runs"
+    pass "prune --local --all empties the local tool folders once nothing from before the flip runs"
 else
-    fail "prune --local" "code $code, link $(link): $(cat "$work/prune.json"); $(ls -A "$local_target"/*)"
+    fail "prune --local --all" "code $code, link $(link): $(cat "$work/prune.json"); $(ls -A "$local_target"/*)"
 fi
+fi
+
+if want 7e2; then
+# 7e2. prune --auto on: the LaunchAgent's next run starts a pass of its own,
+#      which outlives that run, may read the volume, and removes a build
+#      folder of last month but not a new one.
+stale="$external/cargo-build/ab/00000000000001"
+young="$external/cargo-build/ab/00000000000002"
+for d in "$stale" "$young"; do
+    mkdir -p "$d/debug"
+    touch "$d/debug/.cargo-build-lock"
+done
+find "$stale" -exec touch -h -t "$(date -v-30d +%Y%m%d%H%M)" {} +
+auto_out=$(dc prune --auto on 2>&1)
+pass_ended() { [[ $(plutil -extract ended_at raw -o - "$state_dir/cleaning.json" 2>/dev/null) == [0-9]* ]]; }
+# The run comes within a minute, and a pass may take 15.
+t=$(wait_for 1000 pass_ended) || t="no end in 1000"
+auto_status=$(dc status 2>&1)
+# Renamed aside first: only without a leftover is the folder deleted.
+aside=$(compgen -G "$external/cargo-build/.pruned-*")
+auto_failures=$(plutil -extract failures raw -o - "$state_dir/cleaning.json" 2>/dev/null)
+if [[ $t != no* && ! -e $stale && -z $aside && $auto_failures == 0 && -e $young ]] &&
+    [[ $auto_status == *"daily cleaning of stale build folders: on; last pass"* ]]; then
+    pass "prune --auto on: the LaunchAgent starts a pass, which removes the stale folder on the volume (${t}s)"
+else
+    fail "prune --auto on" "pass ended after: ${t}s; $auto_out; stale $([[ -e $stale ]] && echo kept || echo gone), left aside: ${aside:-nothing}, young $([[ -e $young ]] && echo kept || echo gone); $(cat "$state_dir/cleaning.json" 2>&1)
+status: $auto_status
+log:
+$(tail -30 "$log_file")"
+fi
+dc prune --auto off >/dev/null 2>&1
+rm -rf "$stale" "$young"
 fi
 
 if want 7f; then

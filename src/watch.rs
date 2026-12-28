@@ -295,7 +295,7 @@ fn look(ctx: &Ctx<'_>, watch: &Watch, agent: bool) -> Option<Volume> {
 /// Who is told when the watcher takes the process over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Told {
-    /// A LaunchAgent run, which ends quietly.
+    /// A LaunchAgent run, or the daily cleaning one started, which ends quietly.
     Agent,
     /// A command in a terminal, told [`stopped`] as an error, as JSON with
     /// `--json`.

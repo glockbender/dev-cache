@@ -832,7 +832,7 @@ fn prune_local_asks_with_the_sizes_then_empties_the_folders_its_token_names() {
     assert_eq!(reply.get("holders"), Some(&Json::Arr(Vec::new())));
     let sizes = logs(&ask);
     assert_eq!(sizes.len(), 3, "{sizes:?}");
-    assert!(sizes[0].starts_with("cargo-build: ") && sizes[0].ends_with(" KB"));
+    assert!(sizes[0].starts_with("cargo-build: ") && sizes[0].ends_with(" KiB"));
     assert!(sizes[1].starts_with("go-build: "), "{sizes:?}");
     assert_eq!(
         sizes[2],

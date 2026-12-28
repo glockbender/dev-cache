@@ -22,8 +22,9 @@ dev-cache eject                   # before unplugging: wait for Cargo and Swift 
 dev-cache eject --force           # then stop what still holds the volume (lists it and asks; --yes skips)
 dev-cache doctor --fix            # check and repair the whole setup
 dev-cache switch --force          # move onto the attached volume now; stops Cargo and Swift builds and tart after asking
-dev-cache prune --dry-run         # Cargo and SwiftPM build folders with no build for 30 days, SwiftPM ones of packages gone (drop --dry-run to remove)
-dev-cache prune --local           # once on the volume: delete what ~/.dev-cache-local holds (asks; --yes skips)
+dev-cache prune --dry-run         # Cargo and SwiftPM build folders with no build for 7 days on the disk, 1 day in the local folder (drop --dry-run to remove)
+dev-cache prune --all             # empty the caches on both disks, except tart VMs (asks; --yes skips); --local or --external: on one
+dev-cache prune --auto on         # run `dev-cache prune` once a day by itself
 dev-cache enable go-tmp           # Go's work folders and test programs too; read "Go's temporary folders" first
 dev-cache enable swiftpm          # then: link the .build of every worktree of a Swift package repository
 dev-cache swiftpm add <repo>      #   now, and as worktrees are made (the LaunchAgent links them)
@@ -194,7 +195,7 @@ and a token; run again with `--confirm <token>` within 2 minutes, it acts.
   it would stop; with the token it stops only those and moves the link. Go,
   Hugging Face and files open in the local folder never hold it.
 - `prune-local` ("Clear Local Fallback Caches", not in the menu) does what
-  `dev-cache prune --local` does, and only while `~/dev-cache` points to the
+  `dev-cache prune --local --all` does, VMs left alone, and only while `~/dev-cache` points to the
   disk. The question lists each tool's size; with the token it deletes for
   good the folders it measured. Files open in `~/.dev-cache-local`, or a
   tool that started before the link last moved, keep it from deleting

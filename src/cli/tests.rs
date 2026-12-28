@@ -128,14 +128,16 @@ fn parses_every_command() {
     assert_eq!(
         parsed("prune"),
         Command::Prune {
-            older_than_days: 30,
+            only: None,
+            older_than_days: None,
             dry_run: false
         }
     );
     assert_eq!(
-        parsed("prune --older-than 7 --dry-run"),
+        parsed("prune --external --older-than 7 --dry-run"),
         Command::Prune {
-            older_than_days: 7,
+            only: Some(Disk::External),
+            older_than_days: Some(7),
             dry_run: true
         }
     );
@@ -416,38 +418,76 @@ fn switch_takes_force_and_yes() {
 }
 
 #[test]
-fn prune_takes_local_with_yes_or_dry_run() {
-    let local = |dry_run, yes| Command::PruneLocal { dry_run, yes };
-    assert_eq!(parsed("prune --local"), local(false, false));
-    assert_eq!(parsed("prune --local --yes"), local(false, true));
-    assert_eq!(parsed("prune --local --dry-run"), local(true, false));
-    for ok in [
-        "--json prune --local --yes",
-        "--json prune --local --dry-run",
+fn prune_takes_where_and_how_much_separately() {
+    let stale = |only| Command::Prune {
+        only,
+        older_than_days: None,
+        dry_run: false,
+    };
+    let all = |only, dry_run, yes| Command::PruneAll { only, dry_run, yes };
+    for (words, only) in [
+        ("", None),
+        (" --local", Some(Disk::Local)),
+        (" --external", Some(Disk::External)),
     ] {
-        assert!(parse(&args(ok)).is_ok(), "{ok}");
+        assert_eq!(parsed(&format!("prune{words}")), stale(only));
+        let text = format!("prune{words} --all");
+        assert_eq!(parsed(&text), all(only, false, false));
+        assert_eq!(parsed(&format!("{text} --yes")), all(only, false, true));
+        assert_eq!(parsed(&format!("{text} --dry-run")), all(only, true, false));
+        for ok in ["--yes", "--dry-run"] {
+            assert!(parse(&args(&format!("--json {text} {ok}"))).is_ok());
+        }
+        assert!(parse(&args(&format!("--json {text}"))).is_err());
     }
     for bad in [
         "prune --yes",
-        "prune --local --older-than 3",
-        "--json prune --local",
+        "prune --local --external",
+        "prune --all --older-than 3",
     ] {
         let err = parse(&args(bad)).unwrap_err();
         assert_eq!(err.exit_code(), 2, "{bad}");
     }
+    // It emptied the local folder once.
+    let err = parse(&args("prune --local --yes")).unwrap_err();
+    assert!(err.message().contains("prune --local --all --yes"), "{err}");
 }
 
 #[test]
-fn prune_local_needs_a_terminal_yes_or_a_dry_run() {
+fn prune_auto_takes_on_or_off_alone() {
+    let of = |words: &[&str]| {
+        parse(&words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>()).map(|p| p.command)
+    };
+    assert_eq!(
+        of(&["prune", "--auto", "on"]).unwrap(),
+        Command::PruneAuto(true)
+    );
+    assert_eq!(
+        of(&["prune", "--auto=off"]).unwrap(),
+        Command::PruneAuto(false)
+    );
+    for bad in [
+        &["prune", "--auto", "maybe"][..],
+        &["prune", "--auto"],
+        &["prune", "--auto", "on", "--all"],
+        &["prune", "--auto", "on", "--local"],
+    ] {
+        assert!(of(bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(of(&["__clean"]).unwrap(), Command::Clean);
+}
+
+#[test]
+fn prune_all_needs_a_terminal_yes_or_a_dry_run() {
     let w = World::new();
     let err = w
-        .run("prune --local", &Script::new(false, &[]))
+        .run("prune --local --all", &Script::new(false, &[]))
         .unwrap_err();
     assert_eq!(err.exit_code(), 2);
     for (text, interactive) in [
-        ("prune --local --yes", false),
-        ("prune --local --dry-run", false),
-        ("prune --local", true),
+        ("prune --local --all --yes", false),
+        ("prune --local --all --dry-run", false),
+        ("prune --local --all", true),
     ] {
         let err = w.run(text, &Script::new(interactive, &[])).unwrap_err();
         assert!(err.message().contains("not set up"), "{text}: {err}");
@@ -455,22 +495,30 @@ fn prune_local_needs_a_terminal_yes_or_a_dry_run() {
 }
 
 #[test]
-fn prune_local_lists_the_sizes_and_asks() {
-    let sizes = [prune::local::Size {
+fn prune_all_lists_the_sizes_on_each_disk_and_asks() {
+    let mut local = prune::local::Cleared::new("/Users/me/.dev-cache-local".into(), false);
+    local.sizes = vec![prune::local::Size {
         tool: "go-build",
         bytes: 3 << 30,
         freed: None,
     }];
-    let folder = PathBuf::from("/Users/me/.dev-cache-local");
+    let mut busy = prune::local::Cleared::new("/Volumes/devcache/dev-cache".into(), false);
+    busy.used_by = vec![crate::sys::Proc {
+        pid: 4,
+        name: "go".into(),
+    }];
+    let disks = [local, busy];
     for (answer, go) in [("y", true), ("", false)] {
         let script = Script::new(true, &[answer]);
-        assert_eq!(confirm_prune_local(&script, &folder, &sizes).unwrap(), go);
+        assert_eq!(confirm_prune_all(&script, &disks).unwrap(), go);
         let said = script.said.borrow();
         assert!(said[0].contains("/Users/me/.dev-cache-local"), "{said:?}");
-        assert_eq!(said[1], "  go-build: 3.0 GB");
+        assert_eq!(said[1], "  go-build: 3.0 GiB");
+        assert_eq!(said[2], "/Volumes/devcache/dev-cache stays as it is:");
+        assert!(said[3].contains("go (4) run and use"), "{said:?}");
         assert!(script.asked.borrow()[0].contains("Trash is not used"));
     }
-    assert!(confirm_prune_local(&Script::new(true, &[]), &folder, &sizes).is_err());
+    assert!(confirm_prune_all(&Script::new(true, &[]), &disks).is_err());
 }
 
 #[test]

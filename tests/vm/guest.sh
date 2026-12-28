@@ -37,10 +37,24 @@ log_file="$HOME/Library/Logs/dev-cache.log"
 # later, after the link is back, so it is not counted.
 recoveries() { grep -c '] recovery: deleted' "$log_file" 2>/dev/null || true; }
 dc() { dev-cache "$@"; }
+# Files for the case of a failure: note, output, kept, moment, sample.
+# shellcheck source=tests/vm/evidence.sh
+. "$shared/dc/evidence.sh"
+sample &
+sampler=$!
+trap 'kill "$sampler" 2>/dev/null' EXIT
 
 passed=() failed=()
-pass() { passed+=("$1"); echo "PASS $1"; }
-fail() { failed+=("$1: $2"); echo "FAIL $1: $2"; }
+pass() {
+    passed+=("$1")
+    echo "PASS $1"
+    note "PASS $1"
+}
+fail() {
+    failed+=("$1: $2")
+    echo "FAIL $1: $2"
+    moment "$1" "$2"
+}
 # The VM goes with its log: whether a slow host held a probe up, and what
 # dev-cache made of it.
 summary() {
@@ -71,6 +85,7 @@ want() {
     unit_ends
     partial && [[ $only != *" $1 "* ]] && return 1
     unit=$1 unit_from=$SECONDS
+    note "scenario $1 begins"
     if partial && ! link_is "$external"; then
         attach "$work/main"
         wait_for 300 link_is "$external" >/dev/null || fail "before scenario $1" "link $(link)"
@@ -87,11 +102,13 @@ wait_for() {
     shift
     while ((SECONDS - start < limit)); do
         if "$@"; then
+            note "waited $((SECONDS - start))s for: $*"
             echo $((SECONDS - start))
             return 0
         fi
         sleep 1
     done
+    note "waited ${limit}s in vain for: $*; link $(link); $(busiest 5)"
     return 1
 }
 link_is() { [[ $(link) == "$1" ]]; }
@@ -125,7 +142,7 @@ attach() {
     dev=$(head -1 <<<"$out" | awk '{print $1}')
 }
 detach() {
-    [[ -n $dev ]] && hdiutil detach "$@" "$dev" >/dev/null 2>&1
+    [[ -n $dev ]] && hdiutil detach "$@" "$dev" >>"$(output detach)" 2>&1
     dev=""
 }
 
@@ -142,7 +159,7 @@ snapshot() {
 }
 
 reset() {
-    dc uninstall --yes >/dev/null 2>&1
+    kept uninstall dc uninstall --yes
     detach -force
     image "$work/main"
     attach "$work/main"
@@ -418,7 +435,7 @@ if ((grant_code == 0)) && grep -q '"outcome":"done"' "$work/grant.jsonl" &&
 else
     fail "grant-access" "exit $grant_code: $(cat "$work/grant.jsonl"); left: $probe_left; job: $(launchctl print "$probe_job" 2>&1 | head -2); state file: $(aw access.state); record: $(cat "$state_dir/access.json" 2>&1)"
 fi
-dc eject >/dev/null
+kept eject dc eject
 detach
 # Without the disk the job finds nothing: no answer to record.
 dc adapter grant-access --json --contract 1 >"$work/grant-none.jsonl" 2>&1
@@ -447,8 +464,8 @@ if want 3; then
 detach
 wait_for 90 link_is "$local_target" >/dev/null
 rm -f "$work/stop-sleeper"
-(cd "$work/sleeper" && go run . 0 >/dev/null 2>&1)
-(cd "$work/sleeper" && exec go run . 150) >/dev/null 2>&1 &
+(cd "$work/sleeper" && kept go-run-first go run . 0)
+(cd "$work/sleeper" && exec go run . 150) >"$(output go-run)" 2>&1 &
 sleeper=$!
 wait_for 30 pgrep -x sleeper >/dev/null
 mapped=$(lsof -n -P -w -c sleeper -a -d txt -F n 2>/dev/null | grep -c "^n$local_target/go-build/")
@@ -630,7 +647,7 @@ elif wait_for 90 link_is "$local_target" >/dev/null && (cd "$work/hello" && go b
     if wait_for 150 link_is "$external" >/dev/null &&
         (($(recoveries) > seen)) &&
         left=$(find "$external/go-build" -type f -newer "$gate/start" | wc -l) && ((left == 0)) &&
-        (cd "$work/hello" && go build -a -o /dev/null std); then
+        (cd "$work/hello" && kept go-build-std go build -a -o /dev/null std); then
         pass "forced detach during a build recovers (build held after ${took}s, exit $build_exit; $((written)) cache files written before the detach, all deleted)"
     else
         fail "recovery after forced detach during a build" "left ${left:-?}; $(tail -5 "$log_file")"
@@ -789,7 +806,7 @@ done
 logged=$(wc -l <"$log_file")
 image_gone && attach "$work/main"
 if wait_for 300 link_is "$external" >/dev/null && [[ $owed == yes ]] && rest=$(recovered_files) &&
-    ((${rest:-0} > 0 && $(files) == 0)) && (cd "$work/hello" && go build -a -o /dev/null std); then
+    ((${rest:-0} > 0 && $(files) == 0)) && (cd "$work/hello" && kept go-build-std go build -a -o /dev/null std); then
     pass "the attach after an eject during a recovery recovers the rest ($rest of $((made)) files)"
 else
     fail "recovery after an eject during one" "owed: $owed, link $(link), $(files) of $((${made:-0})) files left, changed at $(find "$many" -type f -exec stat -f %c {} + 2>/dev/null | sort -n | sed -n '1p;$p' | paste -sd - -): $(fresh | tail -5)"
@@ -805,7 +822,7 @@ fi
 if want 5; then
 # 5. Forced detach during module download, then recovery and go mod verify.
 mkdir -p "$work/mods" && printf 'module example.com/mods\n\ngo 1.21\n' >"$work/mods/go.mod"
-(cd "$work/mods" && GOFLAGS=-modcacherw go mod download golang.org/x/tools@v0.30.0 >/dev/null 2>&1) &
+(cd "$work/mods" && GOFLAGS=-modcacherw kept go-mod-download go mod download golang.org/x/tools@v0.30.0) &
 downloader=$!
 sleep 2
 detach -force
@@ -814,7 +831,7 @@ cut=$?
 wait_for 90 link_is "$local_target" >/dev/null
 attach "$work/main"
 if wait_for 150 link_is "$external" >/dev/null &&
-    (cd "$work/mods" && go get golang.org/x/tools@v0.30.0 >/dev/null 2>&1 && go mod verify); then
+    (cd "$work/mods" && kept go-get go get golang.org/x/tools@v0.30.0 && go mod verify); then
     # Exit 0 means the download finished before the detach: nothing was cut.
     pass "forced detach during module download recovers (download exit $cut)"
 else
@@ -837,7 +854,7 @@ mkdir -p "$external/go-build/ff" && printf old >"$external/go-build/ff/unnoticed
 older=$SECONDS
 while ((SECONDS - older < 11 * 60)); do sleep 10; done
 rs_value 2
-zcargo >/dev/null 2>&1 &
+kept cargo-build zcargo &
 cargo_job=$!
 # Detach while rustc compiles crate a; a fixed delay misses a fast rebuild.
 for _ in $(seq 1 600); do
@@ -872,7 +889,7 @@ if want 5c; then
 #     RUSTC_WRAPPER therefore holds the compile of crate a until the
 #     refusal is in. Released after cargo was stopped, it compiles nothing.
 rs_value 3
-zcargo_held >/dev/null 2>&1 &
+kept cargo-build zcargo_held &
 cargo_job=$!
 reached=no
 wait_for 120 test -e "$rs_gate/reached" >/dev/null && reached=yes
@@ -887,7 +904,7 @@ if ((code == 1)) && [[ $out == *'"outcome": "busy"'* ]] && link_is "$external" &
 else
     fail "eject refused while a Cargo build runs" "code $code, build exit $cargo_exit, compile held $reached, link $(link): $out"
 fi
-if dc eject >/dev/null && ! [[ -e /Volumes/devcache ]] && link_is "$local_target"; then
+if kept eject dc eject && ! [[ -e /Volumes/devcache ]] && link_is "$local_target"; then
     pass "eject after the Cargo build"
 else
     fail "eject after the Cargo build" "link $(link)"
@@ -957,7 +974,7 @@ agent_in() { # bootstrap can fail for a moment right after a bootout
 # detaches and attaches the disk with the agent booted out; sets $first,
 # $attach_from and $attach_to (not $before: that holds the first snapshot).
 unnoticed_reattach() {
-    dc switch >/dev/null
+    kept switch dc switch
     first=$(attachment)
     printf cut >"$2"
     sync # so that the forced detach cannot lose it
@@ -1089,7 +1106,7 @@ else
 fi
 kill "$holder" 2>/dev/null
 wait "$holder" 2>/dev/null
-if dc eject >/dev/null && ! [[ -e /Volumes/devcache ]] && link_is "$local_target"; then pass "eject after close"; else fail "eject after close" "$(link)"; fi
+if kept eject dc eject && ! [[ -e /Volumes/devcache ]] && link_is "$local_target"; then pass "eject after close"; else fail "eject after close" "$(link)"; fi
 detach
 attach "$work/main"
 wait_for 150 link_is "$external" >/dev/null
@@ -1102,7 +1119,7 @@ if want 7b; then
 #     terminal; a script's background job ignores it.
 rs_value 5
 set -m
-zcargo >/dev/null 2>&1 &
+kept cargo-build zcargo &
 cargo_job=$!
 set +m
 for _ in $(seq 1 600); do
@@ -1195,7 +1212,7 @@ if want 7d; then
 #     the local folder before the volume is attached again; the fake cargo
 #     holds that switch. The real build starts once the switch waits, so it
 #     still runs at the force. Job control lets the fake cargo take SIGINT.
-dc eject >/dev/null 2>&1
+kept eject dc eject
 detach
 rm -f "$work/stop-sleeper"
 start_sleeper "a Go command to run across switch --force"
@@ -1208,7 +1225,7 @@ attach "$work/main"
 wait_for 30 deferred >/dev/null
 rs_value 6
 set -m
-zcargo >/dev/null 2>&1 &
+kept cargo-build zcargo &
 cargo_job=$!
 set +m
 for _ in $(seq 1 600); do
@@ -1399,7 +1416,7 @@ if want 7h; then
 # 7h. Agent Watch's switch-force over a Cargo build, set up as 7d: the
 #     question names the build and changes nothing; with the token the build
 #     is stopped and the link moves, the Go command left running and named.
-dc eject >/dev/null 2>&1
+kept eject dc eject
 detach
 rm -f "$work/stop-sleeper"
 start_sleeper "a Go command to run across adapter run switch-force"
@@ -1413,7 +1430,7 @@ wait_for 30 deferred >/dev/null
 rs_value 7
 rm -f "$rs_gate/reached" "$rs_gate/release"
 set -m
-zcargo_held >/dev/null 2>&1 &
+kept cargo-build zcargo_held &
 cargo_job=$!
 set +m
 # Held at the compile of crate a, as in 5c: both runs must find the build.
@@ -1514,7 +1531,7 @@ if ((code == 0)) && ! job_loaded && [[ ! -e $agent_plist ]] && link_is "$externa
 else
     fail "adapter stop" "code $code, loaded $(job_loaded && echo yes), link $(link): $(cat "$work/stop.jsonl")"
 fi
-dc eject >/dev/null
+kept eject dc eject
 detach
 sleep 20
 attach "$work/main"
@@ -1579,13 +1596,13 @@ for delay in 0.02 0.05 0.1 0.2 0.4; do
     rollback "before init killed after ${delay}s"
     # The binary itself, not the dc function: killing a function's subshell
     # would leave the real process running.
-    dev-cache init --enable go-build,go-mod,tart,uv --yes >/dev/null 2>&1 &
+    dev-cache init --enable go-build,go-mod,tart,uv --yes >>"$(output init-killed)" 2>&1 &
     pid=$!
     sleep "$delay"
     kill -9 "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
     killed=$? # 137: the kill landed mid-run; 0: init had already finished
-    if out=$(dc init --enable go-build,go-mod,tart,uv --yes 2>&1) && dc doctor >/dev/null 2>&1; then
+    if out=$(dc init --enable go-build,go-mod,tart,uv --yes 2>&1) && kept doctor dc doctor; then
         pass "init killed after ${delay}s resumes (exit $killed)"
     else
         fail "init killed after ${delay}s" "$out

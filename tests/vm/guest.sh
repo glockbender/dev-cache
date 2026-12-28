@@ -471,8 +471,11 @@ if dc enable go-tmp >"$work/gotmp.log" 2>&1 && [[ $(go env GOTMPDIR) == "$HOME/d
         wait_for 150 link_is "$external" >/dev/null
     fi
     name="the agent makes a missing go-tmp again"
+    # A run under way may have looked at the local folder already, and make
+    # only the other: the next run, within a minute, makes both.
+    both_there() { [[ -d $external/go-tmp && -d $local_target/go-tmp ]]; }
     rm -rf "$external/go-tmp" "$local_target/go-tmp"
-    if wait_for 90 test -d "$external/go-tmp" >/dev/null && [[ -d $local_target/go-tmp ]]; then
+    if wait_for 150 both_there >/dev/null; then
         pass "$name"
     else
         fail "$name" "link $(link): $(ls -d "$external/go-tmp" "$local_target/go-tmp" 2>&1)"
@@ -511,10 +514,13 @@ exec "\$@"
 EOF
 chmod +x "$work/hold"
 touch "$gate/start"
-(cd "$work/hello" && go build -a -toolexec "$work/hold" -o /dev/null std >/dev/null 2>&1) &
+(cd "$work/hello" && go build -a -toolexec "$work/hold" -o /dev/null std >"$work/build.log" 2>&1) &
 builder=$!
 held=no written=0
-if wait_for 120 test -e "$gate/reached" >/dev/null; then
+logged=$(wc -l <"$log_file")
+held_or_ended() { [[ -e $gate/reached ]] || ! kill -0 "$builder" 2>/dev/null; }
+took=$(wait_for 300 held_or_ended) || took="over 300"
+if [[ -e $gate/reached ]]; then
     written=$(find "$external/go-build" -type f -newer "$gate/start" | wc -l)
     kill -0 "$builder" 2>/dev/null && held=yes
 fi
@@ -523,7 +529,7 @@ touch "$gate/release"
 wait "$builder"
 build_exit=$?
 if [[ $held != yes ]] || ((written == 0)); then
-    fail "forced detach during a build" "the build was not held compiling at the detach (held: $held; $((written)) cache files written on the volume)"
+    fail "forced detach during a build" "the build was not held compiling at the detach (held: $held; $((written)) cache files written on the volume; waited ${took}s; build exit $build_exit): $(tail -5 "$work/build.log"); $(tail -n +$((logged + 1)) "$log_file" | tail -5)"
     wait_for 90 link_is "$local_target" >/dev/null
     attach "$work/main"
     wait_for 150 link_is "$external" >/dev/null
@@ -534,7 +540,7 @@ elif wait_for 90 link_is "$local_target" >/dev/null && (cd "$work/hello" && go b
         (($(recoveries) > seen)) &&
         left=$(find "$external/go-build" -type f -newer "$gate/start" | wc -l) && ((left == 0)) &&
         (cd "$work/hello" && go build -a -o /dev/null std); then
-        pass "forced detach during a build recovers (build exit $build_exit; $((written)) cache files written before the detach, all deleted)"
+        pass "forced detach during a build recovers (build held after ${took}s, exit $build_exit; $((written)) cache files written before the detach, all deleted)"
     else
         fail "recovery after forced detach during a build" "left ${left:-?}; $(tail -5 "$log_file")"
     fi

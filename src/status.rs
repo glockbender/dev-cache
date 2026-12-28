@@ -11,6 +11,7 @@ use crate::events::{Event, Events, Kind};
 use crate::json::Json;
 use crate::ops::{self, ToolView};
 use crate::paths::Paths;
+use crate::recovering::{self, Recovering};
 use crate::state::State;
 use crate::switch;
 use crate::sys::Proc;
@@ -44,6 +45,8 @@ pub struct Status {
     /// The dirty flag an eject ended before its unmount cleared, while it
     /// is not back.
     pub cleared: Option<Cleared>,
+    /// The recovery under way, and what is told of it.
+    pub recovering: Option<(Recovering, String)>,
     /// Tools and their settings.
     pub tools: Vec<ToolView>,
     /// Whether the LaunchAgent is loaded (`None`: cannot tell).
@@ -226,6 +229,12 @@ impl Status {
                 "recovery_waits_for",
                 switch::procs_json(&self.recovery_waits),
             ),
+            (
+                "recovering",
+                self.recovering
+                    .as_ref()
+                    .map_or(Json::Null, |(r, _)| r.to_json()),
+            ),
             ("lsof_failed", Json::opt_str(self.lsof_failed.clone())),
             (
                 "cleared_flag",
@@ -277,7 +286,12 @@ impl Status {
                 }
             ));
         }
-        lines.push(format!("volume: {}", self.volume.describe()));
+        if let Some((_, text)) = &self.recovering {
+            lines.push(text.clone());
+        } else {
+            // Under its check the volume is unmounted: "not attached".
+            lines.push(format!("volume: {}", self.volume.describe()));
+        }
         if let Some(a) = &self.access {
             lines.push(format!("disk access: {}", a.text));
         }
@@ -298,7 +312,7 @@ impl Status {
         if let Some(c) = &self.cleared {
             lines.push(c.line(&waits));
         }
-        if let (Some(dirty), None) = (self.dirty, cleared_here) {
+        if let (Some(dirty), None, None) = (self.dirty, cleared_here, &self.recovering) {
             lines.push(format!(
                 "dirty flag: {}",
                 match (dirty, self.reattached) {
@@ -426,6 +440,10 @@ pub fn run(ctx: &Ctx<'_>) -> Result<Status> {
     });
     Ok(Status {
         moved,
+        recovering: recovering::now(ctx).map(|r| {
+            let now = crate::events::secs(ctx.sys.now());
+            (r, r.describe(ctx.paths.volume_name(), now))
+        }),
         // Before `init` no LaunchAgent waits for it.
         access: state.as_ref().and_then(|_| access::missing(ctx)),
         last_detach: ev.last(Kind::Detached).cloned(),
@@ -676,6 +694,7 @@ mod tests {
             recovery_waits: Vec::new(),
             lsof_failed: None,
             cleared: None,
+            recovering: None,
             tools: Vec::new(),
             agent_loaded: None,
             last_detach: None,
@@ -702,6 +721,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one story, told in order")]
     fn shows_a_flag_an_eject_cleared_until_it_is_back() {
         let dir = TempDir::new();
         let paths = test_paths(&dir);
@@ -777,6 +797,7 @@ mod tests {
             recovery_waits: Vec::new(),
             lsof_failed: None,
             cleared: Some(c),
+            recovering: None,
             tools: Vec::new(),
             agent_loaded: Some(true),
             last_detach: None,
@@ -871,6 +892,7 @@ mod tests {
             recovery_waits: Vec::new(),
             lsof_failed: None,
             cleared: None,
+            recovering: None,
             tools: Vec::new(),
             agent_loaded: Some(true),
             last_detach: None,
@@ -918,6 +940,7 @@ mod tests {
             recovery_waits: Vec::new(),
             lsof_failed: Some("lsof failed (exit status: 1)".into()),
             cleared: None,
+            recovering: None,
             tools: Vec::new(),
             agent_loaded: Some(true),
             last_detach: None,

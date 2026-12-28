@@ -300,14 +300,33 @@ fn a_disk_that_takes_the_place_during_the_last_look_loses_nothing() {
 }
 
 #[test]
-fn vms_behind_a_link_into_another_cache_keep_both_disks_whole() {
-    let w = World::new();
-    let (mounted, external, local) = both(&w);
-    for (root, disk) in [(&external, Disk::External), (&local, Disk::Local)] {
-        fs::rename(root.join("tart"), root.join("go-build/vm")).unwrap();
-        std::os::unix::fs::symlink("go-build/vm", root.join("tart")).unwrap();
-        let err = run(&w.ctx_with(&mounted), Some(disk), false, &never).unwrap_err();
-        assert!(err.message().contains("its VMs would go too"), "{err}");
-        assert!(root.join("tart/vms/base/disk.img").exists());
+fn a_cache_that_links_in_tarts_folder_lead_to_stays_and_the_rest_goes() {
+    // What moves into the Go cache, with a link left in its place.
+    for moved in ["tart", "tart/vms", "tart/vms/base"] {
+        for while_asked in [false, true] {
+            let w = World::new();
+            let (mounted, external, local) = both(&w);
+            let link = || {
+                for root in [&external, &local] {
+                    fs::rename(root.join(moved), root.join("go-build/vm")).unwrap();
+                    std::os::unix::fs::symlink(root.join("go-build/vm"), root.join(moved)).unwrap();
+                }
+            };
+            if !while_asked {
+                link();
+            }
+            let ask = |_: &[Cleared]| {
+                if while_asked {
+                    link();
+                }
+                Ok(true)
+            };
+            let all = run(&w.ctx_with(&mounted), None, false, &ask).unwrap();
+            for root in [&external, &local] {
+                assert!(root.join("tart/vms/base/disk.img").exists(), "{all:?}");
+                assert!(root.join("go-build/00/a").exists(), "{all:?}");
+                assert!(!root.join("go-mod/x@v1").exists(), "{all:?}");
+            }
+        }
     }
 }

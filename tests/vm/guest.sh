@@ -1280,14 +1280,17 @@ done
 find "$stale" -exec touch -h -t "$(date -v-30d +%Y%m%d%H%M)" {} +
 auto_out=$(dc prune --auto on 2>&1)
 pass_ended() { [[ $(plutil -extract ended_at raw -o - "$state_dir/cleaning.json" 2>/dev/null) == [0-9]* ]]; }
-# The run comes within a minute; the rest is for a slow Mac.
-t=$(wait_for 600 pass_ended) || t="no end in 600"
+# The run comes within a minute, and a pass may take 15.
+t=$(wait_for 1000 pass_ended) || t="no end in 1000"
 auto_status=$(dc status 2>&1)
-if [[ $t != no* && ! -e $stale && -e $young ]] &&
+# Renamed aside first: only without a leftover is the folder deleted.
+aside=$(compgen -G "$external/cargo-build/.pruned-*")
+auto_failures=$(plutil -extract failures raw -o - "$state_dir/cleaning.json" 2>/dev/null)
+if [[ $t != no* && ! -e $stale && -z $aside && $auto_failures == 0 && -e $young ]] &&
     [[ $auto_status == *"daily cleaning of stale build folders: on; last pass"* ]]; then
     pass "prune --auto on: the LaunchAgent starts a pass, which removes the stale folder on the volume (${t}s)"
 else
-    fail "prune --auto on" "pass ended after: ${t}s; $auto_out; stale $([[ -e $stale ]] && echo kept || echo gone), young $([[ -e $young ]] && echo kept || echo gone); $(cat "$state_dir/cleaning.json" 2>&1)
+    fail "prune --auto on" "pass ended after: ${t}s; $auto_out; stale $([[ -e $stale ]] && echo kept || echo gone), left aside: ${aside:-nothing}, young $([[ -e $young ]] && echo kept || echo gone); $(cat "$state_dir/cleaning.json" 2>&1)
 status: $auto_status
 log:
 $(tail -30 "$log_file")"

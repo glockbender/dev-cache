@@ -14,6 +14,7 @@ use crate::events;
 use crate::force::Holding;
 use crate::json::Json;
 use crate::lock;
+use crate::logs;
 use crate::ops::{self, Adopt, InitOptions, LeftUnmarked};
 use crate::output::{Prompt, Report};
 use crate::prune::{self, Disk};
@@ -954,10 +955,44 @@ fn confirm_switch(prompt: &dyn Prompt, holders: &[Holding]) -> Result<bool> {
     )?))
 }
 
+/// A run of the LaunchAgent that takes this long, its wait for the lock
+/// included, gets a line that says so.
+const SLOW_RUN: Duration = Duration::from_secs(5);
+
+/// The LaunchAgent's run. launchd appends what it prints to a log, so a
+/// failure like that of the run before keeps its exit code and prints
+/// nothing.
 fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
+    let start = ctx.sys.now();
+    let since_start = || ctx.sys.now().duration_since(start).unwrap_or_default();
     // Under the lock, so it never re-applies a variable that uninstall or
     // disable is restoring at the same moment.
-    let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
+    let lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT);
+    let waited = since_start();
+    let ran = lock.and_then(|_lock| {
+        logs::cap(ctx);
+        agent_run(ctx)
+    });
+    let took = since_start();
+    if took >= SLOW_RUN {
+        ctx.log(&format!(
+            "agent: the run took {} s, {} s of them waiting for the lock",
+            took.as_secs(),
+            waited.as_secs()
+        ));
+    }
+    match ran {
+        Err(e) if !logs::news(ctx, &[format!("failed: {e}")]) => Ok(Report {
+            lines: Vec::new(),
+            json: Json::obj([("error", Json::str(e.message()))]),
+            exit_code: e.exit_code(),
+        }),
+        ran => ran,
+    }
+}
+
+/// [`agent_cmd`], under the lock.
+fn agent_run(ctx: &Ctx<'_>) -> Result<Report> {
     let Some(state) = State::load(ctx.fs, &ctx.paths)? else {
         return Ok(Report::ok(
             vec!["not set up".to_owned()],
@@ -1011,12 +1046,18 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
     if matches!(s.volume, Volume::Ready { .. }) {
         events::access_reached(ctx);
     }
-    ctx.log(&format!("agent: {}", s.lines().join("; ")));
+    // Here and below, changes only, in the log and in what launchd appends
+    // to its own log: what stays the same would get a line each run. The
+    // JSON has it all.
+    let mut lines = s.lines();
+    if logs::news(ctx, &lines) {
+        ctx.log(&format!("agent: {}", lines.join("; ")));
+    } else {
+        lines.clear();
+    }
     // After the switch, so the folders go where the link now points. It
     // never fails the run: a worktree it cannot link waits for the next.
     let swept = crate::swiftpm::sweep(ctx, &state);
-    // Changes only, in the log and in what launchd appends to its own log:
-    // what stays the same would get a line a minute. The JSON has it all.
     let swept_lines = crate::swiftpm::log_lines(ctx, &swept);
     for line in &swept_lines {
         ctx.log(&format!("agent: {line}"));
@@ -1038,7 +1079,6 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
     if !matches!(s.outcome, switch::Outcome::Deferred(_)) {
         prune::auto::start_if_due(ctx);
     }
-    let mut lines = s.lines();
     lines.extend(swept_lines);
     lines.extend(cleared_lines);
     if !set.is_empty() {

@@ -41,6 +41,18 @@ dc() { dev-cache "$@"; }
 passed=() failed=()
 pass() { passed+=("$1"); echo "PASS $1"; }
 fail() { failed+=("$1: $2"); echo "FAIL $1: $2"; }
+# The VM goes with its log: whether a slow host held a probe up, and what
+# dev-cache made of it.
+summary() {
+    echo
+    echo "looks at a silent volume and tools that ran out of time (none is best):"
+    grep -E 'has not answered|did not answer|answered after all|stopped answering|does not answer|did not end within' "$log_file" || echo "  none"
+    echo
+    echo "${#passed[@]} passed, ${#failed[@]} failed"
+    # macOS bash 3.2 treats an empty array as unset under set -u.
+    for f in ${failed[@]+"${failed[@]}"}; do echo "  FAIL $f"; done
+    ((${#failed[@]} == 0))
+}
 link() { readlink "$HOME/dev-cache" 2>/dev/null || echo "(none)"; }
 local_target="$HOME/.dev-cache-local"
 external=/Volumes/devcache/dev-cache
@@ -430,30 +442,56 @@ fi
 #     for the eject, the volume is unmounted and the recovery stays owed: the
 #     attach after both deletes the rest. An eject that came too late for
 #     the step proves nothing, and is tried again.
-step_is() { # step_is <step>: whether a recovery is at it
-    [[ $(plutil -extract step raw -o - "$HOME/Library/Application Support/dev-cache/recovery.json" 2>/dev/null) == "$1" ]]
+under_way() { # under_way <field>: of the recovery that runs
+    plutil -extract "$1" raw -o - "$HOME/Library/Application Support/dev-cache/recovery.json" 2>/dev/null
 }
+step_is() { [[ $(under_way step) == "$1" ]]; } # step_is <step>: whether a recovery is at it
 many="$external/go-build/vmtest"
 files() { find "$many" -type f 2>/dev/null | wc -l; }
-# away: the pull, once the image is detached and the link left it.
-image_gone() { ((! $(hdiutil info | grep -c "$work/main.sparseimage"))); }
-away() {
-    detach -force
-    wait_for 30 image_gone >/dev/null && wait_for 90 link_is "$local_target" >/dev/null
+image_gone() {
+    local images
+    images=$(hdiutil info) && [[ $images != *"$work/main.sparseimage"* ]]
 }
-# fill: many new files on the volume, then the pull.
+# away: the pull; 0 once the image is detached and the link left it, else
+# $why says what did not happen. $dev stays set while the image is attached.
+away() {
+    local was=$dev
+    for _ in 1 2 3; do
+        dev=$was
+        detach -force
+        wait_for 10 image_gone >/dev/null && break
+    done
+    image_gone || { dev=$was why="the image did not detach"; return 1; }
+    wait_for 90 link_is "$local_target" >/dev/null && return 0
+    why="the link stayed on the volume after the detach"
+    return 1
+}
+# fill: many new files on the volume, then the pull. A recovery keeps files
+# older than ten minutes at the pull, and a loaded Mac can take longer than
+# that for all of them: it gets as many as it makes in four.
 fill() {
+    why="the volume was not taken into use"
     link_is "$external" || attach "$work/main"
     wait_for 300 link_is "$external" >/dev/null || return 1
+    why="the files were not made"
     mkdir -p "$many"
-    perl -e 'for (1 .. 100000) { open(my $f, ">", "$ARGV[0]/$_") or die $! }' "$many" || return 1
+    perl -e 'my $end = time + 240;
+        for (1 .. 100000) { last if time > $end; open(my $f, ">", "$ARGV[0]/$_") or die $! }' "$many" || return 1
+    made=$(files)
+    why="only $((made)) files were made in time"
+    ((made >= 5000)) || return 1
     sync
     away
 }
-at_step() { # at_step <step>: waits for it; for clean, for the first deletions
+# at_step <step>: waits for it; for clean, for the first deletions. The process
+# that is at it is then $checker. 1 when the recovery ended before, 2 when
+# neither came in time.
+checker=
+at_step() {
     local first=
+    checker=
     for _ in $(seq 1 1500); do
-        if step_is "$1"; then
+        if step_is "$1" && checker=$(under_way pid); then
             [[ $1 == check ]] && return 0
             [[ -z $first ]] && first=$(files)
             (($(files) < first)) && return 0
@@ -461,18 +499,27 @@ at_step() { # at_step <step>: waits for it; for clean, for the first deletions
         link_is "$external" && return 1 # recovered already
         sleep 0.05
     done
-    return 1
+    return 2
 }
 fresh() { tail -n +$((logged + 1)) "$log_file"; } # the log since $logged lines
-# Counted, not grep -q: that may end before tail, which pipefail calls failed.
-stopped_for_eject() { (($(fresh | grep -c 'agent: the check of devcache was stopped, because the disk is being ejected') > 0)); }
-# deleted <pattern>: the recent files deleted, of the last fresh line that
-# ends as the pattern says.
-deleted() { fresh | sed -n "s/.*\] recovery: deleted \([0-9]*\) recently written files.*$1\$/\1/p" | tail -1; }
+# cut_for_eject: the recent files $checker deleted before it stopped for an
+# eject, 0 if none; nothing when it did not stop for one. Only its lines count:
+# it may have failed, and another run have stopped before it began a recovery.
+cut_for_eject() {
+    fresh | awk -v run="[$checker]" '
+        $2 != run { next }
+        $3 == "recovery:" && $4 == "deleted" && /before it ended early$/ { cut = $5 }
+        $3 == "agent:" && /was stopped, because the disk is being ejected/ { last = cut + 0 }
+        END { if (last != "") print last }'
+}
+stopped_for_eject() { [[ -n $(cut_for_eject) ]]; }
+# recovered_files: the recent files deleted by the last fresh recovery that got to
+# its end; nothing when none did.
+recovered_files() { fresh | sed -n 's/.*\] recovery: deleted \([0-9]*\) recently written files.*Go modules$/\1/p' | tail -1; }
 # late: 1, for an eject that came too late, if the recovery owed at the
 # attach did run to its end; else 2, for a flag that was lost.
 late() {
-    [[ -n $(deleted 'Go modules') ]] && return 1
+    [[ -n $(recovered_files) ]] && return 1
     saw="no recovery ran, though one was owed: $saw"
     return 2
 }
@@ -483,8 +530,11 @@ eject_at() {
     local out code cut
     logged=$(wc -l <"$log_file")
     attach "$work/main"
-    if ! at_step "$1"; then
+    at_step "$1"
+    code=$?
+    if ((code != 0)); then
         saw="step $1 not seen, link $(link): $(fresh | tail -5)"
+        ((code == 1)) || return 2
         late
         return
     fi
@@ -495,23 +545,23 @@ eject_at() {
         return 2
     fi
     wait_for 20 stopped_for_eject >/dev/null
-    cut=$(deleted ', before it ended early')
+    cut=$(cut_for_eject)
     saw="$((${cut:-0})) files deleted before it stopped: $out; $(fresh | tail -5)"
-    if ! stopped_for_eject; then
+    if [[ -z $cut ]]; then
         late
         return
     fi
     if [[ $1 == check ]]; then
-        [[ -z $cut ]] && grep -q 'cannot stop this check halfway' <<<"$out"
+        ((cut == 0)) && grep -q 'cannot stop this check halfway' <<<"$out"
     else
-        ((${cut:-0} > 0))
+        ((cut > 0))
     fi
 }
 owed=no
 for step in check clean; do
     for try in 1 2 3; do
         if [[ $owed == no ]] && ! fill; then
-            fail "eject during a recovery, at its step $step" "not set up: $(files) files, link $(link)"
+            fail "eject during a recovery, at its step $step" "not set up, $why: $(files) files, link $(link)"
             break 2
         fi
         eject_at "$step"
@@ -519,7 +569,7 @@ for step in check clean; do
         owed=no
         stopped_for_eject && owed=yes
         if ! away; then
-            fail "eject during a recovery, at its step $step" "the image did not go, link $(link): $saw"
+            fail "eject during a recovery, at its step $step" "$why, link $(link): $saw"
             break 2
         fi
         if ((code == 0)); then
@@ -533,11 +583,17 @@ for step in check clean; do
 done
 logged=$(wc -l <"$log_file")
 image_gone && attach "$work/main"
-if wait_for 300 link_is "$external" >/dev/null && [[ $owed == yes ]] && rest=$(deleted 'Go modules') &&
+if wait_for 300 link_is "$external" >/dev/null && [[ $owed == yes ]] && rest=$(recovered_files) &&
     ((${rest:-0} > 0 && $(files) == 0)) && (cd "$work/hello" && go build -a -o /dev/null std); then
-    pass "the attach after an eject during a recovery recovers the rest ($rest files)"
+    pass "the attach after an eject during a recovery recovers the rest ($rest of $((made)) files)"
 else
-    fail "recovery after an eject during one" "owed: $owed, link $(link), $(files) files left: $(fresh | tail -5)"
+    fail "recovery after an eject during one" "owed: $owed, link $(link), $(files) of $((${made:-0})) files left, changed at $(find "$many" -type f -exec stat -f %c {} + 2>/dev/null | sort -n | sed -n '1p;$p' | paste -sd - -): $(fresh | tail -5)"
+fi
+if ! link_is "$external" || image_gone; then
+    # The scenarios after this one would test the local folder.
+    fail "the volume in use after the ejects" "the run ends here: link $(link)"
+    summary
+    exit 1
 fi
 
 # 5. Forced detach during module download, then recovery and go mod verify.
@@ -807,23 +863,30 @@ attach "$work/main"
 wait_for 90 link_is "$external" >/dev/null
 
 # 7. Eject with an open file is refused and names the process.
-(exec 3>"$external/go-build/held"; exec sleep 30) &
+# Both ejects may first wait for the agent's own run.
+held_from=$(date +%s)
+(exec 3>"$external/go-build/held"; exec sleep 180) &
 holder=$!
+held_by=$(($(date +%s) + 1))
 sleep 1
 out=$(dc eject --timeout 2 2>&1)
 code=$?
 if ((code == 1)) && [[ $out == *"sleep"* ]] && link_is "$external"; then pass "eject refused with an open file"; else fail "eject refused" "code $code: $out"; fi
 # The same refusal in JSON, as AgentWatch's adapter contract gives holders.
-dc --json eject --timeout 0 >"$work/held.json" 2>&1
+# What it tells a person meanwhile goes to stderr, beside the document.
+dc --json eject --timeout 0 >"$work/held.json" 2>"$work/held.err"
+code=$?
 held_field() { plutil -extract "$1" raw -o - "$work/held.json" 2>/dev/null; }
-now=$(date +%s)
-started=$(held_field holders.0.started_at)
-if [[ $(held_field code) == held && $(held_field holders.0.pid) == "$holder" &&
-    $(held_field holders.0.mode) == write && $(held_field holders.0.stoppable) == true &&
-    $started =~ ^[0-9]+$ ]] && ((now - 60 < started && started <= now)); then
+# Another process may hold the disk as well.
+at=0
+while pid=$(held_field "holders.$at.pid") && [[ $pid != "$holder" ]]; do at=$((at + 1)); done
+started=$(held_field "holders.$at.started_at")
+if ((code == 1)) && [[ $(held_field code) == held && $pid == "$holder" &&
+    $(held_field "holders.$at.mode") == write && $(held_field "holders.$at.stoppable") == true &&
+    $started =~ ^[0-9]+$ ]] && ((held_from - 1 <= started && started <= held_by)); then
     pass "a refusal names its holders for AgentWatch"
 else
-    fail "a refusal names its holders for AgentWatch" "$(cat "$work/held.json")"
+    fail "a refusal names its holders for AgentWatch" "exit $code, started between $held_from and $held_by: $(cat "$work/held.err" "$work/held.json")"
 fi
 kill "$holder" 2>/dev/null
 wait "$holder" 2>/dev/null
@@ -1360,13 +1423,4 @@ done
 detach
 rollback "at the end"
 
-# The VM goes with its log: whether a slow host held a probe up, and what
-# dev-cache made of it.
-echo
-echo "looks at a silent volume and tools that ran out of time (none is best):"
-grep -E 'has not answered|did not answer|answered after all|stopped answering|does not answer|did not end within' "$log_file" || echo "  none"
-echo
-echo "${#passed[@]} passed, ${#failed[@]} failed"
-# macOS bash 3.2 treats an empty array as unset under set -u.
-for f in ${failed[@]+"${failed[@]}"}; do echo "  FAIL $f"; done
-((${#failed[@]} == 0))
+summary

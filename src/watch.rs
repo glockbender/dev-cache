@@ -396,7 +396,7 @@ pub fn hand_over(ctx: &Ctx<'_>, hung: Volume, by: switch::By) {
         Volume::Hung { mount, .. } => mount
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| ctx.paths.is_candidate_mount_name(n)),
+            .is_some_and(|n| n != state.volume_name && ctx.paths.is_candidate_mount_name(n)),
         _ => true,
     };
     let renamed = Ctx {
@@ -713,8 +713,13 @@ mod tests {
     fn a_takeover_tells_of_the_volume_that_hangs_not_of_the_one_named_before() {
         use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
         // An `init --volume` that ended before this process had the lock,
-        // and one that hangs before it saved its settings.
-        for (began, saved) in [("before", "new"), ("new", "before")] {
+        // one that hangs before it saved its settings, and a new name that
+        // macOS could also give to a second volume of the old one.
+        for (began, saved, name) in [
+            ("before", "new", "new"),
+            ("new", "before", "new"),
+            ("new", "new 1", "new 1"),
+        ] {
             let dir = TempDir::new();
             let paths = test_paths(&dir).with_volume_name(began);
             let sys = FakeSys::new(paths.home(), Steps::none());
@@ -726,12 +731,13 @@ mod tests {
             };
             State::new(saved.into()).save(&RealFs, &paths).unwrap();
             let hung = Volume::Hung {
-                mount: paths.volumes_dir().join("new"),
+                mount: paths.volumes_dir().join(name),
                 probe: sys.hung_probe(),
             };
             hand_over(&ctx, hung, switch::By::Terminal);
             let shown = sys.notifications.borrow();
-            assert!(shown[0].1.starts_with("new does not answer"), "{shown:?}");
+            let told = format!("{name} does not answer");
+            assert!(shown[0].1.starts_with(&told), "{shown:?}");
         }
     }
 

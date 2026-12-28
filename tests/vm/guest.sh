@@ -867,6 +867,7 @@ wait_for 90 link_is "$external" >/dev/null
 held_from=$(date +%s)
 (exec 3>"$external/go-build/held"; exec sleep 180) &
 holder=$!
+held_by=$(($(date +%s) + 1))
 sleep 1
 out=$(dc eject --timeout 2 2>&1)
 code=$?
@@ -874,15 +875,18 @@ if ((code == 1)) && [[ $out == *"sleep"* ]] && link_is "$external"; then pass "e
 # The same refusal in JSON, as AgentWatch's adapter contract gives holders.
 # What it tells a person meanwhile goes to stderr, beside the document.
 dc --json eject --timeout 0 >"$work/held.json" 2>"$work/held.err"
+code=$?
 held_field() { plutil -extract "$1" raw -o - "$work/held.json" 2>/dev/null; }
-now=$(date +%s)
-started=$(held_field holders.0.started_at)
-if [[ $(held_field code) == held && $(held_field holders.0.pid) == "$holder" &&
-    $(held_field holders.0.mode) == write && $(held_field holders.0.stoppable) == true &&
-    $started =~ ^[0-9]+$ ]] && ((held_from - 1 <= started && started <= now)); then
+# Another process may hold the disk as well.
+at=0
+while pid=$(held_field "holders.$at.pid") && [[ $pid != "$holder" ]]; do at=$((at + 1)); done
+started=$(held_field "holders.$at.started_at")
+if ((code == 1)) && [[ $(held_field code) == held && $pid == "$holder" &&
+    $(held_field "holders.$at.mode") == write && $(held_field "holders.$at.stoppable") == true &&
+    $started =~ ^[0-9]+$ ]] && ((held_from - 1 <= started && started <= held_by)); then
     pass "a refusal names its holders for AgentWatch"
 else
-    fail "a refusal names its holders for AgentWatch" "started between $held_from and $now: $(cat "$work/held.err" "$work/held.json")"
+    fail "a refusal names its holders for AgentWatch" "exit $code, started between $held_from and $held_by: $(cat "$work/held.err" "$work/held.json")"
 fi
 kill "$holder" 2>/dev/null
 wait "$holder" 2>/dev/null

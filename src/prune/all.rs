@@ -270,11 +270,6 @@ fn set_aside(ctx: &Ctx<'_>, c: &mut Cleared) -> Vec<(&'static str, PathBuf)> {
             c.failed.push((dir, "no longer a folder".to_owned()));
             continue;
         }
-        // Linked meanwhile.
-        if local::holds_vms(&c.folder, &dir) {
-            c.failed.push((dir, local::HOLDS_VMS.to_owned()));
-            continue;
-        }
         let to = c
             .folder
             .join(format!("{ASIDE}{}-{}", s.tool, ctx.sys.own_pid()));

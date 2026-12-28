@@ -47,13 +47,15 @@ pub const VOLUMES_DIR_ENV: &str = "DEV_CACHE_VOLUMES_DIR";
 pub const ADAPTER_SANDBOX_ENV: &str = "AGENT_WATCH_ADAPTER_SANDBOX";
 
 /// A variable of this process's environment. A value that is not UTF-8
-/// is none, except [`ADAPTER_SANDBOX_ENV`]'s: that one comes with the
-/// bytes replaced, to be refused, not ignored.
+/// is none, except in the two that name a test copy: those come with the
+/// bytes replaced, to be refused or heeded, not ignored.
 #[must_use]
 pub fn env_var(key: &str) -> Option<String> {
     match std::env::var_os(key)?.into_string() {
         Ok(value) => Some(value),
-        Err(value) if key == ADAPTER_SANDBOX_ENV => Some(value.to_string_lossy().into_owned()),
+        Err(value) if key == ADAPTER_SANDBOX_ENV || key == crate::sys::SANDBOX_ENV => {
+            Some(value.to_string_lossy().into_owned())
+        }
         Err(_) => None,
     }
 }
@@ -93,6 +95,8 @@ pub struct Paths {
     home: PathBuf,
     volumes_dir: PathBuf,
     volume_name: String,
+    codex_dir: Option<PathBuf>,
+    test_copy: bool,
 }
 
 impl Paths {
@@ -103,6 +107,8 @@ impl Paths {
             home,
             volumes_dir,
             volume_name,
+            codex_dir: None,
+            test_copy: false,
         }
     }
 
@@ -125,7 +131,15 @@ impl Paths {
             },
             |sandbox| sandbox.join("Volumes"),
         );
-        Ok(Self::new(home, volumes, DEFAULT_VOLUME_NAME.to_owned()))
+        let mut paths = Self::new(home, volumes, DEFAULT_VOLUME_NAME.to_owned());
+        // A test copy has its own HOME; this would lead out of it.
+        paths.test_copy = [ADAPTER_SANDBOX_ENV, crate::sys::SANDBOX_ENV]
+            .iter()
+            .any(|key| get(key).is_some());
+        paths.codex_dir = get("CODEX_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute() && !paths.test_copy);
+        Ok(paths)
     }
 
     /// The same paths with another volume name.
@@ -151,6 +165,25 @@ impl Paths {
     #[must_use]
     pub fn volume_name(&self) -> &str {
         &self.volume_name
+    }
+
+    /// Codex's folder: `CODEX_HOME`, else `~/.codex`.
+    #[must_use]
+    pub fn codex_dir(&self) -> PathBuf {
+        self.codex_dir
+            .clone()
+            .unwrap_or_else(|| self.home.join(".codex"))
+    }
+
+    /// Whether this process may read and change `file`, links followed: a
+    /// test copy only what is in its own `HOME`, wherever a state file or a
+    /// link copied into it leads.
+    #[must_use]
+    pub fn may_reach(&self, file: &Path) -> bool {
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        // The file itself may not exist yet.
+        let dir = file.parent().unwrap_or(file);
+        !self.test_copy || real(dir).starts_with(real(&self.home))
     }
 
     /// The stable symlink, `~/dev-cache`.

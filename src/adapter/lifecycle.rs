@@ -509,7 +509,7 @@ fn uninstall(env: &Env<'_>, paths: &Paths, progress: &dyn Fn(&Json)) -> Ran {
                      and on the disk",
                     ctx.paths.local_target().display()
                 ),
-                logs(&ops::change_lines(&u.changes)),
+                logs(&[ops::change_lines(&u.changes), u.sandbox].concat()),
             );
         }
         Ok(u) => {
@@ -1020,6 +1020,7 @@ fn steps(
         changes.push((tools::find(id).map_or("unknown", |t| t.id), change));
     }
     lines.extend(ops::change_lines(&changes));
+    lines.extend(crate::codex::follow(ctx, &mut state)?);
     if ctx.sys.cancelled() {
         return Ok((lines, None));
     }

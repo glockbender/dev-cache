@@ -391,13 +391,13 @@ fn uninstall_leaves_data_and_works_without_state() {
     // What an eject cut off before its unmount saved of a volume not
     // attached stays, for when that volume is used again.
     fs::write(w.paths.cleared_flag(), "U\nin use since 1\n").unwrap();
-    let changes = uninstall(&ctx).unwrap();
+    let changes = uninstall(&ctx).unwrap().changes;
     assert!(w.paths.cleared_flag().exists());
     assert!(!w.paths.events_file().exists());
     assert_eq!(changes, vec![("go-build", Change::Disabled)]);
     assert!(w.paths.local_target().join("go-build/data").exists());
     assert!(!w.paths.agent_plist().exists());
-    assert!(uninstall(&ctx).unwrap().is_empty());
+    assert!(uninstall(&ctx).unwrap().changes.is_empty());
 }
 
 #[test]
@@ -481,7 +481,7 @@ fn views_describe_current_settings() {
     assert!(lines[0].contains("existing VMs"));
     assert!(lines[1].contains("every go command"));
     assert_eq!(lines[2], "uv: not-enabled");
-    assert!(lines[3].contains("sandbox needs write access to go-tmp"));
+    assert!(lines[3].contains("sandbox may not be able to write there"));
 }
 
 #[test]

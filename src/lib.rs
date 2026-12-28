@@ -9,6 +9,7 @@ pub mod adapter;
 pub mod agent;
 pub mod app;
 pub mod cli;
+pub mod codex;
 pub mod doctor;
 pub mod eject;
 pub mod error;

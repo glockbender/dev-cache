@@ -6,11 +6,25 @@
 #
 #   DEV_CACHE_VM_BASE   base VM to clone (default: base-macos-tahoe-65c3133)
 #   DEV_CACHE_VM_KEEP=1 keep the clone for debugging
+#   DEV_CACHE_VM_ONLY   scenarios to run, by their numbers in guest.sh, such
+#                       as "3c 4": to try a fix. Only a run of all of them
+#                       says that a change is ready.
 set -euo pipefail
 
 base=${DEV_CACHE_VM_BASE:-base-macos-tahoe-65c3133}
 name="dev-cache-test-$(date +%Y%m%d-%H%M%S)"
 root=$(cd "$(dirname "$0")/.." && pwd)
+
+read -ra only <<<"${DEV_CACHE_VM_ONLY:-}"
+known=$(sed -n 's/^if want \(.*\); then$/\1/p' "$root/tests/vm/guest.sh" | xargs)
+# macOS bash 3.2 treats an empty array as unset under set -u.
+for one in ${only[@]+"${only[@]}"}; do
+    if [[ " $known " != *" $one "* ]]; then
+        echo "no scenario $one; there are: $known" >&2
+        exit 2
+    fi
+done
+
 stage=$(mktemp -d "${TMPDIR:-/tmp}/dev-cache-vm.XXXXXX")
 log="$root/target/vm-test-$name.log"
 
@@ -71,5 +85,5 @@ tart exec "$name" /usr/bin/true
 echo "running scenarios; log: $log"
 mkdir -p "$(dirname "$log")"
 status=0
-tart exec "$name" /bin/bash "/Volumes/My Shared Files/dc/guest.sh" 2>&1 | tee "$log" || status=$?
+tart exec "$name" /bin/bash "/Volumes/My Shared Files/dc/guest.sh" ${only[@]+"${only[@]}"} 2>&1 | tee "$log" || status=$?
 exit "$status"

@@ -195,9 +195,7 @@ fn clear(ctx: &Ctx<'_>, state: &State, start: &Start, seen: &Cleared) -> Result<
         let mut c = local::agreed_to(ctx, state, &probe, on, &agreed)?;
         if !c.refused() {
             let go_on = || unmoved(ctx, Disk::Local, Some(on));
-            if !sweep_aside(ctx, &seen.folder, &mut c.failed, &go_on) {
-                c.stopped = Some(MOVED.to_owned());
-            }
+            c.stopped = sweep_aside(ctx, &seen.folder, &mut c.failed, &|_| Ok(()), &go_on).err();
         }
         return Ok(c);
     }
@@ -205,18 +203,21 @@ fn clear(ctx: &Ctx<'_>, state: &State, start: &Start, seen: &Cleared) -> Result<
     let disk = Disk::of(ctx, &c.folder);
     let aside = {
         let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
-        match &start.volume {
-            Some(v) if disk == Disk::External => v.still(ctx, state)?,
+        let same = || match &start.volume {
+            Some(v) if disk == Disk::External => v.still(ctx, state),
             _ if switch::current_link(ctx)? != start.link => {
-                return Err(Error::new("not pruned: ~/dev-cache moved meanwhile"));
+                Err(Error::new("not pruned: ~/dev-cache moved meanwhile"))
             }
-            _ => {}
-        }
+            _ => Ok(()),
+        };
+        same()?;
         // Something may have started while the person read the list.
         check(ctx, state, &mut c)?;
         if c.refused() {
             return Ok(c);
         }
+        // `lsof` took seconds: another disk may have taken the place.
+        same()?;
         let aside = set_aside(ctx, &mut c);
         // As the tools need them, sub-folders included.
         switch::ensure_target(ctx, &c.folder, state)?;
@@ -245,8 +246,8 @@ fn clear(ctx: &Ctx<'_>, state: &State, start: &Start, seen: &Cleared) -> Result<
             Err(e) => c.failed.push((path, e.message().to_owned())),
         }
     }
-    if c.stopped.is_none() && !sweep_aside(ctx, &c.folder, &mut c.failed, &go_on) {
-        c.stopped = Some(MOVED.to_owned());
+    if c.stopped.is_none() {
+        c.stopped = sweep_aside(ctx, &c.folder, &mut c.failed, &|_| Ok(()), &go_on).err();
     }
     ctx.log(&format!(
         "prune --all freed {} in {}",

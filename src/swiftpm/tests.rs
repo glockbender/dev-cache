@@ -855,7 +855,7 @@ fn prune_removes_folders_of_packages_gone_and_empties_idle_ones() {
 }
 
 #[test]
-fn prune_leaves_folders_in_use_while_a_swift_build_runs() {
+fn prune_leaves_folders_in_use_while_a_swift_build_runs_or_a_file_is_open() {
     let w = World::new();
     let gone = w.dir.path().join("gone");
     fs::create_dir_all(w.folder(&gone)).unwrap();
@@ -880,6 +880,23 @@ fn prune_leaves_folders_in_use_while_a_swift_build_runs() {
         );
         assert!(p.removed.is_empty() && p.complete(), "{p:?}");
         assert!(p.in_use[0].1 == "builds run (swift-build)", "{p:?}");
+    }
+    // An editor's language server keeps its index open and is no build.
+    w.sys.procs.borrow_mut().clear();
+    w.sys.open_reading.borrow_mut().push((
+        w.folder(&gone).join("index/data.mdb"),
+        crate::sys::Proc {
+            pid: 8,
+            name: "sourcekit-lsp".into(),
+        },
+    ));
+    w.sys.open_for_calls.set(usize::MAX);
+    for dry_run in [true, false] {
+        let mut p = Prune::new(Ages::same(30), dry_run);
+        let root = w.paths.local_target().join(TOOL);
+        prune_swiftpm(&w.ctx(), &[root], &mut p, &|_| Ok(None));
+        assert!(p.removed.is_empty() && p.complete(), "{p:?}");
+        assert!(p.in_use[0].1 == "files open in it (sourcekit-lsp)", "{p:?}");
     }
     assert!(w.folder(&gone).is_dir());
     assert_eq!(w.registry().packages, [gone]);

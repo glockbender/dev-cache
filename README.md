@@ -356,9 +356,9 @@ and `brew install shellcheck`.
   `tests/vm/guest.sh` in the real user session there (LaunchAgent, WatchPaths,
   `launchctl setenv`, forced detach mid-build) and deletes the clone. Set
   `DEV_CACHE_VM_BASE` to choose the base VM.
-  `DEV_CACHE_VM_ONLY="3c 4" make vm-test` runs only those scenarios, by their
-  numbers in the script, after the setup: to try a fix, before a run of all of
-  them. It needs a VM with the tart guest agent and is not part of `make
+  `DEV_CACHE_VM_ONLY="3c 4" make vm-test` runs only those scenarios, by the
+  numbers in the `if want` lines of the script, after the setup: to try a fix,
+  before a run of all of them. It needs a VM with the tart guest agent and is not part of `make
   check`. Its waits have time limits, so a loaded Mac can fail a scenario that
   is fine: the script prints the load average at the start, warns when it is
   above the number of cores, and prints it again when the run failed.

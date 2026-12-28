@@ -15,7 +15,9 @@ base=${DEV_CACHE_VM_BASE:-base-macos-tahoe-65c3133}
 name="dev-cache-test-$(date +%Y%m%d-%H%M%S)"
 root=$(cd "$(dirname "$0")/.." && pwd)
 
-read -ra only <<<"${DEV_CACHE_VM_ONLY:-}"
+# Over several lines too: without -d, read stops at the first. At the end of its
+# input it returns 1.
+read -rd '' -a only <<<"${DEV_CACHE_VM_ONLY:-}" || true
 known=$(sed -n 's/^if want \(.*\); then$/\1/p' "$root/tests/vm/guest.sh" | xargs)
 # macOS bash 3.2 treats an empty array as unset under set -u.
 for one in ${only[@]+"${only[@]}"}; do

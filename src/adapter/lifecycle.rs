@@ -434,6 +434,7 @@ fn repair(ctx: &Ctx<'_>) -> Ran {
     if ctx.sys.cancelled() {
         return cancelled("nothing was changed");
     }
+    crate::recovering::moved_on(ctx);
     let started_at = begin(ctx, "repair");
     let stop = || ctx.sys.cancelled();
     let ran = match doctor::repair_locked(ctx, switch::By::Agent, &stop) {
@@ -449,6 +450,7 @@ fn repair(ctx: &Ctx<'_>) -> Ran {
             logs(&r.fixed),
         ),
         Err(e) if ctx.sys.cancelled() => cancelled(&format!("{}; repair again", e.message())),
+        Err(e) if e.is_for_eject() => cancelled(e.message()),
         Err(e) => failed(&e),
     };
     let ran = with_no_caches_note(ctx, ran);
@@ -730,6 +732,7 @@ fn setup_locked(
         if let Err(e) = access::record_needed(ctx) {
             return failed(&e);
         }
+        crate::recovering::moved_on(ctx);
         let started_at = begin(ctx, "setup");
         let ran = match agent::install(ctx) {
             Ok(_) => (
@@ -756,6 +759,7 @@ fn setup_locked(
     if let Err(e) = access::record_needed(ctx) {
         return failed(&e);
     }
+    crate::recovering::moved_on(ctx);
     let started_at = begin(ctx, "setup");
     let mut saved = false;
     let steps = steps(ctx, state, answers, takes.mark.as_ref(), &mut saved);
@@ -785,6 +789,7 @@ fn ended_setup(
             ran.2 = logs(&lines);
             ran
         }
+        Err(e) if e.is_for_eject() => cancelled(e.message()),
         // Stopped before its first save: nothing for Repair to finish.
         Err(e) if !saved && ctx.sys.cancelled() => {
             cancelled(&format!("{}; set up again", e.message()))

@@ -1314,7 +1314,7 @@ status: $auto_status
 log:
 $(tail -30 "$log_file")"
 fi
-dc prune --auto off >/dev/null 2>&1
+kept prune-auto-off dc prune --auto off
 rm -rf "$stale" "$young"
 fi
 

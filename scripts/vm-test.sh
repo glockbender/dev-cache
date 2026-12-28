@@ -36,11 +36,44 @@ load() {
     LC_ALL=C sysctl -n vm.loadavg | tr -d '{}' | xargs
 }
 
+# The host's side, a line every few seconds: a loaded Mac makes the VM slow.
+# df -n tells what was last known, without asking a disk that may be silent.
+sample_host() {
+    while kill -0 $$ 2>/dev/null; do
+        echo "$(date '+%s %T') load $(load); busiest: $(ps -Ao %cpu=,ucomm= -r | head -3 | xargs); free GiB: $(
+            df -k -n 2>/dev/null | awk '$9 == "/System/Volumes/Data" || $9 ~ "^/Volumes/" { printf "%s %d ", $9, $4 / 1048576 }'
+        )"
+        sleep 10
+    done
+}
+
+# Copies what a failed run left into a folder of its own, before the VM goes.
+# A VM that hangs gets a minute.
+# shellcheck disable=SC2329 # called by cleanup
+keep_evidence() {
+    local dir="$root/target/vm-test-$name" copying
+    mkdir -p "$dir"
+    cp "$stage/host.log" "$stage/run.log" "$dir/"
+    tart exec "$name" /bin/bash "/Volumes/My Shared Files/dc/evidence.sh" collect >"$stage/evidence.tar" 2>"$dir/collect.err" &
+    copying=$!
+    for _ in $(seq 1 60); do
+        kill -0 "$copying" 2>/dev/null || break
+        sleep 1
+    done
+    kill -KILL "$copying" 2>/dev/null
+    echo "what the run left: $dir"
+    tar -xf "$stage/evidence.tar" -C "$dir" && wait "$copying"
+}
+
 # shellcheck disable=SC2329 # invoked by the EXIT trap
 cleanup() {
     local status=$?
     if ((status != 0)); then
         echo "failed (exit $status); load average now: $(load), at the start: $load_at_start; cores: $cores"
+    fi
+    kill "$sampler" 2>/dev/null || true
+    if [[ $started == yes && $passed == no ]]; then
+        keep_evidence || echo "the evidence is not complete"
     fi
     if [[ "${DEV_CACHE_VM_KEEP:-0}" != 1 ]]; then
         tart stop "$name" >/dev/null 2>&1 || true
@@ -50,6 +83,10 @@ cleanup() {
 }
 cores=unknown
 load_at_start=unknown
+started=no
+# Not told from the exit status: that is 0 in the trap after a signal.
+passed=no
+sampler=
 trap cleanup EXIT
 cores=$(sysctl -n hw.ncpu)
 load_at_start=$(load)
@@ -61,7 +98,7 @@ fi
 
 cd "$root"
 cargo build --release --locked
-cp target/release/dev-cache tests/vm/guest.sh "$stage/"
+cp target/release/dev-cache tests/vm/guest.sh tests/vm/evidence.sh "$stage/"
 goroot=$(go env GOROOT)
 rustroot=$(rustc --print sysroot)
 
@@ -74,6 +111,10 @@ if [[ -x $clt/usr/bin/git ]]; then
     dirs+=(--dir="clt:$clt:ro")
 fi
 tart run --no-graphics "${dirs[@]}" "$name" >"$stage/run.log" 2>&1 &
+started=yes
+sample_host >"$stage/host.log" 2>&1 &
+sampler=$!
+disown "$sampler" # or bash reports its end
 
 echo "waiting for the guest agent"
 for _ in $(seq 1 120); do
@@ -88,4 +129,5 @@ echo "running scenarios; log: $log"
 mkdir -p "$(dirname "$log")"
 status=0
 tart exec "$name" /bin/bash "/Volumes/My Shared Files/dc/guest.sh" ${only[@]+"${only[@]}"} 2>&1 | tee "$log" || status=$?
+((status != 0)) || passed=yes
 exit "$status"

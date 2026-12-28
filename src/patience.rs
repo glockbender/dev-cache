@@ -326,6 +326,14 @@ mod tests {
     }
 
     #[test]
+    fn a_volume_named_since_the_process_began_is_judged_as_well() {
+        // `init --volume` held the lock this process waited for.
+        let mut w = World::new();
+        w.paths = w.paths.clone().with_volume_name("before");
+        assert!(matches!(w.judge(&|| false).0, Verdict::Hung(_)));
+    }
+
+    #[test]
     fn a_volumes_folder_that_cannot_be_listed_tells_of_no_detach() {
         use std::os::unix::fs::PermissionsExt as _;
         let w = World::new();

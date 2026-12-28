@@ -1233,10 +1233,8 @@ pub fn busy(ctx: &Ctx<'_>, state: &State, local: &Path, recovering: Option<&Path
 pub fn run(ctx: &Ctx<'_>, wait: Duration) -> Result<Switch> {
     ctx.require_state()?;
     let _lock = lock::acquire(&ctx.paths, ctx.sys, LOCK_TIMEOUT)?;
-    // Read again: an `enable` that held the lock may have added a tool whose
-    // folder must be there before the link moves.
-    let state = ctx.require_state()?;
-    run_locked(ctx, &state, wait)
+    let (state, ctx) = &ctx.reloaded()?;
+    run_locked(ctx, state, wait)
 }
 
 /// Who switches.

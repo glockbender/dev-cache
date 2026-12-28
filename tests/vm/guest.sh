@@ -477,7 +477,9 @@ if dc enable go-tmp >"$work/gotmp.log" 2>&1 && [[ $(go env GOTMPDIR) == "$HOME/d
     else
         fail "$name" "link $(link): $(ls -d "$external/go-tmp" "$local_target/go-tmp" 2>&1)"
     fi
-    dc disable go-tmp >/dev/null 2>&1
+    if ! dc disable go-tmp >"$work/gotmp.log" 2>&1 || [[ $(go env GOTMPDIR) == "$HOME/dev-cache/go-tmp" ]]; then
+        fail "disable go-tmp" "GOTMPDIR $(go env GOTMPDIR): $(cat "$work/gotmp.log")"
+    fi
     rm -f "$work/test-runs" "$work/stop-test"
 else
     fail "enable go-tmp" "$(cat "$work/gotmp.log")"

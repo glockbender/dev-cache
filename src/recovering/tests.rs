@@ -3,7 +3,7 @@ use crate::fs::RealFs;
 use crate::testutil::{FakeSys, Steps, TempDir, test_paths};
 
 struct World {
-    _dir: TempDir,
+    dir: TempDir,
     paths: crate::paths::Paths,
     sys: FakeSys,
 }
@@ -13,11 +13,7 @@ impl World {
         let dir = TempDir::new();
         let paths = test_paths(&dir);
         let sys = FakeSys::new(paths.home(), Steps::none());
-        Self {
-            _dir: dir,
-            paths,
-            sys,
-        }
+        Self { dir, paths, sys }
     }
 
     fn ctx(&self) -> Ctx<'_> {
@@ -105,11 +101,75 @@ fn a_recovery_whose_disk_stops_answering_is_not_told_of_any_more() {
     crate::state::State::new("devcache".into())
         .save(&RealFs, &w.paths)
         .unwrap();
-    crate::watch::hand_over(&ctx, hung, crate::switch::By::Agent);
+    watch::hand_over(&ctx, hung, crate::switch::By::Agent);
     assert_eq!(w.told(), None);
     assert_eq!(read(&ctx).0.took.check, Some(90), "for the next one");
     let state = std::fs::read_to_string(w.paths.adapter_state_file()).unwrap();
     assert!(state.contains("disk not answering"), "{state}");
+}
+
+/// Set in the child process of the test below.
+const CHILD: &str = "DEV_CACHE_TEST_RECOVERY_TAKEN_OVER";
+
+#[test]
+fn a_check_that_ends_after_the_takeover_tells_of_no_recovery() {
+    // In a child: a takeover parks every other thread of its process, and
+    // plain `cargo test` runs tests as threads of one.
+    let child = "recovering::tests::taken_over_in_a_child";
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([child, "--exact", "--include-ignored", "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
+}
+
+#[test]
+#[ignore = "runs in a child process of a_check_that_ends_after_the_takeover_tells_of_no_recovery"]
+fn taken_over_in_a_child() {
+    if std::env::var_os(CHILD).is_none() {
+        return;
+    }
+    let mount = Path::new("/Volumes/devcache");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (go_on, taken) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let w = World::new();
+        let ctx = w.ctx();
+        let _lock = crate::lock::acquire(&w.paths, &w.sys, Duration::ZERO).unwrap();
+        let mut run = Run::start(&ctx, mount).unwrap();
+        tx.send(Some((w.dir.path().to_path_buf(), w.paths.clone())))
+            .unwrap();
+        taken.recv().unwrap();
+        let _ = run.clean();
+        tx.send(None).unwrap();
+    });
+    let (dir, paths) = rx.recv().unwrap().unwrap();
+    assert!(watch::WATCH.take_over(mount));
+    let sys = FakeSys::new(paths.home(), Steps::none());
+    taken_over(&Ctx {
+        paths: paths.clone(),
+        fs: &RealFs,
+        sys: &sys,
+        exe: PathBuf::from("/bin/dev-cache"),
+    });
+    go_on.send(()).unwrap();
+    assert!(
+        matches!(
+            rx.recv_timeout(Duration::from_millis(500)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ),
+        "it waits for the end of the process"
+    );
+    let kept = std::fs::read_to_string(paths.recovery_file()).unwrap();
+    assert!(!kept.contains("step"), "{kept}");
+    // The waiting thread never drops its world.
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

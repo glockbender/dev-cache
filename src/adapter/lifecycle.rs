@@ -759,6 +759,7 @@ fn setup_locked(
     if let Err(e) = access::record_needed(ctx) {
         return failed(&e);
     }
+    crate::recovering::moved_on(ctx);
     let started_at = begin(ctx, "setup");
     let mut saved = false;
     let steps = steps(ctx, state, answers, takes.mark.as_ref(), &mut saved);

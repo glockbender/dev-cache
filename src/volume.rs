@@ -349,10 +349,14 @@ pub fn candidates(fs: &dyn Fs, paths: &Paths) -> Vec<PathBuf> {
 }
 
 /// Whether `mount` is still in the volumes folder, as far as that can be
-/// told.
+/// told. Whatever its name: the hang watcher keeps the name its process began
+/// with, and the settings may name another volume since.
 #[must_use]
 pub fn listed(fs: &dyn Fs, paths: &Paths, mount: &Path) -> bool {
-    list(fs, paths).map_or(true, |all| all.iter().any(|m| m == mount))
+    match fs.read_dir(paths.volumes_dir()) {
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        Ok(all) => all.iter().any(|m| m == mount),
+    }
 }
 
 /// Whether the volumes folder was read and has none of the volume's names:

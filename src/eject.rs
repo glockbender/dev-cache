@@ -1592,11 +1592,12 @@ mod tests {
     #[test]
     fn an_eject_looks_for_the_volume_named_once_it_has_the_lock() {
         let w = World::new();
-        w.attach();
-        let mark = volume::marker_text("U");
-        std::fs::write(w.mount().join(crate::paths::MARKER_NAME), mark).unwrap();
-        w.sys.uuids.borrow_mut().insert(w.mount(), "U".to_owned());
         w.state.save(&RealFs, &w.paths).unwrap();
+        let mount = w.paths.volumes_dir().join("other");
+        std::fs::create_dir_all(&mount).unwrap();
+        let mark = volume::marker_text("U");
+        std::fs::write(mount.join(crate::paths::MARKER_NAME), mark).unwrap();
+        w.sys.uuids.borrow_mut().insert(mount.clone(), "U".into());
         // `init --volume other` holds the lock, and ends as eject waits.
         let mut other = w.state.clone();
         other.volume_name = "other".to_owned();
@@ -1606,11 +1607,14 @@ mod tests {
             other.save(&RealFs, &paths).unwrap();
             drop(held);
         })));
-        let fs = crate::testutil::Mounted(w.mount());
+        let fs = crate::testutil::Mounted(mount.clone());
         let ctx = Ctx { fs: &fs, ..w.ctx() };
-        let e = run(&ctx, Duration::ZERO, None, &|_| {}).unwrap_err();
-        assert!(e.message().contains("nothing to eject"), "{e}");
-        assert!(w.sys.unmounted.borrow().is_empty());
+        assert!(
+            run(&ctx, Duration::ZERO, None, &|_| {})
+                .unwrap()
+                .succeeded()
+        );
+        assert_eq!(*w.sys.unmounted.borrow(), [mount]);
     }
 
     #[test]

@@ -813,7 +813,7 @@ fn discard(ctx: &Ctx<'_>, path: &Path, go_on: &dyn Fn() -> bool) -> Result<bool>
     };
     // Moved there since the folder was measured, or into a leftover: its
     // folder stays whole.
-    if let Some(disk) = entries.iter().find(|e| is_vm_disk(ctx, e)) {
+    if let Some(disk) = entries.iter().find(|e| is_vm_disk(e)) {
         return Err(Error::new(vm_kept(path, disk)));
     }
     for entry in entries {
@@ -1626,12 +1626,12 @@ struct Walked {
     vm: Option<PathBuf>,
 }
 
-/// Whether `path` is the disk image of a tart VM, by the name tart gives it.
-/// Nothing rebuilds one, so a cache with one in it, moved there by hand and
-/// maybe linked from tart's folder, stays.
-fn is_vm_disk(ctx: &Ctx<'_>, path: &Path) -> bool {
+/// Whether `path` is named as tart names a VM's disk image. Nothing rebuilds
+/// one, so a cache with one in it, moved there by hand and maybe linked from
+/// tart's folder, stays. By the name alone: a file that cannot be inspected
+/// may be one, and a link is part of a VM too.
+fn is_vm_disk(path: &Path) -> bool {
     path.file_name().is_some_and(|n| n == "disk.img")
-        && ctx.fs.symlink_metadata(path).is_ok_and(|m| m.is_file())
 }
 
 /// Says that `folder` stays for the VM's disk image `disk`.
@@ -1677,9 +1677,9 @@ fn measure(ctx: &Ctx<'_>, dir: &Path, now: SystemTime) -> Result<Option<Walked>>
         } else {
             found.newest = found.newest.max(compiled(&meta, now));
             found.bytes = found.bytes.saturating_add(meta.len());
-            if is_vm_disk(ctx, &path) {
-                found.vm = Some(path);
-            }
+        }
+        if is_vm_disk(&path) {
+            found.vm = Some(path);
         }
     }
     Ok(Some(found))
@@ -2571,7 +2571,8 @@ mod tests {
 
     #[test]
     fn a_program_started_while_the_folder_is_walked_keeps_it() {
-        /// Starts a test program from the folder once its `debug` is listed.
+        /// Starts a test program from the folder once its `deps` is listed:
+        /// by the walk, not by the look for locks.
         struct Starts<'a>(&'a World, PathBuf);
         impl Fs for Starts<'_> {
             fn create_dir_all(&self, path: &Path) -> io::Result<()> {
@@ -2590,7 +2591,7 @@ mod tests {
                 RealFs.remove_dir_all(path)
             }
             fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-                if path.ends_with("debug") {
+                if path.ends_with("deps") {
                     let path = self.1.join("debug/deps/tests-1").display().to_string();
                     let mut table = self.0.sys.table.borrow_mut();
                     let own = table[0].clone();
@@ -2606,6 +2607,7 @@ mod tests {
         let w = World::new();
         lock_file(&w.local, OLD, &w);
         let folder = w.local.join(OLD);
+        file(&folder, "debug/deps/tests-1", days(45), w.now());
         let newest = measure(&w.ctx(), &folder, w.now()).unwrap().unwrap().newest;
         let fs = Starts(&w, folder.clone());
         let kept = set_aside(&w.ctx_with(&fs), &w.local, &folder, newest).unwrap();

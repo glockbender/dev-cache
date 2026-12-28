@@ -116,7 +116,7 @@ Two choices, which mean the same on both disks: where (`--local`, `--external`, 
 
 **`--all`.**
 
-- It never deletes tart VMs: nothing rebuilds them, and `tart delete` removes one. No prune, stale ones and the daily run included, removes a build folder or a cache with a file named `disk.img` in it, the name tart gives a VM's disk: it stays and is named, wherever tart's folder links to it. A VM image renamed to something else inside a cache folder counts as cache. A running VM does not hold it up.
+- It never deletes tart VMs: nothing rebuilds them, and `tart delete` removes one. No prune, stale ones and the daily run included, removes a build folder or a cache with a file named `disk.img` in it, the name tart gives a VM's disk: it stays, wherever tart's folder links to it, and is named once it would have gone. A VM image renamed to something else inside a cache folder counts as cache. A running VM does not hold it up.
 - The disk the link points at is refused while a process of a set-up tool runs or a file is open there (tart's aside), and looked at again after the answer. Its tool folders are renamed aside and made again, empty, under the lock, then deleted without it, as above: a build that starts meanwhile finds an empty cache, not a half-deleted one. One that starts between the last look and the renames, or opens a file there after `lsof` read the list and is no process `ps` is asked about (a Hugging Face download), can lose what it had there and fail once. A volume the link does not point at is left alone while it waits for its recovery.
 - With both disks asked for, one that is refused stays as it is and the other is emptied; the exit code is 1.
 

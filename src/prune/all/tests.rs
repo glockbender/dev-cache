@@ -348,3 +348,29 @@ fn a_vm_moved_into_a_cache_while_asked_is_not_deleted() {
     .unwrap();
     assert!(!all.complete() && kept.join("vm/disk.img").exists());
 }
+
+#[test]
+fn a_vm_moved_into_the_local_cache_during_the_last_look_is_not_deleted() {
+    // Listed on the way down, and inside what is removed whole.
+    for to in ["go-build/vm", "go-build/00/a/b/vm"] {
+        let w = World::new();
+        let (mounted, _, local) = both(&w);
+        fs::remove_file(local.join("go-build/00/a")).unwrap();
+        let (from, vm) = (local.join("tart/vms/base"), local.join(to));
+        fs::write(from.join("config.json"), "{}").unwrap();
+        let ask = |_: &[Cleared]| {
+            let (from, vm) = (from.clone(), vm.clone());
+            let hook = move |_: &crate::testutil::FakeSys| {
+                fs::create_dir_all(vm.parent().unwrap()).unwrap();
+                fs::rename(from, vm).unwrap();
+            };
+            *w.sys.on_lsof.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(hook)));
+            Ok(true)
+        };
+        let all = run(&w.ctx_with(&mounted), Some(Disk::Local), false, &ask).unwrap();
+        assert!(!all.complete(), "{all:?}");
+        assert!(all.lines().join(" ").contains("holds a VM's disk image"));
+        assert!(vm.join("disk.img").exists() && vm.join("config.json").exists());
+        assert!(!local.join("go-mod/x@v1").exists());
+    }
+}

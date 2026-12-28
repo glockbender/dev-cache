@@ -175,11 +175,11 @@ impl Paths {
             .unwrap_or_else(|| self.home.join(".codex"))
     }
 
-    /// Whether this process may change `file`, links followed: a test copy
-    /// only what is in its own `HOME`, wherever a state file or a link
-    /// copied into it leads.
+    /// Whether this process may read and change `file`, links followed: a
+    /// test copy only what is in its own `HOME`, wherever a state file or a
+    /// link copied into it leads.
     #[must_use]
-    pub fn may_change(&self, file: &Path) -> bool {
+    pub fn may_reach(&self, file: &Path) -> bool {
         let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         // The file itself may not exist yet.
         let dir = file.parent().unwrap_or(file);

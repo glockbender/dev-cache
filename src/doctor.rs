@@ -684,8 +684,8 @@ fn sandbox_checks(ctx: &Ctx<'_>, state: &State) -> Vec<Check> {
             NAME,
             Level::Warn,
             format!(
-                "Claude Code: its sandbox is on, and every `go build` in it fails; add {} to \
-                 `sandbox.filesystem.allowWrite` in {}",
+                "Claude Code: its sandbox is on, and a `go build` in it fails while go-tmp is \
+                 in a folder it cannot write to; add {} to `sandbox.filesystem.allowWrite` in {}",
                 gap.iter()
                     .map(|p| format!("\"{}\"", p.display()))
                     .collect::<Vec<_>>()

@@ -98,17 +98,19 @@ external=/Volumes/devcache/dev-cache
 
 # wait_for <seconds> <command...>: polls once a second; prints elapsed seconds.
 wait_for() {
-    local limit=$1 start=$SECONDS
+    local limit=$1 start=$SECONDS took
     shift
+    note "waiting up to ${limit}s for: $*"
     while ((SECONDS - start < limit)); do
         if "$@"; then
-            note "waited $((SECONDS - start))s for: $*"
-            echo $((SECONDS - start))
+            took=$((SECONDS - start))
+            note "after ${took}s: $*"
+            echo "$took"
             return 0
         fi
         sleep 1
     done
-    note "waited ${limit}s in vain for: $*; link $(link); $(busiest 5)"
+    note "in vain for ${limit}s: $*; link $(link); $(busiest 5)"
     return 1
 }
 link_is() { [[ $(link) == "$1" ]]; }

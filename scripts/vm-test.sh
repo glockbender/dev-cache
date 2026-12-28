@@ -63,6 +63,7 @@ keep_evidence() {
     kill "$copying" 2>/dev/null
     echo "what the run left: $dir"
     tar -xf "$stage/evidence.tar" -C "$dir"
+    wait "$copying"
 }
 
 # shellcheck disable=SC2329 # invoked by the EXIT trap

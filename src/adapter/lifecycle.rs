@@ -719,6 +719,7 @@ fn setup_locked(
     if takes.asks() && confirmed.as_ref() != Some(&subject) {
         return ask(ctx, &takes, subject);
     }
+    crate::recovering::moved_on(ctx);
     // The service moves before access is looked at: `grant-access` refuses
     // while another copy runs it, so this is the way out.
     let closed = match &gate {
@@ -732,7 +733,6 @@ fn setup_locked(
         if let Err(e) = access::record_needed(ctx) {
             return failed(&e);
         }
-        crate::recovering::moved_on(ctx);
         let started_at = begin(ctx, "setup");
         let ran = match agent::install(ctx) {
             Ok(_) => (

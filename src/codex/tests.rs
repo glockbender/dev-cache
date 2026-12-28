@@ -142,7 +142,7 @@ fn a_persons_value_stays() {
         "[shell_environment_policy.set]\nA = \"1\"\nGOTMPDIR = \"/tmp\" # by hand\n",
         "[shell_environment_policy . \"set\"]\n\"GOTMPDIR\" = '/x'\n",
         "shell_environment_policy.set.GOTMPDIR = \"/tmp\"\n",
-        "[shell_environment_policy]\nset.GOTMPDIR = \"/tmp\"\n",
+        "[shell_environment_policy]\nset.A = \"1\"\nset.GOTMPDIR = \"/tmp\"\n",
     ] {
         let w = World::new(Some(own));
         assert!(w.init()[0].contains("left as it is"));

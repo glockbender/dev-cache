@@ -1215,16 +1215,17 @@ fn go_tmp_goes_into_codexs_settings_of_this_home_and_out_of_them() {
         w.sandbox.clone().into_os_string(),
     ] {
         let mut enable = w.command(env!("CARGO_BIN_EXE_dev-cache"));
-        enable
+        let out = enable
             .env("DEV_CACHE_SANDBOX", sandbox)
             .env("CODEX_HOME", &outside)
             .args(["enable", "go-tmp"])
             .output()
             .unwrap();
+        assert!(out.status.success(), "{out:?}");
         assert_eq!(fs::read_to_string(&other).unwrap(), own);
+        let text = fs::read_to_string(&config).unwrap();
+        assert!(text.contains("GOTMPDIR = \"/tmp\""), "{text}");
     }
-    let text = fs::read_to_string(&config).unwrap();
-    assert!(text.contains("GOTMPDIR = \"/tmp\""), "{text}");
 
     let done = w.ok(&["disable", "go-tmp"]);
     let Some(Json::Arr(notes)) = done.get("sandbox") else {

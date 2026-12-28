@@ -21,6 +21,7 @@ pub mod gotmp;
 pub mod hook;
 pub mod json;
 pub mod lock;
+pub mod logs;
 pub mod ops;
 pub mod output;
 pub mod paths;

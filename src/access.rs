@@ -573,10 +573,7 @@ fn check(ctx: &Ctx<'_>, result: &Path, token: &str, waited: Duration) -> Result<
             Err(Error::new(format!(
                 "{} ended without an answer ({how}); {} tells why",
                 probe_label(),
-                ctx.paths
-                    .home()
-                    .join("Library/Logs/dev-cache.agent.log")
-                    .display()
+                ctx.paths.agent_log_file().display()
             )))
         }
         Some(_) if waited >= START => Err(Error::new(format!(
@@ -731,13 +728,7 @@ fn plist_text(ctx: &Ctx<'_>, result: &Path, token: &str) -> String {
     .iter()
     .map(|a| string(a))
     .collect();
-    let log = agent::xml(
-        &ctx.paths
-            .home()
-            .join("Library/Logs/dev-cache.agent.log")
-            .display()
-            .to_string(),
-    );
+    let log = agent::xml(&ctx.paths.agent_log_file().display().to_string());
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

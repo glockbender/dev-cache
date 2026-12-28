@@ -356,10 +356,22 @@ impl Paths {
         self.state_dir().join("swiftpm-folders-failed.json")
     }
 
+    /// What the last run of the LaunchAgent had to say (see `logs::news`).
+    #[must_use]
+    pub fn agent_said_file(&self) -> PathBuf {
+        self.state_dir().join("agent-said.json")
+    }
+
     /// The step log.
     #[must_use]
     pub fn log_file(&self) -> PathBuf {
         self.home.join("Library/Logs/dev-cache.log")
+    }
+
+    /// Where launchd puts what the LaunchAgent and the access probe print.
+    #[must_use]
+    pub fn agent_log_file(&self) -> PathBuf {
+        self.home.join("Library/Logs/dev-cache.agent.log")
     }
 
     /// The LaunchAgents folder.

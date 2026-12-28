@@ -14,6 +14,7 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::{BufRead as _, BufReader};
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -665,6 +666,77 @@ fn an_eject_taken_over_before_its_unmount_owes_a_recovery_only_once_the_disk_lef
     );
     assert!(!cut.exists());
     assert!(!w.home.join(CLEARED_FLAG).exists());
+}
+
+/// An eject while the LaunchAgent's run recovers the volume: the run makes
+/// way, the volume is unmounted, and the next attach recovers it.
+#[test]
+fn an_eject_during_a_recovery_unmounts_the_volume_and_leaves_the_recovery_owed() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    w.build();
+    w.images[img].detach(true);
+    w.ok(&["agent"]);
+    assert_eq!(w.attach(img), mount);
+
+    let (pause, paused) = (
+        w.sandbox.join("pause-in-recovery"),
+        w.sandbox.join("paused-in-recovery"),
+    );
+    fs::write(&pause, "300").unwrap();
+    let agent = w
+        .command(env!("CARGO_BIN_EXE_dev-cache"))
+        .args(["--json", "agent"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !paused.exists() {
+        assert!(start.elapsed() < Duration::from_secs(120), "no recovery");
+        sleep(Duration::from_millis(50));
+    }
+    let status = w.ok(&["status"]);
+    assert_eq!(s(&status, &["recovering", "step"]), "clean");
+
+    let mut eject = w
+        .command(env!("CARGO_BIN_EXE_dev-cache"))
+        .arg("eject")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The recovery goes on once the eject told whom it waits for.
+    let mut lines = BufReader::new(eject.stderr.take().unwrap()).lines();
+    let told = lines
+        .by_ref()
+        .map(Result::unwrap)
+        .any(|line| line.contains("Eject stops that"));
+    fs::write(w.sandbox.join("release-in-recovery"), "").unwrap();
+    let rest: Vec<String> = lines.map(Result::unwrap).collect();
+    assert!(told, "{rest:?}");
+    assert!(eject.wait().unwrap().success(), "{rest:?}");
+    let agent = agent.wait_with_output().unwrap();
+    assert!(agent.status.success());
+    let ran = Json::parse(&String::from_utf8_lossy(&agent.stdout)).unwrap();
+    assert_eq!(ran.get("stopped_for_eject"), Some(&Json::Bool(true)));
+    assert!(!mount.join(".dev-cache-volume").exists(), "unmounted");
+    assert_eq!(w.link(), w.local());
+
+    // Attached again, it is recovered from the start.
+    fs::remove_file(&pause).unwrap();
+    // Maybe beside the folder the check made for the mount, which stays.
+    w.images[img].detach(true);
+    let mount = w.attach(img);
+    assert!(mount.join(".dev-cache-dirty").exists());
+    let back = w.ok(&["agent"]);
+    assert_eq!(s(&back, &["switch", "outcome"]), "flipped");
+    assert!(matches!(
+        back.get("switch").unwrap().get("recovery"),
+        Some(Json::Obj(_))
+    ));
+    assert_eq!(w.link(), mount.join("dev-cache"));
 }
 
 const CLEARED_FLAG: &str = "Library/Application Support/dev-cache/cleared-flag";

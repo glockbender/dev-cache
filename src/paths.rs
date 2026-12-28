@@ -223,6 +223,20 @@ impl Paths {
         self.state_dir().join("events.json")
     }
 
+    /// The recovery under way, and how long the last one took (see
+    /// [`crate::recovering`]).
+    #[must_use]
+    pub fn recovery_file(&self) -> PathBuf {
+        self.state_dir().join("recovery.json")
+    }
+
+    /// The process that waits to eject the volume (see
+    /// [`crate::recovering`]).
+    #[must_use]
+    pub fn eject_wanted_dir(&self) -> PathBuf {
+        self.state_dir().join("eject-wanted")
+    }
+
     /// The state file of Agent Watch's adapter contract (see
     /// [`crate::adapter`]): on the internal disk, never behind the link.
     #[must_use]

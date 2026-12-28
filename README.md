@@ -37,8 +37,21 @@ place of the disk set up before. A disk pulled without `dev-cache eject` is chec
 return, and what the caches got in the minutes before the pull is deleted,
 so builds redo it. A restart with the disk attached counts as such a pull
 once: it also deletes what the caches got after the restart until the first
-check, usually seconds, longer while a Cargo or Swift build holds it. Roll out in the
-order from DESIGN.md: the switcher and the LaunchAgent first, then
+check, usually seconds, longer while a Cargo or Swift build holds it.
+
+That check can take many minutes on a disk with millions of files. A
+notification says when it starts, and `dev-cache status` and `dev-cache
+doctor` say how far it is and, once it ran to its end before, about how long
+is left. You need not wait for it to unplug the disk: `dev-cache eject` stops
+it and unmounts, and it starts again when the disk is attached next (within
+about a minute if the eject did not go through). Only its
+first step, in which macOS checks the disk for damage, cannot be stopped
+halfway: eject then says so and waits for that step, up to 15 minutes. When
+eject gives up because another dev-cache command runs, it names the command
+and what to do, with the `diskutil` command that takes the disk away at once
+and what that breaks.
+
+Roll out in the order from DESIGN.md: the switcher and the LaunchAgent first, then
 `go-build`, then `go-mod`, then the rest. Enabling a Go tool runs
 `go env -w`, which changes every running shell at once.
 
@@ -82,7 +95,7 @@ again. While the LaunchAgent is stopped (`adapter stop`), a grant alone does not
 move `~/dev-cache`: `dev-cache doctor --fix`, or `repair` or `start` of the
 adapter, then does. `dev-cache doctor` also warns when the program the
 LaunchAgent runs is signed ad hoc, when an agent run has lasted over a
-minute, and when the volume does not answer.
+minute with no disk check to explain it, and when the volume does not answer.
 
 The LaunchAgent shows a notification when the volume is attached (or the
 switch to it waits for running builds), recovered, ejected, detached without

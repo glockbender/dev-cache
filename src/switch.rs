@@ -28,6 +28,7 @@ use crate::events::{self, Events, Hang, Kind};
 use crate::json::Json;
 use crate::lock;
 use crate::paths::{DIRTY_NAME, Paths};
+use crate::recovering;
 use crate::recovery;
 use crate::state::State;
 use crate::sys::{Attachment, Proc, ProcInfo};
@@ -804,24 +805,32 @@ pub fn mark_dirty(ctx: &Ctx<'_>, mount: &Path, uuid: &str) -> Result<()> {
 /// failure only logs, and the window then goes by the attachment found at
 /// the recovery.
 pub(crate) fn record_reattached(ctx: &Ctx<'_>, mount: &Path, current: Option<&Attachment>) {
+    if let Some(current) = current {
+        record_last_write(ctx, mount, current.since);
+    }
+}
+
+/// Adds `reattached <at>` to the dirty flag on `mount`, unless it has one:
+/// no write made since `at` ends the window of a recovery. Returns whether
+/// the flag has one now; a failure is logged.
+fn record_last_write(ctx: &Ctx<'_>, mount: &Path, at: u64) -> bool {
     let flag = dirty_flag(mount);
-    let Some(current) = current else {
-        return;
-    };
     let Ok(text) = ctx.fs.read_to_string(&flag) else {
-        return;
+        return false;
     };
     if flag_field(&text, "reattached").is_some() {
-        return;
+        return true;
     }
     if let Err(e) = ctx
         .fs
-        .write_atomic(&flag, with_reattached(&text, current.since).as_bytes())
+        .write_atomic(&flag, with_reattached(&text, at).as_bytes())
     {
         ctx.log(&format!(
             "could not record when the disk was attached again: {e}"
         ));
+        return false;
     }
+    true
 }
 
 /// Records on the dirty flag that the volume is in use now, for a volume
@@ -904,6 +913,7 @@ fn bounds(ctx: &Ctx<'_>, mount: &Path, text: &str) -> recovery::Bounds {
     recovery::Bounds {
         seen: last_seen(ctx, text),
         attached,
+        recorded: false,
     }
 }
 
@@ -1260,6 +1270,9 @@ pub fn run_for_agent(ctx: &Ctx<'_>, state: &State) -> Result<Switch> {
 }
 
 fn run_as(ctx: &Ctx<'_>, state: &State, wait: Duration, by: By) -> Result<Switch> {
+    if by == By::Terminal {
+        recovering::moved_on(ctx);
+    }
     let switched = reach(ctx, state, by).and_then(|volume| apply(ctx, state, volume, wait));
     record(ctx, state, &switched, by);
     switched
@@ -1285,7 +1298,11 @@ fn recorded(ctx: &Ctx<'_>, state: &State, switched: &Result<Switch>) -> adapter:
     );
     adapter::Update {
         held_by: Some(held),
-        switch_error: switched.as_ref().err().map(|e| e.message().to_owned()),
+        switch_error: switched
+            .as_ref()
+            .err()
+            .filter(|e| !e.is_for_eject())
+            .map(|e| e.message().to_owned()),
         ..adapter::Update::default()
     }
 }
@@ -1477,6 +1494,21 @@ fn note_now(ctx: &Ctx<'_>, s: &Switch, left: bool, by: By) {
     if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
         ctx.log(&format!("could not record the switch: {e}"));
     }
+}
+
+/// Records that the disk is there again though no switch to it is done yet:
+/// Agent Watch would offer no eject for one it takes for not attached.
+fn note_attached(ctx: &Ctx<'_>) {
+    watch::guarded(|| {
+        let mut ev = Events::load(ctx.fs, &ctx.paths);
+        if ev.from_newer_version() || ev.situation.as_deref() != Some("absent") {
+            return;
+        }
+        ev.situation = Some("attached".to_owned());
+        if let Err(e) = ev.save(ctx.fs, &ctx.paths) {
+            ctx.log(&format!("could not record that the disk is attached: {e}"));
+        }
+    });
 }
 
 /// The text of the `detached` event for a volume that is gone.
@@ -1789,6 +1821,14 @@ fn onto_volume(
         ));
         dirty = false;
     }
+    if dirty {
+        note_attached(ctx);
+        // Before a forced switch stops anything for a recovery that would
+        // not begin.
+        if waits && recovering::wanted(ctx) {
+            return Err(recovering::stopped(ctx));
+        }
+    }
     if waits && !idle(result, dirty.then_some(&mount))? {
         return Ok(());
     }
@@ -1799,7 +1839,18 @@ fn onto_volume(
             mount.display()
         ));
         let text = ctx.fs.read_to_string(&flag).unwrap_or_default();
-        let bounds = bounds(ctx, &mount, &text);
+        let mut bounds = bounds(ctx, &mount, &text);
+        // A recovery may end halfway (an eject, a disk pulled again), and
+        // the next one starts over. Deleting a file sets the ctime of its
+        // other hard links to now: taken for the last writes, they would end
+        // that next window after the disconnect and keep what it cut short.
+        // Nothing writes to the volume from here on, so this moment, or the
+        // attach before it, bounds the window for good. Unrecorded, no
+        // eject ends the recovery once it deletes.
+        let last = bounds
+            .attached
+            .map_or_else(|| secs(ctx.sys.now()).saturating_sub(1), secs);
+        bounds.recorded = record_last_write(ctx, &mount, last);
         result.recovery = Some(recovery::run(ctx, &mount, bounds)?);
         // The volume is clean now, and nothing writes to it while the link
         // is local, so the flag goes: whatever fails from here on leaves no
@@ -2690,9 +2741,14 @@ mod tests {
                 Kind::Attached
             ]
         );
-        assert_eq!(w.shown().len(), 4, "one notification per run");
-        assert!(w.shown()[3].contains("1 recently written files deleted"));
-        assert!(w.shown()[3].ends_with("~/dev-cache points to it."));
+        assert_eq!(
+            w.shown().len(),
+            5,
+            "one per run, and one as a recovery starts"
+        );
+        assert!(w.shown()[3].starts_with("Checking devcache"));
+        assert!(w.shown()[4].contains("1 recently written files deleted"));
+        assert!(w.shown()[4].ends_with("~/dev-cache points to it."));
     }
 
     #[test]
@@ -2713,7 +2769,7 @@ mod tests {
                 Kind::Attached
             ]
         );
-        assert!(w.shown()[1].contains("attached again without eject"));
+        assert!(w.shown()[2].contains("attached again without eject"));
     }
 
     #[test]
@@ -2751,6 +2807,162 @@ mod tests {
         let s = w.noted(t0 + 3 * MIN, w.ready());
         assert_eq!(s.outcome, Outcome::Flipped);
         assert!(s.recovery.is_none(), "nothing to recover again");
+    }
+
+    /// Times as [`MtimeOnly`], but as APFS has it, deleting a file changes
+    /// its other hard links now (here their mtime). An eject comes to wait at the first
+    /// deletion, once `eject` is taken.
+    struct Deleting<'a> {
+        w: &'a World,
+        eject: std::cell::RefCell<Option<recovering::Wanted>>,
+        eject_comes: bool,
+    }
+
+    impl Fs for Deleting<'_> {
+        fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.create_dir_all(path)
+        }
+        fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+            RealFs.write_atomic(path, data)
+        }
+        fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+            RealFs.replace_symlink(target, link)
+        }
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            if path.starts_with(self.w.external()) {
+                if self.eject_comes {
+                    self.eject
+                        .borrow_mut()
+                        .get_or_insert_with(|| recovering::Wanted::ask(&self.w.ctx(&RealFs)));
+                }
+                File::options()
+                    .write(true)
+                    .open(path)?
+                    .set_modified(self.w.sys.now.get())?;
+            }
+            RealFs.remove_file(path)
+        }
+        fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.remove_dir_all(path)
+        }
+        fn changed(&self, meta: &fs::Metadata) -> Option<SystemTime> {
+            MtimeOnly.changed(meta)
+        }
+    }
+
+    /// 600 files cut short by a pull at `pull`, more than between two looks
+    /// for a waiting eject, the first and the last of them one file.
+    fn cut_by_a_pull(w: &World, pull: SystemTime) -> Vec<PathBuf> {
+        let mut cut: Vec<PathBuf> = (0..599)
+            .map(|n| w.cache_file(&format!("cut-{n:03}"), pull))
+            .collect();
+        let linked = cut[0].with_file_name("cut-linked");
+        fs::hard_link(&cut[0], &linked).unwrap();
+        cut.push(linked);
+        flip(&w.ctx(&RealFs), &w.paths.local_target()).unwrap();
+        fs::write(
+            dirty_flag(&w.mount()),
+            flag_text(1, secs(pull - MIN), Some("B/disk9s1/1")),
+        )
+        .unwrap();
+        cut
+    }
+
+    #[test]
+    fn a_recovery_an_eject_stops_is_owed_still_and_runs_from_the_start_next_time() {
+        let w = World::new();
+        let t = SystemTime::UNIX_EPOCH + Duration::from_hours(400_000);
+        w.sys.now.set(t);
+        w.attach_at("A", t - MIN);
+        let cut = cut_by_a_pull(&w, t - HOUR);
+        let old = w.cache_file("old", t - DAY);
+        let gone = || cut.iter().filter(|f| !f.exists()).count();
+        let fails = |fs: &dyn Fs| {
+            let switched = apply(&w.ctx(fs), &w.state, w.ready(), Duration::ZERO);
+            assert!(switched.as_ref().unwrap_err().is_for_eject());
+            assert_eq!(w.link(), Some(w.paths.local_target()));
+            // No failure for Agent Watch.
+            let update = recorded(&w.ctx(&RealFs), &w.state, &switched);
+            assert_eq!(update.switch_error, None);
+        };
+
+        // During the check, by an eject that is over once it ejected.
+        let wish = w.paths.eject_wanted_dir().join("10-0");
+        let asks = wish.clone();
+        *w.sys.on_verify.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(move |_| {
+            fs::create_dir_all(asks.parent().unwrap()).unwrap();
+            fs::write(&asks, "").unwrap();
+        })));
+        fails(&MtimeOnly);
+        // Nor does one begin while it waits.
+        fails(&MtimeOnly);
+        assert_eq!(gone(), 0);
+        fs::remove_file(wish).unwrap();
+
+        // While it deletes: the first of the two links is gone, the other
+        // changed just now.
+        let mut deleting = Deleting {
+            w: &w,
+            eject: std::cell::RefCell::default(),
+            eject_comes: true,
+        };
+        fails(&deleting);
+        assert!(gone() > 0 && gone() < cut.len(), "{}", gone());
+        assert!(!cut[0].exists() && cut[599].exists());
+        assert!(w.log().contains("before it ended early"), "{}", w.log());
+
+        // The next day, on another attach.
+        deleting.eject_comes = false;
+        deleting.eject.take();
+        w.attach_at("C", t + DAY);
+        w.sys.now.set(t + DAY + MIN);
+        let s = apply(&w.ctx(&deleting), &w.state, w.ready(), Duration::ZERO).unwrap();
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert_eq!(gone(), cut.len());
+        assert!(old.exists());
+    }
+
+    #[test]
+    fn a_recovery_whose_window_cannot_be_recorded_deletes_to_its_end() {
+        /// The flag cannot be rewritten.
+        struct FlagStays<'a>(Deleting<'a>);
+        impl Fs for FlagStays<'_> {
+            fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+                RealFs.create_dir_all(path)
+            }
+            fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+                if path == dirty_flag(&self.0.w.mount()) && path.exists() {
+                    return Err(std::io::Error::other("disk full"));
+                }
+                RealFs.write_atomic(path, data)
+            }
+            fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+                RealFs.replace_symlink(target, link)
+            }
+            fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+                self.0.remove_file(path)
+            }
+            fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+                RealFs.remove_dir_all(path)
+            }
+            fn changed(&self, meta: &fs::Metadata) -> Option<SystemTime> {
+                self.0.changed(meta)
+            }
+        }
+        let w = World::new();
+        let t = SystemTime::UNIX_EPOCH + Duration::from_hours(400_000);
+        w.sys.now.set(t);
+        w.attach_at("A", t - MIN);
+        let cut = cut_by_a_pull(&w, t - HOUR);
+        let fs = FlagStays(Deleting {
+            w: &w,
+            eject: std::cell::RefCell::default(),
+            eject_comes: true,
+        });
+        let s = apply(&w.ctx(&fs), &w.state, w.ready(), Duration::ZERO).unwrap();
+        assert_eq!(s.outcome, Outcome::Flipped);
+        assert!(cut.iter().all(|f| !f.exists()));
+        assert!(w.log().contains("disk full"), "{}", w.log());
     }
 
     #[test]
@@ -3857,7 +4069,9 @@ mod tests {
         w.sys.procs.borrow_mut().clear();
         *w.sys.verify_error.borrow_mut() = Some("bad".into());
         assert!(w.switch_at(t0 + DAY + MIN, w.ready()).is_err());
-        assert_eq!(w.flag(), before);
+        // The recovery begun left only the end of its window.
+        let begun = secs(t0 + DAY + MIN) - 1;
+        assert_eq!(w.flag(), with_reattached(&before, begun));
     }
 
     #[test]

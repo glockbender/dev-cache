@@ -41,6 +41,18 @@ dc() { dev-cache "$@"; }
 passed=() failed=()
 pass() { passed+=("$1"); echo "PASS $1"; }
 fail() { failed+=("$1: $2"); echo "FAIL $1: $2"; }
+# The VM goes with its log: whether a slow host held a probe up, and what
+# dev-cache made of it.
+summary() {
+    echo
+    echo "looks at a silent volume and tools that ran out of time (none is best):"
+    grep -E 'has not answered|did not answer|answered after all|stopped answering|does not answer|did not end within' "$log_file" || echo "  none"
+    echo
+    echo "${#passed[@]} passed, ${#failed[@]} failed"
+    # macOS bash 3.2 treats an empty array as unset under set -u.
+    for f in ${failed[@]+"${failed[@]}"}; do echo "  FAIL $f"; done
+    ((${#failed[@]} == 0))
+}
 link() { readlink "$HOME/dev-cache" 2>/dev/null || echo "(none)"; }
 local_target="$HOME/.dev-cache-local"
 external=/Volumes/devcache/dev-cache
@@ -526,6 +538,155 @@ elif wait_for 90 link_is "$local_target" >/dev/null && (cd "$work/hello" && go b
     fi
 else
     fail "forced detach during a build" "link $(link)"
+fi
+
+# 4b. Eject while the LaunchAgent's run recovers the volume, once in the disk
+#     check of macOS and once while files are deleted: many, written right
+#     before the pull, keep it busy. Each time the agent logs that it stopped
+#     for the eject, the volume is unmounted and the recovery stays owed: the
+#     attach after both deletes the rest. An eject that came too late for
+#     the step proves nothing, and is tried again.
+step_is() { # step_is <step>: whether a recovery is at it
+    [[ $(plutil -extract step raw -o - "$HOME/Library/Application Support/dev-cache/recovery.json" 2>/dev/null) == "$1" ]]
+}
+many="$external/go-build/vmtest"
+files() { find "$many" -type f 2>/dev/null | wc -l; }
+image_gone() {
+    local images
+    images=$(hdiutil info) && [[ $images != *"$work/main.sparseimage"* ]]
+}
+# away: the pull; 0 once the image is detached and the link left it, else
+# $why says what did not happen. $dev stays set while the image is attached.
+away() {
+    local was=$dev
+    for _ in 1 2 3; do
+        dev=$was
+        detach -force
+        wait_for 10 image_gone >/dev/null && break
+    done
+    image_gone || { dev=$was why="the image did not detach"; return 1; }
+    wait_for 90 link_is "$local_target" >/dev/null && return 0
+    why="the link stayed on the volume after the detach"
+    return 1
+}
+# fill: many new files on the volume, then the pull.
+fill() {
+    why="the volume was not taken into use"
+    link_is "$external" || attach "$work/main"
+    wait_for 300 link_is "$external" >/dev/null || return 1
+    why="the files were not made"
+    mkdir -p "$many"
+    perl -e 'for (1 .. 100000) { open(my $f, ">", "$ARGV[0]/$_") or die $! }' "$many" || return 1
+    sync
+    away
+}
+# at_step <step>: waits for it; for clean, for the first deletions. 1 when
+# the recovery ended before, 2 when neither came in time.
+at_step() {
+    local first=
+    for _ in $(seq 1 1500); do
+        if step_is "$1"; then
+            [[ $1 == check ]] && return 0
+            [[ -z $first ]] && first=$(files)
+            (($(files) < first)) && return 0
+        fi
+        link_is "$external" && return 1 # recovered already
+        sleep 0.05
+    done
+    return 2
+}
+fresh() { tail -n +$((logged + 1)) "$log_file"; } # the log since $logged lines
+# cut_for_eject: the recent files deleted by the last fresh run that stopped
+# for an eject, 0 if none; nothing when no run did. Both lines are of one
+# process: another recovery may have deleted some and failed.
+cut_for_eject() {
+    fresh | awk '
+        $3 == "recovery:" && $4 == "deleted" && /before it ended early$/ { cut[$2] = $5 }
+        $3 == "agent:" && /was stopped, because the disk is being ejected/ { last = cut[$2] + 0 }
+        END { if (last != "") print last }'
+}
+stopped_for_eject() { [[ -n $(cut_for_eject) ]]; }
+# recovered_files: the recent files deleted by the last fresh recovery that got to
+# its end; nothing when none did.
+recovered_files() { fresh | sed -n 's/.*\] recovery: deleted \([0-9]*\) recently written files.*Go modules$/\1/p' | tail -1; }
+# late: 1, for an eject that came too late, if the recovery owed at the
+# attach did run to its end; else 2, for a flag that was lost.
+late() {
+    [[ -n $(recovered_files) ]] && return 1
+    saw="no recovery ran, though one was owed: $saw"
+    return 2
+}
+# eject_at <step>, with a recovery owed: 0 when the eject stopped it at that
+# step, 1 when it came too late, 2 when something is wrong. Says what it saw
+# in $saw.
+eject_at() {
+    local out code cut
+    logged=$(wc -l <"$log_file")
+    attach "$work/main"
+    at_step "$1"
+    code=$?
+    if ((code != 0)); then
+        saw="step $1 not seen, link $(link): $(fresh | tail -5)"
+        ((code == 1)) || return 2
+        late
+        return
+    fi
+    out=$(dc eject 2>&1)
+    code=$?
+    if ((code != 0)) || [[ -e /Volumes/devcache/.dev-cache-volume ]] || ! link_is "$local_target"; then
+        saw="exit $code, link $(link): $out; $(fresh | tail -5)"
+        return 2
+    fi
+    wait_for 20 stopped_for_eject >/dev/null
+    cut=$(cut_for_eject)
+    saw="$((${cut:-0})) files deleted before it stopped: $out; $(fresh | tail -5)"
+    if [[ -z $cut ]]; then
+        late
+        return
+    fi
+    if [[ $1 == check ]]; then
+        ((cut == 0)) && grep -q 'cannot stop this check halfway' <<<"$out"
+    else
+        ((cut > 0))
+    fi
+}
+owed=no
+for step in check clean; do
+    for try in 1 2 3; do
+        if [[ $owed == no ]] && ! fill; then
+            fail "eject during a recovery, at its step $step" "not set up, $why: $(files) files, link $(link)"
+            break 2
+        fi
+        eject_at "$step"
+        code=$?
+        owed=no
+        stopped_for_eject && owed=yes
+        if ! away; then
+            fail "eject during a recovery, at its step $step" "$why, link $(link): $saw"
+            break 2
+        fi
+        if ((code == 0)); then
+            pass "eject during a recovery, at its step $step, stops it and unmounts the volume (try $try; ${saw%%:*})"
+            break
+        elif ((code == 2 || try == 3)); then
+            fail "eject during a recovery, at its step $step" "try $try: $saw"
+            break
+        fi
+    done
+done
+logged=$(wc -l <"$log_file")
+image_gone && attach "$work/main"
+if wait_for 300 link_is "$external" >/dev/null && [[ $owed == yes ]] && rest=$(recovered_files) &&
+    ((${rest:-0} > 0 && $(files) == 0)) && (cd "$work/hello" && go build -a -o /dev/null std); then
+    pass "the attach after an eject during a recovery recovers the rest ($rest files)"
+else
+    fail "recovery after an eject during one" "owed: $owed, link $(link), $(files) files left: $(fresh | tail -5)"
+fi
+if ! link_is "$external" || image_gone; then
+    # The scenarios after this one would test the local folder.
+    fail "the volume in use after the ejects" "the run ends here: link $(link)"
+    summary
+    exit 1
 fi
 
 # 5. Forced detach during module download, then recovery and go mod verify.
@@ -1335,13 +1496,4 @@ done
 detach
 rollback "at the end"
 
-# The VM goes with its log: whether a slow host held a probe up, and what
-# dev-cache made of it.
-echo
-echo "looks at a silent volume and tools that ran out of time (none is best):"
-grep -E 'has not answered|did not answer|answered after all|stopped answering|does not answer|did not end within' "$log_file" || echo "  none"
-echo
-echo "${#passed[@]} passed, ${#failed[@]} failed"
-# macOS bash 3.2 treats an empty array as unset under set -u.
-for f in ${failed[@]+"${failed[@]}"}; do echo "  FAIL $f"; done
-((${#failed[@]} == 0))
+summary

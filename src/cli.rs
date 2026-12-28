@@ -727,7 +727,7 @@ fn eject_cmd(
     prompt: &dyn Prompt,
 ) -> Result<Report> {
     eject_asking(force, confirmed, prompt, |confirm| {
-        eject::run(ctx, timeout, confirm)
+        eject::run(ctx, timeout, confirm, &|text| prompt.say(text))
     })
 }
 
@@ -903,6 +903,7 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
                 error: ran
                     .as_ref()
                     .err()
+                    .filter(|e| !e.is_for_eject())
                     .map(|e| (e.exit_code(), e.message().to_owned())),
             }),
             // The switch wrote what holds the volume; a run that failed
@@ -911,7 +912,17 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
             ..adapter::Update::default()
         },
     );
-    let (set, s) = ran?;
+    let (set, s) = match ran {
+        // Not a failed run: launchd and the log would show one.
+        Err(e) if e.is_for_eject() => {
+            ctx.log(&format!("agent: {e}"));
+            return Ok(Report::ok(
+                vec![e.message().to_owned()],
+                Json::obj([("stopped_for_eject", Json::Bool(true))]),
+            ));
+        }
+        ran => ran?,
+    };
     if matches!(s.volume, Volume::Ready { .. }) {
         events::access_reached(ctx);
     }

@@ -26,6 +26,7 @@ pub mod paths;
 pub mod patience;
 pub mod programs;
 pub mod prune;
+pub mod recovering;
 pub mod recovery;
 pub mod state;
 pub mod status;

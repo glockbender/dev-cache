@@ -755,6 +755,7 @@ pub fn uninstall_locked(
         crate::adapter::state::remove(ctx);
         // Or the same failure would go unlogged after the next setup.
         let _ = ctx.fs.remove_file(&ctx.paths.go_tmp_failed_file());
+        crate::recovering::remove(ctx);
         State::remove(ctx.fs, &ctx.paths)?;
         Events::remove(ctx.fs, &ctx.paths)
     })?;

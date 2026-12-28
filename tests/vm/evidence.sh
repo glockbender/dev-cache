@@ -36,6 +36,7 @@ output() { echo "$evidence/out/${unit:-setup}-$1.log"; }
 kept() {
     local name=$1 from=$SECONDS code
     shift
+    note "$name: begins"
     "$@" >>"$(output "$name")" 2>&1
     code=$?
     note "$name: exit $code after $((SECONDS - from))s"
@@ -71,6 +72,9 @@ moment() {
     dir="$evidence/fail-$moments"
     mkdir -p "$dir/output"
     note "FAIL $1 (see fail-$moments)"
+    # First, before a run of the LaunchAgent changes it.
+    cp -R "$HOME/Library/Application Support/dev-cache" "$dir/state" 2>/dev/null
+    find "$HOME/vmtest" -maxdepth 1 -type f ! -name '*.sparseimage' -size -2000k -exec cp {} "$dir/output/" \;
     {
         echo "$1: $2"
         echo
@@ -90,8 +94,6 @@ moment() {
         echo
         within 10 go env
     } >"$dir/moment.txt" 2>&1
-    cp -R "$HOME/Library/Application Support/dev-cache" "$dir/state" 2>/dev/null
-    find "$HOME/vmtest" -maxdepth 1 -type f ! -name '*.sparseimage' -size -2000k -exec cp {} "$dir/output/" \;
 }
 
 # answer <volume|internal> <file>: how long the disk took, in milliseconds,
@@ -119,7 +121,13 @@ answer() {
         [[ -s $said ]] && break
         sleep 0.1
     done
-    if [[ -s $said ]]; then cat "$said"; else echo "silent-for-3s"; fi
+    if [[ -s $said ]]; then
+        cat "$said"
+    else
+        echo "silent-for-3s"
+        # It must not keep the volume open. One that macOS blocks survives.
+        kill -9 "$(cat "$said.pid")"
+    fi
 }
 
 # sample: a line every few seconds until guest.sh ends. It asks the volume

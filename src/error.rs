@@ -8,6 +8,7 @@ use std::path::Path;
 pub struct Error {
     message: String,
     exit_code: u8,
+    for_eject: bool,
 }
 
 /// Result alias used across the crate.
@@ -20,6 +21,7 @@ impl Error {
         Self {
             message: message.into(),
             exit_code: 1,
+            for_eject: false,
         }
     }
 
@@ -29,7 +31,24 @@ impl Error {
         Self {
             message: message.into(),
             exit_code: 2,
+            for_eject: false,
         }
+    }
+
+    /// The end of a recovery that made way for an eject: nothing is wrong,
+    /// so no state file or menu shows it as a failure.
+    #[must_use]
+    pub fn for_eject(message: impl Into<String>) -> Self {
+        Self {
+            for_eject: true,
+            ..Self::new(message)
+        }
+    }
+
+    /// Whether a recovery made way for an eject.
+    #[must_use]
+    pub const fn is_for_eject(&self) -> bool {
+        self.for_eject
     }
 
     /// An I/O error on `path` while doing `action`.

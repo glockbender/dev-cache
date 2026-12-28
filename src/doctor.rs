@@ -16,6 +16,7 @@ use crate::json::Json;
 use crate::lock;
 use crate::ops;
 use crate::prune;
+use crate::recovering;
 use crate::state::{State, Status, ToolRecord};
 use crate::status;
 use crate::swiftpm;
@@ -256,7 +257,24 @@ fn checks(ctx: &Ctx<'_>, agent_run: &Result<Option<sys::AgentRun>>) -> Vec<Check
     );
     let missing = missing.filter(|m| m.keeps_off);
     let stuck = matches!(agent_run, Ok(Some(r)) if r.elapsed > STUCK_AFTER);
+    let recovering = recovering::now(ctx);
+    out.extend(recovering.map(|r| {
+        let now = crate::events::secs(ctx.sys.now());
+        check(
+            "disk check",
+            Level::Warn,
+            r.describe(ctx.paths.volume_name(), now),
+        )
+    }));
     match agent_run {
+        // Not stuck: it does what the line above says.
+        _ if recovering.is_some() => {
+            out.push(check(
+                "volume",
+                Level::Warn,
+                "not checked, nor the link, until that is over",
+            ));
+        }
         Ok(Some(r)) if r.elapsed > STUCK_AFTER => {
             let granted = access::granted(ctx.fs, &ctx.paths);
             out.push(check(
@@ -1267,6 +1285,40 @@ mod tests {
             self.guard(path);
             RealFs.read_dir(path)
         }
+    }
+
+    #[test]
+    fn a_long_run_that_recovers_the_disk_is_told_as_that_and_not_as_stuck() {
+        let (_d, paths, sys) = setup();
+        let ctx = Ctx {
+            paths: paths.clone(),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::from("/x"),
+        };
+        init(&ctx, &InitOptions::default()).unwrap();
+        *sys.agent_run.borrow_mut() = Ok(Some(sys::AgentRun {
+            pid: 10,
+            elapsed: STUCK_AFTER + Duration::from_secs(60),
+        }));
+        let _lock = lock::acquire(&paths, &sys, Duration::ZERO).unwrap();
+        let _recovery =
+            recovering::Run::start(&ctx, &paths.volumes_dir().join("devcache")).unwrap();
+        let d = run(&ctx, false).unwrap();
+        let find = |name: &str| d.checks.iter().find(|c| c.name == name);
+        let told = &find("disk check").unwrap().detail;
+        assert!(told.contains("run `dev-cache eject`"), "{told}");
+        assert!(find("LaunchAgent run").is_none(), "{:#?}", d.checks);
+        assert!(
+            find("volume")
+                .unwrap()
+                .detail
+                .contains("until that is over")
+        );
+        // `status` says the same.
+        let s = status::run(&ctx).unwrap();
+        assert!(s.lines().contains(told), "{:#?}", s.lines());
+        assert!(s.to_json().get("recovering").unwrap().get("step").is_some());
     }
 
     #[test]

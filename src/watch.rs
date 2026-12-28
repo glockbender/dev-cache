@@ -380,6 +380,8 @@ const fn asked_by(agent: bool) -> switch::By {
 /// asks about this process.
 pub fn hand_over(ctx: &Ctx<'_>, hung: Volume, by: switch::By) {
     ctx.log("the volume stopped answering while a command held the lock; leaving it");
+    // Told of instead of the disk that does not answer otherwise.
+    crate::recovering::taken_over(ctx);
     let state = match State::load(ctx.fs, &ctx.paths) {
         Ok(Some(state)) => state,
         Ok(None) => return,

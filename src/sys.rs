@@ -1779,7 +1779,16 @@ impl Sys for RealSys {
             && let Ok(secs) = secs.trim().parse::<u64>()
         {
             let _ = fs::write(sandbox.join(format!("paused-{point}")), "");
-            std::thread::sleep(Duration::from_secs(secs));
+            let start = Instant::now();
+            // For a test that needs more than one step meanwhile, however
+            // slow the Mac is.
+            let release = sandbox.join(format!("release-{point}"));
+            while start.elapsed() < Duration::from_secs(secs)
+                && sandbox.exists()
+                && !release.exists()
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     }
 

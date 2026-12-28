@@ -396,16 +396,15 @@ fn remove_partial_modules(
         // Before a module, never between its folder and its marker.
         run.look()?;
         // A folder of the cache that is a link would take the deletion
-        // elsewhere. With its marker kept, Go extracts the module anew.
+        // elsewhere, or lead to a disk that is away. A marker without its
+        // folder is harmless, so whatever cannot be told for sure keeps it:
+        // by it Go extracts the module anew.
         let above = dir.parent().unwrap_or(modcache);
-        if above.exists()
-            && let Err(e) = check_unmoved(slice::from_ref(&cache), above)
-        {
+        if let Err(e) = check_unmoved(slice::from_ref(&cache), above) {
             ctx.log(&format!("recovery: kept {}: {e}", dir.display()));
             continue;
         }
-        // Folder first: a marker without its folder is harmless, a folder
-        // without its marker would be trusted by Go.
+        // Folder first: without its marker Go would trust it.
         match ctx.fs.remove_dir_all(&dir) {
             Ok(()) => removed += 1,
             Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -917,12 +916,14 @@ mod tests {
         // As recent as can be: the deletion of recent files spares it too.
         let marker = modcache.join("cache/download/example.com/m/@v/v1.partial");
         touch(&marker, Duration::ZERO, now);
-        // One that was never extracted: only its marker goes.
-        let alone = modcache.join("cache/download/example.org/m/@v/v1.partial");
-        touch(&alone, old, now);
+        // The same with the disk behind the link away.
+        let away = dir.path().join("away");
+        std::os::unix::fs::symlink(&away, modcache.join("example.org")).unwrap();
+        let other = modcache.join("cache/download/example.org/m/@v/v1.partial");
+        touch(&other, old, now);
         let report = run(&ctx, &mount, Bounds::default()).unwrap();
         assert_eq!(report.partial_modules, 0);
-        assert!(kept.exists() && marker.exists() && !alone.exists());
+        assert!(kept.exists() && marker.exists() && other.exists());
     }
 
     #[test]

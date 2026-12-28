@@ -216,12 +216,29 @@ instead of in `$TMPDIR`. It is off unless you enable it. What tests make with
 `t.TempDir()` stays in `$TMPDIR`: Go takes that folder from the environment
 only, which this setting does not change.
 
-Before you enable it, give sandboxed agents access. A sandbox that lets
-commands write only to the project and `$TMPDIR` (Codex's `:workspace`
-profile, for one) fails every `go build` and `go test` with `go: creating work
-dir: … operation not permitted`. Allow it to write to both real folders,
-`/Volumes/devcache/dev-cache/go-tmp` and `~/.dev-cache-local/go-tmp`, or set
-`GOTMPDIR` to `$TMPDIR` for its commands.
+The sandbox of a coding agent may let commands write only to the project,
+`$TMPDIR` and `/tmp`. Every `go build` and `go test` there would then fail with
+`go: creating work dir: … operation not permitted`.
+
+- **Codex**: enabling `go-tmp` adds `GOTMPDIR = "/tmp"` for Codex's commands to
+  its settings, under `[shell_environment_policy.set]` in
+  `$CODEX_HOME/config.toml` or `~/.codex/config.toml`. Restart open Codex
+  sessions. Go's work folders of all Codex sessions then stay on the internal
+  disk, also of those with full access. A `GOTMPDIR` you set there stays as it
+  is. Disabling `go-tmp`, or `uninstall`, takes the line out again. If you
+  install Codex later, run `dev-cache doctor --fix`.
+- **Claude Code**: its sandbox is off by default. When your settings turn it
+  on, `dev-cache doctor` names the folders to add to
+  `sandbox.filesystem.allowWrite`; it does not change the settings.
+- **Another agent**: let it write to `/Volumes/devcache/dev-cache/go-tmp` and
+  `~/.dev-cache-local/go-tmp`, or set `GOTMPDIR` to `/tmp` for its commands.
+
+A sandbox that cannot write to Go's build cache still fails some commands, with
+or without dev-cache: those that need an entry the cache does not have yet, such
+as a first `go vet` or `go test -race`. Give such a command a cache of its own,
+`env GOCACHE=/tmp/codex-go-cache go vet ./...`, or allow it outside the sandbox
+when the agent asks. dev-cache does not set this: a second cache for every
+session would take gigabytes of the internal disk.
 
 - When `~/dev-cache` moves onto the disk, running tests and programs finish
   where they started. A Go command that is still compiling then may fail once,

@@ -5,10 +5,15 @@
 //! cleanup errs towards deleting: files written in the last minutes before
 //! the disconnect, half-extracted Go modules and leftover temporary files.
 
-use std::fs::Metadata;
+use std::fs::{self, Metadata};
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::slice;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::app::Ctx;
 use crate::error::{Error, Result};
@@ -75,15 +80,8 @@ pub(crate) fn times(meta: &Metadata) -> (SystemTime, Option<SystemTime>) {
     (modified, ctime(meta))
 }
 
-/// When the file behind `meta` was last written, as far as recovery can
-/// tell.
-fn written(ctx: &Ctx<'_>, meta: &Metadata) -> SystemTime {
-    written_at(
-        meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-        ctx.fs.changed(meta),
-    )
-}
-
+/// When a file was last written, as far as recovery can tell.
+///
 /// The kernel sets the change time (ctime) to the current time on every
 /// write and every change of a file's metadata, and no build tool sets it.
 /// The modification time (mtime) can be set to anything: a build script
@@ -152,31 +150,201 @@ fn cut_short(files: &[(PathBuf, SystemTime)], now: SystemTime, bounds: Bounds) -
         .collect()
 }
 
-/// Regular files under `dir` (symlinks are not followed or returned).
+/// How many folders [`walk`] reads at once.
+const WALKERS: usize = 8;
+
+/// How often [`walk`] looks for a waiting eject while it reads.
+const LOOK_EVERY: Duration = Duration::from_millis(100);
+
+/// What [`list`] found.
+#[derive(Debug, Default)]
+struct Found {
+    files: Vec<(PathBuf, SystemTime)>,
+    dirs: Vec<PathBuf>,
+}
+
+/// What [`walk`] found, in one or more folders.
+#[derive(Debug, Default)]
+struct Walked {
+    /// Regular files with their write times, in no particular order.
+    files: Vec<(PathBuf, SystemTime)>,
+    /// Each folder a walk started from.
+    starts: Vec<Start>,
+}
+
+/// A folder a walk starts from, as it was then.
+#[derive(Debug)]
+struct Start {
+    path: PathBuf,
+    real: PathBuf,
+    /// The device it is on: once a disk is gone, a plain folder can take the
+    /// place of its mount point.
+    dev: u64,
+}
+
+impl Start {
+    fn at(path: &Path) -> std::io::Result<Self> {
+        let real = fs::canonicalize(path)?;
+        let dev = fs::metadata(&real)?.dev();
+        Ok(Self {
+            path: path.to_path_buf(),
+            real,
+            dev,
+        })
+    }
+
+    fn check_unmoved(&self) -> Result<()> {
+        check_unmoved(slice::from_ref(self), &self.path)
+    }
+}
+
+impl Walked {
+    /// [`remove`], for one of the files, found perhaps minutes ago.
+    fn remove(&self, ctx: &Ctx<'_>, path: &Path) -> Result<bool> {
+        if let Some(dir) = path.parent() {
+            check_unmoved(&self.starts, dir)?;
+        }
+        remove(ctx, path)
+    }
+}
+
+/// Adds the regular files under `dir` (symlinks in it are not followed or
+/// returned) to `out`. A missing `dir` holds none, while `volume`, the mount
+/// point, is as it was; a folder in it that is gone by the time it is read
+/// fails the walk, since the whole disk may be.
+///
+/// The tree is read level by level, up to [`WALKERS`] folders at once: a
+/// volume holds millions of files, and one after another they take minutes.
+/// The threads go through `std`, since `ctx` cannot be shared between them,
+/// and all have ended when this returns, also for an eject that waits: it
+/// unmounts the volume next.
 fn walk(
     ctx: &Ctx<'_>,
     run: &recovering::Run<'_>,
+    volume: &Start,
     dir: &Path,
-    out: &mut Vec<(PathBuf, SystemTime)>,
+    out: &mut Walked,
 ) -> Result<()> {
-    let entries = match ctx.fs.read_dir(dir) {
-        Ok(e) => e,
+    let change_time = ctx.fs.change_time();
+    let start = Start::at(dir);
+    // After the look at `dir`: what was found there was on the volume.
+    volume.check_unmoved()?;
+    match start {
+        Ok(start) => out.starts.push(start),
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(Error::io("read", dir, &e)),
-    };
-    for path in entries {
-        run.tick()?;
-        let meta = ctx
-            .fs
-            .symlink_metadata(&path)
+    }
+    let Walked { files, starts } = out;
+    let starts = starts.as_slice();
+    let mut level = vec![dir.to_path_buf()];
+    while !level.is_empty() {
+        run.look()?;
+        let mut looked = Instant::now();
+        let next = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let read = || -> Result<Found> {
+            let mut found = Found::default();
+            while let Some(dir) = level.get(next.fetch_add(1, Ordering::Relaxed)) {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                list(starts, dir, change_time, &stop, &mut found)?;
+            }
+            Ok(found)
+        };
+        let mut below = Vec::new();
+        thread::scope(|s| {
+            let (sender, parts) = mpsc::channel();
+            for _ in 0..WALKERS.min(level.len()) {
+                let sender = sender.clone();
+                let read = &read;
+                s.spawn(move || sender.send(read()));
+            }
+            drop(sender);
+            let mut result = Ok(());
+            loop {
+                let mut part = match parts.recv_timeout(LOOK_EVERY.saturating_sub(looked.elapsed()))
+                {
+                    Ok(part) => part.map(|found| {
+                        files.extend(found.files);
+                        below.extend(found.dirs);
+                    }),
+                    Err(RecvTimeoutError::Timeout) => Ok(()),
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
+                if looked.elapsed() >= LOOK_EVERY {
+                    part = part.and_then(|()| run.look());
+                    looked = Instant::now();
+                }
+                if part.is_err() {
+                    stop.store(true, Ordering::Relaxed);
+                    // The first error is the one to tell.
+                    result = result.and(part);
+                }
+            }
+            result
+        })?;
+        level = below;
+    }
+    Ok(())
+}
+
+/// Adds the regular files and the folders in `dir` to `found`, until `stop`.
+fn list(
+    starts: &[Start],
+    dir: &Path,
+    change_time: fn(&Metadata) -> Option<SystemTime>,
+    stop: &AtomicBool,
+    found: &mut Found,
+) -> Result<()> {
+    // It may have waited its turn for a while.
+    check_unmoved(starts, dir)?;
+    let entries = fs::read_dir(dir).map_err(|e| Error::io("read", dir, &e))?;
+    for entry in entries {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let entry = entry.map_err(|e| Error::io("read", dir, &e))?;
+        let path = entry.path();
+        // Does not follow a symlink.
+        let meta = entry
+            .metadata()
             .map_err(|e| Error::io("inspect", &path, &e))?;
         if meta.is_dir() {
-            walk(ctx, run, &path, out)?;
+            found.dirs.push(path);
         } else if meta.is_file() {
-            out.push((path, written(ctx, &meta)));
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let written = written_at(modified, change_time(&meta));
+            found.files.push((path, written));
         }
     }
     Ok(())
+}
+
+/// Fails when `dir`, a folder found in a walk from one of `starts`, is gone,
+/// or when it or a folder above it leads elsewhere since, or is on another
+/// disk: what is there now may lie outside the caches. The next recovery goes
+/// by what it finds then.
+fn check_unmoved(starts: &[Start], dir: &Path) -> Result<()> {
+    let now = Start::at(dir).map_err(|e| Error::io("inspect", dir, &e))?;
+    let start = starts.iter().find(|start| {
+        dir.strip_prefix(&start.path)
+            .is_ok_and(|below| now.real == start.real.join(below))
+    });
+    let Some(start) = start else {
+        return Err(Error::new(format!(
+            "{} leads to {} since the recovery found it",
+            dir.display(),
+            now.real.display()
+        )));
+    };
+    if start.dev == now.dev {
+        return Ok(());
+    }
+    Err(Error::new(format!(
+        "{} is on another disk since the recovery found it",
+        dir.display()
+    )))
 }
 
 fn remove(ctx: &Ctx<'_>, path: &Path) -> Result<bool> {
@@ -204,25 +372,45 @@ pub fn partial_module_dir(modcache: &Path, marker: &Path) -> Option<PathBuf> {
 fn remove_partial_modules(
     ctx: &Ctx<'_>,
     run: &recovering::Run<'_>,
+    volume: &Start,
     modcache: &Path,
 ) -> Result<usize> {
-    let mut files = Vec::new();
-    walk(ctx, run, &modcache.join("cache/download"), &mut files)?;
+    let cache = match Start::at(modcache) {
+        Ok(cache) => cache,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(Error::io("read", modcache, &e)),
+    };
+    let mut found = Walked::default();
+    walk(
+        ctx,
+        run,
+        volume,
+        &modcache.join("cache/download"),
+        &mut found,
+    )?;
     let mut removed = 0;
-    for (marker, _) in files {
-        let Some(dir) = partial_module_dir(modcache, &marker) else {
+    for (marker, _) in &found.files {
+        let Some(dir) = partial_module_dir(modcache, marker) else {
             continue;
         };
         // Before a module, never between its folder and its marker.
         run.look()?;
-        // Folder first: a marker without its folder is harmless, a folder
-        // without its marker would be trusted by Go.
+        // A folder of the cache that is a link would take the deletion
+        // elsewhere, or lead to a disk that is away. A marker without its
+        // folder is harmless, so whatever cannot be told for sure keeps it:
+        // by it Go extracts the module anew.
+        let above = dir.parent().unwrap_or(modcache);
+        if let Err(e) = check_unmoved(slice::from_ref(&cache), above) {
+            ctx.log(&format!("recovery: kept {}: {e}", dir.display()));
+            continue;
+        }
+        // Folder first: without its marker Go would trust it.
         match ctx.fs.remove_dir_all(&dir) {
             Ok(()) => removed += 1,
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(Error::io("remove", &dir, &e)),
         }
-        remove(ctx, &marker)?;
+        found.remove(ctx, marker)?;
     }
     Ok(removed)
 }
@@ -300,6 +488,8 @@ fn check_and_clean(
         return Err(e);
     }
     progress.clean()?;
+    // After the check, which may mount the volume anew.
+    let volume = Start::at(mount).map_err(|e| Error::io("read", mount, &e))?;
     if !bounds.recorded {
         progress.go_to_the_end();
     }
@@ -307,9 +497,11 @@ fn check_and_clean(
     let root = Paths::external_target(mount);
 
     for tool in TOOLS.iter().filter(|t| t.recovery.go_partial) {
-        report.partial_modules += remove_partial_modules(ctx, progress, &root.join(tool.id))?;
+        report.partial_modules +=
+            remove_partial_modules(ctx, progress, &volume, &root.join(tool.id))?;
     }
 
+    volume.check_unmoved()?;
     report.leftovers += remove_flag_temporaries(ctx, mount)?;
 
     let now = ctx.sys.now();
@@ -319,34 +511,63 @@ fn check_and_clean(
              so the newest write alone ends the window of recent files",
         );
     }
-    let mut recent = Vec::new();
+    let mut recent = Walked::default();
     for tool in TOOLS {
         for sub in tool.recovery.recent {
-            walk(ctx, progress, &root.join(tool.id).join(sub), &mut recent)?;
+            walk(
+                ctx,
+                progress,
+                &volume,
+                &root.join(tool.id).join(sub),
+                &mut recent,
+            )?;
         }
     }
     // Newest first, for a recovery that ends halfway: the next one finds the
     // end of its window among the files left. With the last writes gone but
     // one before the disconnect kept, that end only moves back, and the
     // window still holds every file this one would have deleted.
-    recent.sort_by_key(|(_, written)| std::cmp::Reverse(*written));
-    for path in cut_short(&recent, now, bounds) {
+    // By name among equals: the walk returns them in no order.
+    recent
+        .files
+        .sort_unstable_by(|(a, a_written), (b, b_written)| {
+            b_written.cmp(a_written).then_with(|| a.cmp(b))
+        });
+    // A marker still there is one whose module was kept (see
+    // `remove_partial_modules`): Go would trust the module without it.
+    let kept = |path: &Path| {
+        TOOLS
+            .iter()
+            .filter(|t| t.recovery.go_partial)
+            .any(|t| partial_module_dir(&root.join(t.id), path).is_some())
+    };
+    for path in cut_short(&recent.files, now, bounds) {
         progress.tick()?;
-        if remove(ctx, path)? {
+        if kept(path) {
+            continue;
+        }
+        if recent.remove(ctx, path)? {
             report.recent += 1;
         }
     }
 
     for tool in TOOLS {
         for (sub, suffix) in tool.recovery.leftovers {
-            let mut files = Vec::new();
-            walk(ctx, progress, &root.join(tool.id).join(sub), &mut files)?;
-            for (path, _) in files {
+            let mut found = Walked::default();
+            walk(
+                ctx,
+                progress,
+                &volume,
+                &root.join(tool.id).join(sub),
+                &mut found,
+            )?;
+            for (path, _) in &found.files {
+                progress.tick()?;
                 let matches = path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.ends_with(suffix));
-                if matches && remove(ctx, &path)? {
+                if matches && found.remove(ctx, path)? {
                     report.leftovers += 1;
                 }
             }
@@ -371,6 +592,30 @@ mod tests {
         }
     }
 
+    /// The volume is gone from the moment its root is listed.
+    struct VolumeGoes;
+    impl crate::fs::Fs for VolumeGoes {
+        fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.create_dir_all(path)
+        }
+        fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+            RealFs.write_atomic(path, data)
+        }
+        fn replace_symlink(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+            RealFs.replace_symlink(target, link)
+        }
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.remove_file(path)
+        }
+        fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            RealFs.remove_dir_all(path)
+        }
+        fn read_dir(&self, path: &Path) -> std::io::Result<Vec<PathBuf>> {
+            fs::remove_dir(path)?;
+            Ok(Vec::new())
+        }
+    }
+
     /// Notes the names of the files deleted.
     struct Order(std::cell::RefCell<Vec<String>>);
     impl crate::fs::Fs for Order {
@@ -391,8 +636,8 @@ mod tests {
         fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
             RealFs.remove_dir_all(path)
         }
-        fn changed(&self, _: &Metadata) -> Option<SystemTime> {
-            None
+        fn change_time(&self) -> fn(&Metadata) -> Option<SystemTime> {
+            |_| None
         }
     }
 
@@ -515,6 +760,368 @@ mod tests {
             .unwrap()
             .set_times(FileTimes::new().set_modified(t))
             .unwrap();
+    }
+
+    #[test]
+    fn a_walk_finds_every_file_at_every_depth_and_follows_no_link() {
+        let dir = TempDir::new();
+        let sys = FakeSys::new(dir.path(), Steps::none());
+        let root = dir.path().join("cache");
+        let now = SystemTime::now();
+        let mut expected = Vec::new();
+        // More folders than walkers, side by side and inside one another.
+        for i in 0..3 * WALKERS {
+            for sub in ["", "deps", "deps/deeper"] {
+                let file = root.join(format!("{i:02}")).join(sub).join("f");
+                touch(&file, Duration::from_mins(5), now);
+                expected.push(file);
+            }
+        }
+        fs::create_dir_all(root.join("empty")).unwrap();
+        std::os::unix::fs::symlink(root.join("00"), root.join("link-to-folder")).unwrap();
+        std::os::unix::fs::symlink(root.join("00/f"), root.join("link-to-file")).unwrap();
+
+        let ctx = Ctx {
+            paths: test_paths(&dir),
+            fs: &MtimeOnly,
+            sys: &sys,
+            exe: PathBuf::new(),
+        };
+        let run = recovering::Run::start(&ctx, dir.path()).unwrap();
+        let mut walked = Walked::default();
+        walk(
+            &ctx,
+            &run,
+            &Start::at(dir.path()).unwrap(),
+            &root,
+            &mut walked,
+        )
+        .unwrap();
+        let mut found = walked.files;
+        found.sort();
+        expected.sort();
+        assert_eq!(
+            found.iter().map(|(p, _)| p).collect::<Vec<_>>(),
+            expected.iter().collect::<Vec<_>>()
+        );
+        let newest = now - Duration::from_mins(5);
+        assert!(found.iter().all(|(_, t)| *t == newest));
+        // A folder that is not there holds nothing.
+        let mut walked = Walked::default();
+        walk(
+            &ctx,
+            &run,
+            &Start::at(dir.path()).unwrap(),
+            &root.join("gone"),
+            &mut walked,
+        )
+        .unwrap();
+        assert!(walked.files.is_empty());
+    }
+
+    #[test]
+    fn a_folder_that_is_gone_or_became_a_link_is_neither_read_nor_deleted_from() {
+        let dir = TempDir::new();
+        let sys = FakeSys::new(dir.path(), Steps::none());
+        let ctx = Ctx {
+            paths: test_paths(&dir),
+            fs: &RealFs,
+            sys: &sys,
+            exe: PathBuf::new(),
+        };
+        let letter = dir.path().join("documents/00/letter");
+        touch(&letter, Duration::ZERO, SystemTime::now());
+        let cache = dir.path().join("cache");
+        let folder = cache.join("00");
+        let found = folder.join("letter");
+        fs::create_dir(&cache).unwrap();
+        let walked = Walked {
+            files: Vec::new(),
+            starts: vec![Start::at(&cache).unwrap()],
+        };
+        fs::remove_dir(&cache).unwrap();
+        let fails = |start: &str| {
+            let mut files = Found::default();
+            let read = list(
+                &walked.starts,
+                &folder,
+                ctime,
+                &AtomicBool::new(false),
+                &mut files,
+            );
+            assert!(files.files.is_empty() && files.dirs.is_empty());
+            for err in [read.unwrap_err(), walked.remove(&ctx, &found).unwrap_err()] {
+                assert!(err.message().starts_with(start), "{err}");
+            }
+        };
+        // As when the disk was pulled: not an empty folder.
+        fails(&format!("inspect {}: ", folder.display()));
+        // The folder above it, so that the last part is a real folder.
+        std::os::unix::fs::symlink(dir.path().join("documents"), &cache).unwrap();
+        fails(&format!("{} leads to ", folder.display()));
+        // The folder itself.
+        fs::remove_file(&cache).unwrap();
+        fs::create_dir(&cache).unwrap();
+        std::os::unix::fs::symlink(letter.parent().unwrap(), &folder).unwrap();
+        fails(&format!("{} leads to ", folder.display()));
+        assert!(letter.exists());
+        // The same path on another disk, as when a plain folder takes the
+        // place of the mount point.
+        fs::remove_file(&folder).unwrap();
+        fs::create_dir(&folder).unwrap();
+        let mut start = Start::at(&cache).unwrap();
+        start.dev += 1;
+        let err = check_unmoved(&[start], &folder).unwrap_err();
+        let disk = format!("{} is on another disk", folder.display());
+        assert!(err.message().starts_with(&disk), "{err}");
+    }
+
+    #[test]
+    fn a_disk_that_leaves_during_the_recovery_is_not_taken_for_empty_caches() {
+        let dir = TempDir::new();
+        let sys = FakeSys::new(dir.path(), Steps::none());
+        let ctx = Ctx {
+            paths: test_paths(&dir),
+            fs: &VolumeGoes,
+            sys: &sys,
+            exe: PathBuf::new(),
+        };
+        let mount = dir.path().join("vol");
+        fs::create_dir(&mount).unwrap();
+        let err = run(&ctx, &mount, Bounds::default()).unwrap_err();
+        let start = format!("inspect {}: ", mount.display());
+        assert!(err.message().starts_with(&start), "{err}");
+    }
+
+    #[test]
+    fn a_half_extracted_module_behind_a_link_is_kept_with_its_marker() {
+        let dir = TempDir::new();
+        let sys = FakeSys::new(dir.path(), Steps::none());
+        let now = SystemTime::now();
+        sys.now.set(now + Duration::from_hours(1));
+        let ctx = Ctx {
+            paths: test_paths(&dir),
+            fs: &MtimeOnly,
+            sys: &sys,
+            exe: PathBuf::new(),
+        };
+        let mount = dir.path().join("vol");
+        let modcache = Paths::external_target(&mount).join("go-mod");
+        let old = Duration::from_hours(2);
+        let elsewhere = dir.path().join("documents");
+        let kept = elsewhere.join("m@v1/letter");
+        touch(&kept, old, now);
+        fs::create_dir_all(&modcache).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, modcache.join("example.com")).unwrap();
+        // As recent as can be: the deletion of recent files spares it too.
+        let marker = modcache.join("cache/download/example.com/m/@v/v1.partial");
+        touch(&marker, Duration::ZERO, now);
+        // The same with the disk behind the link away.
+        let away = dir.path().join("away");
+        std::os::unix::fs::symlink(&away, modcache.join("example.org")).unwrap();
+        let other = modcache.join("cache/download/example.org/m/@v/v1.partial");
+        touch(&other, old, now);
+        let report = run(&ctx, &mount, Bounds::default()).unwrap();
+        assert_eq!(report.partial_modules, 0);
+        assert!(kept.exists() && marker.exists() && other.exists());
+    }
+
+    #[test]
+    fn a_cache_folder_that_is_a_link_is_cleaned_where_it_leads_only_while_it_does() {
+        let dir = TempDir::new();
+        let sys = FakeSys::new(dir.path(), Steps::none());
+        let now = SystemTime::now();
+        sys.now.set(now);
+        let ctx = Ctx {
+            paths: test_paths(&dir),
+            fs: &MtimeOnly,
+            sys: &sys,
+            exe: PathBuf::new(),
+        };
+        let mount = dir.path().join("vol");
+        let modcache = Paths::external_target(&mount).join("go-mod");
+        // The module goes with its marker, found through the link.
+        let elsewhere = dir.path().join("elsewhere");
+        let marker = elsewhere.join("x/@v/v1.partial");
+        touch(&marker, Duration::ZERO, now);
+        touch(&modcache.join("x@v1/go.mod"), Duration::ZERO, now);
+        fs::create_dir_all(modcache.join("cache")).unwrap();
+        let download = modcache.join("cache/download");
+        std::os::unix::fs::symlink(&elsewhere, &download).unwrap();
+        let report = run(&ctx, &mount, Bounds::default()).unwrap();
+        assert_eq!(report.partial_modules, 1);
+        assert!(!marker.exists() && !modcache.join("x@v1").exists());
+
+        // The link is replaced between the walk and the deletion.
+        let kept = elsewhere.join("x/@v/v2.zip");
+        touch(&kept, Duration::ZERO, now);
+        let progress = recovering::Run::start(&ctx, &mount).unwrap();
+        let mut walked = Walked::default();
+        walk(
+            &ctx,
+            &progress,
+            &Start::at(&mount).unwrap(),
+            &download,
+            &mut walked,
+        )
+        .unwrap();
+        let found = download.join("x/@v/v2.zip");
+        assert_eq!(walked.files, [(found.clone(), now)]);
+        fs::remove_file(&download).unwrap();
+        touch(&found, Duration::ZERO, now);
+        walked.remove(&ctx, &found).unwrap_err();
+        assert!(kept.exists() && found.exists());
+    }
+
+    /// The wish [`eject_comes`] leaves, and how many files it has dated.
+    static WISH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    static DATED: AtomicUsize = AtomicUsize::new(0);
+
+    /// An eject comes to wait at the first file; each takes a while.
+    fn eject_comes(_: &Metadata) -> Option<SystemTime> {
+        if DATED.fetch_add(1, Ordering::Relaxed) == 0 {
+            let wish = WISH.get().unwrap();
+            fs::create_dir_all(wish.parent().unwrap()).unwrap();
+            fs::write(wish, "").unwrap();
+        }
+        thread::sleep(Duration::from_millis(10));
+        None
+    }
+
+    #[test]
+    fn an_eject_stops_a_walk_inside_a_folder_and_no_thread_reads_on() {
+        let dir = TempDir::new();
+        let sys = FakeSys::new(dir.path(), Steps::none());
+        let now = SystemTime::now();
+        sys.now.set(now);
+        let paths = test_paths(&dir);
+        let until = crate::events::secs(now) + 60;
+        WISH.set(paths.eject_wanted_dir().join(format!("until-{until}")))
+            .unwrap();
+        for i in 0..1_000 {
+            // One folder, so that no result comes before its end.
+            let file = dir.path().join(format!("cache/00/{i}"));
+            touch(&file, Duration::ZERO, now);
+        }
+        let ctx = Ctx {
+            paths,
+            fs: &Dated(eject_comes),
+            sys: &sys,
+            exe: PathBuf::new(),
+        };
+        let run = recovering::Run::start(&ctx, dir.path()).unwrap();
+        let err = walk(
+            &ctx,
+            &run,
+            &Start::at(dir.path()).unwrap(),
+            &dir.path().join("cache"),
+            &mut Walked::default(),
+        )
+        .unwrap_err();
+        assert!(err.is_for_eject(), "{err}");
+        let dated = DATED.load(Ordering::Relaxed);
+        assert!(dated < 1_000, "{dated}");
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(DATED.load(Ordering::Relaxed), dated);
+    }
+
+    /// How many threads have come to [`meet`].
+    static CAME: AtomicUsize = AtomicUsize::new(0);
+
+    /// Waits for a second thread; the file is dated only when one comes.
+    fn meet(_: &Metadata) -> Option<SystemTime> {
+        CAME.fetch_add(1, Ordering::Relaxed);
+        for _ in 0..12_000 {
+            if CAME.load(Ordering::Relaxed) >= 2 {
+                return Some(SystemTime::UNIX_EPOCH);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        None
+    }
+
+    /// Dates files with the function it holds; a walk changes nothing.
+    struct Dated(fn(&Metadata) -> Option<SystemTime>);
+
+    impl crate::fs::Fs for Dated {
+        fn create_dir_all(&self, _: &Path) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn write_atomic(&self, _: &Path, _: &[u8]) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn replace_symlink(&self, _: &Path, _: &Path) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn remove_file(&self, _: &Path) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn remove_dir_all(&self, _: &Path) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn change_time(&self) -> fn(&Metadata) -> Option<SystemTime> {
+            self.0
+        }
+    }
+
+    #[test]
+    fn a_walk_reads_several_folders_at_once() {
+        let dir = TempDir::new();
+        let sys = FakeSys::new(dir.path(), Steps::none());
+        let now = SystemTime::now();
+        touch(&dir.path().join("cache/00/a"), Duration::ZERO, now);
+        touch(&dir.path().join("cache/01/b"), Duration::ZERO, now);
+        let ctx = Ctx {
+            paths: test_paths(&dir),
+            fs: &Dated(meet),
+            sys: &sys,
+            exe: PathBuf::new(),
+        };
+        let run = recovering::Run::start(&ctx, dir.path()).unwrap();
+        let mut walked = Walked::default();
+        walk(
+            &ctx,
+            &run,
+            &Start::at(dir.path()).unwrap(),
+            &dir.path().join("cache"),
+            &mut walked,
+        )
+        .unwrap();
+        let found = walked.files;
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|(_, t)| *t == SystemTime::UNIX_EPOCH));
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_fails_the_recovery_before_it_deletes() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        let now = SystemTime::now();
+        sys.now.set(now);
+        let mount = dir.path().join("vol");
+        let gb = Paths::external_target(&mount).join("go-build");
+        for i in 0..2 * WALKERS {
+            touch(&gb.join(format!("{i:02}/new-a")), Duration::ZERO, now);
+        }
+        let locked = gb.join("07");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let ctx = Ctx {
+            paths,
+            fs: &MtimeOnly,
+            sys: &sys,
+            exe: PathBuf::new(),
+        };
+        let err = run(&ctx, &mount, Bounds::default()).unwrap_err();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            err.message()
+                .starts_with(&format!("read {}: ", locked.display())),
+            "{err}"
+        );
+        for i in 0..2 * WALKERS {
+            assert!(gb.join(format!("{i:02}/new-a")).exists());
+        }
     }
 
     #[test]
@@ -998,8 +1605,10 @@ mod tests {
             sys: &sys,
             exe: PathBuf::from("/bin/dev-cache"),
         };
+        let mount = dir.path().join("vol");
+        fs::create_dir(&mount).unwrap();
         assert_eq!(
-            run(&ctx, &dir.path().join("vol"), Bounds::default()).unwrap(),
+            run(&ctx, &mount, Bounds::default()).unwrap(),
             Report::default()
         );
     }

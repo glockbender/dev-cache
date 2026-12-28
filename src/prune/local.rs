@@ -643,6 +643,10 @@ fn empty(
                 failed.push((entry.clone(), super::vm_kept(&entry, &disk)));
                 continue;
             }
+            // The look ends early then, maybe before a VM's disk.
+            if ctx.sys.cancelled() {
+                return;
+            }
             step(ctx, &chain, || match ctx.fs.symlink_metadata(&entry) {
                 Ok(m) if m.is_dir() => ctx.fs.remove_dir_all(&entry),
                 Ok(_) => ctx.fs.remove_file(&entry),

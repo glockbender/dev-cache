@@ -232,6 +232,7 @@ fn a_file_it_cannot_place_the_line_in_stays_as_it_is() {
         "[shell_environment_policy]\nset.A = \"1\"\n",
         "[shell_environment_policy.set.deeper]\n",
         "[[shell_environment_policy]]\n",
+        "[[shell_environment_policy]]\n[shell_environment_policy.set]\nGOTMPDIR = \"/tmp\" # dev-cache: its sandbox cannot write to go-tmp\n",
         "[shell_environment_policy.set]\n[a]\n[shell_environment_policy.set]\n",
         "\"shell\\u005Fenvironment_policy\".set.A = 1\n",
     ] {

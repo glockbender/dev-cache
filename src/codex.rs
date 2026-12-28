@@ -323,6 +323,9 @@ fn find(text: &str) -> std::result::Result<Found, String> {
                     return Err("its tables cannot be told apart".to_owned());
                 };
                 if path.get(2) == Some(&VAR) {
+                    if let Some(why) = clash {
+                        return Err(why);
+                    }
                     let next = all.get(i + 1);
                     let after = &text[s.end..next.map_or(text.len(), |n| n.start)];
                     let alone = !others

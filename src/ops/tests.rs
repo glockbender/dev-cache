@@ -476,10 +476,12 @@ fn views_describe_current_settings() {
         ("tart", Change::Enabled),
         ("go-mod", Change::Disabled),
         ("uv", Change::NotEnabled),
+        ("go-tmp", Change::Enabled),
     ]);
     assert!(lines[0].contains("existing VMs"));
     assert!(lines[1].contains("every go command"));
     assert_eq!(lines[2], "uv: not-enabled");
+    assert!(lines[3].contains("sandbox needs write access to go-tmp"));
 }
 
 #[test]

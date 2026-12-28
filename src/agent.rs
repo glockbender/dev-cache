@@ -164,7 +164,7 @@ pub(crate) fn eject_note(ctx: &Ctx<'_>) -> Option<String> {
     let target = ctx.fs.read_link(&ctx.paths.link()).ok()?;
     let mount = ctx.paths.mount_of(&target)?;
     let name = mount.file_name()?.to_str()?;
-    if !volume::listed(ctx.fs, &ctx.paths.clone().with_volume_name(name), &mount) {
+    if !volume::listed(ctx.fs, &ctx.paths, &mount) {
         return None;
     }
     // `eject` looks for the disk the settings name.

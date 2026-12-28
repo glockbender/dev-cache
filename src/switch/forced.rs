@@ -27,6 +27,7 @@ use crate::lock;
 use crate::paths::Paths;
 use crate::state::State;
 use crate::sys::{Hold, Holder, Holders, Proc, ProcInfo};
+use crate::tools;
 use crate::volume::{self, Volume};
 
 /// The command, as logs and lines name it.
@@ -172,28 +173,29 @@ impl Forced {
 /// When not set up, the lock is held too long, the volume is not attached,
 /// marked and answering, or a step fails.
 pub fn run(ctx: &Ctx<'_>, confirm: Confirm<'_>) -> Result<Switch> {
-    let state = ctx.require_state()?;
+    ctx.require_state()?;
     let _lock = lock::acquire(&ctx.paths, ctx.sys, LOCK_TIMEOUT)?;
-    match reach(ctx, &state, By::Terminal) {
+    let (state, ctx) = &ctx.reloaded()?;
+    match reach(ctx, state, By::Terminal) {
         // Left and recorded as by the plain switch: builds wait on it, and
         // the next run must find the probe.
         Ok(hung @ Volume::Hung { .. }) => {
             let why = hung.describe();
-            let refused = super::apply(ctx, &state, hung, Duration::ZERO).and_then(|s| {
+            let refused = super::apply(ctx, state, hung, Duration::ZERO).and_then(|s| {
                 note(ctx, &s, By::Terminal);
                 Err(Error::new(format!(
                     "not switched: {why}; ~/dev-cache points to {}",
                     s.to.display()
                 )))
             });
-            record(ctx, &state, &refused, By::Terminal);
+            record(ctx, state, &refused, By::Terminal);
             refused
         }
-        Ok(volume) => force(ctx, &state, volume, confirm),
+        Ok(volume) => force(ctx, state, volume, confirm),
         // Recorded as a switch that waits records it.
         Err(e) => {
             let refused = Err(e);
-            record(ctx, &state, &refused, By::Terminal);
+            record(ctx, state, &refused, By::Terminal);
             refused
         }
     }
@@ -637,7 +639,10 @@ fn refuse(ctx: &Ctx<'_>, result: &mut Switch, mut procs: Vec<Proc>, recovering: 
 /// When `lsof` fails.
 fn writing_in(ctx: &Ctx<'_>, mount: &Path) -> Result<Holders> {
     let folder = Paths::external_target(mount);
-    let open = ctx.sys.open_files_under(&[], &[], &[&folder])?;
+    // No recovery touches Go's work folders (see `switch::busy`).
+    let open = ctx
+        .sys
+        .open_files_under(&[], &[&folder.join(tools::GO_TMP)], &[&folder])?;
     Ok(Holders {
         list: open
             .into_iter()

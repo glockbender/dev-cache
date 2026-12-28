@@ -374,3 +374,85 @@ fn a_vm_moved_into_the_local_cache_during_the_last_look_is_not_deleted() {
         assert!(!local.join("go-mod/x@v1").exists());
     }
 }
+
+/// `both` with `go-tmp` set up as well: a work folder on each disk, and on
+/// the volume a bridge to another local one.
+fn with_go_tmp(w: &World) -> (Mounted, PathBuf, PathBuf) {
+    let (mounted, external, local) = both(w);
+    let mut state = State::load(&RealFs, &w.paths).unwrap().unwrap();
+    let record = state.tools["go-build"].clone();
+    state.tools.insert("go-tmp".into(), record);
+    state.save(&RealFs, &w.paths).unwrap();
+    let work = "go-tmp/go-build1/b001";
+    for dir in [
+        external.join(work),
+        local.join(work),
+        local.join("go-tmp/go-build2/b001"),
+    ] {
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("x.test"), "x").unwrap();
+    }
+    let name = "go-tmp/go-build2";
+    std::os::unix::fs::symlink(local.join(name), external.join(name)).unwrap();
+    (mounted, external, local)
+}
+
+#[test]
+fn go_tmp_is_emptied_but_stays_and_a_bridge_is_not_followed() {
+    // On the disk in use and on the other one.
+    for on_volume in [true, false] {
+        let w = World::new();
+        let (mounted, external, local) = with_go_tmp(&w);
+        if !on_volume {
+            RealFs.replace_symlink(&local, &w.paths.link()).unwrap();
+            // As a clean eject leaves it.
+            fs::remove_file(switch::dirty_flag(&mounted.0)).unwrap();
+        }
+        let ctx = w.ctx_with(&mounted);
+        let entries = |root: &Path| fs::read_dir(root.join("go-tmp")).unwrap().count();
+        let all = run(&ctx, Some(Disk::External), false, &|_| Ok(true)).unwrap();
+        assert!(all.complete(), "{all:?}");
+        assert_eq!(entries(&external), 0);
+        assert!(no_leftovers(&external));
+        assert!(local.join("go-tmp/go-build2/b001/x.test").exists());
+        let all = run(&ctx, Some(Disk::Local), false, &|_| Ok(true)).unwrap();
+        assert!(all.complete(), "{all:?}");
+        assert_eq!(entries(&local), 0);
+        assert!(no_leftovers(&local));
+    }
+}
+
+#[test]
+fn the_work_folders_of_a_running_go_command_stay() {
+    let w = World::new();
+    let (mounted, external, local) = with_go_tmp(&w);
+    let ctx = w.ctx_with(&mounted);
+    run_go(&w);
+    // It started before the link moved onto the volume: it works in the
+    // local folder, through the bridge, with nothing open between two steps.
+    w.sys.table.borrow_mut().push(crate::sys::ProcInfo {
+        pid: 6,
+        ppid: 1,
+        uid: 501,
+        started_at: 1,
+        path: "/usr/local/go/bin/go".into(),
+    });
+    let all = run(&ctx, None, false, &never).unwrap();
+    assert!(all.disks.iter().all(Cleared::refused), "{all:?}");
+    for root in [&external, &local] {
+        assert!(root.join("go-tmp/go-build1/b001/x.test").exists());
+    }
+    assert!(external.join("go-tmp/go-build2/b001/x.test").exists());
+}
+
+#[test]
+fn a_stale_prune_leaves_go_tmp_alone() {
+    let w = World::new();
+    let (mounted, external, local) = with_go_tmp(&w);
+    let ages = crate::prune::Ages::same(0);
+    crate::prune::run(&w.ctx_with(&mounted), None, ages, false).unwrap();
+    for root in [&external, &local] {
+        assert!(root.join("go-tmp/go-build1/b001/x.test").exists());
+    }
+    assert!(external.join("go-tmp/go-build2/b001/x.test").exists());
+}

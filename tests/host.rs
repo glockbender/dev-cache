@@ -1849,6 +1849,235 @@ fn a_go_build_across_flips_of_its_cache_link_may_fail_once_and_never_hangs() {
     }
 }
 
+/// A test that says that it runs, then waits until it is let go; without
+/// `READY` it does nothing.
+const WAITING_TEST: &str = r#"package main
+
+import (
+	"os"
+	"testing"
+	"time"
+)
+
+func TestWaits(t *testing.T) {
+	ready := os.Getenv("READY")
+	if ready == "" {
+		return
+	}
+	if err := os.WriteFile(ready, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat(os.Getenv("RELEASE")); err == nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+"#;
+
+/// A `go test` of [`WAITING_TEST`].
+struct GoTest {
+    child: Child,
+    release: PathBuf,
+}
+
+impl GoTest {
+    fn command(w: &World) -> Command {
+        let mut cmd = w.command("go");
+        cmd.args(["test", "-count=1", "./..."])
+            .current_dir(&w.module)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        cmd
+    }
+
+    /// Starts it and waits until the test runs.
+    fn start(w: &World, name: &str) -> Self {
+        let ready = w.root.join(format!("{name}-ready"));
+        let release = w.root.join(format!("{name}-release"));
+        let mut child = Self::command(w)
+            .envs([("READY", &ready), ("RELEASE", &release)])
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while !ready.exists() {
+            if child.try_wait().unwrap().is_some() {
+                let (_, stderr) = finish_within(child, name);
+                panic!("{name}: go test ended before its test ran: {stderr}");
+            }
+            assert!(start.elapsed() < Duration::from_secs(300), "{name}: slow");
+            sleep(Duration::from_millis(50));
+        }
+        Self { child, release }
+    }
+
+    /// Runs `during` while the signals dev-cache sends to this `go` and its
+    /// test are delivered: the sandbox only writes them down.
+    fn while_signalled<T>(&self, w: &World, during: impl FnOnce() -> T) -> T {
+        let go = self.child.id().to_string();
+        let children = run(Command::new("/usr/bin/pgrep").args(["-P", &go]));
+        let children = String::from_utf8(children.stdout).unwrap();
+        let own: Vec<&str> = children.lines().chain([go.as_str()]).collect();
+        let done = AtomicBool::new(false);
+        let ordering = Ordering::SeqCst;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut sent = 0;
+                while !done.load(ordering) {
+                    let all = fs::read_to_string(w.sandbox.join("signals")).unwrap_or_default();
+                    for line in all.lines().skip(sent) {
+                        let (pid, signal) = line.split_once(' ').unwrap();
+                        assert!(own.contains(&pid), "a stranger is signalled: {line}");
+                        let _ = Command::new("/bin/kill").args(["-s", signal, pid]).status();
+                        sent += 1;
+                    }
+                    sleep(Duration::from_millis(50));
+                }
+            });
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(during));
+            done.store(true, ordering);
+            out.unwrap_or_else(|e| std::panic::resume_unwind(e))
+        })
+    }
+
+    fn finish(self) -> (std::process::ExitStatus, String) {
+        fs::write(&self.release, "").unwrap();
+        finish_within(self.child, "go test")
+    }
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+/// A LaunchAgent run that clears `go-tmp` of whatever no live run uses, of
+/// any age; how many entries and bridges it removed.
+fn clear_go_tmp(w: &World) -> (i64, i64) {
+    fs::write(w.sandbox.join("go-tmp-idle"), "0").unwrap();
+    let run = w.ok(&["agent"]);
+    let cleared = run.get("go_tmp").unwrap();
+    let count = |k: &str| cleared.get(k).unwrap().as_i64().unwrap();
+    (count("removed"), count("bridges"))
+}
+
+/// A `go test` running while the link moves onto the volume finishes in the
+/// work folder it has, through the bridge; the next one runs from the
+/// volume and holds a plain eject. What the first left is cleared once
+/// nothing uses it, and not before.
+#[test]
+fn a_go_test_runs_on_across_the_move_onto_the_volume_and_holds_an_eject() {
+    let mut w = World::new();
+    fs::write(w.module.join("main_test.go"), WAITING_TEST).unwrap();
+    w.ok(&["init", "--enable", "go-tmp", "--yes"]);
+    assert_eq!(
+        w.go(&["env", "GOTMPDIR"]).trim(),
+        w.home.join("dev-cache/go-tmp").to_str().unwrap()
+    );
+    let local = w.local().join("go-tmp");
+    let run = GoTest::start(&w, "local");
+    let [folder] = &names_in(&local)[..] else {
+        panic!("{:?}", names_in(&local))
+    };
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    // Marks the volume and moves the link onto it.
+    let moved = w.ok(&["init", "--yes"]);
+    assert_eq!(w.link(), mount.join("dev-cache"), "{}", moved.to_pretty());
+    let external = mount.join("dev-cache/go-tmp");
+    assert_eq!(
+        fs::read_link(external.join(folder)).unwrap(),
+        local.join(folder)
+    );
+    assert_eq!(clear_go_tmp(&w), (0, 0), "the run is live");
+    let (status, stderr) = run.finish();
+    assert!(status.success(), "{stderr}");
+    assert!(fs::symlink_metadata(external.join(folder)).is_err());
+    assert!(local.join(folder).is_dir(), "Go removed the bridge only");
+    // Without this Mac's other Go commands, which may be older than it.
+    fs::write(w.sandbox.join("command-lines"), "").unwrap();
+    assert_eq!(clear_go_tmp(&w), (1, 0));
+    assert!(names_in(&local).is_empty());
+
+    let run = GoTest::start(&w, "volume");
+    let (code, refused) = w.dc(&["eject", "--timeout", "1"]);
+    assert_eq!(code, 1);
+    let holders = refused.get("holders").unwrap().as_array().unwrap();
+    let test = holders
+        .iter()
+        .find(|h| s(h, &["name"]) == "hello.test")
+        .unwrap_or_else(|| panic!("{}", refused.to_pretty()));
+    assert_eq!(test.get("stoppable").unwrap().as_bool(), Some(true));
+    assert_eq!(s(test, &["started_by", "name"]), "go");
+    // The link is back, so the run still finds its folder.
+    assert_eq!(w.link(), mount.join("dev-cache"));
+    let (status, stderr) = run.finish();
+    assert!(status.success(), "{stderr}");
+    assert!(names_in(&external).is_empty(), "Go cleaned up after itself");
+
+    // By force the test is stopped, and its `go` fails.
+    let run = GoTest::start(&w, "forced");
+    let ejected = run.while_signalled(&w, || {
+        w.ok(&["eject", "--timeout", "1", "--force", "--yes"])
+    });
+    assert_eq!(s(&ejected, &["outcome"]), "ejected");
+    assert!(!mount.join(".dev-cache-volume").exists(), "unmounted");
+    let (status, _) = run.finish();
+    assert!(!status.success());
+}
+
+/// Go fails every build while its temporary folder is missing: `doctor`
+/// says so and repairs it. A disk pulled during a `go test` fails that run,
+/// and the next build passes on the local folder.
+#[test]
+fn go_tmp_missing_is_repaired_and_a_pulled_disk_fails_one_run() {
+    let mut w = World::new();
+    fs::write(w.module.join("main_test.go"), WAITING_TEST).unwrap();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-tmp", "--yes"]);
+    let external = mount.join("dev-cache/go-tmp");
+    fs::remove_dir(&external).unwrap();
+    let test = GoTest::command(&w).spawn().unwrap();
+    let (status, stderr) = finish_within(test, "go test");
+    assert!(!status.success());
+    assert!(stderr.contains("creating work dir"), "{stderr}");
+    let failing = |w: &World| {
+        let (_, doctor) = w.dc(&["doctor"]);
+        let checks = doctor.get("checks").unwrap().as_array().unwrap();
+        checks
+            .iter()
+            .any(|c| s(c, &["name"]) == "go-tmp" && s(c, &["level"]) == "fail")
+    };
+    assert!(failing(&w));
+    w.dc(&["doctor", "--fix"]);
+    assert!(external.is_dir() && !failing(&w));
+
+    let run = GoTest::start(&w, "pulled");
+    w.images[img].detach(true);
+    w.ok(&["switch"]);
+    assert_eq!(w.link(), w.local());
+    // Its program's pages went with the disk: it spins on the fault, and
+    // `go test` kills it only a minute after its own timeout.
+    let _ = Command::new("/usr/bin/pkill")
+        .args(["-KILL", "-P", &run.child.id().to_string()])
+        .status();
+    let (status, _) = run.finish();
+    assert!(!status.success(), "its work folder went with the disk");
+    w.build();
+    // Attached again: the leftover holds nothing up, and goes.
+    w.attach(img);
+    let back = w.ok(&["switch"]);
+    assert_eq!(s(&back, &["outcome"]), "flipped", "{}", back.to_pretty());
+    assert_eq!(names_in(&external).len(), 1);
+    fs::write(w.sandbox.join("command-lines"), "").unwrap();
+    assert_eq!(clear_go_tmp(&w), (1, 0));
+    w.build();
+}
+
 const RUN_EJECT: [&str; 5] = ["run", "eject", "--json", "--contract", "1"];
 
 /// The contract's state file, `agentwatch-state.json`.

@@ -488,12 +488,13 @@ else
 fi
 sleep 5
 lines() { cat "$agent_log" "$log_file" | wc -l; }
-before_lines=$(lines)
-sleep 130
-if (($(lines) == before_lines)); then
+agent_runs() { launchctl print "gui/$(id -u)/$label" | awk '$1 == "runs" {print $3}'; }
+before_lines=$(lines) before_runs=$(agent_runs)
+sleep 135
+if (($(lines) == before_lines && $(agent_runs) >= before_runs + 2)); then
     pass "two runs that change nothing log nothing"
 else
-    fail "quiet runs" "$before_lines lines, now $(lines): $(tail -4 "$agent_log" "$log_file")"
+    fail "quiet runs" "$before_lines lines, now $(lines); $before_runs runs, now $(agent_runs): $(tail -4 "$agent_log" "$log_file")"
 fi
 fi
 

@@ -148,7 +148,7 @@ fn run(exe: &Path, log: &Path) -> io::Result<Child> {
     // macOS <sys/fcntl.h>: do not wait for a reader of a misplaced FIFO.
     const O_NONBLOCK: i32 = 0x0000_0004;
     let mut cmd = Command::new(exe);
-    cmd.arg("agent");
+    cmd.arg("agent").env("DEV_CACHE_LISTENER", "1");
     // Open for each run: logs::cap can rename this file while it is open.
     // Even a broken log must not prevent a switch.
     if let Ok(file) = File::options()

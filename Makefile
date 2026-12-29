@@ -8,9 +8,9 @@ SHELL := /bin/bash
 COVERAGE_FLOOR := $(shell cat .coverage-floor)
 SHELL_SCRIPTS := hooks/pre-push $(wildcard scripts/*.sh) $(wildcard tests/*.sh) $(wildcard tests/vm/*.sh)
 
-.PHONY: check fmt fmt-fix lint doc deny audit machete typos shellcheck test sparse-copy-test install-test coverage mutants vm-test hooks install
+.PHONY: check fmt fmt-fix lint doc deny audit machete typos shellcheck test sparse-copy-test install-test release-test coverage mutants vm-test hooks install
 
-check: fmt lint doc deny audit machete typos shellcheck sparse-copy-test install-test coverage
+check: fmt lint doc deny audit machete typos shellcheck sparse-copy-test install-test release-test coverage
 
 fmt:
 	cargo fmt --all --check
@@ -51,6 +51,9 @@ sparse-copy-test:
 install-test:
 	tests/install.sh
 
+release-test:
+	tests/release.sh
+
 # Runs the whole test suite once, instrumented, and enforces the floor.
 coverage:
 	cargo llvm-cov nextest --locked --fail-under-lines $(COVERAGE_FLOOR) --summary-only
@@ -73,3 +76,7 @@ SIGN_IDENTITY ?= dev-cache local signing
 
 install:
 	SIGN_IDENTITY='$(SIGN_IDENTITY)' scripts/install.sh
+
+.PHONY: release
+release:
+	scripts/release.sh "$$VERSION"

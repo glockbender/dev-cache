@@ -37,6 +37,7 @@ pub mod swiftpm;
 pub mod switch;
 pub mod sys;
 pub mod tools;
+mod update;
 pub mod volume;
 pub mod watch;
 pub mod zshenv;
@@ -167,6 +168,14 @@ pub fn run(args: &[String], prompt: &dyn output::Prompt) -> error::Result<output
         sys: &sys,
         exe: cli::own_exe(),
     };
+    if matches!(&cli.command, cli::Command::Update(_)) {
+        // The parent must remain able to roll back even when a child hangs.
+        return cli::execute(
+            &ctx,
+            &cli.command,
+            if cli.json { &update::Silent } else { prompt },
+        );
+    }
     watch::start(
         ctx.paths.clone(),
         sys.clone(),

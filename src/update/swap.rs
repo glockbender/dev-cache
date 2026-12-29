@@ -190,8 +190,7 @@ impl Plan {
             .and_then(|()| put(&dir.join("previous"), name));
         let result = if let Err(failure) = outcome {
             let undo = || -> Result<()> {
-                let _guard = lock::acquire(&ctx.paths, ctx.sys, WAIT)?;
-                ctx.sys.agent_unload()?;
+                let _guard = stop_for_undo(ctx, WAIT)?;
                 put(&ctx.paths.state_file(), &state)?;
                 fs::rename(&restore, &ctx.exe).map_err(io("cannot restore old program"))?;
                 restore_service(ctx, plist.as_deref())
@@ -311,6 +310,18 @@ fn settings_change(before: &[u8], file: &Path, rollback: bool) -> String {
     )
 }
 
+fn stop_for_undo(ctx: &Ctx<'_>, wait: Duration) -> Result<lock::Lock> {
+    // A hung agent may own the lock. The request lease still excludes
+    // other writers. Do not interrupt a known disk recovery to get it.
+    if crate::recovering::now(ctx).is_some() {
+        let guard = lock::acquire(&ctx.paths, ctx.sys, wait)?;
+        ctx.sys.agent_unload()?;
+        return Ok(guard);
+    }
+    ctx.sys.agent_unload()?;
+    lock::acquire(&ctx.paths, ctx.sys, wait)
+}
+
 fn restore_service(ctx: &Ctx<'_>, plist: Option<&[u8]>) -> Result<()> {
     if let Some(bytes) = plist {
         ctx.fs
@@ -328,6 +339,22 @@ fn restore_service(ctx: &Ctx<'_>, plist: Option<&[u8]>) -> Result<()> {
 mod tests {
     use super::*;
     use crate::testutil::{TempDir, test_paths};
+
+    #[test]
+    fn unload_a_hung_job_before_waiting_for_its_lock() {
+        let home = TempDir::new();
+        let paths = test_paths(&home);
+        let ctx = Ctx {
+            exe: paths.home().join("dev-cache"),
+            paths,
+            sys: &sys::RealSys::new(Some(home.path().join("sandbox"))),
+            fs: &crate::fs::RealFs,
+        };
+        ctx.sys.agent_load(&ctx.paths.agent_plist()).unwrap();
+        let _held = lock::acquire(&ctx.paths, ctx.sys, Duration::ZERO).unwrap();
+        assert!(stop_for_undo(&ctx, Duration::ZERO).is_err());
+        assert!(!ctx.sys.agent_loaded().unwrap());
+    }
 
     #[test]
     fn undo_a_repair_that_enabled_a_stopped_job() {

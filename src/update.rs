@@ -74,10 +74,16 @@ fn checked(cmd: &mut Command, why: &str) -> Result<String> {
     let output = cmd.stdin(Stdio::null()).output().map_err(io(why))?;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr);
-        return Err(Error::new(format!(
-            "{why}: {}",
-            detail.lines().next().unwrap_or("command failed")
-        )));
+        // Cargo prints progress before a compiler or codesign failure.
+        let mut lines = detail.lines().map(str::trim).filter(|s| !s.is_empty());
+        let message = lines
+            .clone()
+            .find(|s| {
+                s.starts_with("error") || s.starts_with("fatal:") || s.starts_with("install:")
+            })
+            .or_else(|| lines.next_back())
+            .unwrap_or("command failed");
+        return Err(Error::new(format!("{why}: {message}")));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }

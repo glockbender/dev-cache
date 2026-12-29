@@ -959,7 +959,7 @@ fn confirm_switch(prompt: &dyn Prompt, holders: &[Holding]) -> Result<bool> {
 /// included, gets a line that says so.
 const SLOW_RUN: Duration = Duration::from_secs(5);
 
-/// The LaunchAgent's run. launchd appends what it prints to a log, so a
+/// The LaunchAgent's run. the listener appends what it prints to a log, so a
 /// failure like that of the run before keeps its exit code and prints
 /// nothing.
 fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
@@ -1061,7 +1061,7 @@ fn agent_run(ctx: &Ctx<'_>) -> Result<Report> {
     if matches!(s.volume, Volume::Ready { .. }) {
         events::access_reached(ctx);
     }
-    // Here and below, changes only, in the log and in what launchd appends
+    // Here and below, changes only, in the log and in what the listener appends
     // to its own log: what stays the same would get a line each run. The
     // JSON has it all.
     let mut lines = s.lines();

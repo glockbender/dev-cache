@@ -1,7 +1,7 @@
 //! `prune --auto on`: a stale prune of both disks once a day.
 //!
 //! The LaunchAgent's run that finds a pass due starts it as a process of its
-//! own and ends: launchd starts no second run while one goes on, and a pulled
+//! own and ends: the listener starts no second run while one goes on, and a pulled
 //! disk must not wait for a walk through the caches. The pass is what
 //! [`super::run`] does by hand; it takes dev-cache's lock for one folder at a
 //! time and stops when an eject moves the link.

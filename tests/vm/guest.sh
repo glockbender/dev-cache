@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Full-path scenarios from DESIGN.md, run inside a disposable macOS VM by
-# scripts/vm-test.sh. Uses the real user session: LaunchAgent, WatchPaths on
-# /Volumes, launchctl setenv, ~/.zshenv, go env -w. Never run it on a host.
+# scripts/vm-test.sh. Uses the real user session: LaunchAgent, disk events, launchctl setenv, ~/.zshenv, go env -w. Never run it on a host.
 set -uo pipefail
 
 shared="/Volumes/My Shared Files"
@@ -361,12 +360,12 @@ if partial && [[ $only != *" 2 "* ]]; then
 fi
 
 if want 2; then
-# 2. WatchPaths fires on unmount and on mount. StartInterval is 60 s, so a
-#    flip within 15 s can only come from WatchPaths. The mount is timed after
+# 2. Disk events fire on unmount and on mount. The timer is 60 s, so a
+#    flip within 15 s can only come from disk events. The mount is timed after
 #    a clean eject, so no recovery runs before the flip.
 detach
 if t=$(wait_for 90 link_is "$local_target"); then
-    if ((t <= 15)); then pass "agent flips on unmount (${t}s)"; else fail "WatchPaths on unmount" "only after ${t}s (StartInterval)"; fi
+    if ((t <= 15)); then pass "agent flips on unmount (${t}s)"; else fail "disk events on unmount" "only after ${t}s (timer)"; fi
 else
     fail "agent flips on unmount" "link still $(link)"
 fi
@@ -464,15 +463,15 @@ else
 fi
 attach "$work/main"
 if t=$(wait_for 90 link_is "$external"); then
-    if ((t <= 15)); then pass "agent flips on mount (${t}s)"; else fail "WatchPaths on mount" "only after ${t}s (StartInterval)"; fi
+    if ((t <= 15)); then pass "agent flips on mount (${t}s)"; else fail "disk events on mount" "only after ${t}s (timer)"; fi
 else
     fail "agent flips on mount" "link still $(link)"
 fi
 fi
 
 if want 2f; then
-# 2f. The agent sets launchd's own log aside once it is past its cap, keeping
-#     its last lines, and launchd begins a new one; on a disk where nothing
+# 2f. The agent sets its output log aside once it is past its cap, keeping
+#     its last lines, and the next child begins a new one; on a disk where nothing
 #     changes, neither log then grows.
 agent_log="$HOME/Library/Logs/dev-cache.agent.log"
 # Put there whole: a run while it grew would cut it before its last lines.
@@ -485,19 +484,63 @@ mv "$work/large.log" "$agent_log"
 if wait_for 90 test -e "$agent_log.1" >/dev/null && wait_for 90 test -e "$agent_log" >/dev/null &&
     grep -q 'the last line before the cap' "$agent_log.1" &&
     (($(stat -f %z "$agent_log.1") < 1100000 && $(stat -f %z "$agent_log") < 10000)); then
-    pass "a large log of launchd's is set aside, and it begins a new one"
+    pass "a large agent log is set aside, and the next run opens a new one"
 else
     fail "log set aside" "$(ls -l "$agent_log"* 2>&1)"
 fi
 sleep 5
 lines() { cat "$agent_log" "$log_file" | wc -l; }
-agent_runs() { launchctl print "gui/$(id -u)/$label" | awk '$1 == "runs" {print $3}'; }
-before_lines=$(lines) before_runs=$(agent_runs)
-sleep 135
-if (($(lines) == before_lines && $(agent_runs) >= before_runs + 2)); then
-    pass "two runs that change nothing log nothing"
+before_lines=$(lines)
+last=$(aw service.last_run.started_at)
+count=0
+for _ in $(seq 1 150); do
+    date >"$external/go-build/write-$RANDOM"
+    current=$(aw service.last_run.started_at)
+    if [[ -n $current && $last != "$current" ]]; then
+        last=$current
+        ((count+=1))
+    fi
+    sleep 1
+done
+if (($(lines) == before_lines && count >= 2 && count <= 3)); then
+    pass "$count quiet runs despite writes every second"
 else
-    fail "quiet runs" "$before_lines lines, now $(lines); $before_runs runs, now $(agent_runs): $(tail -4 "$agent_log" "$log_file")"
+    fail "quiet runs" "$before_lines lines, now $(lines); $count runs: $(tail -4 "$agent_log" "$log_file")"
+fi
+fi
+
+if want 2g; then
+# Kill each resident process just before a forced detach. Both must return,
+# including the initial check even when nobody heard the detach.
+listener_pid() { launchctl print "gui/$(id -u)/$label" | awk '$1 == "pid" {print $3; exit}'; }
+source_pid() { pgrep -P "$(listener_pid)" -x diskutil; }
+for who in source listener; do
+    sleep 12
+    old_source=$(source_pid)
+    victim=$old_source
+    if [[ $who == listener ]]; then victim=$(listener_pid); fi
+    if [[ ! $victim =~ ^[1-9][0-9]*$ ]] || ! kill -9 "$victim"; then
+        fail "kill $who" "pid: $victim"
+        break
+    fi
+    detach -force
+    if t=$(wait_for 15 link_is "$local_target") && wait_for 10 source_pid >/dev/null &&
+        [[ $(source_pid) != "$old_source" ]] && ! kill -0 "$old_source" 2>/dev/null; then
+        pass "after losing $who the link moves in ${t}s and the source is replaced"
+    else
+        fail "restart $who" "link $(link); source $old_source -> $(source_pid)"
+    fi
+    attach "$work/main"
+    wait_for 180 link_is "$external" >/dev/null || fail "attach after losing $who" "link $(link)"
+done
+old_listener=$(listener_pid)
+cp "$shared/dc/dev-cache" "$work/bin/replacement"
+mv "$work/bin/replacement" "$work/bin/dev-cache"
+replaced() { local now; now=$(listener_pid); [[ -n $now && $now != "$old_listener" ]]; }
+if wait_for 30 replaced >/dev/null; then
+    pass "replacing the program restarts the listener"
+else
+    fail "replacing the program" "listener is still $old_listener"
 fi
 fi
 
@@ -1452,7 +1495,7 @@ fi
 if want 7g; then
 # 7g. SwiftPM: `swiftpm add` links a repository's .build into the volume and
 #     keeps it out of git status; a worktree made later is linked by the
-#     LaunchAgent (WatchPaths on .git/worktrees, else StartInterval); the
+#     LaunchAgent (worktree folder changes, else the timer); the
 #     folders follow the link to the local folder on a detach; disable takes
 #     the links and the exclude lines away. No Swift in the VM: no build.
 sw="$work/swpkg"
@@ -1481,9 +1524,9 @@ else
     wt_linked() { [[ -L $wt/.build && -d $wt/.build ]]; }
     if t=$(wait_for 90 wt_linked); then
         if ((t <= 15)); then
-            pass "a new worktree is linked by the LaunchAgent within ${t}s (WatchPaths)"
+            pass "a new worktree is linked by the LaunchAgent within ${t}s (worktree change)"
         else
-            pass "a new worktree is linked by the LaunchAgent within ${t}s (StartInterval; WatchPaths did not fire)"
+            fail "worktree change" "linked only after ${t}s"
         fi
     else
         fail "new worktree linked" "$(ls -la "$wt"); $(tail -5 "$log_file")"
@@ -1620,8 +1663,12 @@ aw_cmd() { dc adapter "$@" --json --contract 1; }
 agent_plist="$HOME/Library/LaunchAgents/$label.plist"
 job_loaded() { launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; }
 printf '{"tools": ["go-build", "go-mod", "cargo-build", "tart"], "volume": "devcache"}\n' >"$work/answers.json"
+old_children=$(pgrep -P "$(launchctl print "gui/$(id -u)/$label" | awk '$1 == "pid" {print $3; exit}')")
 aw_cmd stop >"$work/stop.jsonl" 2>&1
 code=$?
+for pid in $old_children; do
+    if kill -0 "$pid" 2>/dev/null; then fail "service stop" "child $pid survived bootout"; fi
+done
 if ((code == 0)) && ! job_loaded && [[ ! -e $agent_plist ]] && link_is "$external" &&
     [[ $(aw service.state) == stopped && $(aw last_action.id) == stop ]]; then
     pass "adapter stop unloads the LaunchAgent and removes its property list"

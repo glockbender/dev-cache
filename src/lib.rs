@@ -20,6 +20,7 @@ pub mod goenv;
 pub mod gotmp;
 pub mod hook;
 pub mod json;
+mod listener;
 pub mod lock;
 pub mod logs;
 pub mod ops;
@@ -51,6 +52,9 @@ pub fn run_main() -> ExitCode {
         // The agent hook: first, so that nothing else runs before it, and
         // whatever follows the word, since it must never fail the agent.
         [hook, ..] if hook == hook::ARG => return hook::main(),
+        [cmd, _, watch @ ..] if cmd == "__listen" => {
+            return listener::main(watch);
+        }
         [probe, mount] if probe == sys::PROBE_ARG => {
             volume::answer_probe(std::path::Path::new(mount));
             return ExitCode::SUCCESS;

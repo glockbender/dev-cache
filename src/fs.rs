@@ -230,7 +230,7 @@ impl Fs for RealFs {
 /// `O_NOFOLLOW` of macOS's `<fcntl.h>`: opening a link fails. Other
 /// systems use other values; this tool runs only on macOS.
 #[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x0100;
+pub(crate) const O_NOFOLLOW: i32 = 0x0100;
 
 /// `O_DIRECTORY` of macOS's `<fcntl.h>`: opening anything but a folder
 /// fails at once, so a named pipe swapped in cannot block the open.

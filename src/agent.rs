@@ -301,11 +301,7 @@ pub(crate) fn is_other(ctx: &Ctx<'_>, program: &PathBuf) -> bool {
 pub fn plist_text(exe: &Path, paths: &Paths, watch: &[PathBuf]) -> String {
     let exe = xml(&exe.display().to_string());
     let volumes = xml(&paths.volumes_dir().display().to_string());
-    let log = xml(&paths
-        .home()
-        .join("Library/Logs/dev-cache.agent.log")
-        .display()
-        .to_string());
+    let log = xml(&paths.agent_log_file().display().to_string());
     let env = if paths.volumes_dir() == Path::new("/Volumes") {
         String::new()
     } else {

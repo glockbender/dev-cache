@@ -2,11 +2,10 @@
 //! the LaunchAgent said before.
 
 use std::fs::{self, File};
-use std::io::{self, Read as _, Seek as _, SeekFrom};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::app::Ctx;
-use crate::fs::{Fs as _, RealFs};
 use crate::json::Json;
 
 /// The size past which a log is set aside.
@@ -40,14 +39,16 @@ fn set_aside(file: &Path, cap: u64) -> io::Result<()> {
     let aside = aside(file);
     fs::rename(file, &aside)?;
     // One that grew before there was a cap would stay as large as it is for
-    // as long as the new one takes to fill.
+    // as long as the new one takes to fill. Cut in place: launchd has this
+    // very file open for what the run prints at its end.
     if len > 2 * cap {
         let mut end = Vec::new();
-        let mut old = File::open(&aside)?;
+        let mut old = File::options().read(true).append(true).open(&aside)?;
         old.seek(SeekFrom::End(-i64::try_from(cap).unwrap_or(i64::MAX)))?;
         old.read_to_end(&mut end)?;
         let line = end.iter().position(|b| *b == b'\n').map_or(0, |at| at + 1);
-        RealFs.write_atomic(&aside, end.get(line..).unwrap_or_default())?;
+        old.set_len(0)?;
+        old.write_all(end.get(line..).unwrap_or_default())?;
     }
     Ok(())
 }
@@ -67,8 +68,6 @@ pub fn news(ctx: &Ctx<'_>, lines: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
-
     use super::*;
     use crate::testutil::TempDir;
 
@@ -102,8 +101,11 @@ mod tests {
         let dir = TempDir::new();
         let log = dir.path().join("a.log");
         fs::write(&log, "first\nsecond\nthird\nfourth\n").unwrap();
+        // As launchd has it open for the run that sets it aside.
+        let mut open = File::options().append(true).open(&log).unwrap();
         set_aside(&log, 12).unwrap();
+        writeln!(open, "last").unwrap();
         assert!(!log.exists());
-        assert_eq!(fs::read_to_string(aside(&log)).unwrap(), "fourth\n");
+        assert_eq!(fs::read_to_string(aside(&log)).unwrap(), "fourth\nlast\n");
     }
 }

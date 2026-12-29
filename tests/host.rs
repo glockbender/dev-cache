@@ -559,6 +559,29 @@ fn a_volume_that_does_not_answer_is_left_and_taken_back_without_recovery() {
     assert!(shown.contains("answers again"), "{shown}");
 }
 
+/// launchd appends what the agent prints to a log: settings that cannot be
+/// read fail each run, and are told once.
+#[test]
+fn the_agent_prints_a_failure_to_read_its_settings_once() {
+    let w = World::new();
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    let state = w
+        .home
+        .join("Library/Application Support/dev-cache/state.json");
+    fs::write(&state, "{").unwrap();
+    let run = || {
+        let out = w
+            .command(env!("CARGO_BIN_EXE_dev-cache"))
+            .arg("agent")
+            .output()
+            .unwrap();
+        (out.status.code(), out.stdout.len() + out.stderr.len())
+    };
+    let (code, printed) = run();
+    assert!(code == Some(1) && printed > 0, "{code:?}, {printed}");
+    assert_eq!(run(), (Some(1), 0));
+}
+
 #[test]
 fn while_the_whole_mac_is_slow_the_link_stays_on_the_volume() {
     let mut w = World::new();

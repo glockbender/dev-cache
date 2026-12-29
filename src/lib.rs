@@ -138,7 +138,11 @@ pub fn run(args: &[String], prompt: &dyn output::Prompt) -> error::Result<output
         return cli::execute(&ctx, &cli.command, prompt);
     }
     let base = paths::Paths::from_env(paths::env_var)?;
-    let state = state::State::load(&fs::RealFs, &base)?;
+    let state = match state::State::load(&fs::RealFs, &base) {
+        // Left to the run itself, which prints the same failure once.
+        Err(_) if cli.command == cli::Command::Agent => None,
+        loaded => loaded?,
+    };
     let paths = match cli::volume_name(&cli.command, state.as_ref()) {
         Some(name) => base.with_volume_name(&name),
         None => base,

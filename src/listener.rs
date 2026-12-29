@@ -341,6 +341,13 @@ mod tests {
         let mut source = Command::new("/bin/echo");
         source
             .arg("header\n***DiskAppeared ('d', DAVolumeName = 'cache')\n***DiskDisappeared ('d')");
+        let (all, events) = mpsc::sync_channel(4);
+        read_events(&paths, &all, &mut source).unwrap();
+        assert_eq!(
+            events.try_iter().count(),
+            3,
+            "appearance, disappearance and EOF"
+        );
         read_events(&paths, &send, &mut source).unwrap();
         receive.try_recv().unwrap();
         assert!(receive.try_recv().is_err());

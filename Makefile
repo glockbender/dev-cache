@@ -73,3 +73,7 @@ SIGN_IDENTITY ?= dev-cache local signing
 
 install:
 	SIGN_IDENTITY='$(SIGN_IDENTITY)' scripts/install.sh
+
+.PHONY: release
+release:
+	scripts/release.sh "$$VERSION"

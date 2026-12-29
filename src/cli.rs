@@ -22,6 +22,7 @@ use crate::state::State;
 use crate::status;
 use crate::switch;
 use crate::tools::{self, TOOLS, Tool};
+use crate::update::Options;
 use crate::volume::{self, Volume};
 
 /// Usage text.
@@ -46,6 +47,9 @@ Commands:
                      for open files, unmount the volume; --force then stops
                      what still holds it (after a confirmation, or with
                      --yes)
+  update [--check | --from FOLDER | --rollback | --force]
+                     install the latest release, check, install local source,
+                     restore the last pair, or accept losing a local fix
   status             where ~/dev-cache points and why
   hook               the agent hook Agent Watch installs: reads the hook's
                      JSON on stdin, tells the agent once when errors come
@@ -107,6 +111,10 @@ pub enum Command {
         /// `--yes`.
         yes: bool,
     },
+    /// Install or check a tagged release, local build or previous pair.
+    Update(Options),
+    /// Only for the installer, after it replaces a registered copy.
+    RenewService,
     /// `status`.
     Status,
     /// `doctor`.
@@ -200,7 +208,14 @@ impl<'a> Args<'a> {
                 .map_or((flag, None), |(k, v)| (k, Some(v.to_owned())));
             let takes_value = matches!(
                 key,
-                "enable" | "disable" | "volume" | "wait" | "timeout" | "older-than" | "auto"
+                "enable"
+                    | "disable"
+                    | "volume"
+                    | "wait"
+                    | "timeout"
+                    | "older-than"
+                    | "auto"
+                    | "from"
             );
             let value = match (takes_value, inline) {
                 (true, Some(v)) => Some(v),
@@ -314,6 +329,22 @@ fn prune_command(a: &Args<'_>) -> Result<Command> {
     })
 }
 
+fn update_options(a: &Args<'_>) -> Result<Options> {
+    a.only(&["check", "rollback", "from", "force"], false)?;
+    match a.opts.as_slice() {
+        [] => Ok(Options::Release { force: false }),
+        [("force", _)] => Ok(Options::Release { force: true }),
+        [("rollback", _)] => Ok(Options::Rollback),
+        [("check", _)] => Ok(Options::Check),
+        [("from", Some(dir))] if !dir.is_empty() && !dir.starts_with("--") => {
+            Ok(Options::Local(dir.into()))
+        }
+        _ => Err(Error::usage(
+            "use update with one of --check, --rollback, --from FOLDER or --force",
+        )),
+    }
+}
+
 fn command(a: &Args<'_>) -> Result<Command> {
     Ok(match a.name {
         "init" => {
@@ -361,6 +392,7 @@ fn command(a: &Args<'_>) -> Result<Command> {
                 Command::Switch(a.secs("wait", Duration::ZERO)?)
             }
         }
+        "update" => Command::Update(update_options(a)?),
         "prune" => prune_command(a)?,
         name if name == crate::sys::CLEAN_ARG => {
             a.only(&[], false)?;
@@ -387,6 +419,7 @@ fn command(a: &Args<'_>) -> Result<Command> {
         }
         name => {
             let simple = match name {
+                "__renew-service" => Command::RenewService,
                 "status" => Command::Status,
                 "tools" => Command::Tools,
                 "agent" => Command::Agent,
@@ -971,6 +1004,11 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
     let waited = since_start();
     logs::cap(ctx);
     let ran = agent_run(ctx);
+    if ran.as_ref().is_ok_and(|r| r.exit_code == 0)
+        && std::env::var_os("DEV_CACHE_LISTENER").is_some()
+    {
+        crate::update::acknowledge(ctx);
+    }
     let took = since_start();
     if took >= SLOW_RUN {
         ctx.log(&format!(
@@ -1121,12 +1159,18 @@ pub fn execute(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<
             USAGE.lines().map(str::to_owned).collect(),
             Json::obj([("usage", Json::str(USAGE))]),
         )),
-        Command::Version => {
-            let v = env!("CARGO_PKG_VERSION");
-            Ok(Report::ok(
-                vec![format!("dev-cache {v}")],
-                Json::obj([("version", Json::str(v))]),
-            ))
+        Command::Version => Ok(crate::update::version()),
+        Command::Update(options) => crate::update::run(ctx, options, prompt),
+        Command::RenewService => {
+            let _guard = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
+            if agent::program(ctx).as_ref() == Some(&ctx.exe)
+                && !agent::stopped(ctx)
+                && agent::other_copy(ctx).is_none()
+                && ctx.sys.agent_loaded()?
+            {
+                agent::install(ctx)?;
+            }
+            Ok(Report::ok(Vec::new(), Json::Null))
         }
         Command::Tools => Ok(tools_report()),
         Command::Init { .. } => init_cmd(ctx, command, prompt),

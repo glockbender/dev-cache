@@ -8,6 +8,14 @@
 
 use std::io::{self, Write as _};
 use std::path::PathBuf;
+use std::process::Command;
+
+fn git(args: &[&str]) -> Option<String> {
+    let out = Command::new("git").args(args).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
 
 /// The identifier: the signing identifier and the LaunchAgent's label.
 const IDENTIFIER: &str = "io.github.glockbender.dev-cache";
@@ -54,5 +62,27 @@ fn main() -> io::Result<()> {
         stdout,
         "cargo::rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__info_plist,{path}"
     )?;
+    for key in ["DEV_CACHE_COMMIT", "DEV_CACHE_RELEASE", "DEV_CACHE_DIRTY"] {
+        writeln!(stdout, "cargo::rerun-if-env-changed={key}")?;
+    }
+    let supplied = var("DEV_CACHE_COMMIT").ok();
+    if supplied.is_none() {
+        for name in [
+            Some("HEAD".to_owned()),
+            git(&["symbolic-ref", "-q", "HEAD"]),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(path) = git(&["rev-parse", "--git-path", &name]) {
+                writeln!(stdout, "cargo::rerun-if-changed={path}")?;
+            }
+        }
+    }
+    let commit = supplied
+        .or_else(|| git(&["rev-parse", "--verify", "HEAD"]))
+        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or_else(|| "unknown".to_owned());
+    writeln!(stdout, "cargo::rustc-env=DEV_CACHE_COMMIT={commit}")?;
     writeln!(stdout, "cargo::rerun-if-changed=build.rs")
 }

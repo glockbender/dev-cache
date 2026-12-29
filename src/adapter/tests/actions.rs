@@ -337,6 +337,26 @@ fn switch_force_asks_first_then_stops_the_build_its_token_covers_and_moves_the_l
 }
 
 #[test]
+fn switch_force_names_the_build_that_holds_a_disk_back_under_another_name() {
+    let (w, paths) = set_up();
+    let sys = FakeSys::new(&w.home(), Steps::none());
+    let (fs, external) = local_with_cargo(&paths, &sys);
+    sys.run_proc(7, 1, "/Users/me/.cargo/bin/cargo");
+    let old = paths.volumes_dir().join("devcache 7/dev-cache");
+    std::fs::remove_file(paths.link()).unwrap();
+    std::os::unix::fs::symlink(old, paths.link()).unwrap();
+    let holders = || {
+        let ask = w.run_in(&SWITCH, &fs, &sys, &|_| ());
+        let holders = result(&ask).get("holders").and_then(Json::as_array);
+        holders.map_or(0, <[Json]>::len)
+    };
+    assert_eq!(holders(), 0, "a clean disk is taken at once");
+    let flag = external.parent().unwrap().join(paths::DIRTY_NAME);
+    std::fs::write(flag, "in use since 1; seen 1; x\n").unwrap();
+    assert_eq!(holders(), 1);
+}
+
+#[test]
 fn switch_force_whose_disk_is_pulled_while_it_stops_a_build_ends_no_volume() {
     // Also when another build, not covered by the token, starts meanwhile:
     // there is nothing left to ask about.

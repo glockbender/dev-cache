@@ -864,11 +864,11 @@ fn the_agent_logs_and_prints_what_changed_only() {
     assert_eq!((r.exit_code, r.lines.len()), (e.exit_code(), 0));
     assert_eq!(r.json.get("error").unwrap().as_str(), Some(e.message()));
 
-    // Its end is news.
+    // Its end is news, though the link is as before it.
     std::fs::remove_dir(&link).unwrap();
-    w.run("agent", &quiet).unwrap();
-    std::fs::remove_file(w.paths.agent_said_file()).unwrap();
+    std::os::unix::fs::symlink(w.paths.local_target(), &link).unwrap();
     assert!(same(&w.run("agent", &quiet).unwrap()));
+    assert!(!same(&w.run("agent", &quiet).unwrap()));
 }
 
 #[test]
@@ -881,10 +881,12 @@ fn a_slow_run_of_the_agent_is_logged_with_its_wait_for_the_lock() {
     assert!(!log().contains("the run took"));
     let held = std::fs::File::create(w.paths.lock_file()).unwrap();
     held.lock().unwrap();
-    // The clock moves with each try for the lock.
-    let e = w.run("agent", &quiet).unwrap_err();
-    assert!(e.message().contains("is held by"), "{e}");
-    let told = "agent: the run took 30 s, 30 s of them waiting for the lock";
+    *w.sys.on_sleep.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(move |sys| {
+        held.unlock().unwrap();
+        sys.now.set(sys.now.get() + Duration::from_secs(12));
+    })));
+    w.run("agent", &quiet).unwrap();
+    let told = "agent: the run took 12 s, 12 s of them waiting for the lock";
     assert!(log().contains(told), "{}", log());
 }
 

@@ -3,6 +3,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::app::Ctx;
@@ -32,8 +33,10 @@ fn aside(file: &Path) -> PathBuf {
 }
 
 fn set_aside(file: &Path, cap: u64) -> io::Result<()> {
-    let len = fs::metadata(file)?.len();
-    if len <= cap {
+    let meta = fs::symlink_metadata(file)?;
+    let len = meta.len();
+    // A link someone put there leads to a file that is not ours to cut.
+    if len <= cap || !meta.is_file() || meta.nlink() > 1 {
         return Ok(());
     }
     let aside = aside(file);
@@ -94,6 +97,20 @@ mod tests {
         fs::write(&log, "the second one\n").unwrap();
         set_aside(&log, 10).unwrap();
         assert_eq!(fs::read_to_string(aside(&log)).unwrap(), "the second one\n");
+    }
+
+    #[test]
+    fn a_log_that_is_a_link_to_another_file_is_left_alone() {
+        let dir = TempDir::new();
+        let (log, theirs) = (dir.path().join("a.log"), dir.path().join("theirs"));
+        fs::write(&theirs, "a line\n".repeat(9)).unwrap();
+        for link in [std::os::unix::fs::symlink, fs::hard_link] {
+            link(&theirs, &log).unwrap();
+            set_aside(&log, 5).unwrap();
+            assert!(!aside(&log).exists());
+            assert_eq!(fs::metadata(&theirs).unwrap().len(), 63);
+            fs::remove_file(&log).unwrap();
+        }
     }
 
     #[test]

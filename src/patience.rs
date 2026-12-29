@@ -40,6 +40,9 @@ impl Default for Patience {
 /// How often the internal disk is probed while the volume is silent.
 const AGAIN: Duration = Duration::from_secs(4);
 
+/// An answer that takes this long gets a line in the log.
+const SLOW: Duration = Duration::from_secs(1);
+
 /// How often the volumes folder is listed meanwhile.
 const LISTED: Duration = Duration::from_millis(500);
 
@@ -92,7 +95,9 @@ pub fn judge(ctx: &Ctx<'_>, mount: &Path, stop: &dyn Fn() -> bool) -> Verdict {
     // The looks at the internal disk, its answers in a row, and whether the
     // last was late.
     let (mut looked, mut in_a_row, mut slow_before) = (0, 0, None);
+    let mut took = Duration::ZERO;
     let probe = ctx.sys.probe_volume(mount, &mut |waited| {
+        took = waited;
         if stop() {
             end = Some(End::Stopped);
         } else if waited >= next_list {
@@ -143,6 +148,12 @@ pub fn judge(ctx: &Ctx<'_>, mount: &Path, stop: &dyn Fn() -> bool) -> Verdict {
         _ => {
             if slow_before.is_some() {
                 ctx.log(&format!("{name} answered after all"));
+            }
+            if took >= SLOW {
+                ctx.log(&format!(
+                    "{name} took {:.1} s to answer",
+                    took.as_secs_f64()
+                ));
             }
             Verdict::Answers
         }
@@ -257,6 +268,26 @@ mod tests {
             w.answers_after(Duration::from_millis(millis));
             assert_eq!(w.judge(&|| false).0, Verdict::Answers, "{millis}, {slow}");
         }
+    }
+
+    #[test]
+    fn a_slow_answer_is_logged_with_its_time_and_a_quick_one_not() {
+        for (millis, told) in [
+            (900, ""),
+            (1_500, " took 1.4 s to answer\n"),
+            (4_300, " took 4.2 s to answer\n"),
+        ] {
+            let w = World::new();
+            w.answers_after(Duration::from_millis(millis));
+            assert_eq!(w.judge(&|| false).0, Verdict::Answers);
+            let log = w.log();
+            assert!(log.ends_with(told), "{millis}: {log}");
+            assert_eq!(log.contains(" took "), !told.is_empty(), "{log}");
+        }
+        // One given up on has a line of its own.
+        let w = World::new();
+        assert!(matches!(w.judge(&|| false).0, Verdict::Hung(_)));
+        assert!(!w.log().contains(" to answer"), "{}", w.log());
     }
 
     #[test]

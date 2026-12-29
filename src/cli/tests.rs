@@ -842,6 +842,72 @@ fn the_agent_logs_and_prints_a_sweep_failure_once() {
 }
 
 #[test]
+fn the_agent_logs_and_prints_what_changed_only() {
+    let w = World::new();
+    let quiet = Script::new(false, &[]);
+    w.run("init --enable go-build --yes", &quiet).unwrap();
+    let log = || std::fs::read_to_string(w.paths.log_file()).unwrap();
+    let same = |r: &Report| r.lines.iter().any(|l| l.contains("already points to"));
+    assert!(same(&w.run("agent", &quiet).unwrap()));
+    let before = log();
+    let r = w.run("agent", &quiet).unwrap();
+    assert_eq!(r.lines, Vec::<String>::new());
+    assert!(r.json.get("switch").is_some());
+    assert_eq!(log(), before);
+
+    // A failure: once too, with the exit code each time.
+    let link = w.paths.link();
+    std::fs::remove_file(&link).unwrap();
+    std::fs::create_dir(&link).unwrap();
+    let e = w.run("agent", &quiet).unwrap_err();
+    let r = w.run("agent", &quiet).unwrap();
+    assert_eq!((r.exit_code, r.lines.len()), (e.exit_code(), 0));
+    assert_eq!(r.json.get("error").unwrap().as_str(), Some(e.message()));
+
+    // Its end is news, though the link is as before it.
+    std::fs::remove_dir(&link).unwrap();
+    std::os::unix::fs::symlink(w.paths.local_target(), &link).unwrap();
+    assert!(same(&w.run("agent", &quiet).unwrap()));
+    assert!(!same(&w.run("agent", &quiet).unwrap()));
+}
+
+#[test]
+fn a_slow_run_of_the_agent_is_logged_with_its_wait_for_the_lock() {
+    let w = World::new();
+    let quiet = Script::new(false, &[]);
+    w.run("init --enable go-build --yes", &quiet).unwrap();
+    w.run("agent", &quiet).unwrap();
+    let log = || std::fs::read_to_string(w.paths.log_file()).unwrap();
+    assert!(!log().contains("the run took"));
+    let held = std::fs::File::create(w.paths.lock_file()).unwrap();
+    held.lock().unwrap();
+    *w.sys.on_sleep.borrow_mut() = Some(crate::testutil::OnSleep(Box::new(move |sys| {
+        held.unlock().unwrap();
+        sys.now.set(sys.now.get() + Duration::from_secs(12));
+    })));
+    w.run("agent", &quiet).unwrap();
+    let told = "agent: the run took 12 s, 12 s of them waiting for the lock";
+    assert!(log().contains(told), "{}", log());
+}
+
+#[test]
+fn the_agent_sets_large_logs_aside() {
+    let w = World::new();
+    let quiet = Script::new(false, &[]);
+    w.run("init --enable go-build --yes", &quiet).unwrap();
+    for file in [w.paths.log_file(), w.paths.agent_log_file()] {
+        std::fs::write(&file, "a line\n".repeat(400_000)).unwrap();
+    }
+    w.run("agent", &quiet).unwrap();
+    let len = |file: &std::path::Path| std::fs::metadata(file).map_or(0, |m| m.len());
+    for file in [w.paths.log_file(), w.paths.agent_log_file()] {
+        let aside = PathBuf::from(format!("{}.1", file.display()));
+        assert!(len(&file) < 1_000, "{}", file.display());
+        assert!((1_000_000..=1 << 20).contains(&len(&aside)));
+    }
+}
+
+#[test]
 fn init_yes_takes_no_disk_in_place_of_the_one_recorded() {
     use crate::testutil::Mounted;
     let w = World::new();

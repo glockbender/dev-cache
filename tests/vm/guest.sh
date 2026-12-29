@@ -340,6 +340,20 @@ fi
 sleep 2
 started=$(date '+%Y-%m-%d %H:%M:%S')
 
+plist="$HOME/Library/LaunchAgents/$label.plist"
+agent_gone() { ! launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; }
+agent_out() {
+    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null
+    wait_for 15 agent_gone >/dev/null || fail "$1" "the LaunchAgent could not be booted out"
+}
+agent_in() { # bootstrap can fail for a moment right after a bootout
+    for _ in $(seq 1 10); do
+        launchctl bootstrap "gui/$(id -u)" "$plist" 2>/dev/null && return 0
+        sleep 1
+    done
+    fail "$1" "the LaunchAgent could not be loaded again"
+}
+
 # The body of each `if want` is not indented: they are the script's chapters.
 # Without 2, which grants access, those that act for Agent Watch lack it.
 if partial && [[ $only != *" 2 "* ]]; then
@@ -453,6 +467,33 @@ if t=$(wait_for 90 link_is "$external"); then
     if ((t <= 15)); then pass "agent flips on mount (${t}s)"; else fail "WatchPaths on mount" "only after ${t}s (StartInterval)"; fi
 else
     fail "agent flips on mount" "link still $(link)"
+fi
+fi
+
+if want 2f; then
+# 2f. The agent sets launchd's own log aside once it is past its cap, keeping
+#     its last lines, and launchd begins a new one; on a disk where nothing
+#     changes, neither log then grows.
+agent_log="$HOME/Library/Logs/dev-cache.agent.log"
+{
+    head -c 3000000 /dev/zero | tr '\0' x | fold -w 99
+    printf '\nthe last line before the cap\n'
+} >>"$agent_log"
+if wait_for 90 test -e "$agent_log.1" >/dev/null && wait_for 90 test -e "$agent_log" >/dev/null &&
+    grep -q 'the last line before the cap' "$agent_log.1" &&
+    (($(stat -f %z "$agent_log.1") < 1100000 && $(stat -f %z "$agent_log") < 10000)); then
+    pass "a large log of launchd's is set aside, and it begins a new one"
+else
+    fail "log set aside" "$(ls -l "$agent_log"* 2>&1)"
+fi
+sleep 5
+lines() { cat "$agent_log" "$log_file" | wc -l; }
+before_lines=$(lines)
+sleep 130
+if (($(lines) == before_lines)); then
+    pass "two runs that change nothing log nothing"
+else
+    fail "quiet runs" "$before_lines lines, now $(lines): $(tail -4 "$agent_log" "$log_file")"
 fi
 fi
 
@@ -959,19 +1000,6 @@ if want 5e; then
 #     the moments before and after the attach.
 attachment() { sed -n 's/.*; attach \([^;]*\);.*/\1/p' /Volumes/devcache/.dev-cache-dirty 2>/dev/null; }
 noticed() { grep -c 'was detached and attached again since' "$log_file" 2>/dev/null || true; }
-plist="$HOME/Library/LaunchAgents/$label.plist"
-agent_gone() { ! launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; }
-agent_out() {
-    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null
-    wait_for 15 agent_gone >/dev/null || fail "$1" "the LaunchAgent could not be booted out"
-}
-agent_in() { # bootstrap can fail for a moment right after a bootout
-    for _ in $(seq 1 10); do
-        launchctl bootstrap "gui/$(id -u)" "$plist" 2>/dev/null && return 0
-        sleep 1
-    done
-    fail "$1" "the LaunchAgent could not be loaded again"
-}
 # unnoticed_reattach <scenario> <file>: writes <file> on the volume, then
 # detaches and attaches the disk with the agent booted out; sets $first,
 # $attach_from and $attach_to (not $before: that holds the first snapshot).
@@ -1077,6 +1105,37 @@ if link_is "$local_target" && dc --json status | grep -q '"unmarked"'; then pass
 detach
 attach "$work/main"
 wait_for 90 link_is "$external" >/dev/null
+fi
+
+if want 6b; then
+# 6b. The disk is pulled and comes back as "devcache 1", another one having
+#     taken its name, before any agent run: the first run moves the link off
+#     the old name before the recovery, and then onto the new one.
+kept switch dc switch
+cut=$external/go-build/ff/renamed-cut
+mkdir -p "$(dirname "$cut")" && printf cut >"$cut"
+sync
+agent_out "another name"
+detach -force
+image "$work/other"
+other=$(hdiutil attach -nobrowse "$work/other.sparseimage" | awk 'NR == 1 {print $1}')
+attach "$work/main"
+moved="/Volumes/devcache 1/dev-cache"
+logged=$(wc -l <"$log_file")
+came=$(ls -d "$moved" 2>&1)
+agent_in "another name"
+if wait_for 150 link_is "$moved" >/dev/null && ! [[ -e "$moved/go-build/ff/renamed-cut" ]] &&
+    steps=$(tail -n +$((logged + 1)) "$log_file" | grep -oE 'dev-cache -> .*|not ejected cleanly; recovering|recovery: deleted' | xargs -I{} echo "{};") &&
+    [[ $steps == *"-> $local_target;"*recovering*"recovery: deleted"*"-> $moved;"* ]]; then
+    pass "a disk back under another name is recovered with the link local, then used"
+else
+    fail "another name" "link $(link); came as $came; steps: ${steps:-?}; $(tail -8 "$log_file")"
+fi
+detach -force
+hdiutil detach -force "$other" >>"$(output detach)" 2>&1
+wait_for 90 link_is "$local_target" >/dev/null
+attach "$work/main"
+wait_for 150 link_is "$external" >/dev/null || fail "back under its own name" "link $(link)"
 fi
 
 if want 7; then

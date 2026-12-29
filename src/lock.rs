@@ -209,6 +209,19 @@ pub fn acquire_while<T>(
     loop {
         match file.try_lock() {
             Ok(()) => {
+                // The old updater releases this lock for the new copy's
+                // repair and service run. An unrelated change here could
+                // otherwise be silently undone on automatic rollback.
+                if !own.is_service()
+                    && !own.words().starts_with(&["adapter", "repair"])
+                    && !own.words().starts_with(&["update"])
+                    && let Ok(request) = File::open(paths.state_dir().join("update-request"))
+                    && request.try_lock().is_err()
+                {
+                    return Err(Error::new(
+                        "update in progress; wait for it to finish and retry",
+                    ));
+                }
                 let record = record(paths, &own, sys.now());
                 crate::watch::WATCH.hold(file.try_clone().ok().map(|f| (f, record.clone())));
                 return Ok(Ok(Lock { file, record }));

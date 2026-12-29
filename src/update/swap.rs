@@ -1,6 +1,6 @@
 //! Prepare both sides before taking the old job down. The directory named by
 //! "previous" always contains a complete pair. Only publish a new pointer
-//! after the backup, including the settings, is durable.
+//! after the new service has proved it works.
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -66,7 +66,13 @@ fn previous(ctx: &Ctx<'_>) -> Result<PathBuf> {
             "invalid previous version pointer; check the backup",
         ));
     }
-    Ok(dir.join(name))
+    let folder = dir.join(name);
+    if !fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) {
+        return Err(Error::new(
+            "expected a backup folder; check the previous version",
+        ));
+    }
+    Ok(folder)
 }
 
 fn read_state(path: &Path) -> Result<Vec<u8>> {
@@ -162,9 +168,12 @@ impl Plan {
         let request = dir.join("update-request");
         self.unchanged(ctx)?;
         super::safe(ctx)?;
-        put(&dir.join("previous"), name)?;
-        // Ownership has moved to the persistent pointer, not the scratch guard.
-        backup.0.clear();
+        // While the new job proves itself we have to lend it the command
+        // lock. Keep other writers out until commit or undo, even for a
+        // stopped service. A crashed parent leaves no lock behind.
+        put(&request, token.as_bytes())?;
+        let lease = fs::File::open(&request).map_err(io("cannot open update request"))?;
+        lease.lock().map_err(io("cannot lock update request"))?;
         let change = || -> Result<()> {
             ctx.sys.agent_unload()?;
             self.unchanged(ctx)?;
@@ -172,37 +181,42 @@ impl Plan {
             if let Some(bytes) = settings {
                 put(&ctx.paths.state_file(), bytes)?;
             }
-            if !self.stopped {
-                put(&request, token.as_bytes())?;
-            }
             fs::rename(&replacement, &ctx.exe).map_err(io("cannot replace installed program"))
         };
         let changed = change();
         drop(guard);
-        let outcome = changed.and_then(|()| self.verify(ctx, expected, &receipt, &token));
-        let _ = fs::remove_file(request);
-        let _ = fs::remove_file(receipt);
-        if let Err(failure) = outcome {
+        let outcome = changed
+            .and_then(|()| self.verify(ctx, expected, &receipt, &token))
+            .and_then(|()| put(&dir.join("previous"), name));
+        let result = if let Err(failure) = outcome {
             let undo = || -> Result<()> {
                 let _guard = lock::acquire(&ctx.paths, ctx.sys, WAIT)?;
                 ctx.sys.agent_unload()?;
                 put(&ctx.paths.state_file(), &state)?;
                 fs::rename(&restore, &ctx.exe).map_err(io("cannot restore old program"))?;
-                if let Some(bytes) = &plist {
-                    put(&ctx.paths.agent_plist(), bytes)?;
-                    ctx.sys.agent_load(&ctx.paths.agent_plist())?;
-                }
-                Ok(())
+                restore_service(ctx, plist.as_deref())
             };
-            return Err(match undo() {
-                Ok(()) => failure.with_note("restored the previous program and settings"),
-                Err(e) => failure.with_note(&format!(
-                    "automatic rollback incomplete: {e}; backup: {}",
-                    saved.display()
+            Err(match undo() {
+                Ok(()) => failure.with_note(&format!(
+                    "restored the previous program and settings: {}",
+                    label(&version().json)
                 )),
-            });
-        }
-        Ok(report(ctx, old, expected, &state, settings.is_some()))
+                Err(e) => {
+                    backup.0.clear();
+                    failure.with_note(&format!(
+                        "automatic rollback incomplete: {e}; backup: {}",
+                        saved.display()
+                    ))
+                }
+            })
+        } else {
+            // The new backup now belongs to the persistent pointer.
+            backup.0.clear();
+            Ok(report(ctx, old, expected, &state, settings.is_some()))
+        };
+        let _ = fs::remove_file(request);
+        let _ = fs::remove_file(receipt);
+        result
     }
 
     fn verify(&self, ctx: &Ctx<'_>, expected: &Json, receipt: &Path, token: &str) -> Result<()> {
@@ -295,4 +309,40 @@ fn settings_change(before: &[u8], file: &Path, rollback: bool) -> String {
         "{action}: {}",
         keys.into_iter().collect::<Vec<_>>().join(", ")
     )
+}
+
+fn restore_service(ctx: &Ctx<'_>, plist: Option<&[u8]>) -> Result<()> {
+    if let Some(bytes) = plist {
+        ctx.fs
+            .write_atomic(&ctx.paths.agent_plist(), bytes)
+            .map_err(io("cannot restore service settings"))?;
+        agent::forget_stop(ctx)?;
+        ctx.sys.agent_load(&ctx.paths.agent_plist())?;
+    } else {
+        agent::stop(ctx)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{TempDir, test_paths};
+
+    #[test]
+    fn undo_a_repair_that_enabled_a_stopped_job() {
+        let home = TempDir::new();
+        let paths = test_paths(&home);
+        let ctx = Ctx {
+            exe: paths.home().join("dev-cache"),
+            paths,
+            sys: &sys::RealSys::new(Some(home.path().join("sandbox"))),
+            fs: &crate::fs::RealFs,
+        };
+        fs::create_dir_all(ctx.paths.agent_plist().parent().unwrap()).unwrap();
+        fs::write(ctx.paths.agent_plist(), "broken").unwrap();
+        restore_service(&ctx, None).unwrap();
+        assert!(agent::stopped(&ctx));
+        assert_eq!(agent::program(&ctx), Some(ctx.exe.clone()));
+    }
 }

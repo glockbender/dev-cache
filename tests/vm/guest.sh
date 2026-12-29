@@ -1665,22 +1665,60 @@ save_pair() {
 # The service has just started. Wait until its initial checks release the lock.
 sleep 8
 cp "$state_dir/state.json" "$work/state-before"
+original_inode=$(stat -f %i "$work/bin/dev-cache")
 save_pair
 echo '{"version":999}' >"$state_dir/update-test/state.json"
 if ! dc update --rollback >"$work/update-failed" 2>&1 &&
     grep -q 'restored the previous program and settings' "$work/update-failed" &&
     cmp "$state_dir/state.json" "$work/state-before" &&
+    [[ $(stat -f %i "$work/bin/dev-cache") == "$original_inode" && $(cat "$state_dir/previous") == update-test ]] &&
     cmp "$work/bin/dev-cache" "$shared/dc/dev-cache" && [[ -n $(update_pid) ]]; then
     pass "automatic rollback restores the pair and the service"
 else
     fail "automatic rollback" "$(cat "$work/update-failed")"
 fi
-kept eject dc eject
-detach
+# Only the image in this guest. Stand in for network, certificate and
+# compilation with the already signed guest build. The disk, command lock,
+# staging, signature comparison and refusal are real.
 sleep 8
+mock="$work/update-tools"
+mkdir -p "$mock"
+dc --version --json >"$mock/build.json"
+printf '[package]\nname = "dev-cache"\nversion = "%s"\n' "$(plutil -extract version raw -o - "$mock/build.json")" >"$mock/Cargo.toml"
+cat >"$mock/git" <<'SH'
+#!/bin/bash
+if [[ $1 == rev-parse ]]; then plutil -extract commit raw -o - "$PWD/build.json"; fi
+SH
+cat >"$mock/cargo" <<'SH'
+#!/bin/bash
+set -eu
+[[ $1 == build ]] || exit 0
+hdiutil detach -force "$IMAGE_DEVICE"
+sleep 6
+mkdir -p "$CARGO_TARGET_DIR/release"
+cp "$HOME/vmtest/bin/dev-cache" "$CARGO_TARGET_DIR/release/dev-cache"
+SH
+cat >"$mock/security" <<'SH'
+#!/bin/bash
+echo '1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "dev-cache local signing"'
+SH
+printf '#!/bin/bash\nexit 0\n' >"$mock/codesign"
+chmod +x "$mock"/{git,cargo,security,codesign}
+if ! IMAGE_DEVICE="$dev" PATH="$mock:$PATH" dc update --from "$mock" >"$work/update-pull" 2>&1 &&
+    grep -q 'disk changed during update' "$work/update-pull" &&
+    [[ $(stat -f %i "$work/bin/dev-cache") == "$original_inode" && $(cat "$state_dir/previous") == update-test ]] &&
+    link_is "$local_target"; then
+    pass "a pull during the build leaves the installed program and rollback pair alone"
+    dev=""
+else
+    fail "pull during update" "$(cat "$work/update-pull"); link $(link)"
+    detach
+fi
+sleep 3
 save_pair
 previous_pid=$(update_pid)
 if dc update --rollback >"$work/update-active" 2>&1 &&
+    [[ $(stat -f %i "$work/bin/dev-cache") != "$original_inode" ]] &&
     [[ -n $(update_pid) && $(update_pid) != "$previous_pid" && $(aw service.last_run.exit) == 0 ]] &&
     link_is "$local_target"; then
     pass "manual rollback restarts the service and gets a run with the disk away"

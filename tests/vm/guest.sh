@@ -494,7 +494,7 @@ before_lines=$(lines)
 last=$(aw service.last_run.started_at)
 count=0
 for _ in $(seq 1 150); do
-    date >"$external/go-build/write-$RANDOM"
+    date >"$external/go-build/write-$RANDOM" || { fail "quiet runs" "write failed"; break; }
     current=$(aw service.last_run.started_at)
     if [[ -n $current && $last != "$current" ]]; then
         last=$current

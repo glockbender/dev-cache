@@ -2,7 +2,7 @@
 //! cache. A second event during a run asks for one more look, never two runs
 //! at once. All processes stay in launchd's group for bootout.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, BufReader};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
@@ -35,24 +35,33 @@ pub fn request() -> Result<()> {
 // A path change on unmount names only the device, not the volume. Remember
 // it from the initial inventory or mount approval, including a mount at
 // "name 1". Approval alone is too early to decide that a disk has gone.
-fn relevant(line: &str, name: &str, devices: &mut HashSet<String>) -> bool {
+fn relevant(line: &str, name: &str, devices: &mut HashMap<String, String>) -> bool {
     let Some((kind, fields)) = line.split_once(" ('") else {
         return false;
     };
     let Some((device, _)) = fields.split_once('\'') else {
         return false;
     };
-    let named = fields.contains(&format!("DAVolumeName = '{name}'"));
+    // Setup can select another already-mounted volume without reloading
+    // this job. Keep the names of all devices, not just today's selection.
+    let reported = fields
+        .split_once("DAVolumeName = '")
+        .and_then(|(_, rest)| rest.rsplit_once("')"))
+        .map(|(volume, _)| volume);
+    let known = devices.get(device).is_some_and(|v| v == name);
+    let named = reported == Some(name);
     if kind == "***DiskDisappeared" {
-        return devices.remove(device) || named;
+        devices.remove(device);
+        return named || known;
     }
-    if named {
-        devices.insert(device.to_owned());
+    if let Some(volume) = reported {
+        devices.insert(device.to_owned(), volume.to_owned());
     }
     match kind {
         "***DiskAppeared" => named && !fields.contains("DAVolumePath = '<null>'"),
         "***DiskDescriptionChanged" => {
-            fields.contains("DAVolumePath =") && devices.contains(device)
+            let path_or_name = fields.contains("DAVolumePath =") || reported.is_some();
+            path_or_name && (known || named)
         }
         // A forced pull can finish while this run is starting. The actual
         // change above queues another look even if the first was early.
@@ -66,7 +75,7 @@ fn read_events(paths: &Paths, wake: &SyncSender<()>, source: &mut Command) -> io
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let mut devices = HashSet::new();
+    let mut devices = HashMap::new();
     if let Some(pipe) = child.stdout.take() {
         for line in BufReader::new(pipe)
             .split(b'\n')
@@ -89,6 +98,7 @@ fn read_events(paths: &Paths, wake: &SyncSender<()>, source: &mut Command) -> io
             }
         }
     }
+    let _ = wake.try_send(());
     let _ = child.kill();
     child.wait().map(drop)
 }
@@ -105,8 +115,6 @@ fn monitor(paths: &Paths, wake: &SyncSender<()>) {
         // Back off a broken command without losing the minute timer.
         if start.elapsed() < SECOND {
             thread::sleep(Duration::from_secs(10));
-        } else {
-            let _ = wake.try_send(());
         }
     }
 }
@@ -137,6 +145,8 @@ fn worktrees(watch: &[String], wake: &SyncSender<()>) {
 }
 
 fn run(exe: &Path, log: &Path) -> io::Result<Child> {
+    // macOS <sys/fcntl.h>: do not wait for a reader of a misplaced FIFO.
+    const O_NONBLOCK: i32 = 0x0000_0004;
     let mut cmd = Command::new(exe);
     cmd.arg("agent");
     // Open for each run: logs::cap can rename this file while it is open.
@@ -144,8 +154,9 @@ fn run(exe: &Path, log: &Path) -> io::Result<Child> {
     if let Ok(file) = File::options()
         .create(true)
         .append(true)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(log)
+        && file.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1)
         && let Ok(copy) = file.try_clone()
     {
         cmd.stdout(file).stderr(copy);
@@ -222,8 +233,57 @@ mod tests {
     use crate::testutil::TempDir;
 
     #[test]
+    fn reconfigured_to_an_already_mounted_volume() {
+        let mut devices = HashMap::new();
+        assert!(!relevant(
+            "***DiskAppeared ('d', DAVolumeName = 'new')",
+            "old",
+            &mut devices
+        ));
+        assert!(relevant(
+            "***DiskDescriptionChanged ('d', DAVolumePath = '<null>')",
+            "new",
+            &mut devices
+        ));
+        assert!(relevant("***DiskDisappeared ('d')", "new", &mut devices));
+    }
+
+    #[test]
+    fn an_early_eof_requests_a_run() {
+        let dir = TempDir::new();
+        let paths = Paths::new(dir.path().into(), "/V".into(), "cache".into());
+        let (send, receive) = mpsc::sync_channel(1);
+        read_events(&paths, &send, Command::new("/usr/bin/true").arg("")).unwrap();
+        receive.try_recv().unwrap();
+    }
+
+    #[test]
+    fn a_fifo_does_not_hold_up_a_run() {
+        let dir = TempDir::new();
+        let fifo = dir.path().join("log");
+        assert!(
+            Command::new("/usr/bin/mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (send, receive) = mpsc::channel();
+        thread::spawn(move || {
+            send.send(
+                run(Path::new("/usr/bin/true"), &fifo)
+                    .unwrap()
+                    .wait()
+                    .unwrap(),
+            )
+            .unwrap();
+        });
+        assert!(receive.recv_timeout(3 * SECOND).unwrap().success());
+    }
+
+    #[test]
     fn path_change_without_a_name_and_a_reused_device() {
-        let mut devices = HashSet::new();
+        let mut devices = HashMap::new();
         let mut event = |line| relevant(line, "cache", &mut devices);
         assert!(!event("***DAIdle"));
         assert!(!event("***DiskAppeared ('incomplete"));

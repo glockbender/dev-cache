@@ -209,6 +209,9 @@ pub fn acquire_while<T>(
     loop {
         match file.try_lock() {
             Ok(()) => {
+                // Whoever takes the lock may change what the LaunchAgent
+                // goes by: its next run is a full one.
+                let _ = std::fs::remove_file(paths.last_run_file());
                 let record = record(paths, &own, sys.now());
                 crate::watch::WATCH.hold(file.try_clone().ok().map(|f| (f, record.clone())));
                 return Ok(Ok(Lock { file, record }));

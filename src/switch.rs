@@ -838,9 +838,10 @@ fn record_last_write(ctx: &Ctx<'_>, mount: &Path, at: u64) -> bool {
 /// again since the flag was written: then the flag stays for the recovery
 /// that is owed, and the result is `true`.
 ///
-/// Writes reach the volume only through the link, and the LaunchAgent comes
-/// by every minute while the Mac is awake, so the last sighting before an
-/// unclean disconnect is at most about a minute before it; recovery's
+/// Writes reach the volume only through the link, and the LaunchAgent makes
+/// a full run at least every minute and a half while the Mac is awake (see
+/// `cheap`), so the last sighting before an unclean disconnect is at most
+/// about that long before it; recovery's
 /// window then reaches back from there (see `recovery::run`). Anywhere else
 /// the flag may await a recovery, and a newer sighting would hide the
 /// disconnect. So would one made after a disconnect no run noticed (the

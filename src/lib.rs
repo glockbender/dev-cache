@@ -8,6 +8,7 @@ pub mod access;
 pub mod adapter;
 pub mod agent;
 pub mod app;
+pub mod cheap;
 pub mod cli;
 pub mod codex;
 pub mod doctor;

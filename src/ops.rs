@@ -778,6 +778,7 @@ pub fn uninstall_locked(
         // Or the same would go unlogged after the next setup.
         let _ = ctx.fs.remove_file(&ctx.paths.go_tmp_failed_file());
         let _ = ctx.fs.remove_file(&ctx.paths.agent_said_file());
+        let _ = ctx.fs.remove_file(&ctx.paths.cheap_runs_file());
         crate::recovering::remove(ctx);
         // Left behind, it would turn the daily cleaning on in the next setup.
         let cleaning = ctx.paths.cleaning_file();

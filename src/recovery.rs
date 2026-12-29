@@ -115,8 +115,8 @@ fn written_at(modified: SystemTime, changed: Option<SystemTime>) -> SystemTime {
 /// the window as before.
 ///
 /// `seen`, when the volume was last seen in use, moves the end later. Writes
-/// stop by the disconnect, and the volume was seen at most about a minute
-/// before it while the Mac was awake (no writes happen during sleep), so a
+/// stop by the disconnect, and the volume was seen at most about a minute and
+/// a half before it while the Mac was awake (no writes happen during sleep), so a
 /// write well before the sighting was not cut short, however old. A missed
 /// sighting only leaves the end earlier, and the window wider. A sighting
 /// later than `now` is not trusted: like a write time, it may come from a

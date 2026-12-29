@@ -702,6 +702,11 @@ pub trait Sys {
     /// When `diskutil`, the device node or `sysctl` cannot be read.
     fn attachment(&self, mount: &Path) -> Result<Attachment>;
 
+    /// When the node of the disk `device` was made, as [`Attachment::since`]
+    /// has it, without starting a process or touching the disk; `None` when
+    /// there is no such node.
+    fn node_made(&self, device: &str) -> Option<u64>;
+
     /// Reads the marker and looks at the `dev-cache` folder of `mount` in
     /// a child process, which a volume that does not answer can hold up
     /// without holding up this one. While the child runs, `wait` is asked,
@@ -2203,6 +2208,11 @@ impl Sys for RealSys {
             since,
         })
     }
+
+    fn node_made(&self, device: &str) -> Option<u64> {
+        let meta = fs::metadata(Path::new("/dev").join(device)).ok()?;
+        u64::try_from(meta.ctime()).ok()
+    }
 }
 
 #[cfg(test)]
@@ -2379,6 +2389,8 @@ mod tests {
         assert!(a.time().unwrap() <= SystemTime::now());
         assert_eq!(a.id(), format!("{}/{}/{}", a.boot, a.device, a.since));
         assert_eq!(sys.attachment(Path::new("/")).unwrap(), a);
+        assert_eq!(sys.node_made(&a.device), Some(a.since));
+        assert_eq!(sys.node_made("no-such-disk"), None);
         let none = Attachment {
             since: u64::MAX,
             ..a

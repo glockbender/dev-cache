@@ -362,6 +362,18 @@ impl Paths {
         self.state_dir().join("agent-said.json")
     }
 
+    /// What the last full run of the LaunchAgent found (see `cheap`).
+    #[must_use]
+    pub fn last_run_file(&self) -> PathBuf {
+        self.state_dir().join("agent-last-run.json")
+    }
+
+    /// A byte for each run since that ended at once.
+    #[must_use]
+    pub fn cheap_runs_file(&self) -> PathBuf {
+        self.state_dir().join("agent-cheap-runs")
+    }
+
     /// The step log.
     #[must_use]
     pub fn log_file(&self) -> PathBuf {

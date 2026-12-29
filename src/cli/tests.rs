@@ -187,7 +187,7 @@ fn checklist_toggles_and_accepts() {
 
 struct World {
     _dir: TempDir,
-    paths: crate::paths::Paths,
+    paths: Paths,
     sys: FakeSys,
 }
 

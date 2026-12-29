@@ -232,6 +232,14 @@ impl World {
         json
     }
 
+    /// A run of the LaunchAgent after the half minute in which one with
+    /// nothing new to see ends at once.
+    fn later_run(&self) -> Json {
+        let state = self.home.join("Library/Application Support/dev-cache");
+        let _ = fs::remove_file(state.join("agent-last-run.json"));
+        self.ok(&["agent"])
+    }
+
     fn image(&mut self, name: &str) -> usize {
         self.images
             .push(Image::create(&self.root.join("images"), name));
@@ -559,6 +567,41 @@ fn a_volume_that_does_not_answer_is_left_and_taken_back_without_recovery() {
     assert!(shown.contains("answers again"), "{shown}");
 }
 
+/// Runs in a row with nothing new end at once; the disk pulled, or pulled
+/// and attached again, between two of them makes a full one.
+#[test]
+fn a_run_with_nothing_new_ends_at_once_but_not_after_a_pull() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    let mount = w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    let there = mount.join("dev-cache");
+    let nothing_new = |w: &World| w.ok(&["agent"]).get("nothing_new").is_some();
+    assert!(!nothing_new(&w));
+    let probes = || fs::read_to_string(w.sandbox.join("probes")).unwrap();
+    let before = probes();
+    fs::write(there.join("go-build/written"), "x").unwrap();
+    assert!(nothing_new(&w) && nothing_new(&w));
+    assert_eq!(probes(), before);
+
+    // Attached again at the same place, by the time of a new device node.
+    sleep(Duration::from_secs(1));
+    w.images[img].detach(true);
+    assert_eq!(w.attach(img), mount);
+    let run = w.ok(&["agent"]);
+    assert_eq!(
+        run.get("switch").unwrap().get("reattached_unnoticed"),
+        Some(&Json::Bool(true))
+    );
+    assert_eq!(w.link(), there);
+
+    assert!(!nothing_new(&w));
+    assert!(nothing_new(&w));
+    w.images[img].detach(true);
+    assert!(!nothing_new(&w));
+    assert_eq!(w.link(), w.local());
+}
+
 #[test]
 fn while_the_whole_mac_is_slow_the_link_stays_on_the_volume() {
     let mut w = World::new();
@@ -587,7 +630,7 @@ fn while_the_whole_mac_is_slow_the_link_stays_on_the_volume() {
     // Lasting past the limit, it is left all the same.
     fs::write(w.sandbox.join("patience"), "1 2").unwrap();
     fs::write(&slow, "").unwrap();
-    let run = w.ok(&["agent"]);
+    let run = w.later_run();
     assert_eq!(s(&run, &["switch", "volume", "state"]), "hung");
     assert_eq!(w.link(), w.local());
 }
@@ -1416,7 +1459,7 @@ fn agent_watchs_state_file_follows_runs_ejects_and_uninstall() {
 
     // Seen by `ps` alone: this test's own process, named as Go.
     w.set_busy(&format!("{} /usr/local/go/bin/go\n", std::process::id()));
-    w.ok(&["agent"]);
+    w.later_run();
     let doc = read();
     assert_eq!(s(&doc, &["held_by", "reason"]), "in_use");
     assert_eq!(
@@ -2004,7 +2047,7 @@ fn names_in(dir: &Path) -> Vec<String> {
 /// any age; how many entries and bridges it removed.
 fn clear_go_tmp(w: &World) -> (i64, i64) {
     fs::write(w.sandbox.join("go-tmp-idle"), "0").unwrap();
-    let run = w.ok(&["agent"]);
+    let run = w.later_run();
     let cleared = run.get("go_tmp").unwrap();
     let count = |k: &str| cleared.get(k).unwrap().as_i64().unwrap();
     (count("removed"), count("bridges"))

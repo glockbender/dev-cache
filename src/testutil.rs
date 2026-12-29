@@ -1038,6 +1038,13 @@ impl Sys for FakeSys {
     fn own_pid(&self) -> u32 {
         self.own_pid.get()
     }
+    fn node_made(&self, device: &str) -> Option<u64> {
+        self.attachment
+            .borrow()
+            .as_ref()
+            .filter(|a| a.device == device)
+            .map(|a| a.since)
+    }
     fn attachment(&self, _mount: &Path) -> Result<Attachment> {
         self.attachment
             .borrow()

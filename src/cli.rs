@@ -7,6 +7,7 @@ use std::time::Duration;
 use crate::adapter::state as adapter;
 use crate::agent;
 use crate::app::Ctx;
+use crate::cheap;
 use crate::doctor;
 use crate::eject;
 use crate::error::{Error, Result};
@@ -17,6 +18,7 @@ use crate::lock;
 use crate::logs;
 use crate::ops::{self, Adopt, InitOptions, LeftUnmarked};
 use crate::output::{Prompt, Report};
+use crate::paths::Paths;
 use crate::prune::{self, Disk};
 use crate::state::State;
 use crate::status;
@@ -961,8 +963,16 @@ const SLOW_RUN: Duration = Duration::from_secs(5);
 
 /// The LaunchAgent's run. launchd appends what it prints to a log, so a
 /// failure like that of the run before keeps its exit code and prints
-/// nothing.
+/// nothing. One with nothing new to see since the last ends at once.
 fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
+    let found = cheap::Look::now(ctx);
+    if found.nothing_new(ctx) {
+        cheap::count(ctx);
+        return Ok(Report::ok(
+            Vec::new(),
+            Json::obj([("nothing_new", Json::Bool(true))]),
+        ));
+    }
     let start = ctx.sys.now();
     let since_start = || ctx.sys.now().duration_since(start).unwrap_or_default();
     // Under the lock, so it never re-applies a variable that uninstall or
@@ -971,7 +981,7 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
     let waited = since_start();
     let ran = lock.and_then(|_lock| {
         logs::cap(ctx);
-        agent_run(ctx)
+        agent_run(ctx, &found)
     });
     let took = since_start();
     if took >= SLOW_RUN {
@@ -992,7 +1002,7 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
 }
 
 /// [`agent_cmd`], under the lock.
-fn agent_run(ctx: &Ctx<'_>) -> Result<Report> {
+fn agent_run(ctx: &Ctx<'_>, found: &cheap::Look) -> Result<Report> {
     let Some(state) = State::load(ctx.fs, &ctx.paths)? else {
         return Ok(Report::ok(
             vec!["not set up".to_owned()],
@@ -1073,6 +1083,14 @@ fn agent_run(ctx: &Ctx<'_>) -> Result<Report> {
     ));
     for line in &cleared_lines {
         ctx.log(&format!("agent: {line}"));
+    }
+    if let Volume::Ready { mount, .. } = &s.volume
+        && s.outcome == switch::Outcome::Unchanged
+        && s.to == Paths::external_target(mount)
+        && swept.failed.is_empty()
+        && cleared.failures().is_empty()
+    {
+        found.record(ctx, mount);
     }
     // Last: a pass waits for the lock this run holds. Not while the link
     // waits to move: what holds it are builds.

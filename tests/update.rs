@@ -34,6 +34,7 @@ fn build_identity_and_update_usage() {
 }
 
 use std::fs;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
 use std::process::Output;
 use std::time::{Duration, Instant};
@@ -66,6 +67,9 @@ impl World {
             .env("DEV_CACHE_VOLUMES_DIR", self.0.join("Volumes"))
             .env("DEV_CACHE_SANDBOX", self.0.join("sandbox"))
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            c.env("LLVM_PROFILE_FILE", profile);
+        }
         c
     }
     fn ok(&self, args: &[&str]) -> String {
@@ -97,7 +101,7 @@ fn failed_repair_restores_the_installed_pair() {
     let w = World::new("repair");
     let file = w.state().join("state.json");
     let before = fs::read(&file).unwrap();
-    let binary = fs::read(w.exe()).unwrap();
+    let binary = fs::metadata(w.exe()).unwrap().ino();
     w.backup(br#"{"version":999}"#);
     let fail = w.cmd().args(["update", "--rollback"]).output().unwrap();
     assert!(!fail.status.success());
@@ -106,7 +110,11 @@ fn failed_repair_restores_the_installed_pair() {
         "{fail:?}"
     );
     assert_eq!(fs::read(file).unwrap(), before);
-    assert_eq!(fs::read(w.exe()).unwrap(), binary);
+    assert_eq!(fs::metadata(w.exe()).unwrap().ino(), binary);
+    assert_eq!(
+        fs::read_to_string(w.state().join("previous")).unwrap(),
+        "update-test"
+    );
     assert!(w.0.join("sandbox/launchctl/loaded").exists());
 }
 
@@ -130,7 +138,9 @@ fn stopped_rollback_restores_both_or_neither() {
     );
     assert_eq!(fs::read(&file).unwrap(), now);
     w.backup(&old);
+    let before = fs::metadata(w.exe()).unwrap().ino();
     let line = w.ok(&["update", "--rollback"]);
+    assert_ne!(before, fs::metadata(w.exe()).unwrap().ino());
     assert!(line.contains("previous settings restored"), "{line}");
     assert_eq!(fs::read(&file).unwrap(), old);
     assert!(!w.0.join("sandbox/launchctl/loaded").exists());
@@ -160,6 +170,11 @@ fn a_running_service_must_acknowledge_this_update() {
         assert!(from.elapsed() < Duration::from_secs(30));
         std::thread::sleep(Duration::from_millis(100));
     }
+    let stop = w
+        .cmd()
+        .args(["adapter", "stop", "--json", "--contract", "1"])
+        .output()
+        .unwrap();
     success(
         w.cmd()
             .env("DEV_CACHE_LISTENER", "1")
@@ -168,6 +183,10 @@ fn a_running_service_must_acknowledge_this_update() {
             .unwrap(),
     );
     let line = success(child.wait_with_output().unwrap());
+    assert!(
+        String::from_utf8_lossy(&stop.stdout).contains("update in progress"),
+        "{stop:?}"
+    );
     assert!(line.contains("settings unchanged"), "{line}");
     assert!(!w.state().join("update-request").exists());
 }

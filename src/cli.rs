@@ -967,12 +967,10 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
     let since_start = || ctx.sys.now().duration_since(start).unwrap_or_default();
     // Under the lock, so it never re-applies a variable that uninstall or
     // disable is restoring at the same moment.
-    let lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT);
+    let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
     let waited = since_start();
-    let ran = lock.and_then(|_lock| {
-        logs::cap(ctx);
-        agent_run(ctx)
-    });
+    logs::cap(ctx);
+    let ran = agent_run(ctx);
     let took = since_start();
     if took >= SLOW_RUN {
         ctx.log(&format!(
@@ -981,14 +979,31 @@ fn agent_cmd(ctx: &Ctx<'_>) -> Result<Report> {
             waited.as_secs()
         ));
     }
-    match ran {
-        Err(e) if !logs::news(ctx, &[format!("failed: {e}")]) => Ok(Report {
-            lines: Vec::new(),
-            json: Json::obj([("error", Json::str(e.message()))]),
-            exit_code: e.exit_code(),
-        }),
-        ran => ran,
+    ran.or_else(|e| told_once(ctx, e))
+}
+
+/// Ends a run of the LaunchAgent whose settings cannot be read, for `e`:
+/// told once and the logs capped, as for any failure of a run.
+///
+/// # Errors
+/// `e` when the run before did not end with it, or that of the lock.
+pub fn agent_without_settings(ctx: &Ctx<'_>, e: Error) -> Result<Report> {
+    let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
+    logs::cap(ctx);
+    told_once(ctx, e)
+}
+
+/// The failure `e`, or, when the run before ended with the same, a report
+/// that prints nothing; under the lock.
+fn told_once(ctx: &Ctx<'_>, e: Error) -> Result<Report> {
+    if logs::news(ctx, &[format!("failed: {e}")]) {
+        return Err(e);
     }
+    Ok(Report {
+        lines: Vec::new(),
+        json: Json::obj([("error", Json::str(e.message()))]),
+        exit_code: e.exit_code(),
+    })
 }
 
 /// [`agent_cmd`], under the lock.

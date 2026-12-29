@@ -959,7 +959,7 @@ fn drain<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::Joi
 
 /// Runs `program` and fails it once it runs past `timeout`: killed, and
 /// not waited for, since one that macOS blocks may never end.
-fn run_within(program: &Path, args: &[&str], timeout: Duration) -> Result<Output> {
+pub(crate) fn run_within(program: &Path, args: &[&str], timeout: Duration) -> Result<Output> {
     run_within_env(program, args, &[], timeout)
 }
 

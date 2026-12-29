@@ -208,6 +208,7 @@ impl Status {
     #[must_use]
     pub fn to_json(&self) -> Json {
         Json::obj([
+            ("build", crate::update::version().json),
             ("set_up", Json::Bool(self.set_up)),
             (
                 "link",
@@ -344,6 +345,7 @@ impl Status {
             let mark = v.status.map_or("-", crate::state::Status::as_str);
             lines.push(format!("  {:<12} {:<9} {}", v.tool.id, mark, v.current));
         }
+        lines.extend(crate::update::version().lines);
         lines
     }
 }

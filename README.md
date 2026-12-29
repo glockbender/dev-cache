@@ -16,6 +16,10 @@ Status: implemented and tested (unit, host and VM scenarios); in use by the auth
 
 ```sh
 make install                      # build, sign with your local certificate, put it in ~/.cargo/bin
+dev-cache update --check          # newest vX.Y.Z release, without installing
+dev-cache update                  # build, sign, replace, repair and verify
+dev-cache update --from .         # this checkout, including uncommitted changes
+dev-cache update --rollback       # restore the previous program and state.json
 dev-cache init                    # checklist of tools; asks before adopting the volume
 dev-cache status                  # where ~/dev-cache points and why
 dev-cache eject                   # before unplugging: wait for Cargo and Swift builds and open files, unmount
@@ -67,9 +71,8 @@ certificate once per Mac (see "Signing identity"); without it `make install`
 stops and changes nothing. `make install SIGN_IDENTITY=-` signs ad hoc instead.
 `INSTALL_DIR=<folder>` installs elsewhere. The LaunchAgent never sees a
 half-installed program: `make install` builds in `target/install-stage`, then
-signs a copy next to the installed one and renames it over it. After an update,
-run `dev-cache doctor --fix` once: the LaunchAgent keeps the settings an earlier
-version gave it until then, and `doctor` says when they are old. Cargo's install
+signs a copy next to the installed one and renames it over it. It also refreshes an older LaunchAgent property list for this installed
+copy if the service is loaded. It never starts a stopped service. Cargo's install
 record is not updated. If you once installed with `cargo install`, that old
 record stays: `cargo install --list` shows its version, and `cargo uninstall
 dev-cache` deletes the copy `make install` put there. To remove dev-cache,
@@ -103,10 +106,8 @@ The LaunchAgent stays running. It listens for disk changes with macOS's
 It checks at startup, on disk changes, when SwiftPM worktrees change, after
 a gap such as sleep, and once a minute even if the event stream fails.
 The listener and its children belong to one launchd job: stopping that
-service stops all of them. After installing over an old one-shot job, run
-`dev-cache doctor --fix` to replace its property list (this also starts a
-stopped service). A listener already in use notices a replacement of its
-program and restarts after its current check.
+service stops all of them. A listener already in use notices a replacement of its program and
+restarts after its current check.
 
 The LaunchAgent shows a notification when the volume is attached (or the
 switch to it waits for running builds), recovered, ejected, detached without
@@ -115,6 +116,32 @@ eject, or does not answer. The latest events are in
 shows the last detach without eject. The switch onto the volume does not wait
 for Go: `dev-cache status` and the notification name the `go` commands that
 ran when the link moved, since one of them may fail once; rerun it.
+
+### Updates
+
+For the first version with `update`, run `make install` in the new checkout.
+Thereafter use the installed service's copy of `dev-cache update`. Nothing
+updates on a timer. It takes the highest numeric `vX.Y.Z` tag from
+`glockbender/dev-cache`, never the tip of a branch. Until a tag exists,
+use `--from FOLDER` for a local build. `status` and `--version` show the
+version, commit and whether the build is local. `--check` just lists the
+installed build and the latest release.
+
+An install needs git, Cargo, network access and the original local signing
+certificate. Wait for any eject or recovery to finish. If the disk changes
+while building, retry after checking `status`. A disk already away is fine.
+A local build uses the files in the folder, not just its commit. Use only a
+checkout you trust: building runs its code. A later plain update returns to
+releases. If that would drop a local commit or uncommitted work, it asks
+first. Without a terminal, pass `--force` to accept that loss. This flag
+never overrides a changed tag or a signature mismatch.
+
+The old program saves its executable and settings together. After replacement
+the new one repairs the setup and a running service must finish a check.
+Failure triggers automatic rollback. `dev-cache update --rollback` restores
+the last saved pair without git, Cargo or the network. It also restores that
+snapshot's settings, not later edits. Neither operation starts a service
+stopped through Agent Watch. This is not a backup of cache contents.
 
 ### Agent Watch
 
@@ -365,6 +392,21 @@ make vm-test   # full-path scenarios in a throwaway tart VM; see below
 Tools: the pinned toolchain from `rust-toolchain.toml`, plus
 `cargo install --locked cargo-nextest cargo-llvm-cov cargo-machete cargo-mutants cargo-deny cargo-audit typos-cli`
 and `brew install shellcheck`.
+
+### Preparing a release
+
+From a clean checkout of the reviewed code, choose a version higher than all
+existing releases. For example:
+
+```sh
+make release VERSION=0.2.0
+```
+
+This checks tag availability, sets the package version in Cargo.toml and
+Cargo.lock, runs `make check`, commits changed version files and prepares an
+annotated tag locally. Nothing is pushed. Review the commit and tag before
+publishing; do not move a published tag. Publishing the tag makes the
+release available to `update`; no binary upload is needed.
 
 ### Tests
 

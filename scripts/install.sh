@@ -7,8 +7,7 @@
 #   SIGN_IDENTITY  the certificate's name or SHA-1; "-" signs ad hoc
 #                  (default: dev-cache local signing)
 #   INSTALL_DIR    where dev-cache goes (default: cargo's bin folder)
-#   AGENT_LIST     the LaunchAgent's property list (default: the installed
-#                  one; for tests)
+#   AGENT_LIST     a test fixture; any non-empty value disables renewal
 set -euo pipefail
 
 identity=${SIGN_IDENTITY:-dev-cache local signing}
@@ -20,7 +19,7 @@ if [[ ${1:-} == --stage ]]; then
     dest_dir=${2:?missing staging folder}
 fi
 stage=$repo/target/install-stage
-agent_list=${AGENT_LIST:-$HOME/Library/LaunchAgents/$identifier.plist}
+agent_list=$HOME/Library/LaunchAgents/$identifier.plist
 
 # The SHA-1 of each code-signing identity whose name or SHA-1 is $1. No
 # `-v`: it lists only trusted identities, and a self-signed one is not.

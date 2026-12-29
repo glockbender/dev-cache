@@ -296,6 +296,17 @@ fn preflight_errors_leave_the_install_untouched() {
         assert!(!w.state().join("previous").exists());
         assert!(w.0.join("sandbox/launchctl/loaded").exists());
     };
+    w.stub(
+        "cargo",
+        r#"
+[ "$1" != --version ] || exit 0
+echo '   Compiling dev-cache' >&2
+echo 'error[E1234]: missing item' >&2
+echo 'error: could not compile dev-cache' >&2
+exit 1"#,
+    );
+    refused("missing item");
+    w.tools();
     w.stub("security", "exit 0");
     refused("no code-signing identity");
     w.stub(

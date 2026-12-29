@@ -3,10 +3,11 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use crate::app::Ctx;
+use crate::fs::O_NOFOLLOW;
 use crate::json::Json;
 
 /// The size past which a log is set aside.
@@ -46,7 +47,16 @@ fn set_aside(file: &Path, cap: u64) -> io::Result<()> {
     // very file open for what the run prints at its end.
     if len > 2 * cap {
         let mut end = Vec::new();
-        let mut old = File::options().read(true).append(true).open(&aside)?;
+        let mut old = File::options()
+            .read(true)
+            .append(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(&aside)?;
+        // Another file may have taken the name since.
+        let now = old.metadata()?;
+        if (now.dev(), now.ino(), now.nlink()) != (meta.dev(), meta.ino(), 1) {
+            return Ok(());
+        }
         old.seek(SeekFrom::End(-i64::try_from(cap).unwrap_or(i64::MAX)))?;
         old.read_to_end(&mut end)?;
         let line = end.iter().position(|b| *b == b'\n').map_or(0, |at| at + 1);

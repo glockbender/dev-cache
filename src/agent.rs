@@ -539,7 +539,7 @@ pub fn rewatch(ctx: &Ctx<'_>, load: bool) -> Result<Rewatch> {
 /// environment names (else `/Volumes`).
 ///
 /// Only the entries after the first change: the program, the volumes
-/// folder, the environment and the log stay as the installed list has them,
+/// folder, and the environment stay as the installed list has them,
 /// whatever the environment of the program that asks.
 fn with_watched(installed: &str, watch: &[PathBuf]) -> Option<(String, bool)> {
     let key = "<string>__listen</string>";

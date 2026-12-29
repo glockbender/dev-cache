@@ -13,7 +13,7 @@ use crate::json::Json;
 /// The size past which a log is set aside.
 const CAP: u64 = 1 << 20;
 
-/// Sets each log larger than [`CAP`] aside as `<name>.1`, over the last.
+/// Sets each log larger than `CAP` aside as `<name>.1`, over the last.
 ///
 /// For the LaunchAgent alone, under the lock: two processes doing it at once
 /// could put a log just begun over the full one. By a rename, which loses no line: whoever has the log open, as launchd

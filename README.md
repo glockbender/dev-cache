@@ -98,6 +98,16 @@ adapter, then does. `dev-cache doctor` also warns when the program the
 LaunchAgent runs is signed ad hoc, when an agent run has lasted over a
 minute with no disk check to explain it, and when the volume does not answer.
 
+The LaunchAgent stays running. It listens for disk changes with macOS's
+`diskutil activity` rather than reacting to every write on a mounted disk.
+It checks at startup, on disk changes, when SwiftPM worktrees change, after
+a gap such as sleep, and once a minute even if the event stream fails.
+The listener and its children belong to one launchd job: stopping that
+service stops all of them. After installing over an old one-shot job, run
+`dev-cache doctor --fix` to replace its property list (this also starts a
+stopped service). A listener already in use notices a replacement of its
+program and restarts after its current check.
+
 The LaunchAgent shows a notification when the volume is attached (or the
 switch to it waits for running builds), recovered, ejected, detached without
 eject, or does not answer. The latest events are in
@@ -371,7 +381,7 @@ and `brew install shellcheck`.
 - `tests/sparse-copy.sh` checks `scripts/sparse-copy.py` on a small sparse
   folder; it is part of `make check`.
 - `make vm-test` (`scripts/vm-test.sh`) clones a tart VM, runs
-  `tests/vm/guest.sh` in the real user session there (LaunchAgent, WatchPaths,
+  `tests/vm/guest.sh` in the real user session there (LaunchAgent, disk events,
   `launchctl setenv`, forced detach mid-build) and deletes the clone. Set
   `DEV_CACHE_VM_BASE` to choose the base VM.
   `DEV_CACHE_VM_ONLY="3c 4" make vm-test` runs only those scenarios, by the

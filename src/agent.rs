@@ -1,5 +1,4 @@
-//! The LaunchAgent that runs `dev-cache agent` when `/Volumes` changes, at
-//! login and every minute (to finish a deferred switch).
+//! A single resident LaunchAgent and the one-shot checks it requests.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -301,7 +300,6 @@ pub(crate) fn is_other(ctx: &Ctx<'_>, program: &PathBuf) -> bool {
 pub fn plist_text(exe: &Path, paths: &Paths, watch: &[PathBuf]) -> String {
     let exe = xml(&exe.display().to_string());
     let volumes = xml(&paths.volumes_dir().display().to_string());
-    let log = xml(&paths.agent_log_file().display().to_string());
     let env = if paths.volumes_dir() == Path::new("/Volumes") {
         String::new()
     } else {
@@ -325,22 +323,15 @@ pub fn plist_text(exe: &Path, paths: &Paths, watch: &[PathBuf]) -> String {
     <key>ProgramArguments</key>
     <array>
         <string>{exe}</string>
-        <string>agent</string>
-    </array>
-{env}    <key>WatchPaths</key>
-    <array>
+        <string>__listen</string>
         <string>{volumes}</string>
 {extra}    </array>
-    <key>RunAtLoad</key>
+{env}    <key>RunAtLoad</key>
     <true/>
-    <key>StartInterval</key>
-    <integer>{INTERVAL_SECS}</integer>
+    <key>KeepAlive</key>
+    <true/>
     <key>ProcessType</key>
     <string>Standard</string>
-    <key>StandardOutPath</key>
-    <string>{log}</string>
-    <key>StandardErrorPath</key>
-    <string>{log}</string>
 </dict>
 </plist>
 "#
@@ -484,7 +475,7 @@ pub fn rewatch_note(ctx: &Ctx<'_>, load: bool) -> Option<String> {
     }
 }
 
-/// Brings the installed property list's `WatchPaths` up to date, as `swiftpm
+/// Brings the installed listener's arguments up to date, as `swiftpm
 /// add` and `remove` and `enable` and `disable swiftpm` change them.
 ///
 /// Unlike [`install`], which `init` and `doctor --fix` run to point the
@@ -544,20 +535,17 @@ pub fn rewatch(ctx: &Ctx<'_>, load: bool) -> Result<Rewatch> {
 
 /// The property list `installed`, as [`plist_text`] wrote it, watching
 /// `watch` besides the volumes folder, and whether that changed it; `None`
-/// when it has no `WatchPaths` array led by the volumes folder its
+/// when it has no listener argument list led by the volumes folder its
 /// environment names (else `/Volumes`).
 ///
 /// Only the entries after the first change: the program, the volumes
 /// folder, the environment and the log stay as the installed list has them,
 /// whatever the environment of the program that asks.
 fn with_watched(installed: &str, watch: &[PathBuf]) -> Option<(String, bool)> {
-    let key = "<key>WatchPaths</key>";
+    let key = "<string>__listen</string>";
     let (head, after) = installed.split_once(key)?;
     let gap = &after[..after.len() - after.trim_start().len()];
-    let (array, tail) = after
-        .trim_start()
-        .strip_prefix("<array>")?
-        .split_once("</array>")?;
+    let (array, tail) = after.trim_start().split_once("</array>")?;
     let mut values = Vec::new();
     let mut rest = array;
     while let Some((_, more)) = rest.split_once("<string>") {
@@ -588,7 +576,7 @@ fn with_watched(installed: &str, watch: &[PathBuf]) -> Option<(String, bool)> {
     {
         return Some((installed.to_owned(), false));
     }
-    let mut out = format!("{head}{key}{gap}<array>\n        <string>{volumes}</string>\n");
+    let mut out = format!("{head}{key}{gap}<string>{volumes}</string>\n");
     for w in &wanted {
         out.push_str("        <string>");
         out.push_str(w);
@@ -787,6 +775,16 @@ mod tests {
         std::fs::write(paths.agent_plist(), plist_text(&link, &paths, &[])).unwrap();
         ctx.exe = std::fs::canonicalize(&real).unwrap();
         assert_eq!(other_copy(&ctx), None);
+    }
+
+    #[test]
+    fn writes_below_a_mount_must_not_start_the_job() {
+        let paths = Paths::new("/Users/a".into(), "/Volumes".into(), "devcache".into());
+        let text = plist_text(Path::new("/bin/dev-cache"), &paths, &[]);
+        assert!(!text.contains("<key>WatchPaths</key>"));
+        assert!(!text.contains("StartInterval"));
+        assert!(text.contains("<key>KeepAlive</key>"));
+        assert!(text.contains("<string>__listen</string>"));
     }
 
     #[test]
@@ -1094,8 +1092,8 @@ mod tests {
         // A list not led by the volumes folder is left alone.
         let volumes = format!("<string>{}</string>", paths.volumes_dir().display());
         let led_by_repo = plist().replacen(
-            &format!("<array>\n        {volumes}"),
-            &format!("<array>\n        <string>/r/.git/worktrees</string>\n        {volumes}"),
+            &format!("<string>__listen</string>\n        {volumes}"),
+            &format!("<string>__listen</string>\n        <string>/r/.git/worktrees</string>\n        {volumes}"),
             1,
         );
         assert_ne!(led_by_repo, plist());

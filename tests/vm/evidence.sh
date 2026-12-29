@@ -3,9 +3,7 @@
 # VM is deleted after it. guest.sh sources this file; scripts/vm-test.sh runs
 # it with `collect`, to get the files out before the delete.
 #
-# Everything is written to the VM's internal disk. The test volume and the
-# folder shared with the host are both under /Volumes, which the LaunchAgent
-# watches: a write there could wake it.
+# Everything is written to the VM's internal disk. Do not write to the test volume.
 
 evidence_name=vmtest-evidence
 

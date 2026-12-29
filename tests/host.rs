@@ -350,7 +350,7 @@ fn full_cycle_on_a_real_image() {
                 .join("Library/LaunchAgents/io.github.glockbender.dev-cache.plist")
         )
         .unwrap()
-        .contains("<string>agent</string>")
+        .contains("<string>__listen</string>")
     );
 
     // A Go build fills the cache on the volume.

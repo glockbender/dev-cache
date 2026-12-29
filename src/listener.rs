@@ -19,7 +19,7 @@ use crate::state::State;
 
 const SECOND: Duration = Duration::from_secs(1);
 
-fn request_file(paths: &Paths) -> PathBuf {
+pub fn request_file(paths: &Paths) -> PathBuf {
     paths.state_dir().join("run-now")
 }
 
@@ -175,9 +175,9 @@ fn serve(paths: &Paths, exe: &Path, wake: &mpsc::Receiver<()>) -> io::Result<()>
         let now = SystemTime::now();
         // Instant can pause during sleep. On a wall-clock jump reconcile
         // even when a disk changed while the machine slept.
+        wanted |= fs::remove_file(&request).is_ok();
         wanted |= !now.duration_since(wall).is_ok_and(|d| d < 3 * SECOND)
-            || last.elapsed() >= Duration::from_secs(crate::agent::INTERVAL_SECS.into())
-            || fs::remove_file(&request).is_ok();
+            || last.elapsed() >= Duration::from_secs(crate::agent::INTERVAL_SECS.into());
         wall = now;
         if let Some(active) = &mut child
             && active.try_wait()?.is_some()
@@ -341,6 +341,13 @@ mod tests {
         let mut source = Command::new("/bin/echo");
         source
             .arg("header\n***DiskAppeared ('d', DAVolumeName = 'cache')\n***DiskDisappeared ('d')");
+        let (all, events) = mpsc::sync_channel(4);
+        read_events(&paths, &all, &mut source).unwrap();
+        assert_eq!(
+            events.try_iter().count(),
+            3,
+            "appearance, disappearance and EOF"
+        );
         read_events(&paths, &send, &mut source).unwrap();
         receive.try_recv().unwrap();
         assert!(receive.try_recv().is_err());

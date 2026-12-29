@@ -1714,6 +1714,7 @@ agent_plist="$HOME/Library/LaunchAgents/$label.plist"
 job_loaded() { launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; }
 printf '{"tools": ["go-build", "go-mod", "cargo-build", "tart"], "volume": "devcache"}\n' >"$work/answers.json"
 old_children=$(pgrep -P "$(launchctl print "gui/$(id -u)/$label" | awk '$1 == "pid" {print $3; exit}')")
+[[ -n $old_children ]] || fail "service stop" "no children found before stop"
 aw_cmd stop >"$work/stop.jsonl" 2>&1
 code=$?
 for pid in $old_children; do

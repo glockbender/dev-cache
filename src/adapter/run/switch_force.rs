@@ -72,11 +72,10 @@ pub(super) fn run(ctx: &Ctx<'_>, claimed: Option<&Claimed>, progress: &dyn Fn(&J
         Some(c) if secs(ctx.sys.now()) < c.expires_at => confirmed(ctx, &state, found, c),
         _ => {
             let local = ctx.paths.local_target();
-            // From another name of a disk that is to be recovered the link
-            // goes local first. With it missing or elsewhere, the switch
+            // From another name of a disk with a dirty flag the link goes
+            // local first. With it missing or elsewhere, the switch
             // waits for nobody, and nothing is looked for.
-            let from_local =
-                link.is_some_and(|at| at == local || switch::recovery_owed(ctx, mount));
+            let from_local = link.is_some_and(|at| at == local || switch::dirty(ctx, mount));
             ask(ctx, &state, from_local.then_some(mount.as_path()))
         }
     }

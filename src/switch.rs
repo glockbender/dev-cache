@@ -1671,7 +1671,7 @@ fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) 
 
 /// Whether the volume at `mount` has a dirty flag. One that cannot be looked
 /// at counts: a recovery too many costs time, one too few a broken build.
-fn dirty(ctx: &Ctx<'_>, mount: &Path) -> bool {
+pub(crate) fn dirty(ctx: &Ctx<'_>, mount: &Path) -> bool {
     ctx.fs
         .symlink_metadata(&dirty_flag(mount))
         .map_or_else(|e| e.kind() != ErrorKind::NotFound, |_| true)

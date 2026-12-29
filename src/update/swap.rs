@@ -1,0 +1,298 @@
+//! Prepare both sides before taking the old job down. The directory named by
+//! "previous" always contains a complete pair. Only publish a new pointer
+//! after the backup, including the settings, is durable.
+use std::fs;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use super::{Work, disks, io, label, ready, version};
+use crate::app::Ctx;
+use crate::error::{Error, Result};
+use crate::json::Json;
+use crate::output::Report;
+use crate::{agent, lock, sys};
+
+const WAIT: Duration = Duration::from_secs(120);
+
+pub struct Plan {
+    executable: (u64, u64),
+    stopped: bool,
+    disks: Vec<(PathBuf, SystemTime)>,
+}
+
+fn file_id(path: &Path) -> Result<(u64, u64)> {
+    let m = fs::symlink_metadata(path).map_err(io("cannot inspect installed program"))?;
+    Ok((m.dev(), m.ino()))
+}
+
+fn check_signature(ctx: &Ctx<'_>, file: &Path) -> Result<()> {
+    let name = file
+        .to_str()
+        .ok_or_else(|| Error::new("program path is not UTF-8"))?;
+    let result = sys::run_within(
+        Path::new("/usr/bin/codesign"),
+        &["--verify", "--strict", name],
+        Duration::from_secs(10),
+    )?;
+    let old = ctx.sys.designated(&ctx.exe)?.requirement;
+    if !result.status.success() || old.is_none() || ctx.sys.designated(file)?.requirement != old {
+        return Err(Error::new(
+            "signature does not match; use the original signing certificate",
+        ));
+    }
+    Ok(())
+}
+
+fn answer(program: &Path) -> Result<Json> {
+    let result = sys::run_within(program, &["--version", "--json"], Duration::from_secs(10))?;
+    if result.status.success()
+        && let Ok(json) = Json::parse(&String::from_utf8_lossy(&result.stdout))
+    {
+        return Ok(json);
+    }
+    Err(Error::new(
+        "program did not answer --version; check the build",
+    ))
+}
+
+fn previous(ctx: &Ctx<'_>) -> Result<PathBuf> {
+    let dir = ctx.paths.state_dir();
+    let name = fs::read_to_string(dir.join("previous"))
+        .map_err(io("no previous version; check the backup"))?;
+    if !name.starts_with("update-") || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    {
+        return Err(Error::new(
+            "invalid previous version pointer; check the backup",
+        ));
+    }
+    Ok(dir.join(name))
+}
+
+fn read_state(path: &Path) -> Result<Vec<u8>> {
+    let bytes = fs::read(path).map_err(io("cannot read settings; check state.json"))?;
+    if Json::parse(&String::from_utf8_lossy(&bytes)).is_err() {
+        return Err(Error::new("cannot parse settings; check state.json"));
+    }
+    Ok(bytes)
+}
+
+impl Plan {
+    pub fn capture(ctx: &Ctx<'_>, disks: Vec<(PathBuf, SystemTime)>) -> Result<Self> {
+        Ok(Self {
+            executable: file_id(&ctx.exe)?,
+            stopped: agent::stopped(ctx),
+            disks,
+        })
+    }
+
+    pub fn rollback(&self, ctx: &Ctx<'_>) -> Result<Report> {
+        let dir = previous(ctx)?;
+        let file = dir.join("dev-cache.previous");
+        let saved = read_state(&dir.join("state.json"))?;
+        let expected = fs::read_to_string(dir.join("build.json"))
+            .ok()
+            .and_then(|s| Json::parse(&s).ok())
+            .ok_or_else(|| Error::new("missing backup identity; check the previous version"))?;
+        self.install(ctx, &file, &expected, Some(&saved))
+    }
+
+    fn unchanged(&self, ctx: &Ctx<'_>) -> Result<()> {
+        if self.executable != file_id(&ctx.exe)?
+            || self.stopped != agent::stopped(ctx)
+            || self.disks != disks(ctx)?
+        {
+            return Err(Error::new(
+                "service, program or disk changed during update; check status and retry",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn install(
+        &self,
+        ctx: &Ctx<'_>,
+        staged: &Path,
+        expected: &Json,
+        settings: Option<&[u8]>,
+    ) -> Result<Report> {
+        let dir = ctx.paths.state_dir();
+        let work = Work::new(
+            ctx.exe
+                .parent()
+                .ok_or_else(|| Error::new("no program folder"))?,
+        )?;
+        let replacement = work.0.join("new");
+        fs::copy(staged, &replacement)
+            .map_err(io("cannot stage replacement; check available space"))?;
+        check_signature(ctx, &replacement)?;
+        if answer(&replacement)? != *expected || answer(&ctx.exe)? != version().json {
+            return Err(Error::new(
+                "unexpected build identity; check the installed program and source",
+            ));
+        }
+
+        let guard = ready(ctx)?;
+        self.unchanged(ctx)?;
+        let state = read_state(&ctx.paths.state_file())?;
+        let plist = if self.stopped {
+            None
+        } else {
+            Some(fs::read(ctx.paths.agent_plist()).map_err(io("cannot back up service settings"))?)
+        };
+        let old = previous(ctx).ok();
+        let mut backup = Work::new(&dir)?;
+        let saved = backup.0.join("dev-cache.previous");
+        fs::copy(&ctx.exe, &saved).map_err(io("cannot back up installed program"))?;
+        let put = |path: &Path, bytes: &[u8]| {
+            ctx.fs
+                .write_atomic(path, bytes)
+                .map_err(io("cannot save update files"))
+        };
+        put(&backup.0.join("state.json"), &state)?;
+        put(
+            &backup.0.join("build.json"),
+            version().json.to_pretty().as_bytes(),
+        )?;
+        let name = backup.0.file_name().unwrap_or_default().as_encoded_bytes();
+        let token = format!("{}\n{}", String::from_utf8_lossy(name), expected.to_line());
+        let restore = work.0.join("restore");
+        fs::hard_link(&ctx.exe, &restore).map_err(io("cannot prepare automatic rollback"))?;
+        let receipt = dir.join("update-receipt");
+        let request = dir.join("update-request");
+        self.unchanged(ctx)?;
+        super::safe(ctx)?;
+        put(&dir.join("previous"), name)?;
+        // Ownership has moved to the persistent pointer, not the scratch guard.
+        backup.0.clear();
+        let change = || -> Result<()> {
+            ctx.sys.agent_unload()?;
+            self.unchanged(ctx)?;
+            super::safe(ctx)?;
+            if let Some(bytes) = settings {
+                put(&ctx.paths.state_file(), bytes)?;
+            }
+            if !self.stopped {
+                put(&request, token.as_bytes())?;
+            }
+            fs::rename(&replacement, &ctx.exe).map_err(io("cannot replace installed program"))
+        };
+        let changed = change();
+        drop(guard);
+        let outcome = changed.and_then(|()| self.verify(ctx, expected, &receipt, &token));
+        let _ = fs::remove_file(request);
+        let _ = fs::remove_file(receipt);
+        if let Err(failure) = outcome {
+            let undo = || -> Result<()> {
+                let _guard = lock::acquire(&ctx.paths, ctx.sys, WAIT)?;
+                ctx.sys.agent_unload()?;
+                put(&ctx.paths.state_file(), &state)?;
+                fs::rename(&restore, &ctx.exe).map_err(io("cannot restore old program"))?;
+                if let Some(bytes) = &plist {
+                    put(&ctx.paths.agent_plist(), bytes)?;
+                    ctx.sys.agent_load(&ctx.paths.agent_plist())?;
+                }
+                Ok(())
+            };
+            return Err(match undo() {
+                Ok(()) => failure.with_note("restored the previous program and settings"),
+                Err(e) => failure.with_note(&format!(
+                    "automatic rollback incomplete: {e}; backup: {}",
+                    saved.display()
+                )),
+            });
+        }
+        Ok(report(ctx, old, expected, &state, settings.is_some()))
+    }
+
+    fn verify(&self, ctx: &Ctx<'_>, expected: &Json, receipt: &Path, token: &str) -> Result<()> {
+        if answer(&ctx.exe)? != *expected {
+            return Err(Error::new("installed program reported the wrong version"));
+        }
+        let repaired = sys::run_within(
+            &ctx.exe,
+            &["adapter", "repair", "--json", "--contract", "1"],
+            WAIT,
+        )?;
+        if !repaired.status.success() {
+            return Err(Error::new(
+                "new program could not repair the setup; run dev-cache doctor",
+            ));
+        }
+        if self.stopped {
+            if agent::stopped(ctx) && !ctx.sys.agent_loaded()? {
+                return Ok(());
+            }
+            return Err(Error::new("the stopped service did not stay stopped"));
+        }
+        let start = Instant::now();
+        while start.elapsed() < WAIT {
+            if fs::read_to_string(receipt).is_ok_and(|s| s == token) && ctx.sys.agent_loaded()? {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        Err(Error::new(
+            "no successful run of the new service within two minutes",
+        ))
+    }
+}
+
+fn report(
+    ctx: &Ctx<'_>,
+    old: Option<PathBuf>,
+    expected: &Json,
+    state: &[u8],
+    rollback: bool,
+) -> Report {
+    if let Some(old) = old {
+        // Remove only the three files created by a previous update.
+        for file in ["dev-cache.previous", "state.json", "build.json"] {
+            let _ = fs::remove_file(old.join(file));
+        }
+        let _ = fs::remove_dir(old);
+    }
+    let settings = settings_change(state, &ctx.paths.state_file(), rollback);
+    let old = version().json;
+    Report::ok(
+        vec![format!(
+            "{} -> {}; {settings}",
+            label(&old),
+            label(expected)
+        )],
+        Json::obj([
+            ("old", old),
+            ("new", expected.clone()),
+            ("settings", Json::str(settings)),
+        ]),
+    )
+}
+
+fn settings_change(before: &[u8], file: &Path, rollback: bool) -> String {
+    let read = |b: &[u8]| Json::parse(&String::from_utf8_lossy(b)).ok();
+    let (Some(old), Some(now)) = (read(before), fs::read(file).ok().and_then(|b| read(&b))) else {
+        return "settings could not be compared".to_owned();
+    };
+    if old == now {
+        return "settings unchanged".to_owned();
+    }
+    let mut keys = std::collections::BTreeSet::new();
+    for obj in [&old, &now] {
+        if let Json::Obj(fields) = obj {
+            for (key, _) in fields {
+                if old.get(key) != now.get(key) {
+                    keys.insert(key.as_str());
+                }
+            }
+        }
+    }
+    let action = if rollback {
+        "previous settings restored"
+    } else {
+        "settings updated"
+    };
+    format!(
+        "{action}: {}",
+        keys.into_iter().collect::<Vec<_>>().join(", ")
+    )
+}

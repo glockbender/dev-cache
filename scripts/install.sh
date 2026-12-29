@@ -15,6 +15,10 @@ identity=${SIGN_IDENTITY:-dev-cache local signing}
 identifier=io.github.glockbender.dev-cache
 dest_dir=${INSTALL_DIR:-${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin}
 repo=$(cd "$(dirname "$0")/.." && pwd)
+if [[ ${1:-} == --stage ]]; then
+    repo=$PWD
+    dest_dir=${2:?missing staging folder}
+fi
 stage=$repo/target/install-stage
 agent_list=${AGENT_LIST:-$HOME/Library/LaunchAgents/$identifier.plist}
 
@@ -46,14 +50,30 @@ if [[ $identity != - ]]; then
     sign_with=$found
 fi
 
+if [[ ${1:-} == --identity ]]; then
+    echo "$sign_with"
+    exit 0
+fi
+
 # Build into a folder of our own: cargo would put an ad-hoc build where
 # the LaunchAgent runs it. Its install record is therefore not updated.
 # The PATH only keeps cargo from suggesting that folder for it.
-PATH="$stage/bin:$PATH" cargo install --locked --path "$repo" --root "$stage" --no-track --force
+if [[ ${1:-} == --stage ]]; then
+    # The updater sets private target, build, cargo home and temp folders.
+    "${CARGO:-cargo}" build --release --locked
+    built=${CARGO_TARGET_DIR:?}/release/dev-cache
+else
+    unset DEV_CACHE_RELEASE DEV_CACHE_COMMIT DEV_CACHE_DIRTY
+    if [[ -n $(git -C "$repo" status --porcelain 2>/dev/null || echo unknown) ]]; then
+        export DEV_CACHE_DIRTY=1
+    fi
+    PATH="$stage/bin:$PATH" cargo install --locked --path "$repo" --root "$stage" --no-track --force
+    built=$stage/bin/dev-cache
+fi
 mkdir -p "$dest_dir"
 tmp=$(mktemp "$dest_dir/.dev-cache.XXXXXX")
 trap 'rm -f "$tmp"' EXIT
-cp "$stage/bin/dev-cache" "$tmp"
+cp "$built" "$tmp"
 chmod 755 "$tmp"
 codesign --force --sign "$sign_with" --identifier "$identifier" "$tmp"
 codesign --verify --strict "$tmp"
@@ -61,9 +81,14 @@ codesign --verify --strict "$tmp"
 # at any moment, never runs an unsigned or half-written one.
 mv -f "$tmp" "$dest_dir/dev-cache"
 trap - EXIT
-# Replacing the program does not renew its LaunchAgent's property list.
-if grep -qsF "<string>$dest_dir/dev-cache</string>" "$agent_list"; then
-    echo "The LaunchAgent keeps the settings an earlier dev-cache gave it: run \`dev-cache doctor --fix\` to renew them."
+if [[ ${1:-} == --stage ]]; then exit 0; fi
+# Only an enabled job of this copy. An alternate list is a fixture, not
+# permission to operate on the user's launchd session.
+if [[ -z ${AGENT_LIST:-} && -f $agent_list ]]; then
+    "$dest_dir/dev-cache" __renew-service || {
+        echo 'Installed, but could not refresh the LaunchAgent. Run dev-cache doctor --fix.' >&2
+        exit 1
+    }
 fi
 if [[ $identity == - ]]; then
     echo "installed $dest_dir/dev-cache, signed ad hoc as $identifier"

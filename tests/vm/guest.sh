@@ -1650,6 +1650,56 @@ else
 fi
 fi
 
+if want update; then
+# A previous build with the same signature, using only the VM's executable.
+# A malformed previous state forces a failure after the pair has been swapped.
+update_pid() { launchctl print "gui/$(id -u)/$label" | awk '$1 == "pid" {print $3; exit}'; }
+save_pair() {
+    local dir="$state_dir/update-test"
+    mkdir -p "$dir" &&
+        cp "$work/bin/dev-cache" "$dir/dev-cache.previous" &&
+        cp "$state_dir/state.json" "$dir/state.json" &&
+        dc --json --version >"$dir/build.json" &&
+        printf update-test >"$state_dir/previous"
+}
+# The service has just started. Wait until its initial checks release the lock.
+sleep 8
+cp "$state_dir/state.json" "$work/state-before"
+save_pair
+echo '{"version":999}' >"$state_dir/update-test/state.json"
+if ! dc update --rollback >"$work/update-failed" 2>&1 &&
+    grep -q 'restored the previous program and settings' "$work/update-failed" &&
+    cmp "$state_dir/state.json" "$work/state-before" &&
+    cmp "$work/bin/dev-cache" "$shared/dc/dev-cache" && [[ -n $(update_pid) ]]; then
+    pass "automatic rollback restores the pair and the service"
+else
+    fail "automatic rollback" "$(cat "$work/update-failed")"
+fi
+kept eject dc eject
+detach
+sleep 8
+save_pair
+previous_pid=$(update_pid)
+if dc update --rollback >"$work/update-active" 2>&1 &&
+    [[ -n $(update_pid) && $(update_pid) != "$previous_pid" && $(aw service.last_run.exit) == 0 ]] &&
+    link_is "$local_target"; then
+    pass "manual rollback restarts the service and gets a run with the disk away"
+else
+    fail "active rollback" "$(cat "$work/update-active"); $(tail -4 "$log_file")"
+fi
+dc adapter stop --json --contract 1 >"$work/update-stop"
+save_pair
+if dc update --rollback >"$work/update-stopped" 2>&1 &&
+    [[ -e $state_dir/service-stopped && ! -e $agent_list ]] && agent_gone; then
+    pass "manual rollback keeps the stopped service stopped"
+else
+    fail "stopped rollback" "$(cat "$work/update-stopped")"
+fi
+dc adapter start --json --contract 1 >"$work/update-start"
+attach "$work/main"
+wait_for 120 link_is "$external" >/dev/null || fail "attach after update" "link $(link)"
+fi
+
 if want 7j; then
 # 7j. Agent Watch's lifecycle commands. `adapter stop` unloads the job and
 #     removes its property list: after an eject the link stays local when

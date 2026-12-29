@@ -1669,6 +1669,14 @@ fn note_ready(ctx: &Ctx<'_>, s: &Switch, ev: &mut Events, now: i64, name: &str) 
     }
 }
 
+/// Whether the volume at `mount` has a dirty flag. One that cannot be looked
+/// at counts: a recovery too many costs time, one too few a broken build.
+fn dirty(ctx: &Ctx<'_>, mount: &Path) -> bool {
+    ctx.fs
+        .symlink_metadata(&dirty_flag(mount))
+        .map_or_else(|e| e.kind() != ErrorKind::NotFound, |_| true)
+}
+
 /// Whether a flip onto the volume at `mount` from the local folder would
 /// recover it first: its dirty flag is there, and it was not left only
 /// because it stopped answering. Read only: a flag an eject saved aside
@@ -1773,16 +1781,14 @@ fn apply_with(
             return Ok(result);
         }
         from = Some(local.clone());
-    } else if from.as_ref().is_some_and(|at| *at != local)
-        && ctx.fs.symlink_metadata(&dirty_flag(&mount)).is_ok()
-    {
+    } else if from.as_ref().is_some_and(|at| *at != local) && dirty(ctx, &mount) {
         // The disk is back under another name before any run saw it gone:
         // the link leads to its old name, where there is nothing, a folder
         // left behind or another disk. As for any disk that is gone, it goes
         // local at once, or builds would have no working folder during the
         // recovery, and after one that fails.
         result.reattached =
-            reattached_since_flag(ctx, &mount, attachment(ctx, &mount).as_ref()) == Some(true);
+            reattached_since_flag(ctx, &mount, attachment(ctx, &mount).as_ref()) != Some(false);
         flip(ctx, &local)?;
         from = Some(local.clone());
     }
@@ -1823,7 +1829,7 @@ fn onto_volume(
     // Moving onto the volume: only wait if tools may be writing locally now,
     // or on the volume where a recovery would delete what they write.
     let flag = dirty_flag(&mount);
-    let mut dirty = ctx.fs.symlink_metadata(&flag).is_ok();
+    let mut dirty = dirty(ctx, &mount);
     if dirty && waits && left_only_hung(ctx, &mount) {
         ctx.log(&format!(
             "{} was left only because it did not answer, and its disk stayed attached; \
@@ -4591,6 +4597,21 @@ mod tests {
             1,
             "{told:?}"
         );
+    }
+
+    #[test]
+    fn a_disk_back_under_another_name_has_its_detach_told_without_an_attachment() {
+        // A flag an older version wrote; the move alone tells it was away.
+        let w = World::new();
+        let back = back_under_another_name(&w);
+        fs::write(
+            dirty_flag(&w.dir.path().join("vol 1")),
+            "in use since 5; cleared by `dev-cache eject`\n",
+        )
+        .unwrap();
+        let s = w.noted(w.sys.now.get(), back);
+        assert!(s.reattached && s.recovery.is_some());
+        assert!(w.kinds().contains(&Kind::Detached), "{:?}", w.kinds());
     }
 
     #[test]

@@ -19,7 +19,7 @@ use crate::state::State;
 
 const SECOND: Duration = Duration::from_secs(1);
 
-fn request_file(paths: &Paths) -> PathBuf {
+pub fn request_file(paths: &Paths) -> PathBuf {
     paths.state_dir().join("run-now")
 }
 
@@ -175,9 +175,9 @@ fn serve(paths: &Paths, exe: &Path, wake: &mpsc::Receiver<()>) -> io::Result<()>
         let now = SystemTime::now();
         // Instant can pause during sleep. On a wall-clock jump reconcile
         // even when a disk changed while the machine slept.
+        wanted |= fs::remove_file(&request).is_ok();
         wanted |= !now.duration_since(wall).is_ok_and(|d| d < 3 * SECOND)
-            || last.elapsed() >= Duration::from_secs(crate::agent::INTERVAL_SECS.into())
-            || fs::remove_file(&request).is_ok();
+            || last.elapsed() >= Duration::from_secs(crate::agent::INTERVAL_SECS.into());
         wall = now;
         if let Some(active) = &mut child
             && active.try_wait()?.is_some()

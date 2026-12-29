@@ -530,11 +530,11 @@ pub trait Sys {
     /// When `launchctl` or `ps` cannot be run or prints what cannot be read.
     fn agent_run(&self) -> Result<Option<AgentRun>>;
 
-    /// Starts a run of the LaunchAgent now (`launchctl kickstart`); `false`
-    /// when none was started: sandboxed, not loaded, or already running.
+    /// Requests a run, including from an already running listener. Returns
+    /// `false` in a sandbox or when launchd did not accept the kickstart.
     ///
     /// # Errors
-    /// When `launchctl` cannot be run.
+    /// When `launchctl` cannot be run or the request cannot be written.
     fn agent_kickstart(&self) -> Result<bool>;
 
     /// How `program` is signed (`codesign -dvv`).
@@ -1749,6 +1749,23 @@ impl Sys for RealSys {
         else {
             return Ok(None);
         };
+        // A legacy job is the run itself. Never count the listener's uptime
+        // as a stuck run: its only dev-cache child is the one-shot agent.
+        let pid = if String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l.trim() == "__listen")
+        {
+            let Some(run) = self
+                .process_table()?
+                .into_iter()
+                .find(|p| p.ppid == pid && p.name() != "diskutil")
+            else {
+                return Ok(None);
+            };
+            run.pid
+        } else {
+            pid
+        };
         Ok(self
             .process_elapsed(pid)?
             .map(|elapsed| AgentRun { pid, elapsed }))
@@ -1759,6 +1776,11 @@ impl Sys for RealSys {
             return Ok(false);
         }
         let out = self.launchctl(&["kickstart", &format!("gui/{}/{AGENT_LABEL}", uid()?)])?;
+        if out.status.success() {
+            // kickstart alone is a no-op on a running listener. Never use -k:
+            // a child might be checking the volume.
+            crate::listener::request()?;
+        }
         Ok(out.status.success())
     }
 

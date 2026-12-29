@@ -17,7 +17,7 @@ const CAP: u64 = 1 << 20;
 ///
 /// For the LaunchAgent alone, under the lock: two processes doing it at once
 /// could put a log just begun over the full one. By a rename, which loses no
-/// line: whoever has the log open, as launchd has its own for this very run,
+/// line: whoever has the log open, as the listener has its own for this very run,
 /// writes on to the one set aside, and the next to open it makes a new one.
 /// A failure is not told: the line would go into the log that cannot be kept
 /// small, once a run.
@@ -44,7 +44,7 @@ fn set_aside(file: &Path, cap: u64) -> io::Result<()> {
     let aside = aside(file);
     fs::rename(file, &aside)?;
     // One that grew before there was a cap would stay as large as it is for
-    // as long as the new one takes to fill. Cut in place: launchd has this
+    // as long as the new one takes to fill. Cut in place: the listener has this
     // very file open for what the run prints at its end.
     if len > 2 * cap {
         let mut end = Vec::new();
@@ -93,7 +93,7 @@ mod tests {
         fs::write(&log, "12345\n789\n").unwrap();
         set_aside(&log, 10).unwrap();
         assert!(log.exists() && !aside(&log).exists());
-        // Open for the job that runs, as launchd has it.
+        // Open for the job that runs, as the listener has it.
         let mut open = File::options().append(true).open(&log).unwrap();
         writeln!(open, "more").unwrap();
         set_aside(&log, 10).unwrap();
@@ -129,7 +129,7 @@ mod tests {
         let dir = TempDir::new();
         let log = dir.path().join("a.log");
         fs::write(&log, "first\nsecond\nthird\nfourth\n").unwrap();
-        // As launchd has it open for the run that sets it aside.
+        // As the listener has it open for the run that sets it aside.
         let mut open = File::options().append(true).open(&log).unwrap();
         set_aside(&log, 12).unwrap();
         writeln!(open, "last").unwrap();

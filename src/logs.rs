@@ -16,10 +16,11 @@ const CAP: u64 = 1 << 20;
 /// Sets each log larger than `CAP` aside as `<name>.1`, over the last.
 ///
 /// For the LaunchAgent alone, under the lock: two processes doing it at once
-/// could put a log just begun over the full one. By a rename, which loses no line: whoever has the log open, as launchd
-/// has its own for this very run, writes on to the one set aside, and the
-/// next to open it makes a new one. A failure is not told: the line would
-/// go into the log that cannot be kept small, once a run.
+/// could put a log just begun over the full one. By a rename, which loses no
+/// line: whoever has the log open, as launchd has its own for this very run,
+/// writes on to the one set aside, and the next to open it makes a new one.
+/// A failure is not told: the line would go into the log that cannot be kept
+/// small, once a run.
 pub fn cap(ctx: &Ctx<'_>) {
     for file in [ctx.paths.log_file(), ctx.paths.agent_log_file()] {
         let _ = set_aside(&file, CAP);

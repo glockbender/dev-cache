@@ -475,10 +475,13 @@ if want 2f; then
 #     its last lines, and launchd begins a new one; on a disk where nothing
 #     changes, neither log then grows.
 agent_log="$HOME/Library/Logs/dev-cache.agent.log"
+# Put there whole: a run while it grew would cut it before its last lines.
 {
+    cat "$agent_log"
     head -c 3000000 /dev/zero | tr '\0' x | fold -w 99
     printf '\nthe last line before the cap\n'
-} >>"$agent_log"
+} >"$work/large.log"
+mv "$work/large.log" "$agent_log"
 if wait_for 90 test -e "$agent_log.1" >/dev/null && wait_for 90 test -e "$agent_log" >/dev/null &&
     grep -q 'the last line before the cap' "$agent_log.1" &&
     (($(stat -f %z "$agent_log.1") < 1100000 && $(stat -f %z "$agent_log") < 10000)); then

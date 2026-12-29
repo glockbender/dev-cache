@@ -530,11 +530,11 @@ pub trait Sys {
     /// When `launchctl` or `ps` cannot be run or prints what cannot be read.
     fn agent_run(&self) -> Result<Option<AgentRun>>;
 
-    /// Starts a run of the LaunchAgent now (`launchctl kickstart`); `false`
-    /// when none was started: sandboxed, not loaded, or already running.
+    /// Requests a run, including from an already running listener. Returns
+    /// `false` in a sandbox or when launchd did not accept the kickstart.
     ///
     /// # Errors
-    /// When `launchctl` cannot be run.
+    /// When `launchctl` cannot be run or the request cannot be written.
     fn agent_kickstart(&self) -> Result<bool>;
 
     /// How `program` is signed (`codesign -dvv`).

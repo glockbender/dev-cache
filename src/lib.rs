@@ -10,6 +10,7 @@ pub mod agent;
 pub mod app;
 pub mod cli;
 pub mod codex;
+mod detach;
 pub mod doctor;
 pub mod eject;
 pub mod error;

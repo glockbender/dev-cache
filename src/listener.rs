@@ -1,10 +1,10 @@
-//! Disk Arbitration via the system's diskutil. Only a child ever touches the
+//! Disk Arbitration via the system's diskutil. Only a child ever probes the
 //! cache. A second event during a run asks for one more look, never two runs
 //! at once. All processes stay in launchd's group for bootout.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, BufRead as _, BufReader};
+use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -144,19 +144,31 @@ fn worktrees(watch: &[String], wake: &SyncSender<()>) {
     }
 }
 
-fn run(exe: &Path, log: &Path) -> io::Result<Child> {
+fn open_log(log: &Path) -> Option<File> {
     // macOS <sys/fcntl.h>: do not wait for a reader of a misplaced FIFO.
     const O_NONBLOCK: i32 = 0x0000_0004;
-    let mut cmd = Command::new(exe);
-    cmd.arg("agent").env("DEV_CACHE_LISTENER", "1");
-    // Open for each run: logs::cap can rename this file while it is open.
-    // Even a broken log must not prevent a switch.
-    if let Ok(file) = File::options()
+    let file = File::options()
         .create(true)
         .append(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(log)
-        && file.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    (meta.is_file() && meta.nlink() == 1).then_some(file)
+}
+
+pub fn log(paths: &Paths, message: &str) {
+    if let Some(mut file) = open_log(&paths.agent_log_file()) {
+        let _ = writeln!(file, "listener: {message}");
+    }
+}
+
+fn run(exe: &Path, log: &Path) -> io::Result<Child> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("agent").env("DEV_CACHE_LISTENER", "1");
+    // Open for each run: logs::cap can rename this file while it is open.
+    // Even a broken log must not prevent a switch.
+    if let Some(file) = open_log(log)
         && let Ok(copy) = file.try_clone()
     {
         cmd.stdout(file).stderr(copy);
@@ -169,6 +181,8 @@ fn serve(paths: &Paths, exe: &Path, wake: &mpsc::Receiver<()>) -> io::Result<()>
     let request = request_file(paths);
     let mut child: Option<Child> = None;
     let mut wanted = true;
+    let mut inspected = None;
+    let mut launched = 0;
     let mut last = Instant::now();
     let mut wall = SystemTime::now();
     loop {
@@ -184,12 +198,27 @@ fn serve(paths: &Paths, exe: &Path, wake: &mpsc::Receiver<()>) -> io::Result<()>
         {
             child = None;
         }
+        // An approval can arrive before the mount actually disappears.
+        if let Some(active) = &child
+            && inspected.is_none_or(|t: Instant| t.elapsed() >= SECOND)
+        {
+            match crate::detach::fallback(paths, active.id(), launched) {
+                Ok(true) => {
+                    log(paths, "mount gone; switched to local during a check");
+                    wanted = true;
+                }
+                Ok(false) => {}
+                Err(e) => log(paths, &format!("cannot switch to local: {e}")),
+            }
+            inspected = Some(Instant::now());
+        }
         if child.is_none() {
             if stamp(exe) != installed {
                 // A signed install replaced us. KeepAlive starts that copy.
                 return Ok(());
             }
             if wanted {
+                launched = crate::events::secs(now);
                 child = Some(run(exe, &paths.agent_log_file())?);
                 last = Instant::now();
                 wanted = false;
@@ -201,7 +230,10 @@ fn serve(paths: &Paths, exe: &Path, wake: &mpsc::Receiver<()>) -> io::Result<()>
             SECOND
         };
         match wake.recv_timeout(poll) {
-            Ok(()) => wanted = true,
+            Ok(()) => {
+                wanted = true;
+                inspected = None;
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -331,6 +363,42 @@ mod tests {
         let _ = send.try_send(());
         listener.join().unwrap().unwrap();
         assert_eq!(fs::read_to_string(log).unwrap(), "agent\nagent\n");
+    }
+
+    #[test]
+    fn detach_while_a_child_is_stuck_before_taking_the_lock() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = TempDir::new();
+        let paths = crate::testutil::test_paths(&dir);
+        State::new("devcache".into()).save(&RealFs, &paths).unwrap();
+        File::create_new(paths.lock_file()).unwrap();
+        fs::create_dir_all(paths.local_target()).unwrap();
+        let mount = paths.volumes_dir().join("devcache");
+        symlink(Paths::external_target(&mount), paths.link()).unwrap();
+        let exe = paths.home().join("check");
+        // Keep the child alive until the test observes the switch and retires it.
+        fs::write(
+            &exe,
+            r#"#!/bin/sh
+while [ -f "$0" ]; do /bin/sleep 0.1; done
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let (send, receive) = mpsc::sync_channel(1);
+        let link = paths.link();
+        let local = paths.local_target();
+        let worker = exe.clone();
+        let listener = thread::spawn(move || serve(&paths, &worker, &receive));
+        let from = Instant::now();
+        while fs::read_link(&link).unwrap() != local {
+            assert!(from.elapsed() < 10 * SECOND);
+            thread::sleep(Duration::from_millis(50));
+        }
+        fs::rename(&exe, exe.with_extension("old")).unwrap();
+        let _ = send.try_send(());
+        listener.join().unwrap().unwrap();
     }
 
     #[test]

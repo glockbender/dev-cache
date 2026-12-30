@@ -544,6 +544,83 @@ else
 fi
 fi
 
+if want 2h; then
+# Freeze the whole check, including its watchdog, after it took the command lock.
+listener=$(launchctl print "gui/$(id -u)/$label" | awk '$1 == "pid" {print $3; exit}')
+if result=$(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep,lstat -MJSON::PP - "$listener" "$dev" "$local_target" "$external" <<'PERL'
+use strict;
+use Fcntl qw(:flock);
+use POSIX qw(WNOHANG);
+sub now { clock_gettime(CLOCK_MONOTONIC) }
+use warnings;
+my ($parent, $disk, $local, $external) = @ARGV;
+my $link = "$ENV{HOME}/dev-cache";
+my $holder = "$ENV{HOME}/.dev-cache.lock.holder";
+my $stopped;
+END { kill 'CONT', $stopped if $stopped }
+sub until_true {
+    my ($limit, $test) = @_;
+    my $end = now() + $limit;
+    do { return 1 if $test->(); sleep 0.01 } while now() < $end;
+    return 0;
+}
+sub running_check {
+    open my $f, '<', $holder or return;
+    my $h = decode_json(<$f>);
+    return $h->{command}[0] eq 'agent' ? $h->{pid} : undef;
+}
+my $request = "$ENV{HOME}/Library/Application Support/dev-cache/run-now";
+open(my $f, '>', $request) or die $!;
+close $f;
+my $pid;
+until_true(60, sub { $pid = running_check() }) or die "no active check";
+my $ppid = qx(ps -p $pid -o ppid=);
+die "not the listener's child" unless $parent && $ppid == $parent;
+kill 'STOP', $pid or die $!;
+$stopped = $pid;
+open my $lock, '<', "$ENV{HOME}/.dev-cache.lock" or die $!;
+sub frozen {
+    return qx(ps -p $pid -o state=) =~ /T/ && (running_check() // 0) == $pid
+        && !flock($lock, LOCK_EX | LOCK_NB) && $!{EWOULDBLOCK} && 1;
+}
+die "missed check" unless frozen() && readlink($link) eq $external;
+my $start = now();
+my $pull = fork // die $!;
+if (!$pull) {
+    undef $stopped;
+    exec 'hdiutil', 'detach', '-quiet', '-force', $disk or die $!;
+}
+my ($seen, $done);
+until_true(90, sub {
+    $seen //= now() if readlink($link) eq $local;
+    if (!$done && waitpid($pull, WNOHANG) == $pull) {
+        die "detach failed" if $?;
+        $done = now();
+    }
+    return $done && ($seen || now() - $done > 5);
+}) or die "detach timed out";
+die "still external 5s after detach; frozen=" . frozen() unless $seen;
+die "check no longer stopped" unless frozen();
+my $identity = join ':', (lstat $link)[1,9];
+kill 'CONT', $pid or die $!;
+undef $stopped;
+until_true(60, sub { !kill 0, $pid }) or die "resumed check stuck";
+sleep 2;
+die "resumed check replaced the link" unless readlink($link) eq $local && join(':', (lstat $link)[1,9]) eq $identity;
+printf "check %d stopped: link local at %.0f ms, detach returned at %.0f ms, unchanged after resume",
+    $pid, 1000*($seen-$start), 1000*($done-$start);
+PERL
+); then
+    pass "$result"
+else
+    fail "detach with a frozen check" "$result; link $(link)"
+fi
+if ! link_is "$external" || [[ ! -d $external ]]; then
+    attach "$work/main"
+    wait_for 180 link_is "$external" >/dev/null || fail "attach after a frozen check" "link $(link)"
+fi
+fi
+
 if want 3; then
 # 3. Volume appears while a build runs: the switch does not wait for Go, and
 #    names the go command that ran across the move; it waits for Cargo. The

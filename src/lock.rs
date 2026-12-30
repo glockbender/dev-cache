@@ -7,6 +7,8 @@
 //! the lock is taken and `ps` shows its process, started when it says.
 
 use std::fs::{File, OpenOptions, TryLockError};
+use std::os::fd::AsFd as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -182,6 +184,24 @@ pub fn acquire(paths: &Paths, sys: &dyn Sys, timeout: Duration) -> Result<Lock> 
     })
 }
 
+pub(crate) fn open(paths: &Paths) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(paths.lock_file())
+}
+
+// Only the listener shares the file description through the agent's unused
+// stdin. A manual run or an older listener must still lock the actual file.
+fn shared(file: &File) -> std::io::Result<Option<File>> {
+    let inherited = File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    let a = inherited.metadata()?;
+    let b = file.metadata()?;
+    Ok((a.dev() == b.dev() && a.ino() == b.ino()).then_some(inherited))
+}
+
 /// Takes the lock, or gives up waiting for it once `look` gives a reason.
 ///
 /// `look` is called while the lock is taken, with how long this call has
@@ -196,13 +216,7 @@ pub fn acquire_while<T>(
     look: &mut Look<'_, T>,
 ) -> Result<std::result::Result<Lock, T>> {
     let path = paths.lock_file();
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(|e| Error::io("open", &path, &e))?;
+    let mut file = open(paths).map_err(|e| Error::io("open", &path, &e))?;
     // Asked before the lock is taken: `ps` may take its time.
     let own = Holder {
         pid: sys.own_pid(),
@@ -210,6 +224,12 @@ pub fn acquire_while<T>(
         args: sys.own_args(),
         since: 0,
     };
+    if own.is_service()
+        && std::env::var_os("DEV_CACHE_LISTENER").is_some()
+        && let Some(inherited) = shared(&file).map_err(|e| Error::io("share", &path, &e))?
+    {
+        file = inherited;
+    }
     let start = sys.now();
     loop {
         match file.try_lock() {

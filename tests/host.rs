@@ -583,6 +583,45 @@ fn the_agent_prints_a_failure_to_read_its_settings_once() {
 }
 
 #[test]
+fn a_killed_agent_leaves_its_lock_with_the_listener_until_the_rename() {
+    let mut w = World::new();
+    let img = w.image("devcache");
+    w.attach(img);
+    w.ok(&["init", "--enable", "go-build", "--yes"]);
+    let path = w.home.join(".dev-cache.lock");
+    let listener = fs::File::open(&path).unwrap();
+    let script = fs::File::open(&path).unwrap();
+    fs::write(w.sandbox.join("pause-after-probe"), "60").unwrap();
+    let mut agent = w
+        .command(env!("CARGO_BIN_EXE_dev-cache"))
+        .arg("agent")
+        .env("DEV_CACHE_LISTENER", "1")
+        .stdin(listener.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !w.sandbox.join("paused-after-probe").exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "agent never paused"
+        );
+        sleep(Duration::from_millis(50));
+    }
+    assert!(matches!(
+        script.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    agent.kill().unwrap();
+    agent.wait().unwrap();
+    assert!(matches!(
+        script.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    listener.unlock().unwrap();
+    script.try_lock().unwrap();
+}
+
+#[test]
 fn while_the_whole_mac_is_slow_the_link_stays_on_the_volume() {
     let mut w = World::new();
     let img = w.image("devcache");

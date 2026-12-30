@@ -36,11 +36,7 @@ pub struct Lock {
 impl Drop for Lock {
     fn drop(&mut self) {
         crate::watch::WATCH.release();
-        if let Some(record) = &self.record {
-            record.remove();
-        }
-        // A child being launched can still have a copy of the descriptor.
-        let _ = self.file.unlock();
+        release(&self.file, self.record.as_ref());
     }
 }
 
@@ -272,18 +268,26 @@ pub(crate) struct HolderRecord {
     text: String,
 }
 
-impl HolderRecord {
-    pub(crate) fn remove(&self) {
-        // A flock script can take over as soon as we unlock. Wait for any
-        // listener using this record, then retire it before unlocking.
-        let _guard = self
+// A script can acquire the lock as soon as we release it. If the service
+// cannot retire its record safely, let the listener unlock after reaping.
+pub(crate) fn release(file: &File, record: Option<&HolderRecord>) {
+    if let Some(record) = record {
+        let Ok(_guard) = record
             .service
             .as_ref()
-            .and_then(|paths| crate::detach::serialize(paths).ok());
-        if std::fs::read_to_string(&self.path).is_ok_and(|text| text == self.text) {
-            let _ = std::fs::remove_file(&self.path);
+            .map(crate::detach::serialize)
+            .transpose()
+        else {
+            return;
+        };
+        let removed = std::fs::read_to_string(&record.path).is_ok_and(|text| text == record.text)
+            && std::fs::remove_file(&record.path).is_ok();
+        if !removed && record.service.is_some() {
+            return;
         }
     }
+    // A child being launched can still have a copy of the descriptor.
+    let _ = file.unlock();
 }
 
 /// Writes who took the lock, atomically.
@@ -351,6 +355,30 @@ mod tests {
         join.join().unwrap();
         assert!(!released && busy);
         script.try_lock().unwrap();
+    }
+
+    #[test]
+    fn failed_agent_retirement_leaves_the_lock_to_the_listener() {
+        for gate_failure in [true, false] {
+            let dir = TempDir::new();
+            let paths = test_paths(&dir);
+            let sys = FakeSys::new(paths.home(), Steps::none());
+            sys.own_args.replace(vec!["agent".into()]);
+            let agent = acquire(&paths, &sys, Duration::ZERO).unwrap();
+            let listener = agent.file.try_clone().unwrap();
+            let damaged = if gate_failure {
+                paths.home().join(".dev-cache.link-lock")
+            } else {
+                paths.lock_holder_file()
+            };
+            std::fs::rename(&damaged, dir.path().join("aside")).unwrap();
+            std::fs::create_dir(damaged).unwrap();
+            drop(agent);
+            let script = File::open(paths.lock_file()).unwrap();
+            assert!(matches!(script.try_lock(), Err(TryLockError::WouldBlock)));
+            listener.unlock().unwrap();
+            script.try_lock().unwrap();
+        }
     }
 
     #[test]

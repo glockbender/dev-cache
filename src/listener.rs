@@ -1,10 +1,10 @@
-//! Disk Arbitration via the system's diskutil. Only a child ever touches the
+//! Disk Arbitration via the system's diskutil. Only a child ever probes the
 //! cache. A second event during a run asks for one more look, never two runs
 //! at once. All processes stay in launchd's group for bootout.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, BufRead as _, BufReader};
+use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -144,31 +144,60 @@ fn worktrees(watch: &[String], wake: &SyncSender<()>) {
     }
 }
 
-fn run(exe: &Path, log: &Path) -> io::Result<Child> {
+fn open_log(log: &Path) -> Option<File> {
     // macOS <sys/fcntl.h>: do not wait for a reader of a misplaced FIFO.
     const O_NONBLOCK: i32 = 0x0000_0004;
-    let mut cmd = Command::new(exe);
-    cmd.arg("agent").env("DEV_CACHE_LISTENER", "1");
-    // Open for each run: logs::cap can rename this file while it is open.
-    // Even a broken log must not prevent a switch.
-    if let Ok(file) = File::options()
+    let file = File::options()
         .create(true)
         .append(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(log)
-        && file.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    (meta.is_file() && meta.nlink() == 1).then_some(file)
+}
+
+pub fn log(paths: &Paths, message: &str) {
+    if let Some(mut file) = open_log(&paths.agent_log_file()) {
+        let _ = writeln!(file, "listener: {message}");
+    }
+}
+
+struct Check {
+    process: Child,
+    lock: File,
+    launched: i64,
+}
+
+fn run(exe: &Path, paths: &Paths) -> io::Result<Check> {
+    let log = paths.agent_log_file();
+    // A killed agent must not free its flock mid-rename. A normal release
+    // still unlocks explicitly, as does a watcher taking over a hung check.
+    let lock = crate::lock::open(paths)?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("agent")
+        .env("DEV_CACHE_LISTENER", "1")
+        .stdin(lock.try_clone()?);
+    // Open for each run: logs::cap can rename this file while it is open.
+    // Even a broken log must not prevent a switch.
+    if let Some(file) = open_log(&log)
         && let Ok(copy) = file.try_clone()
     {
         cmd.stdout(file).stderr(copy);
     }
-    cmd.spawn()
+    Ok(Check {
+        launched: crate::events::secs(SystemTime::now()),
+        process: cmd.spawn()?,
+        lock,
+    })
 }
 
 fn serve(paths: &Paths, exe: &Path, wake: &mpsc::Receiver<()>) -> io::Result<()> {
     let installed = stamp(exe);
     let request = request_file(paths);
-    let mut child: Option<Child> = None;
+    let mut child: Option<Check> = None;
     let mut wanted = true;
+    let mut inspected = None;
     let mut last = Instant::now();
     let mut wall = SystemTime::now();
     loop {
@@ -180,9 +209,24 @@ fn serve(paths: &Paths, exe: &Path, wake: &mpsc::Receiver<()>) -> io::Result<()>
             || last.elapsed() >= Duration::from_secs(crate::agent::INTERVAL_SECS.into());
         wall = now;
         if let Some(active) = &mut child
-            && active.try_wait()?.is_some()
+            && active.process.try_wait()?.is_some()
         {
+            let _ = active.lock.unlock();
             child = None;
+        }
+        // An approval can arrive before the mount actually disappears.
+        if let Some(active) = &child
+            && inspected.is_none_or(|t: Instant| t.elapsed() >= SECOND)
+        {
+            match crate::detach::fallback(paths, active.process.id(), active.launched) {
+                Ok(true) => {
+                    log(paths, "mount gone; switched to local during a check");
+                    wanted = true;
+                }
+                Ok(false) => {}
+                Err(e) => log(paths, &format!("cannot switch to local: {e}")),
+            }
+            inspected = Some(Instant::now());
         }
         if child.is_none() {
             if stamp(exe) != installed {
@@ -190,7 +234,7 @@ fn serve(paths: &Paths, exe: &Path, wake: &mpsc::Receiver<()>) -> io::Result<()>
                 return Ok(());
             }
             if wanted {
-                child = Some(run(exe, &paths.agent_log_file())?);
+                child = Some(run(exe, paths)?);
                 last = Instant::now();
                 wanted = false;
             }
@@ -201,7 +245,10 @@ fn serve(paths: &Paths, exe: &Path, wake: &mpsc::Receiver<()>) -> io::Result<()>
             SECOND
         };
         match wake.recv_timeout(poll) {
-            Ok(()) => wanted = true,
+            Ok(()) => {
+                wanted = true;
+                inspected = None;
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -260,7 +307,9 @@ mod tests {
     #[test]
     fn a_fifo_does_not_hold_up_a_run() {
         let dir = TempDir::new();
-        let fifo = dir.path().join("log");
+        let paths = crate::testutil::test_paths(&dir);
+        let fifo = paths.agent_log_file();
+        fs::create_dir_all(fifo.parent().unwrap()).unwrap();
         assert!(
             Command::new("/usr/bin/mkfifo")
                 .arg(&fifo)
@@ -271,8 +320,9 @@ mod tests {
         let (send, receive) = mpsc::channel();
         thread::spawn(move || {
             send.send(
-                run(Path::new("/usr/bin/true"), &fifo)
+                run(Path::new("/usr/bin/true"), &paths)
                     .unwrap()
+                    .process
                     .wait()
                     .unwrap(),
             )
@@ -334,6 +384,42 @@ mod tests {
     }
 
     #[test]
+    fn detach_while_a_child_is_stuck_before_taking_the_lock() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = TempDir::new();
+        let paths = crate::testutil::test_paths(&dir);
+        State::new("devcache".into()).save(&RealFs, &paths).unwrap();
+        File::create_new(paths.lock_file()).unwrap();
+        fs::create_dir_all(paths.local_target()).unwrap();
+        let mount = paths.volumes_dir().join("devcache");
+        symlink(Paths::external_target(&mount), paths.link()).unwrap();
+        let exe = paths.home().join("check");
+        // Keep the child alive until the test observes the switch and retires it.
+        fs::write(
+            &exe,
+            r#"#!/bin/sh
+while [ -f "$0" ]; do /bin/sleep 0.1; done
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let (send, receive) = mpsc::sync_channel(1);
+        let link = paths.link();
+        let local = paths.local_target();
+        let worker = exe.clone();
+        let listener = thread::spawn(move || serve(&paths, &worker, &receive));
+        let from = Instant::now();
+        while fs::read_link(&link).unwrap() != local {
+            assert!(from.elapsed() < 10 * SECOND);
+            thread::sleep(Duration::from_millis(50));
+        }
+        fs::rename(&exe, exe.with_extension("old")).unwrap();
+        let _ = send.try_send(());
+        listener.join().unwrap().unwrap();
+    }
+
+    #[test]
     fn events_coalesce_and_each_child_reopens_its_log() {
         let dir = TempDir::new();
         let paths = Paths::new(dir.path().into(), "/V".into(), "cache".into());
@@ -354,9 +440,9 @@ mod tests {
         let exe = Path::new("/bin/echo");
         let log = paths.agent_log_file();
         fs::create_dir_all(log.parent().unwrap()).unwrap();
-        run(exe, &log).unwrap().wait().unwrap();
+        run(exe, &paths).unwrap().process.wait().unwrap();
         fs::rename(&log, log.with_extension("1")).unwrap();
-        run(exe, &log).unwrap().wait().unwrap();
+        run(exe, &paths).unwrap().process.wait().unwrap();
         assert_eq!(fs::read_to_string(log).unwrap(), "agent\n");
     }
 }

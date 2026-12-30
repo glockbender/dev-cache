@@ -105,6 +105,10 @@ The LaunchAgent stays running. It listens for disk changes with macOS's
 `diskutil activity` rather than reacting to every write on a mounted disk.
 It checks at startup, on disk changes, when SwiftPM worktrees change, after
 a gap such as sleep, and once a minute even if the event stream fails.
+If a check stalls and the mount disappears, the listener moves
+`~/dev-cache` to the prepared local folder without waiting for that check.
+Only a fresh check can move it back. A disk that is still mounted but not
+answering follows the timeout rules above.
 The listener and its children belong to one launchd job: stopping that
 service stops all of them. A listener already in use notices a replacement of its program and
 restarts after its current check.

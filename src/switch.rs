@@ -514,10 +514,18 @@ pub fn flip(ctx: &Ctx<'_>, target: &Path) -> Result<()> {
     {
         watch::WATCH.leaving(&from);
     }
+    if let Some(mount) = ctx.paths.mount_of(target)
+        && !volume::listed(ctx.fs, &ctx.paths, &mount)
+    {
+        return Err(Error::new("disk disappeared before the switch; retry"));
+    }
     watch::guarded(|| {
+        let guard = crate::detach::serialize(&ctx.paths)?;
+        crate::detach::check(&ctx.paths)?;
         ctx.fs
             .replace_symlink(target, &link)
             .map_err(|e| Error::io("update", &link, &e))?;
+        drop(guard);
         ctx.log(&format!(
             "flipped {} -> {}",
             link.display(),
@@ -588,6 +596,8 @@ fn write_flag(
     seen: u64,
     attach: Option<&str>,
 ) -> Result<()> {
+    // A sighting after a pull could exclude interrupted writes from recovery.
+    crate::detach::check(&ctx.paths)?;
     ctx.fs
         .write_atomic(flag, flag_text(since, seen, attach).as_bytes())
         .map_err(|e| Error::io("write", flag, &e))
@@ -862,6 +872,7 @@ fn record_last_write(ctx: &Ctx<'_>, mount: &Path, at: u64) -> bool {
 /// one only logs a failure: an older sighting only widens a recovery, and
 /// an error would fail every run of the agent, and `enable` with it.
 fn mark_seen(ctx: &Ctx<'_>, mount: &Path, uuid: &str) -> Result<bool> {
+    let now = secs(ctx.sys.now());
     let flag = dirty_flag(mount);
     let Ok(text) = ctx.fs.read_to_string(&flag) else {
         mark_dirty(ctx, mount, uuid)?;
@@ -884,7 +895,6 @@ fn mark_seen(ctx: &Ctx<'_>, mount: &Path, uuid: &str) -> Result<bool> {
     let Some(current) = current.map(|a| a.id()) else {
         return Ok(false);
     };
-    let now = secs(ctx.sys.now());
     let since = flag_time(&text, "in use since").unwrap_or(now);
     if let Err(e) = write_flag(ctx, &flag, since, now, Some(&current)) {
         ctx.log(&format!(
@@ -1399,7 +1409,11 @@ pub fn note(ctx: &Ctx<'_>, s: &Switch, by: By) {
         Volume::Hung { mount, .. } => watch::WATCH.has_left(mount),
         _ => false,
     };
-    watch::guarded(|| note_now(ctx, s, left, by));
+    watch::guarded(|| {
+        if crate::detach::check(&ctx.paths).is_ok() {
+            note_now(ctx, s, left, by);
+        }
+    });
 }
 
 /// [`note`]; `left`: this process moved the link off the volume that does
@@ -1533,7 +1547,9 @@ fn note_unfinished(ctx: &Ctx<'_>, s: &Switch, departure: Option<&Departure>) {
     // With the link still on the volume, the next run finds the disk
     // attached again as this one did, and records it.
     let left = || current_link(ctx).is_ok_and(|l| l == Some(ctx.paths.local_target()));
-    if s.recovery.is_none() && !(s.reattached && left()) {
+    if crate::detach::check(&ctx.paths).is_err()
+        || (s.recovery.is_none() && !(s.reattached && left()))
+    {
         return;
     }
     let crossed = departure.and_then(|d| d.crossed().event_text());
@@ -1767,6 +1783,8 @@ fn apply_with(
         }
         return Ok(result);
     };
+    // A resumed check must leave even a same-name reattachment for a fresh probe.
+    crate::detach::check(&ctx.paths)?;
     let (mount, uuid) = (mount.clone(), uuid.clone());
     settle_cleared_flag(ctx, &mount, &uuid)?;
     let mut departure = None;
@@ -1825,6 +1843,7 @@ fn onto_volume(
     let Volume::Ready { mount, uuid } = result.volume.clone() else {
         return Ok(());
     };
+    crate::detach::check(&ctx.paths)?;
     let desired = result.to.clone();
     // Moving onto the volume: only wait if tools may be writing locally now,
     // or on the volume where a recovery would delete what they write.
@@ -4149,6 +4168,87 @@ mod tests {
         assert!(dirty_flag(&w.mount()).exists());
         let again = w.switch(w.ready(), Duration::ZERO).unwrap();
         assert_eq!(again.outcome, Outcome::Unchanged);
+    }
+
+    #[test]
+    fn detach_before_a_flip_does_not_send_local_builds_to_a_missing_volume() {
+        let w = World::new();
+        let ctx = w.ctx(&RealFs);
+        let local = w.paths.local_target();
+        flip(&ctx, &local).unwrap();
+        let missing = w.paths.volumes_dir().join("devcache 1");
+        assert!(flip(&ctx, &Paths::external_target(&missing)).is_err());
+        assert_eq!(w.link(), Some(local));
+    }
+
+    #[test]
+    fn detach_does_not_preempt_other_commands_or_another_checks_lock() {
+        let w = World::new();
+        w.state.save(&RealFs, &w.paths).unwrap();
+        let external = Paths::external_target(&w.paths.volumes_dir().join("devcache"));
+        fs::create_dir_all(w.paths.local_target()).unwrap();
+        std::os::unix::fs::symlink(&external, w.paths.link()).unwrap();
+        let child = w.sys.own_pid.get();
+        for (command, pid) in [("eject", child), ("agent", child + 1)] {
+            w.sys.own_args.replace(vec![command.into()]);
+            let _command = lock::acquire(&w.paths, &w.sys, Duration::ZERO).unwrap();
+            assert!(!crate::detach::fallback(&w.paths, pid, 0).unwrap());
+            assert_eq!(w.link(), Some(external.clone()));
+        }
+        assert!(crate::detach::fallback(&w.paths, child, 0).unwrap());
+        assert_eq!(w.link(), Some(w.paths.local_target()));
+        let _next = lock::acquire(&w.paths, &w.sys, Duration::ZERO).unwrap();
+        assert_eq!(w.kinds(), [Kind::Detached]);
+    }
+
+    #[test]
+    fn detach_during_a_check_fences_its_late_flip_even_after_reattach() {
+        let w = World::new();
+        let ctx = w.ctx(&RealFs);
+        w.state.save(&RealFs, &w.paths).unwrap();
+        let mount = w.paths.volumes_dir().join("devcache 1");
+        let external = Paths::external_target(&mount);
+        fs::create_dir_all(&external).unwrap();
+        fs::create_dir_all(w.paths.local_target()).unwrap();
+        flip(&ctx, &external).unwrap();
+        w.sys.own_args.replace(vec!["agent".into()]);
+        let check = lock::acquire(&w.paths, &w.sys, Duration::ZERO).unwrap();
+        let child = w.sys.own_pid.get();
+        crate::detach::fallback(&w.paths, child, 0).unwrap();
+        assert_eq!(w.link().unwrap(), external, "still listed");
+
+        let away = w.dir.path().join("away");
+        fs::rename(&mount, &away).unwrap();
+        assert!(
+            !crate::detach::fallback(&w.paths, child, i64::MAX).unwrap(),
+            "old holder"
+        );
+        let gate = crate::detach::serialize(&w.paths).unwrap();
+        assert!(!crate::detach::fallback(&w.paths, child, 0).unwrap());
+        drop(gate);
+        assert!(crate::detach::fallback(&w.paths, child, 0).unwrap());
+        assert_eq!(w.link().unwrap(), w.paths.local_target());
+        fs::rename(&away, &mount).unwrap();
+        let flag = dirty_flag(&mount);
+        fs::write(&flag, "prior attachment").unwrap();
+        // A check already past its probe must not advance the recovery window.
+        let _ = mark_seen(&ctx, &mount, "U");
+        assert_eq!(fs::read_to_string(&flag).unwrap(), "prior attachment");
+        let ready = Volume::Ready {
+            mount,
+            uuid: "U".into(),
+        };
+        assert!(w.switch(ready, Duration::ZERO).is_err());
+        assert_eq!(fs::read_to_string(flag).unwrap(), "prior attachment");
+        assert!(w.kinds().is_empty());
+        assert!(flip(&ctx, &external).is_err());
+        assert_eq!(w.link().unwrap(), w.paths.local_target());
+        drop(check);
+
+        let _fresh = lock::acquire(&w.paths, &w.sys, Duration::ZERO).unwrap();
+        assert_eq!(w.kinds(), [Kind::Detached]);
+        flip(&ctx, &external).unwrap();
+        assert_eq!(w.link().unwrap(), external);
     }
 
     #[test]

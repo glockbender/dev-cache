@@ -142,9 +142,14 @@ impl Holder {
 /// when the record says, still runs. Called only while the lock is taken.
 #[must_use]
 pub fn holder(paths: &Paths, sys: &dyn Sys) -> Option<Holder> {
-    let text = std::fs::read_to_string(paths.lock_holder_file()).ok()?;
-    let holder = Holder::from_json(&Json::parse(&text).ok()?)?;
+    let holder = recorded(paths)?;
     (sys.started_at(holder.pid) == Some(holder.started_at)).then_some(holder)
+}
+
+// The listener already owns an unreaped Child and can match its PID directly.
+pub(crate) fn recorded(paths: &Paths) -> Option<Holder> {
+    let text = std::fs::read_to_string(paths.lock_holder_file()).ok()?;
+    Holder::from_json(&Json::parse(&text).ok()?)
 }
 
 /// Takes the lock, waiting up to `timeout`.
@@ -222,6 +227,7 @@ pub fn acquire_while<T>(
                         "update in progress; wait for it to finish and retry",
                     ));
                 }
+                crate::detach::begin(paths)?;
                 let record = record(paths, &own, sys.now());
                 crate::watch::WATCH.hold(file.try_clone().ok().map(|f| (f, record.clone())));
                 return Ok(Ok(Lock { file, record }));

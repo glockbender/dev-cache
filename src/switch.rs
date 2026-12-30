@@ -1409,11 +1409,12 @@ pub fn note(ctx: &Ctx<'_>, s: &Switch, by: By) {
         Volume::Hung { mount, .. } => watch::WATCH.has_left(mount),
         _ => false,
     };
-    watch::guarded(|| {
-        if crate::detach::check(&ctx.paths).is_ok() {
-            note_now(ctx, s, left, by);
-        }
-    });
+    if crate::detach::check(&ctx.paths).is_err() {
+        // The listener has superseded the switch, not a completed recovery.
+        note_recovery(ctx, s);
+    } else {
+        watch::guarded(|| note_now(ctx, s, left, by));
+    }
 }
 
 /// [`note`]; `left`: this process moved the link off the volume that does
@@ -1547,8 +1548,7 @@ fn note_unfinished(ctx: &Ctx<'_>, s: &Switch, departure: Option<&Departure>) {
     // With the link still on the volume, the next run finds the disk
     // attached again as this one did, and records it.
     let left = || current_link(ctx).is_ok_and(|l| l == Some(ctx.paths.local_target()));
-    if crate::detach::check(&ctx.paths).is_err()
-        || (s.recovery.is_none() && !(s.reattached && left()))
+    if s.recovery.is_none() && !(s.reattached && left() && crate::detach::check(&ctx.paths).is_ok())
     {
         return;
     }
@@ -4208,11 +4208,17 @@ mod tests {
         w.state.save(&RealFs, &w.paths).unwrap();
         let mount = w.paths.volumes_dir().join("devcache 1");
         let external = Paths::external_target(&mount);
+        let ready = Volume::Ready {
+            mount: mount.clone(),
+            uuid: "U".into(),
+        };
         fs::create_dir_all(&external).unwrap();
-        fs::create_dir_all(w.paths.local_target()).unwrap();
-        flip(&ctx, &external).unwrap();
+        w.switch(ready.clone(), Duration::ZERO).unwrap();
+        w.switch(Volume::Absent, Duration::ZERO).unwrap();
         w.sys.own_args.replace(vec!["agent".into()]);
         let check = lock::acquire(&w.paths, &w.sys, Duration::ZERO).unwrap();
+        let recovered = w.switch(ready.clone(), Duration::ZERO).unwrap();
+        assert!(recovered.recovery.is_some());
         let child = w.sys.own_pid.get();
         crate::detach::fallback(&w.paths, child, 0).unwrap();
         assert_eq!(w.link().unwrap(), external, "still listed");
@@ -4234,19 +4240,18 @@ mod tests {
         // A check already past its probe must not advance the recovery window.
         let _ = mark_seen(&ctx, &mount, "U");
         assert_eq!(fs::read_to_string(&flag).unwrap(), "prior attachment");
-        let ready = Volume::Ready {
-            mount,
-            uuid: "U".into(),
-        };
         assert!(w.switch(ready, Duration::ZERO).is_err());
         assert_eq!(fs::read_to_string(flag).unwrap(), "prior attachment");
         assert!(w.kinds().is_empty());
+        // The second pull arrived after a completed recovery but before its report.
+        note(&ctx, &recovered, By::Agent);
+        assert_eq!(w.kinds(), [Kind::Recovered]);
         assert!(flip(&ctx, &external).is_err());
         assert_eq!(w.link().unwrap(), w.paths.local_target());
         drop(check);
 
         let _fresh = lock::acquire(&w.paths, &w.sys, Duration::ZERO).unwrap();
-        assert_eq!(w.kinds(), [Kind::Detached]);
+        assert_eq!(w.kinds(), [Kind::Recovered, Kind::Detached]);
         flip(&ctx, &external).unwrap();
         assert_eq!(w.link().unwrap(), external);
     }

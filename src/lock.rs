@@ -7,6 +7,8 @@
 //! the lock is taken and `ps` shows its process, started when it says.
 
 use std::fs::{File, OpenOptions, TryLockError};
+use std::os::fd::AsFd as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -34,11 +36,7 @@ pub struct Lock {
 impl Drop for Lock {
     fn drop(&mut self) {
         crate::watch::WATCH.release();
-        if let Some(record) = &self.record {
-            record.remove();
-        }
-        // A child being launched can still have a copy of the descriptor.
-        let _ = self.file.unlock();
+        release(&self.file, self.record.as_ref());
     }
 }
 
@@ -142,9 +140,14 @@ impl Holder {
 /// when the record says, still runs. Called only while the lock is taken.
 #[must_use]
 pub fn holder(paths: &Paths, sys: &dyn Sys) -> Option<Holder> {
-    let text = std::fs::read_to_string(paths.lock_holder_file()).ok()?;
-    let holder = Holder::from_json(&Json::parse(&text).ok()?)?;
+    let holder = recorded(paths)?;
     (sys.started_at(holder.pid) == Some(holder.started_at)).then_some(holder)
+}
+
+// The listener already owns an unreaped Child and can match its PID directly.
+pub(crate) fn recorded(paths: &Paths) -> Option<Holder> {
+    let text = std::fs::read_to_string(paths.lock_holder_file()).ok()?;
+    Holder::from_json(&Json::parse(&text).ok()?)
 }
 
 /// Takes the lock, waiting up to `timeout`.
@@ -177,6 +180,24 @@ pub fn acquire(paths: &Paths, sys: &dyn Sys, timeout: Duration) -> Result<Lock> 
     })
 }
 
+pub(crate) fn open(paths: &Paths) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(paths.lock_file())
+}
+
+// Only the listener shares the file description through the agent's unused
+// stdin. A manual run or an older listener must still lock the actual file.
+fn shared(file: &File) -> std::io::Result<Option<File>> {
+    let inherited = File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    let a = inherited.metadata()?;
+    let b = file.metadata()?;
+    Ok((a.dev() == b.dev() && a.ino() == b.ino()).then_some(inherited))
+}
+
 /// Takes the lock, or gives up waiting for it once `look` gives a reason.
 ///
 /// `look` is called while the lock is taken, with how long this call has
@@ -191,13 +212,7 @@ pub fn acquire_while<T>(
     look: &mut Look<'_, T>,
 ) -> Result<std::result::Result<Lock, T>> {
     let path = paths.lock_file();
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(|e| Error::io("open", &path, &e))?;
+    let mut file = open(paths).map_err(|e| Error::io("open", &path, &e))?;
     // Asked before the lock is taken: `ps` may take its time.
     let own = Holder {
         pid: sys.own_pid(),
@@ -205,6 +220,12 @@ pub fn acquire_while<T>(
         args: sys.own_args(),
         since: 0,
     };
+    if own.is_service()
+        && std::env::var_os("DEV_CACHE_LISTENER").is_some()
+        && let Some(inherited) = shared(&file).map_err(|e| Error::io("share", &path, &e))?
+    {
+        file = inherited;
+    }
     let start = sys.now();
     loop {
         match file.try_lock() {
@@ -222,6 +243,7 @@ pub fn acquire_while<T>(
                         "update in progress; wait for it to finish and retry",
                     ));
                 }
+                crate::detach::begin(paths)?;
                 let record = record(paths, &own, sys.now());
                 crate::watch::WATCH.hold(file.try_clone().ok().map(|f| (f, record.clone())));
                 return Ok(Ok(Lock { file, record }));
@@ -241,16 +263,31 @@ pub fn acquire_while<T>(
 /// The published record this lock acquisition may remove before unlocking.
 #[derive(Debug, Clone)]
 pub(crate) struct HolderRecord {
+    service: Option<Paths>,
     path: PathBuf,
     text: String,
 }
 
-impl HolderRecord {
-    pub(crate) fn remove(&self) {
-        if std::fs::read_to_string(&self.path).is_ok_and(|text| text == self.text) {
-            let _ = std::fs::remove_file(&self.path);
+// A script can acquire the lock as soon as we release it. If the service
+// cannot retire its record safely, let the listener unlock after reaping.
+pub(crate) fn release(file: &File, record: Option<&HolderRecord>) {
+    if let Some(record) = record {
+        let Ok(_guard) = record
+            .service
+            .as_ref()
+            .map(crate::detach::serialize)
+            .transpose()
+        else {
+            return;
+        };
+        let removed = std::fs::read_to_string(&record.path).is_ok_and(|text| text == record.text)
+            && std::fs::remove_file(&record.path).is_ok();
+        if !removed && record.service.is_some() {
+            return;
         }
     }
+    // A child being launched can still have a copy of the descriptor.
+    let _ = file.unlock();
 }
 
 /// Writes who took the lock, atomically.
@@ -270,7 +307,11 @@ fn record(paths: &Paths, own: &Holder, now: SystemTime) -> Option<HolderRecord> 
         let _ = std::fs::remove_file(&temp);
         return None;
     }
-    Some(HolderRecord { path: file, text })
+    Some(HolderRecord {
+        service: own.is_service().then(|| paths.clone()),
+        path: file,
+        text,
+    })
 }
 
 #[cfg(test)]
@@ -290,6 +331,54 @@ mod tests {
         let next = acquire(&paths, &sys, Duration::ZERO);
         drop(inherited);
         assert!(next.is_ok(), "{next:?}");
+    }
+
+    #[test]
+    fn agent_keeps_the_command_lock_while_the_listener_borrows_it() {
+        let dir = TempDir::new();
+        let paths = test_paths(&dir);
+        let sys = FakeSys::new(paths.home(), Steps::none());
+        sys.own_args.replace(vec!["agent".into()]);
+        let agent = acquire(&paths, &sys, Duration::ZERO).unwrap();
+        let gate = crate::detach::serialize(&paths).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || {
+            send.send(()).unwrap();
+            drop(agent);
+            send.send(()).unwrap();
+        });
+        receive.recv().unwrap();
+        let released = receive.recv_timeout(Duration::from_millis(250)).is_ok();
+        let script = File::open(paths.lock_file()).unwrap();
+        let busy = matches!(script.try_lock(), Err(TryLockError::WouldBlock));
+        drop(gate);
+        join.join().unwrap();
+        assert!(!released && busy);
+        script.try_lock().unwrap();
+    }
+
+    #[test]
+    fn failed_agent_retirement_leaves_the_lock_to_the_listener() {
+        for gate_failure in [true, false] {
+            let dir = TempDir::new();
+            let paths = test_paths(&dir);
+            let sys = FakeSys::new(paths.home(), Steps::none());
+            sys.own_args.replace(vec!["agent".into()]);
+            let agent = acquire(&paths, &sys, Duration::ZERO).unwrap();
+            let listener = agent.file.try_clone().unwrap();
+            let damaged = if gate_failure {
+                paths.home().join(".dev-cache.link-lock")
+            } else {
+                paths.lock_holder_file()
+            };
+            std::fs::rename(&damaged, dir.path().join("aside")).unwrap();
+            std::fs::create_dir(damaged).unwrap();
+            drop(agent);
+            let script = File::open(paths.lock_file()).unwrap();
+            assert!(matches!(script.try_lock(), Err(TryLockError::WouldBlock)));
+            listener.unlock().unwrap();
+            script.try_lock().unwrap();
+        }
     }
 
     #[test]
@@ -318,6 +407,7 @@ mod tests {
         let file = File::create(paths.lock_file()).unwrap();
         file.lock().unwrap();
         let record = HolderRecord {
+            service: None,
             path: paths.lock_holder_file(),
             text: "own record".to_owned(),
         };

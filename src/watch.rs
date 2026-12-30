@@ -219,10 +219,7 @@ impl Watch {
     pub fn unlock_early(&self) {
         let early_release = self.lock().early_release.take();
         if let Some((file, record)) = early_release {
-            if let Some(record) = record {
-                record.remove();
-            }
-            let _ = file.unlock();
+            crate::lock::release(&file, record.as_ref());
         }
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "dev-cache"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.98"
 description = "Keep rebuildable developer caches on an external APFS volume behind one stable symlink, with a local fallback"

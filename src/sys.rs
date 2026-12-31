@@ -1583,31 +1583,40 @@ fn spotlight_state(text: &str) -> Result<bool> {
     }
 }
 
+fn spotlight_command(
+    mount: &Path,
+    set: Option<bool>,
+    sandbox: bool,
+) -> Result<(&'static str, Vec<&str>)> {
+    if sandbox || mount.parent() != Some(Path::new("/Volumes")) || mount.file_name().is_none() {
+        return Err(Error::new(
+            "Spotlight requires a real volume under /Volumes",
+        ));
+    }
+    let path = path_arg(mount)?;
+    let tool = "/usr/bin/mdutil";
+    Ok(set.map_or_else(
+        || (tool, vec!["-s", path]),
+        |enabled| {
+            let action = if enabled { "on" } else { "off" };
+            ("/usr/bin/sudo", vec!["-n", tool, "-i", action, path])
+        },
+    ))
+}
+
 impl RealSys {
     fn mdutil(&self, mount: &Path, set: Option<bool>) -> Result<String> {
-        if self.sandbox.is_some() || mount.parent() != Some(Path::new("/Volumes")) {
-            return Err(Error::new(
-                "Spotlight requires a real volume under /Volumes",
-            ));
-        }
-        let path = path_arg(mount)?;
-        let tool = "/usr/bin/mdutil";
-        let action = if set == Some(true) { "on" } else { "off" };
-        let write = ["-n", tool, "-i", action, path];
-        let read = ["-s", path];
-        let (program, args): (_, &[&str]) = match set {
-            None => (tool, &read),
-            Some(_) => ("/usr/bin/sudo", &write),
-        };
+        let (program, args) = spotlight_command(mount, set, self.sandbox.is_some())?;
         let out = run_within_env(
             Path::new(program),
-            args,
+            &args,
             &[("LC_ALL", Some("C"))],
             Duration::from_secs(30),
         )?;
         if !out.status.success() {
             return Err(Error::new(format!(
-                "Spotlight on {path}: {} {}",
+                "Spotlight on {}: {} {}",
+                mount.display(),
                 String::from_utf8_lossy(&out.stderr).trim(),
                 String::from_utf8_lossy(&out.stdout).trim(),
             )));
@@ -2349,17 +2358,24 @@ mod tests {
     }
 
     #[test]
-    fn spotlight_does_not_run_on_test_mounts() {
-        let sandbox = RealSys::new(Some("/tmp/test".into()));
-        let path = Path::new("/Volumes/test");
-        assert!(sandbox.authorize_spotlight().is_err());
-        assert!(sandbox.spotlight_enabled(path).is_err());
-        assert!(sandbox.set_spotlight(path, false).is_err());
-        assert!(
-            RealSys::default()
-                .set_spotlight(Path::new("/"), false)
-                .is_err()
+    fn spotlight_builds_commands_only_for_real_volume_paths() {
+        let path = "/Volumes/Build Cache";
+        let mount = Path::new(path);
+        assert!(spotlight_command(mount, Some(false), true).is_err());
+        for invalid in ["/", "/Volumes/..", "/Volumes/test/subdir"] {
+            assert!(spotlight_command(Path::new(invalid), Some(false), false).is_err());
+        }
+        let tool = "/usr/bin/mdutil";
+        assert_eq!(
+            spotlight_command(mount, None, false),
+            Ok((tool, vec!["-s", path]))
         );
+        for (enabled, action) in [(true, "on"), (false, "off")] {
+            assert_eq!(
+                spotlight_command(mount, Some(enabled), false),
+                Ok(("/usr/bin/sudo", vec!["-n", tool, "-i", action, path]))
+            );
+        }
     }
 
     #[test]

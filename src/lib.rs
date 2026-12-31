@@ -172,11 +172,7 @@ pub fn run(args: &[String], prompt: &dyn output::Prompt) -> error::Result<output
     };
     if matches!(&cli.command, cli::Command::Update(_)) {
         // The parent must remain able to roll back even when a child hangs.
-        return cli::execute(
-            &ctx,
-            &cli.command,
-            if cli.json { &update::Silent } else { prompt },
-        );
+        return cli::execute(&ctx, &cli.command, cli.prompt(prompt));
     }
     watch::start(
         ctx.paths.clone(),
@@ -190,11 +186,5 @@ pub fn run(args: &[String], prompt: &dyn output::Prompt) -> error::Result<output
             }
         },
     );
-    let prompt: &dyn output::Prompt =
-        if cli.json && matches!(cli.command, cli::Command::Spotlight(_)) {
-            &update::Silent
-        } else {
-            prompt
-        };
-    cli::execute(&ctx, &cli.command, prompt)
+    cli::execute(&ctx, &cli.command, cli.prompt(prompt))
 }

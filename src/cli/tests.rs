@@ -216,6 +216,95 @@ impl World {
 }
 
 #[test]
+fn spotlight_accepts_only_explicit_actions() {
+    for (action, set) in [("off", Some(false)), ("on", Some(true)), ("status", None)] {
+        let cli = parse(&args(&format!("--json spotlight {action}"))).unwrap();
+        assert_eq!(cli.command, Command::Spotlight(set));
+        assert!(cli.json);
+    }
+    for bad in [
+        "spotlight",
+        "spotlight --yes off",
+        "spotlight /",
+        "spotlight off /",
+        "spotlight on off",
+    ] {
+        assert_eq!(parse(&args(bad)).unwrap_err().exit_code(), 2, "{bad}");
+    }
+}
+
+#[test]
+fn spotlight_needs_a_recorded_volume_and_never_uses_the_fallback() {
+    let w = World::new();
+    let p = Script::new(true, &[]);
+    assert!(w.run("spotlight off", &p).is_err());
+    let mut state = State::new("devcache".into());
+    w.ctx().save(&state).unwrap();
+    assert!(
+        w.run("spotlight off", &p)
+            .unwrap_err()
+            .message()
+            .contains("UUID")
+    );
+    state.volume_uuid = Some("U".into());
+    w.ctx().save(&state).unwrap();
+    assert!(
+        w.run("spotlight off", &p)
+            .unwrap_err()
+            .message()
+            .contains("not attached")
+    );
+    assert!(w.sys.spotlight_changes.borrow().is_empty());
+}
+
+#[test]
+fn spotlight_uses_the_recorded_volume_and_only_authorizes_changes() {
+    use crate::testutil::{Mounted, OnSleep};
+    let w = World::new();
+    let mount = w.paths.volumes_dir().join("Build Cache");
+    std::fs::create_dir(&mount).unwrap();
+    let fs = Mounted(mount.clone());
+    let ctx = Ctx { fs: &fs, ..w.ctx() };
+    let mut state = State::new("Build Cache".into());
+    state.volume_uuid = Some("U".into());
+    ctx.save(&state).unwrap();
+    let p = Script::new(true, &[]);
+    let run = |arg| execute(&ctx, &parsed(arg), &p);
+    w.sys.uuids.borrow_mut().insert(mount.clone(), "U".into());
+    assert!(run("spotlight off").is_err());
+    let marker = mount.join(crate::paths::MARKER_NAME);
+    std::fs::write(&marker, volume::marker_text("U")).unwrap();
+    let status = run("spotlight status").unwrap();
+    assert_eq!(status.json.get("enabled"), Some(&Json::Bool(true)));
+    assert!(p.said.borrow().is_empty());
+    assert!(w.sys.spotlight_changes.borrow().is_empty());
+    let off = run("spotlight off").unwrap();
+    assert_eq!(off.json.get("enabled"), Some(&Json::Bool(false)));
+    assert_eq!(off.json.get("changed"), Some(&Json::Bool(true)));
+    assert_eq!(
+        run("spotlight off").unwrap().json.get("changed"),
+        Some(&Json::Bool(false))
+    );
+    assert_eq!(p.said.borrow().len(), 1);
+    let on = execute(&ctx, &parsed("spotlight on"), &Script::new(false, &[])).unwrap();
+    assert_eq!(on.json.get("enabled"), Some(&Json::Bool(true)));
+    assert_eq!(
+        *w.sys.spotlight_changes.borrow(),
+        [(mount.clone(), false), (mount.clone(), true)]
+    );
+
+    // A replacement may carry a valid marker of its own.
+    w.sys
+        .on_authorize
+        .replace(Some(OnSleep(Box::new(move |sys| {
+            std::fs::write(marker, volume::marker_text("V")).unwrap();
+            sys.uuids.borrow_mut().insert(mount, "V".into());
+        }))));
+    assert!(run("spotlight off").is_err());
+    assert_eq!(w.sys.spotlight_changes.borrow().len(), 2);
+}
+
+#[test]
 fn non_interactive_init_needs_yes() {
     let w = World::new();
     let err = w

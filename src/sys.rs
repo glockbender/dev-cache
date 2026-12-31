@@ -618,6 +618,24 @@ pub trait Sys {
     /// When verification fails; the message carries `diskutil`'s output.
     fn verify_volume(&self, mount: &Path) -> Result<()>;
 
+    /// Whether macOS indexes the volume, not any one folder on it.
+    ///
+    /// # Errors
+    /// If `mdutil` fails or the state is unknown.
+    fn spotlight_enabled(&self, mount: &Path) -> Result<bool>;
+
+    /// Let sudo ask for credentials in the terminal before taking the lock.
+    ///
+    /// # Errors
+    /// When sudo cannot authorize the change.
+    fn authorize_spotlight(&self) -> Result<()>;
+
+    /// Set indexing on a verified mount without waiting for a password.
+    ///
+    /// # Errors
+    /// When sudo or mdutil refuses or times out.
+    fn set_spotlight(&self, mount: &Path, enabled: bool) -> Result<()>;
+
     /// `diskutil unmount` of one volume (never the whole disk); `force`
     /// unmounts it even with processes working in it.
     ///
@@ -1552,6 +1570,52 @@ pub fn parse_lsof(
     found
 }
 
+/// Match complete status lines only. In particular, "unknown indexing
+/// state" and errors on stdout are not evidence that indexing is off.
+fn spotlight_state(text: &str) -> Result<bool> {
+    match text.lines().next_back().map(str::trim) {
+        Some("Indexing enabled.") => Ok(true),
+        Some("Indexing disabled." | "Indexing and searching disabled.") => Ok(false),
+        _ => Err(Error::new(format!(
+            "unknown Spotlight status: {}",
+            text.trim()
+        ))),
+    }
+}
+
+impl RealSys {
+    fn mdutil(&self, mount: &Path, set: Option<bool>) -> Result<String> {
+        if self.sandbox.is_some() || mount.parent() != Some(Path::new("/Volumes")) {
+            return Err(Error::new(
+                "Spotlight requires a real volume under /Volumes",
+            ));
+        }
+        let path = path_arg(mount)?;
+        let tool = "/usr/bin/mdutil";
+        let action = if set == Some(true) { "on" } else { "off" };
+        let write = ["-n", tool, "-i", action, path];
+        let read = ["-s", path];
+        let (program, args): (_, &[&str]) = match set {
+            None => (tool, &read),
+            Some(_) => ("/usr/bin/sudo", &write),
+        };
+        let out = run_within_env(
+            Path::new(program),
+            args,
+            &[("LC_ALL", Some("C"))],
+            Duration::from_secs(30),
+        )?;
+        if !out.status.success() {
+            return Err(Error::new(format!(
+                "Spotlight on {path}: {} {}",
+                String::from_utf8_lossy(&out.stderr).trim(),
+                String::from_utf8_lossy(&out.stdout).trim(),
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+}
+
 impl Sys for RealSys {
     fn volume_uuid(&self, mount: &Path) -> Result<String> {
         let info = run_ok("/usr/sbin/diskutil", &["info", path_arg(mount)?])?;
@@ -2141,6 +2205,29 @@ impl Sys for RealSys {
         verified.map(drop)
     }
 
+    fn spotlight_enabled(&self, mount: &Path) -> Result<bool> {
+        let text = self.mdutil(mount, None)?;
+        spotlight_state(&text)
+    }
+
+    fn authorize_spotlight(&self) -> Result<()> {
+        if self.sandbox.is_some() {
+            return Err(Error::new("Spotlight changes are disabled in the sandbox"));
+        }
+        let status = Command::new("/usr/bin/sudo")
+            .arg("-v")
+            .status()
+            .map_err(|e| Error::new(format!("cannot run sudo: {e}")))?;
+        if !status.success() {
+            return Err(Error::new("sudo did not authorize the Spotlight change"));
+        }
+        Ok(())
+    }
+
+    fn set_spotlight(&self, mount: &Path, enabled: bool) -> Result<()> {
+        self.mdutil(mount, Some(enabled)).map(drop)
+    }
+
     fn unmount_volume(&self, mount: &Path, force: bool) -> Result<()> {
         let mount = path_arg(mount)?;
         let args: &[&str] = if force {
@@ -2243,6 +2330,34 @@ mod tests {
         assert!(
             RealSys::default()
                 .free_bytes(Path::new("/no/such"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn spotlight_matches_mdutil_status_not_the_volume_name() {
+        for (line, enabled) in [
+            ("Indexing enabled.", true),
+            ("Indexing disabled.", false),
+            ("Indexing and searching disabled.", false),
+        ] {
+            let text = format!("/System/Volumes/Data/Volumes/Indexing enabled.:\n\t{line} \n");
+            assert_eq!(spotlight_state(&text), Ok(enabled));
+        }
+        assert!(spotlight_state("Error: unknown indexing state.").is_err());
+        assert!(spotlight_state("").is_err());
+    }
+
+    #[test]
+    fn spotlight_does_not_run_on_test_mounts() {
+        let sandbox = RealSys::new(Some("/tmp/test".into()));
+        let path = Path::new("/Volumes/test");
+        assert!(sandbox.authorize_spotlight().is_err());
+        assert!(sandbox.spotlight_enabled(path).is_err());
+        assert!(sandbox.set_spotlight(path, false).is_err());
+        assert!(
+            RealSys::default()
+                .set_spotlight(Path::new("/"), false)
                 .is_err()
         );
     }

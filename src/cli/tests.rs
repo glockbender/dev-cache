@@ -286,12 +286,35 @@ fn spotlight_uses_the_recorded_volume_and_only_authorizes_changes() {
         Some(&Json::Bool(false))
     );
     assert_eq!(p.said.borrow().len(), 1);
+    w.sys.on_authorize.replace(Some(OnSleep(Box::new(|_| {
+        panic!("unexpected sudo prompt")
+    }))));
     let on = execute(&ctx, &parsed("spotlight on"), &Script::new(false, &[])).unwrap();
+    let cli = parse(&args("--json spotlight on")).unwrap();
+    w.sys.indexing.set(false);
+    assert!(!cli.prompt(&p).interactive());
+    execute(&ctx, &cli.command, cli.prompt(&p)).unwrap();
+    assert!(w.sys.on_authorize.borrow_mut().take().is_some());
     assert_eq!(on.json.get("enabled"), Some(&Json::Bool(true)));
     assert_eq!(
         *w.sys.spotlight_changes.borrow(),
-        [(mount.clone(), false), (mount.clone(), true)]
+        [
+            (mount.clone(), false),
+            (mount.clone(), true),
+            (mount.clone(), true)
+        ]
     );
+
+    // Another caller finished while we were waiting for authorization.
+    w.sys
+        .on_authorize
+        .replace(Some(OnSleep(Box::new(|sys| sys.indexing.set(false)))));
+    assert_eq!(
+        run("spotlight off").unwrap().json.get("changed"),
+        Some(&Json::Bool(false))
+    );
+    assert_eq!(w.sys.spotlight_changes.borrow().len(), 3);
+    w.sys.indexing.set(true);
 
     // A replacement may carry a valid marker of its own.
     w.sys
@@ -301,7 +324,7 @@ fn spotlight_uses_the_recorded_volume_and_only_authorizes_changes() {
             sys.uuids.borrow_mut().insert(mount, "V".into());
         }))));
     assert!(run("spotlight off").is_err());
-    assert_eq!(w.sys.spotlight_changes.borrow().len(), 2);
+    assert_eq!(w.sys.spotlight_changes.borrow().len(), 3);
 }
 
 #[test]

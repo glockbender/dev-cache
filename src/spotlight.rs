@@ -1,6 +1,6 @@
 //! Explicit, volume-wide Spotlight control. The LaunchAgent never calls sudo.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::app::Ctx;
 use crate::error::{Error, Result};
@@ -22,6 +22,16 @@ fn target(ctx: &Ctx<'_>) -> Result<(PathBuf, String)> {
     }
 }
 
+fn read(ctx: &Ctx<'_>, mount: &Path, uuid: &str) -> Result<bool> {
+    let enabled = ctx.sys.spotlight_enabled(mount)?;
+    if ctx.sys.volume_uuid(mount)? != uuid {
+        return Err(Error::new(
+            "the cache volume changed; retry the Spotlight command",
+        ));
+    }
+    Ok(enabled)
+}
+
 /// Read the current setting or change it on the recorded external volume only.
 ///
 /// # Errors
@@ -31,7 +41,7 @@ pub fn run(ctx: &Ctx<'_>, set: Option<bool>, prompt: &dyn Prompt) -> Result<Repo
     let disk = target(ctx)?;
     let (mount, uuid) = &disk;
     let path = mount.display();
-    let mut enabled = ctx.sys.spotlight_enabled(mount)?;
+    let mut enabled = read(ctx, mount, uuid)?;
     let changed = if let Some(want) = set
         && enabled != want
     {
@@ -49,14 +59,18 @@ pub fn run(ctx: &Ctx<'_>, set: Option<bool>, prompt: &dyn Prompt) -> Result<Repo
                 "the cache volume changed; retry the Spotlight command",
             ));
         }
-        ctx.sys.set_spotlight(mount, want)?;
-        enabled = ctx.sys.spotlight_enabled(mount)?;
-        if enabled != want || ctx.sys.volume_uuid(mount)? != *uuid {
-            return Err(Error::new(format!(
-                "could not confirm the change on {path}; check `dev-cache spotlight status`"
-            )));
+        enabled = read(ctx, mount, uuid)?;
+        let changed = enabled != want;
+        if changed {
+            ctx.sys.set_spotlight(mount, want)?;
+            enabled = read(ctx, mount, uuid)?;
+            if enabled != want {
+                return Err(Error::new(format!(
+                    "could not confirm the change on {path}; check `dev-cache spotlight status`"
+                )));
+            }
         }
-        true
+        changed
     } else {
         false
     };

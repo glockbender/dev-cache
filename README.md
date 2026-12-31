@@ -130,8 +130,10 @@ in System Settings → Spotlight → Search Privacy instead. The command does
 not edit that list or change the local fallback folder.
 
 Run `dev-cache spotlight status` to check the volume or `dev-cache spotlight on`
-to re-enable indexing. The marked volume must be attached and match the UUID
-recorded at setup. A change runs macOS's `mdutil` through `sudo`, which can
+to re-enable indexing. All three commands use the same volume check as dev-cache:
+the marked volume must be attached, writable and match the UUID recorded at
+setup. If macOS cannot report the current state, dev-cache stops without
+changing it. A change runs macOS's `mdutil` through `sudo`, which can
 ask for your password in the terminal. Do not run dev-cache itself as root.
 With `--json` or without a terminal, a change needs existing sudo permission
 and fails rather than prompting. Checking the setting or requesting its current

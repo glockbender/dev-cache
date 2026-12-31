@@ -169,6 +169,16 @@ pub struct Cli {
     pub command: Command,
 }
 
+impl Cli {
+    pub(crate) fn prompt<'a>(&self, terminal: &'a dyn Prompt) -> &'a dyn Prompt {
+        if self.json && matches!(self.command, Command::Update(_) | Command::Spotlight(_)) {
+            &crate::update::Silent
+        } else {
+            terminal
+        }
+    }
+}
+
 fn tool_list(text: &str) -> Result<Vec<&'static Tool>> {
     text.split(',')
         .map(str::trim)

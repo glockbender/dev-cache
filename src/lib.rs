@@ -32,6 +32,7 @@ pub mod programs;
 pub mod prune;
 pub mod recovering;
 pub mod recovery;
+mod spotlight;
 pub mod state;
 pub mod status;
 pub mod swiftpm;
@@ -189,5 +190,11 @@ pub fn run(args: &[String], prompt: &dyn output::Prompt) -> error::Result<output
             }
         },
     );
+    let prompt: &dyn output::Prompt =
+        if cli.json && matches!(cli.command, cli::Command::Spotlight(_)) {
+            &update::Silent
+        } else {
+            prompt
+        };
     cli::execute(&ctx, &cli.command, prompt)
 }

@@ -22,6 +22,7 @@ dev-cache update --from .         # this checkout, including uncommitted changes
 dev-cache update --rollback       # restore the previous program and state.json
 dev-cache init                    # checklist of tools; asks before adopting the volume
 dev-cache status                  # where ~/dev-cache points and why
+dev-cache spotlight status        # indexing on the marked volume, not individual folder exclusions
 dev-cache eject                   # before unplugging: wait for Cargo and Swift builds and open files, unmount
 dev-cache eject --force           # then stop what still holds the volume (lists it and asks; --yes skips)
 dev-cache doctor --fix            # check and repair the whole setup
@@ -120,6 +121,24 @@ eject, or does not answer. The latest events are in
 shows the last detach without eject. The switch onto the volume does not wait
 for Go: `dev-cache status` and the notification name the `go` commands that
 ran when the link moved, since one of them may fail once; rerun it.
+
+### Spotlight on a dedicated cache volume
+
+To keep Spotlight from indexing a **whole volume** used only for caches, run
+`dev-cache spotlight off`. For a shared disk, exclude just the cache folder
+in System Settings → Spotlight → Search Privacy instead. The command does
+not edit that list or change the local fallback folder.
+
+Run `dev-cache spotlight status` to check the volume or `dev-cache spotlight on`
+to re-enable indexing. The marked volume must be attached and match the UUID
+recorded at setup. A change runs macOS's `mdutil` through `sudo`, which can
+ask for your password in the terminal. Do not run dev-cache itself as root.
+With `--json` or without a terminal, a change needs existing sudo permission
+and fails rather than prompting. Checking the setting or requesting its current
+value needs no sudo. The JSON fields are `mount`, `uuid`, `enabled` and `changed`.
+
+This is a macOS volume setting, not a tool that the LaunchAgent manages.
+Neither switching disks nor uninstalling dev-cache reverses it.
 
 ### Updates
 

@@ -308,6 +308,10 @@ pub struct FakeSys {
     /// awaited.
     pub on_sleep: RefCell<Option<OnSleep>>,
     steps: Rc<Steps>,
+    /// Current Spotlight state and writes, for the test volume.
+    pub indexing: Cell<bool>,
+    pub spotlight_changes: RefCell<Vec<(PathBuf, bool)>>,
+    pub on_authorize: RefCell<Option<OnSleep>>,
     /// Volume UUID per mount point.
     pub uuids: RefCell<BTreeMap<PathBuf, String>>,
     /// Go's env file.
@@ -512,21 +516,27 @@ impl FakeSys {
         }
     }
 
-    /// A fake with Go defaults under `home`.
-    pub fn new(home: &Path, steps: Rc<Steps>) -> Self {
-        let go_defaults = [
+    fn go_defaults(home: &Path) -> BTreeMap<String, String> {
+        [
             ("GOCACHE", "Library/Caches/go-build"),
             ("GOMODCACHE", "go/pkg/mod"),
             ("GOPATH", "go"),
         ]
         .map(|(key, dir)| (key.to_owned(), home.join(dir).display().to_string()))
-        .into();
+        .into()
+    }
+
+    /// A fake with Go defaults under `home`.
+    pub fn new(home: &Path, steps: Rc<Steps>) -> Self {
         Self {
             steps,
+            indexing: Cell::new(true),
+            spotlight_changes: RefCell::default(),
+            on_authorize: RefCell::default(),
             uuids: RefCell::default(),
             on_sleep: RefCell::default(),
             go_file: RefCell::default(),
-            go_defaults,
+            go_defaults: Self::go_defaults(home),
             clock_takes: Cell::new(Duration::ZERO),
             launchctl: RefCell::default(),
             loaded: Cell::new(false),
@@ -908,6 +918,22 @@ impl Sys for FakeSys {
             Some(point),
             "the process ends here"
         );
+    }
+    fn spotlight_enabled(&self, _mount: &Path) -> Result<bool> {
+        Ok(self.indexing.get())
+    }
+    fn authorize_spotlight(&self) -> Result<()> {
+        if let Some(OnSleep(f)) = self.on_authorize.borrow_mut().take() {
+            f(self);
+        }
+        Ok(())
+    }
+    fn set_spotlight(&self, mount: &Path, enabled: bool) -> Result<()> {
+        self.spotlight_changes
+            .borrow_mut()
+            .push((mount.to_owned(), enabled));
+        self.indexing.set(enabled);
+        Ok(())
     }
     fn unmount_volume(&self, mount: &Path, force: bool) -> Result<()> {
         self.step("unmount")?;

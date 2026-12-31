@@ -32,6 +32,7 @@ pub mod programs;
 pub mod prune;
 pub mod recovering;
 pub mod recovery;
+mod spotlight;
 pub mod state;
 pub mod status;
 pub mod swiftpm;
@@ -171,11 +172,7 @@ pub fn run(args: &[String], prompt: &dyn output::Prompt) -> error::Result<output
     };
     if matches!(&cli.command, cli::Command::Update(_)) {
         // The parent must remain able to roll back even when a child hangs.
-        return cli::execute(
-            &ctx,
-            &cli.command,
-            if cli.json { &update::Silent } else { prompt },
-        );
+        return cli::execute(&ctx, &cli.command, cli.prompt(prompt));
     }
     watch::start(
         ctx.paths.clone(),
@@ -189,5 +186,5 @@ pub fn run(args: &[String], prompt: &dyn output::Prompt) -> error::Result<output
             }
         },
     );
-    cli::execute(&ctx, &cli.command, prompt)
+    cli::execute(&ctx, &cli.command, cli.prompt(prompt))
 }

@@ -51,6 +51,9 @@ Commands:
                      install the latest release, check, install local source,
                      restore the last pair, or accept losing a local fix
   status             where ~/dev-cache points and why
+  spotlight status|off|on
+                     show or change Spotlight indexing for the entire marked
+                     volume (off/on use sudo when a change is needed)
   hook               the agent hook Agent Watch installs: reads the hook's
                      JSON on stdin, tells the agent once when errors come
                      from the cache disk, always exits 0
@@ -117,6 +120,8 @@ pub enum Command {
     RenewService,
     /// `status`.
     Status,
+    /// `spotlight status` (None), `on` or `off`.
+    Spotlight(Option<bool>),
     /// `doctor`.
     Doctor(bool),
     /// `prune`.
@@ -162,6 +167,16 @@ pub struct Cli {
     pub json: bool,
     /// The command.
     pub command: Command,
+}
+
+impl Cli {
+    pub(crate) fn prompt<'a>(&self, terminal: &'a dyn Prompt) -> &'a dyn Prompt {
+        if self.json && matches!(self.command, Command::Update(_) | Command::Spotlight(_)) {
+            &crate::update::Silent
+        } else {
+            terminal
+        }
+    }
 }
 
 fn tool_list(text: &str) -> Result<Vec<&'static Tool>> {
@@ -394,6 +409,15 @@ fn command(a: &Args<'_>) -> Result<Command> {
         }
         "update" => Command::Update(update_options(a)?),
         "prune" => prune_command(a)?,
+        "spotlight" => {
+            a.only(&[], true)?;
+            Command::Spotlight(match a.words.as_slice() {
+                ["status"] => None,
+                ["on"] => Some(true),
+                ["off"] => Some(false),
+                _ => return Err(Error::usage("usage: dev-cache spotlight status|off|on")),
+            })
+        }
         name if name == crate::sys::CLEAN_ARG => {
             a.only(&[], false)?;
             Command::Clean
@@ -1188,6 +1212,7 @@ pub fn execute(ctx: &Ctx<'_>, command: &Command, prompt: &dyn Prompt) -> Result<
             force,
             yes,
         } => eject_cmd(ctx, *timeout, *force, *yes, prompt),
+        Command::Spotlight(set) => crate::spotlight::run(ctx, *set, prompt),
         Command::Status => {
             let s = status::run(ctx)?;
             Ok(Report::ok(s.lines(), s.to_json()))

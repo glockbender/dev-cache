@@ -123,8 +123,22 @@ fn stopped_rollback_restores_both_or_neither() {
     let w = World::new("stopped");
     let file = w.state().join("state.json");
     let old = fs::read(&file).unwrap();
-    w.ok(&["enable", "uv"]);
     w.ok(&["adapter", "stop", "--json", "--contract", "1"]);
+    w.ok(&["enable", "uv-isolated"]);
+    w.backup(&old);
+    let refused = w.cmd().args(["update", "--rollback"]).output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("disable uv-isolated"),
+        "{refused:?}"
+    );
+    w.backup(&fs::read(&file).unwrap());
+    w.ok(&["disable", "uv-isolated"]);
+    w.ok(&["enable", "uv"]);
+    let reverse = w.cmd().args(["update", "--rollback"]).output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&reverse.stderr).contains("enable uv-isolated"),
+        "{reverse:?}"
+    );
     let now = fs::read(&file).unwrap();
     w.backup(&old);
     fs::remove_file(w.state().join("update-test/state.json")).unwrap();

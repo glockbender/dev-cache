@@ -349,11 +349,75 @@ fn non_interactive_init_needs_yes() {
 }
 
 #[test]
+fn uv_isolated_conflicts_stop_the_whole_request() {
+    let w = World::new();
+    let run = |arg| w.run(arg, &Script::new(false, &[]));
+    assert!(
+        run("init --enable uv,uv-isolated --yes")
+            .unwrap_err()
+            .message()
+            .contains("uv-isolated")
+    );
+    assert!(!w.paths.state_file().exists());
+    run("init --enable uv --yes").unwrap();
+    let before = w.ctx().require_state().unwrap();
+    assert!(run("enable go-build uv-isolated").is_err());
+    assert_eq!(w.ctx().require_state().unwrap(), before);
+    run("disable uv").unwrap();
+    run("enable uv-isolated").unwrap();
+    assert!(run("enable uv").is_err());
+}
+
+#[test]
+fn uv_isolated_installs_and_removes_only_its_own_commands() {
+    let w = World::new();
+    let run = |arg| w.run(arg, &Script::new(false, &[]));
+    let bin = w.paths.home().join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let uvx = bin.join("uvx");
+    std::os::unix::fs::symlink(&w.ctx().exe, &uvx).unwrap();
+    assert!(run("init --enable uv-isolated --yes").is_err());
+    assert!(!w.paths.state_file().exists());
+    assert!(!bin.join("uv").is_symlink());
+    std::fs::remove_file(&uvx).unwrap();
+    run("init --enable uv-isolated --yes").unwrap();
+    run("enable uv-isolated").unwrap();
+    for name in ["uv", "uvx"] {
+        assert_eq!(std::fs::read_link(bin.join(name)).unwrap(), w.ctx().exe);
+    }
+    std::fs::remove_file(&uvx).unwrap();
+    assert_ne!(run("doctor").unwrap().exit_code, 0);
+    let fixed = run("doctor --fix").unwrap();
+    assert!(
+        fixed
+            .lines
+            .iter()
+            .any(|l| l.contains("~/.local/bin") && l.contains("PATH")),
+        "{:?}",
+        fixed.lines
+    );
+    assert_eq!(std::fs::read_link(&uvx).unwrap(), w.ctx().exe);
+    std::fs::remove_file(&uvx).unwrap();
+    std::fs::write(&uvx, "mine").unwrap();
+    run("disable uv-isolated").unwrap();
+    assert_eq!(std::fs::read_to_string(&uvx).unwrap(), "mine");
+    assert!(!bin.join("uv").is_symlink());
+    assert!(run("enable uv-isolated").is_err());
+    assert!(
+        !w.ctx()
+            .require_state()
+            .unwrap()
+            .tools
+            .contains_key("uv-isolated")
+    );
+}
+
+#[test]
 fn interactive_init_uses_the_checklist() {
     let w = World::new();
     // Defaults: go-build and go-mod. Toggle go-mod off and uv on, a bad
     // answer in between, accept, confirm.
-    let script = Script::new(true, &["2 7", "9", "", "", "y"]);
+    let script = Script::new(true, &["2 7", "10", "", "", "y"]);
     let r = w.run("init", &script).unwrap();
     let tools_json = r.json.get("tools").unwrap();
     assert_eq!(
@@ -364,7 +428,7 @@ fn interactive_init_uses_the_checklist() {
     assert!(tools_json.get("go-mod").is_none());
     let asked = script.asked.borrow();
     assert!(asked[0].contains("1. [x] go-build"));
-    assert!(asked[2].contains("there is no item 9"));
+    assert!(asked[2].contains("there is no item 10"));
     assert!(
         asked
             .last()
@@ -416,7 +480,7 @@ fn commands_report_lines_and_json() {
             .get("version")
             .is_some()
     );
-    assert_eq!(w.run("tools", &quiet).unwrap().lines.len(), 8);
+    assert_eq!(w.run("tools", &quiet).unwrap().lines.len(), 9);
     assert_eq!(
         w.run("agent", &quiet)
             .unwrap()

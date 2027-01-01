@@ -236,6 +236,7 @@ fn a_wrong_answer_is_refused_naming_the_question_and_changes_nothing() {
     let sys = w.sys();
     for (answers, says) in [
         ("{}", "Caches to move: no answer"),
+        (r#"{"tools":["uv","uv-isolated"]}"#, "uv-isolated"),
         (
             r#"{"tools": "go-build"}"#,
             "Caches to move: the answer is not a list",
@@ -262,6 +263,33 @@ fn a_wrong_answer_is_refused_naming_the_question_and_changes_nothing() {
     assert_eq!(ended(&out), (2, "refused", Some("arguments")));
     assert!(text(&out).contains("--answers"));
     assert!(w.state().is_none() && w.access_state().is_none());
+}
+
+#[test]
+fn uv_isolated_in_a_test_copy_cannot_install_or_remove_commands_outside_home() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    let mut w = World::new();
+    w.env.insert(
+        "DEV_CACHE_SANDBOX".into(),
+        w.dir.path().display().to_string(),
+    );
+    let sys = w.sys();
+    let local = w.paths().home().join(".local");
+    let other = w.dir.path().join("outside");
+    fs::create_dir(&other).unwrap();
+    symlink(&other, &local).unwrap();
+    let setup = || w.setup(&["uv-isolated"], &RealFs, &sys);
+    assert_ne!(ended(&setup()), DONE);
+    assert!(!other.join("bin").exists());
+    fs::remove_file(&local).unwrap();
+    assert_eq!(ended(&setup()), DONE);
+    let bin = local.join("bin");
+    let moved = other.join("bin");
+    fs::rename(&bin, &moved).unwrap();
+    symlink(&moved, &bin).unwrap();
+    assert_ne!(ended(&w.setup(&[], &RealFs, &sys)), DONE);
+    assert!(moved.join("uv").is_symlink());
 }
 
 #[test]
@@ -1503,7 +1531,11 @@ fn repair_after_a_setup_that_saved_no_caches_says_so() {
 fn the_eject_advice_survives_the_cut_in_the_state_file() {
     let advice = "~/dev-cache stays on the devcache disk: run `dev-cache eject` before \
                   unplugging it";
-    let all: Vec<&str> = crate::tools::TOOLS.iter().map(|t| t.id).collect();
+    let all: Vec<&str> = crate::tools::TOOLS
+        .iter()
+        .map(|t| t.id)
+        .filter(|id| *id != crate::tools::UV_ISOLATED)
+        .collect();
     let w = World::new();
     let sys = w.sys();
     let mount = set_up_before(&w, &sys, &all);

@@ -657,6 +657,9 @@ fn setup_locked(
     answers: &Answers,
     confirm: Option<&str>,
 ) -> Ran {
+    if let Err(e) = ops::check_uv(ctx, state.as_ref(), &answers.tools) {
+        return (End::Refused("answers"), e.message().to_owned(), Vec::new());
+    }
     // Read with the `needed` that setup writes where there is no record.
     let gate = match access::Record::load(ctx.fs, &ctx.paths) {
         Ok(None) => {

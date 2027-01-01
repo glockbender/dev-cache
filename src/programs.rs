@@ -49,10 +49,21 @@ const MAX_LINKS: usize = 32;
 /// case: an APFS volume's names usually ignore it.
 #[must_use]
 pub fn find(fs: &dyn Fs, name: &str, dirs: &[PathBuf], avoid: &[&Path]) -> Option<PathBuf> {
+    find_matching(fs, name, dirs, avoid, |_, _| true)
+}
+
+pub(crate) fn find_matching(
+    fs: &dyn Fs,
+    name: &str,
+    dirs: &[PathBuf],
+    avoid: &[&Path],
+    accept: impl Fn(&Path, &std::fs::Metadata) -> bool,
+) -> Option<PathBuf> {
     dirs.iter().map(|d| d.join(name)).find(|p| {
         resolve(fs, p, avoid).is_some_and(|real| {
-            fs.symlink_metadata(&real)
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            fs.symlink_metadata(&real).is_ok_and(|m| {
+                m.is_file() && m.permissions().mode() & 0o111 != 0 && accept(&real, &m)
+            })
         })
     })
 }

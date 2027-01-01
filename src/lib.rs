@@ -40,6 +40,7 @@ pub mod switch;
 pub mod sys;
 pub mod tools;
 mod update;
+mod uv;
 pub mod volume;
 pub mod watch;
 pub mod zshenv;
@@ -50,6 +51,9 @@ mod testutil;
 /// Runs the command line and returns the process exit code.
 #[must_use]
 pub fn run_main() -> ExitCode {
+    if let Some(code) = uv::dispatch() {
+        return code;
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         // The agent hook: first, so that nothing else runs before it, and

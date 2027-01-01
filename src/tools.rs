@@ -12,6 +12,8 @@ pub enum Mechanism {
     /// No setting: a folder of each package, named here, is replaced by a
     /// symlink into `~/dev-cache/<tool>` (see `swiftpm`).
     Link(&'static str),
+    /// Per-command selection through uv and uvx on PATH.
+    UvShims,
 }
 
 impl Mechanism {
@@ -20,6 +22,7 @@ impl Mechanism {
     pub const fn var(self) -> &'static str {
         match self {
             Self::GoEnv(v) | Self::EnvVar(v) | Self::Link(v) => v,
+            Self::UvShims => "PATH",
         }
     }
 }
@@ -133,6 +136,29 @@ pub struct Needs {
 /// The tool whose folder holds the work folders of running Go commands:
 /// every one fails while it is missing (see [`crate::gotmp`]).
 pub const GO_TMP: &str = "go-tmp";
+
+/// Only disposable uv environments use the cache on the volume.
+pub const UV_ISOLATED: &str = "uv-isolated";
+
+const UV: Tool = Tool {
+    id: "uv",
+    what: "uv package cache",
+    mechanism: Mechanism::EnvVar("UV_CACHE_DIR"),
+    default_location: "~/.cache/uv",
+    old_default: None,
+    value_suffix: "",
+    writers: &[],
+    unsafe_to_mix: false,
+    crosses_flip: true,
+    switch_waits: true,
+    // uv writes through temporary folders and renames; nothing to clean.
+    recovery: Recovery {
+        recent: &[],
+        leftovers: &[],
+        go_partial: false,
+    },
+    needs: None,
+};
 
 /// Every supported tool, in display order.
 pub const TOOLS: &[Tool] = &[
@@ -288,25 +314,7 @@ pub const TOOLS: &[Tool] = &[
         },
         needs: None,
     },
-    Tool {
-        id: "uv",
-        what: "uv package cache",
-        mechanism: Mechanism::EnvVar("UV_CACHE_DIR"),
-        default_location: "~/.cache/uv",
-        old_default: None,
-        value_suffix: "",
-        writers: &[],
-        unsafe_to_mix: false,
-        crosses_flip: true,
-        switch_waits: true,
-        // uv writes through temporary folders and renames; nothing to clean.
-        recovery: Recovery {
-            recent: &[],
-            leftovers: &[],
-            go_partial: false,
-        },
-        needs: None,
-    },
+    UV,
     Tool {
         id: "swiftpm",
         what: "SwiftPM build folders (each linked package's .build)",
@@ -341,6 +349,12 @@ pub const TOOLS: &[Tool] = &[
             go_partial: false,
         },
         needs: None,
+    },
+    Tool {
+        id: UV_ISOLATED,
+        what: "uv run --isolated, uvx and uv tool run (via ~/.local/bin)",
+        mechanism: Mechanism::UvShims,
+        ..UV
     },
 ];
 
@@ -377,7 +391,7 @@ mod tests {
         assert!(find("cargo").is_none());
         assert_eq!(
             ids(),
-            "go-build, go-mod, go-tmp, cargo-build, tart, huggingface, uv, swiftpm"
+            "go-build, go-mod, go-tmp, cargo-build, tart, huggingface, uv, swiftpm, uv-isolated"
         );
     }
 

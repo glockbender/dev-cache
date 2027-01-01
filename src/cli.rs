@@ -80,7 +80,7 @@ Commands:
   adapter <describe|status> --json --contract 1
                      Agent Watch's tool adapter commands (JSON lines)
 
-Tools: go-build, go-mod, cargo-build, tart, huggingface, uv, swiftpm
+Tools: go-build, go-mod, cargo-build, tart, huggingface, uv, swiftpm, uv-isolated
 ";
 
 /// A parsed command.
@@ -795,6 +795,9 @@ fn toggle_cmd(ctx: &Ctx<'_>, list: &[&'static Tool], on: bool) -> Result<Report>
     // it between reading and saving.
     let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
     let mut state = ctx.require_state()?;
+    if on {
+        ops::check_uv(ctx, Some(&state), list)?;
+    }
     let mut changes = Vec::new();
     for tool in list {
         let change = if on {

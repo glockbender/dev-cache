@@ -586,6 +586,39 @@ fn signature_check(ctx: &Ctx<'_>) -> Check {
     }
 }
 
+fn uv_check(ctx: &Ctx<'_>, id: &str, link: &Path) -> Check {
+    if !ctx.fs.read_link(link).is_ok_and(|p| p == ctx.exe) {
+        return check(id, Level::Fail, format!("check {}", link.display()));
+    }
+    let name = link.file_name().unwrap_or_default().to_string_lossy();
+    let dirs = crate::uv::path_dirs();
+    if crate::programs::find(ctx.fs, &name, &dirs, &[ctx.paths.volumes_dir()]).as_deref()
+        != Some(link)
+    {
+        return check(
+            id,
+            Level::Warn,
+            format!("put ~/.local/bin before {name} on PATH"),
+        );
+    }
+    if crate::uv::real_program(
+        ctx.fs,
+        &name,
+        &dirs,
+        &[ctx.paths.volumes_dir(), &ctx.exe],
+        ctx.fs.symlink_metadata(&ctx.exe).ok().as_ref(),
+    )
+    .is_none()
+    {
+        return check(id, Level::Warn, format!("no other {name} on PATH"));
+    }
+    check(
+        id,
+        Level::Ok,
+        format!("{} links to dev-cache", link.display()),
+    )
+}
+
 fn tool_checks(ctx: &Ctx<'_>, id: &str, record: &ToolRecord) -> Vec<Check> {
     let Some(tool) = tools::find(id) else {
         return vec![check(id, Level::Warn, "unknown tool in the state file")];
@@ -602,6 +635,10 @@ fn tool_checks(ctx: &Ctx<'_>, id: &str, record: &ToolRecord) -> Vec<Check> {
     let mut out = match tool.mechanism {
         Mechanism::GoEnv(_) => vec![go_check(ctx, id, var, &expected)],
         Mechanism::EnvVar(_) => env_checks(ctx, id, var, &expected),
+        Mechanism::UvShims => match ops::uv_links(ctx) {
+            Ok(links) => links.map(|p| uv_check(ctx, id, &p)).into(),
+            Err(e) => vec![check(id, Level::Fail, e.message())],
+        },
         Mechanism::Link(_) => swiftpm_checks(ctx, id),
     };
     if let Some(needs) = tool.needs {

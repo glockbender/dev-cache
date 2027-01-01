@@ -83,6 +83,14 @@ fn read_state(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn has_uv_links(bytes: &[u8]) -> bool {
+    Json::parse(&String::from_utf8_lossy(bytes)).is_ok_and(|j| {
+        j.get("tools")
+            .and_then(|t| t.get(crate::tools::UV_ISOLATED))
+            .is_some()
+    })
+}
+
 impl Plan {
     pub fn capture(ctx: &Ctx<'_>, disks: Vec<(PathBuf, SystemTime)>) -> Result<Self> {
         Ok(Self {
@@ -141,6 +149,16 @@ impl Plan {
         let guard = ready(ctx)?;
         self.unchanged(ctx)?;
         let state = read_state(&ctx.paths.state_file())?;
+        // Restoring settings alone would leave uv and uvx launching an older dev-cache.
+        if let Some(snapshot) = settings {
+            let enabled = has_uv_links(&state);
+            if enabled != has_uv_links(snapshot) {
+                let action = if enabled { "disable" } else { "enable" };
+                return Err(Error::new(format!(
+                    "run `dev-cache {action} uv-isolated` before rollback"
+                )));
+            }
+        }
         let plist = if self.stopped {
             None
         } else {

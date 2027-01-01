@@ -517,8 +517,8 @@ pub(crate) fn watched(ctx: &Ctx<'_>, state: &State, folder: &Path) -> Vec<&'stat
     if !names.contains(&"go") && go_tmp.is_ok_and(|m| m.is_dir()) {
         names.push("go");
     }
-    if state.tools.contains_key("uv") {
-        names.push("uv");
+    if state.tools.contains_key("uv") || state.tools.contains_key(tools::UV_ISOLATED) {
+        names.extend(["uv", "uvx"]);
     }
     names
 }

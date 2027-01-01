@@ -511,27 +511,29 @@ fn it_asks_before_it_takes_the_lock_and_looks_again_under_it() {
 
 #[test]
 fn an_install_of_uv_started_before_the_flip_refuses_it() {
-    let mut w = World::new();
-    w.state.tools.insert(
-        "uv".into(),
-        ToolRecord {
-            status: Status::Enabled,
-            var: String::new(),
-            previous: Previous::GoEnv { value: None },
-            enabled_at: None,
-        },
-    );
-    w.sys.table.borrow_mut().push(ProcInfo {
-        pid: 5,
-        ppid: 1,
-        uid: 501,
-        started_at: w.flipped() - 1,
-        path: "/Users/me/.local/bin/uv".into(),
-    });
-    let l = w.prune(false, &never).unwrap();
-    assert_eq!(outcome(&l), "refused");
-    assert_eq!(l.before_flip[0].name, "uv");
-    assert!(w.untouched());
+    for (id, name) in [("uv", "uv"), ("uv-isolated", "uv"), ("uv-isolated", "uvx")] {
+        let mut w = World::new();
+        w.state.tools.insert(
+            id.into(),
+            ToolRecord {
+                status: Status::Enabled,
+                var: String::new(),
+                previous: Previous::GoEnv { value: None },
+                enabled_at: None,
+            },
+        );
+        w.sys.table.borrow_mut().push(ProcInfo {
+            pid: 5,
+            ppid: 1,
+            uid: 501,
+            started_at: w.flipped() - 1,
+            path: format!("/Users/me/.local/bin/{name}"),
+        });
+        let l = w.prune(false, &|_| Ok(false)).unwrap();
+        assert_eq!(outcome(&l), "refused");
+        assert_eq!(l.before_flip[0].name, name);
+        assert!(w.untouched());
+    }
 }
 
 /// Once the watcher took the process over (the volume stopped answering,

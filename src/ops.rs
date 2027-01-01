@@ -23,6 +23,55 @@ use crate::tools::{self, Mechanism, TOOLS, Tool};
 use crate::volume::{self, Volume, marker_text};
 use crate::zshenv;
 
+// Enabling runs before disabling. Count pending records too: repair may finish them.
+pub(crate) fn check_uv(ctx: &Ctx<'_>, state: Option<&State>, requested: &[&Tool]) -> Result<()> {
+    let selected = |id: &str| {
+        requested.iter().any(|t| t.id == id) || state.is_some_and(|s| s.tools.contains_key(id))
+    };
+    if selected("uv") && selected(tools::UV_ISOLATED) {
+        return Err(Error::new(
+            "choose either uv or uv-isolated; disable the other mode first",
+        ));
+    }
+    if requested.iter().any(|t| t.id == tools::UV_ISOLATED) {
+        let saved = state.and_then(|s| s.tools.get(tools::UV_ISOLATED));
+        let owned = matches!(
+            saved.map(|r| &r.previous),
+            Some(Previous::UvShims(exe)) if std::path::Path::new(exe) == ctx.exe
+        );
+        if saved.is_some() && !owned {
+            return Err(Error::new(
+                "disable uv-isolated before moving it to another copy",
+            ));
+        }
+        for link in uv_links(ctx)? {
+            match ctx.fs.symlink_metadata(&link) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::io("inspect", &link, &e)),
+                Ok(_) if owned && ctx.fs.read_link(&link).is_ok_and(|p| p == ctx.exe) => {}
+                Ok(_) => {
+                    return Err(Error::new(format!(
+                        "uv-isolated will not replace {}",
+                        link.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn uv_links(ctx: &Ctx<'_>) -> Result<[PathBuf; 2]> {
+    let bin = ctx.paths.home().join(".local/bin");
+    // Either parent may be a copied link, and bin need not exist yet.
+    if !ctx.paths.may_reach(&bin) || !ctx.paths.may_reach(&bin.join("uv")) {
+        return Err(Error::new(
+            "uv-isolated: ~/.local/bin points outside the test home",
+        ));
+    }
+    Ok(["uv", "uvx"].map(|name| bin.join(name)))
+}
+
 /// What happened to one tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
@@ -92,6 +141,17 @@ pub fn tool_views(ctx: &Ctx<'_>, state: Option<&State>) -> Vec<ToolView> {
                     Ok(None) => format!("{var} unset (default {})", tool.default_location),
                     Err(e) => format!("cannot ask launchctl: {e}"),
                 },
+                Mechanism::UvShims => {
+                    if uv_links(ctx).is_ok_and(|links| {
+                        links
+                            .iter()
+                            .all(|p| ctx.fs.read_link(p).is_ok_and(|v| v == ctx.exe))
+                    }) {
+                        "uv and uvx via ~/.local/bin".to_owned()
+                    } else {
+                        "uv and uvx not linked to this copy".to_owned()
+                    }
+                }
                 Mechanism::Link(_) => link_view(ctx, tool),
             };
             let status = state.and_then(|s| s.tools.get(tool.id)).map(|r| r.status);
@@ -203,6 +263,7 @@ pub fn add_previous(ctx: &Ctx<'_>, state: &mut State, tool: &'static Tool) -> Re
                 zshenv_line: zshenv::export_line(var, &value),
             }
         }
+        Mechanism::UvShims => Previous::UvShims(ctx.exe.display().to_string()),
         Mechanism::Link(_) => Previous::Links,
     };
     state.tools.insert(
@@ -228,6 +289,7 @@ pub fn enable(ctx: &Ctx<'_>, state: &mut State, tool: &'static Tool) -> Result<C
             "~/dev-cache does not exist yet; run `dev-cache init` first",
         ));
     }
+    check_uv(ctx, Some(state), &[tool])?;
     let was_enabled = state
         .tools
         .get(tool.id)
@@ -259,6 +321,16 @@ pub fn enable(ctx: &Ctx<'_>, state: &mut State, tool: &'static Tool) -> Result<C
             if ctx.sys.launchctl_getenv(var)?.as_deref() != Some(value.as_str()) {
                 ctx.sys.launchctl_setenv(var, &value)?;
                 ctx.log(&format!("{}: launchctl setenv {var}", tool.id));
+            }
+        }
+        Mechanism::UvShims => {
+            ctx.mkdir(&ctx.paths.home().join(".local/bin"))?;
+            for link in uv_links(ctx)? {
+                if !ctx.fs.read_link(&link).is_ok_and(|p| p == ctx.exe) {
+                    ctx.fs
+                        .create_symlink(&ctx.exe, &link)
+                        .map_err(|e| Error::io("link", &link, &e))?;
+                }
             }
         }
         // Nothing global: `swiftpm add` and `swiftpm link` make the links.
@@ -345,6 +417,21 @@ pub fn disable(ctx: &Ctx<'_>, state: &mut State, id: &str) -> Result<Change> {
                 Some(v) if now.as_ref() != Some(v) => ctx.sys.launchctl_setenv(var, v)?,
                 None if now.is_some() => ctx.sys.launchctl_unsetenv(var)?,
                 _ => {}
+            }
+        }
+        Previous::UvShims(exe) => {
+            for link in uv_links(ctx)? {
+                match ctx.fs.read_link(&link) {
+                    Ok(p) if p == std::path::Path::new(exe) => {}
+                    Ok(_) => continue,
+                    Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidInput) => {
+                        continue;
+                    }
+                    Err(e) => return Err(Error::io("read link", &link, &e)),
+                }
+                ctx.fs
+                    .remove_file(&link)
+                    .map_err(|e| Error::io("remove", &link, &e))?;
             }
         }
         // Once ~/dev-cache is gone a link would break every build there.
@@ -491,6 +578,7 @@ pub fn change_lines(changes: &[(&str, Change)]) -> Vec<String> {
         .iter()
         .map(|(id, c)| {
             let note = match (c, tools::find(id).map(|t| t.mechanism)) {
+                (Change::Enabled, Some(Mechanism::UvShims)) => "; put ~/.local/bin before uv and uvx on PATH; open a new shell",
                 (Change::Enabled, Some(Mechanism::EnvVar(_))) => "; open a new shell, restart apps",
                 (Change::Enabled, Some(Mechanism::Link(_))) => {
                     "; link packages with `dev-cache swiftpm add <repo>` or `swiftpm link <package>`"
@@ -611,6 +699,7 @@ pub fn init(ctx: &Ctx<'_>, options: &InitOptions) -> Result<InitReport> {
     let _lock = lock::acquire(&ctx.paths, ctx.sys, switch::LOCK_TIMEOUT)?;
     let mut state = State::load(ctx.fs, &ctx.paths)?
         .unwrap_or_else(|| State::new(ctx.paths.volume_name().to_owned()));
+    check_uv(ctx, Some(&state), &options.enable)?;
     if state.volume_name != ctx.paths.volume_name() {
         // The UUID was the old volume's.
         ctx.paths.volume_name().clone_into(&mut state.volume_name);

@@ -2470,3 +2470,39 @@ fn adapter_eject_force_asks_again_for_a_holder_its_token_does_not_cover() {
         child.wait().unwrap();
     }
 }
+
+#[test]
+fn uv_isolated_doctor_needs_a_real_uv_beyond_all_shims() {
+    use std::os::unix::fs::symlink;
+    let w = World::new();
+    w.ok(&["init", "--enable", "uv-isolated", "--yes"]);
+    let old = w.root.join("old");
+    fs::create_dir(&old).unwrap();
+    fs::copy("/usr/bin/true", old.join("dev-cache")).unwrap();
+    symlink("dev-cache", old.join("uv")).unwrap();
+    let path = std::env::join_paths([
+        w.home.join(".local/bin"),
+        old.clone(),
+        PathBuf::from("/bin"),
+        PathBuf::from("/usr/bin"),
+    ])
+    .unwrap();
+    let doctor = || {
+        let out = w
+            .command(env!("CARGO_BIN_EXE_dev-cache"))
+            .env("PATH", &path)
+            .args(["--json", "doctor"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let report = doctor();
+    assert!(report.contains("no other uv on PATH"), "{report}");
+    fs::remove_file(old.join("uv")).unwrap();
+    symlink("/usr/bin/true", old.join("uv")).unwrap();
+    let report = doctor();
+    assert!(
+        !report.contains("no other uv on PATH") && report.contains("uv links to dev-cache"),
+        "{report}"
+    );
+}

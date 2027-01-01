@@ -31,6 +31,7 @@ dev-cache prune --dry-run         # Cargo and SwiftPM build folders with no buil
 dev-cache prune --all             # empty the caches on both disks, except tart VMs (asks; --yes skips); --local or --external: on one
 dev-cache prune --auto on         # run `dev-cache prune` once a day by itself
 dev-cache enable go-tmp           # Go's work folders and test programs too; read "Go's temporary folders" first
+dev-cache enable uv-isolated      # disposable uv environments only; see "Isolated uv commands"
 dev-cache enable swiftpm          # then: link the .build of every worktree of a Swift package repository
 dev-cache swiftpm add <repo>      #   now, and as worktrees are made (the LaunchAgent links them)
 dev-cache uninstall               # restore every previous setting; the data stays
@@ -373,9 +374,29 @@ worktrees that are gone. An editor that runs sourcekit-lsp on a linked package
 keeps its index open there, so after a detach `~/dev-cache` returns to the
 volume only once that editor closes or restarts its language server.
 
-uv is better left on the internal disk: its environments are APFS clones of its
-cache, so a cache on another volume makes every install a full copy (see
-DESIGN.md).
+### Isolated uv commands
+
+Keep the normal uv cache on the same volume as project `.venv` folders so
+APFS can share their files. To put disposable environments on the cache disk,
+run `dev-cache enable uv-isolated` and open a new shell. If you already use
+`dev-cache enable uv` for the whole cache, disable that mode first.
+
+This adds two links in `~/.local/bin`, without replacing existing commands or
+editing shell settings. Put that directory before the real uv and uvx on
+`PATH`. Check with `command -v uv`, `command -v uvx` and `dev-cache doctor`.
+An absolute path to the original program bypasses the links.
+
+- `uv run --isolated`, `uvx` and `uv tool run` use `~/dev-cache/uv-isolated`.
+  Like other caches it follows the link to local storage when the disk is away.
+- `uv sync` and ordinary `uv run` keep their usual cache and environment.
+  Explicit cache flags, environment overrides and custom cache paths win.
+- When the automatic cache is not writable, as in a sandbox, the links try
+  a private `$TMPDIR/dev-cache-uv`. Tool runs also need a writable lock folder;
+  if necessary they use `$TMPDIR/dev-cache-uv-tools` instead of the default
+  tools folder. No sandbox permission changes. A cold cache may need network access.
+
+`dev-cache disable uv-isolated` removes only its own links. Cached files stay.
+Before rollback, match the snapshot’s uv-isolated setting as the command directs.
 
 ### Agent hook
 

@@ -67,6 +67,8 @@ pub enum Previous {
     /// Links made per package; nothing global was changed. Disabling
     /// removes the links (see `swiftpm::unlink_all`).
     Links,
+    /// Only remove the links pointing to this installation.
+    UvShims(String),
 }
 
 /// One managed tool.
@@ -133,6 +135,9 @@ impl State {
                         ("launchctl", Json::opt_str(launchctl.clone())),
                         ("zshenv_line", Json::str(zshenv_line.clone())),
                     ]),
+                    Previous::UvShims(exe) => {
+                        Json::obj([("kind", Json::str("uv-shims")), ("exe", Json::str(exe))])
+                    }
                     Previous::Links => Json::obj([("kind", Json::str("links"))]),
                 };
                 let record = Json::obj([
@@ -205,6 +210,7 @@ impl State {
                     launchctl: opt_text(p, "launchctl")?,
                     zshenv_line: text(p, "zshenv_line")?,
                 },
+                "uv-shims" => Previous::UvShims(text(p, "exe")?),
                 "links" => Previous::Links,
                 other => return Err(format!("unknown previous kind {other}")),
             };
